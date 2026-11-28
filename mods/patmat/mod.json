@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "pat&mat",
+  "overlay": { "kind": "window", "key": "patmat", "keep": true, "width": 300, "height": 360 },
+  "palette": [{ "title": "pat&mat cards", "command": "mod.open", "args": { "name": "patmat" }, "words": "agents roster names roles" }]
+}

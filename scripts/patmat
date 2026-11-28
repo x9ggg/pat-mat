@@ -5,6 +5,7 @@ set -euo pipefail
 SOURCE=patmat
 DOING_TTL_MS=21600000 # doing expires after 6 hours so stale status does not linger in the sidebar
 NAME_RE='^[a-z][a-z0-9_-]{0,31}$'
+BACKEND="" # herdr (the terminal herdr) or hc (herdr-core, which runs the Herdr app's terminals); set by need_herdr
 
 die() {
   printf 'patmat: %s\n' "$*" >&2
@@ -13,7 +14,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-patmat: messenger between coding agents on herdr
+patmat: messenger between coding agents on herdr and in the Herdr app
 
   patmat who [--json]                     roster: who is online, what they own, what they are doing
   patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT]
@@ -23,13 +24,15 @@ patmat: messenger between coding agents on herdr
   patmat reply <target> --re <id>         reply to an ask; body on stdin
   patmat tell <target>                    one-way notice; body on stdin
   patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]
-                                          start another CLI as a sub-agent in a new tab, labelled with its name
+                                          start another CLI as a sub-agent: on herdr in a new tab labelled with
+                                          its name, in the Herdr app under you in the Agents list
   patmat dismiss <full name> [--force]         close a sub-agent you started
   patmat install                          install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
   patmat doctor                           check that the install on this machine is complete
 
-<target> is a full name from the roster or a pane id (e.g. db, w3:p1); fullname@pane also works.
+<target> is a full name from the roster or a pane id (e.g. db, w3:p1; in the Herdr app a terminal
+address such as t7); fullname@pane also works.
 Pass the body as a quoted heredoc; it is delivered verbatim:
 
   patmat ask db -s "clear test table" <<'EOF_BODY'
@@ -38,36 +41,125 @@ Pass the body as a quoted heredoc; it is delivered verbatim:
 EOF
 }
 
-# Call herdr; on success the result is in HOUT, on failure the error is in HERR_CODE / HERR_MSG.
+# Call herdr, or hc (herdr-core) with hc_call; on success the result is in HOUT, on failure the error is
+# in HERR_CODE / HERR_MSG. hc prints JSON when piped and names its error code "kind".
 herdr_call() {
-  local errf
+  local bin=${HC_BIN:-herdr} errf
   errf=$(mktemp -t patmat.XXXXXX)
   HOUT="" HERR_CODE="" HERR_MSG=""
-  if HOUT=$(herdr "$@" 2>"$errf"); then
+  if HOUT=$("$bin" "$@" 2>"$errf"); then
     rm -f "$errf"
     return 0
   fi
-  HERR_CODE=$(jq -r '.error.code // empty' "$errf" 2>/dev/null || true)
+  HERR_CODE=$(jq -r '.error.code // .error.kind // empty' "$errf" 2>/dev/null || true)
   HERR_MSG=$(jq -r '.error.message // empty' "$errf" 2>/dev/null || true)
   [ -n "$HERR_MSG" ] || HERR_MSG=$(cat "$errf")
   rm -f "$errf"
   # A sandbox blocking the socket makes every call fail; say so plainly so the agent reruns outside it.
+  # herdr reports the refused socket itself; hc only says the core is unavailable (after 15 s).
   # cmd_doctor sets PATMAT_SOFT_SOCKET=1 to report this as one checkup item instead.
-  case "$HERR_MSG" in
-    *"Operation not permitted"*)
-      [ "${PATMAT_SOFT_SOCKET:-0}" = 1 ] ||
-        die "cannot reach the herdr socket (Operation not permitted): this command is running inside a sandbox that blocks local sockets. Rerun the same patmat command outside the sandbox."
+  [ "${PATMAT_SOFT_SOCKET:-0}" = 1 ] && return 1
+  case "$bin:$HERR_CODE:$HERR_MSG" in
+    herdr:*"Operation not permitted"*)
+      die "cannot reach the herdr socket (Operation not permitted): this command is running inside a sandbox that blocks local sockets. Use the patmat MCP tool of the same name if you have it; otherwise rerun the same patmat command outside the sandbox."
+      ;;
+    hc:unavailable:*)
+      die "cannot reach herdr-core (${HERR_MSG}): when this command is running inside a sandbox, the sandbox is blocking local sockets. Use the patmat MCP tool of the same name if you have it; otherwise rerun the same patmat command outside the sandbox."
       ;;
   esac
   return 1
 }
 
+hc_call() {
+  HC_BIN=hc herdr_call "$@"
+}
+
 need_herdr() {
-  command -v herdr >/dev/null 2>&1 || die "herdr not found. Install it from https://herdr.dev"
   command -v jq >/dev/null 2>&1 || die "jq not found"
-  if [ "${HERDR_ENV:-}" != 1 ] || [ -z "${HERDR_PANE_ID:-}" ]; then
-    die "Not inside a herdr pane (HERDR_ENV≠1). Start this agent inside herdr, then try again."
+  # With both set, herdr was started inside an app terminal and is the inner one.
+  if [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    BACKEND=herdr
+    command -v herdr >/dev/null 2>&1 || die "herdr not found. Install it from https://herdr.dev"
+  elif [ -n "${HC_TERMINAL_ID:-}" ]; then
+    BACKEND=hc
+    command -v hc >/dev/null 2>&1 || die "hc (herdr-core) not found. Install the Herdr app from https://herdr.dev"
+  else
+    die "Not inside herdr or the Herdr app (neither HERDR_ENV=1 nor HC_TERMINAL_ID is set). Start this agent inside one of them, then try again."
   fi
+}
+
+# Maps a herdr-core terminal to the shape herdr reports for an agent, so the rest of this script reads
+# one format. The card lives in patmat.* labels. Labels do not expire, so doing carries the time it was
+# set and is dropped here after DOING_TTL_MS.
+HC_AGENT='def agent: {
+  pane_id: .address,
+  name: (.labels["patmat.name"] // .name),
+  agent: ((.status | objects | .app) // .foreground.name // "agent"),
+  agent_status: ((.status | objects | .state) // "unknown"),
+  cwd: (.foreground.cwd // .cwd),
+  tab_id: null,
+  state_change_seq: .turn,
+  terminal_title_stripped: (if (.title // "") == "" then null else .title end),
+  listed: (.reported or .labels["patmat.name"] != null),
+  tokens: ({
+    name: .labels["patmat.name"],
+    short: .labels["patmat.short"],
+    role: .labels["patmat.role"],
+    doing: (if ((.labels["patmat.doing_at"] // "0" | tonumber) + $ttl) > (now * 1000) then .labels["patmat.doing"] else null end),
+    parent: .parent
+  } | with_entries(select(.value != null)))
+};'
+
+# roster: every agent online, as {"result":{"agents":[...]}} in HOUT.
+roster() {
+  if [ "$BACKEND" = herdr ]; then
+    herdr_call agent list
+    return
+  fi
+  # hc ls leaves the labels out, so ask the API. An agent is a live terminal whose program reports a
+  # status, or one that posted a card. Anything else stays off the roster: a message pasted into a
+  # plain shell would run as commands.
+  hc_call connect <<<'{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}' || return 1
+  HOUT=$(jq -c --argjson ttl "$DOING_TTL_MS" "$HC_AGENT"'
+    {result: {agents: [.result.terminals[] | select(.state == "live") | agent | select(.listed)]}}
+  ' <<<"$HOUT" 2>/dev/null) || {
+    HERR_MSG="herdr-core did not return a terminal list"
+    return 1
+  }
+}
+
+# agent_get <full name or pane id>: one agent from the roster, as {"result":{"agent":{...}}} in HOUT.
+agent_get() {
+  if [ "$BACKEND" = herdr ]; then
+    herdr_call agent get "$1"
+    return
+  fi
+  roster || return 1
+  HOUT=$(jq -c --arg t "$1" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result: {agent: .}}' <<<"$HOUT")
+  [ -n "$HOUT" ] || {
+    HERR_CODE=not_found HERR_MSG="no agent $1"
+    return 1
+  }
+}
+
+# set_full_name <name>: take a full name for this agent; fails when another agent holds it.
+set_full_name() {
+  if [ "$BACKEND" = herdr ]; then
+    herdr_call agent rename "$SELF_PANE" "$1"
+    return
+  fi
+  # herdr-core cannot rename a terminal, so the full name is the patmat.name label, kept unique here.
+  # A name shaped like a terminal address (t7) would shadow that terminal.
+  if [[ "$1" =~ ^t[0-9]+[a-z]*$ ]]; then
+    HERR_MSG="$1 looks like a terminal address"
+    return 1
+  fi
+  roster || return 1
+  if jq -e --arg n "$1" --arg me "$SELF_PANE" 'any(.result.agents[]; .pane_id != $me and .name == $n)' <<<"$HOUT" >/dev/null; then
+    HERR_MSG="another agent is named $1"
+    return 1
+  fi
+  hc_call label "$SELF_PANE" "patmat.name=$1"
 }
 
 tilde() {
@@ -116,7 +208,7 @@ auto_name() {
   if [ -z "$base" ] || [ "${SELF_CWD:-$PWD}" = "$HOME" ]; then base=$SELF_KIND; fi
   for n in "" 2 3 4 5 6 7 8 9; do
     try=$base${n:+-$n}
-    if herdr_call agent rename "$SELF_PANE" "$try"; then
+    if set_full_name "$try"; then
       SELF_NAME=$try
       return 0
     fi
@@ -126,17 +218,28 @@ auto_name() {
 
 # load_self [soft]: identify the caller. With soft, carry on even if unidentified (SELF_PANE empty); for read-only commands.
 load_self() {
-  local pane=$HERDR_PANE_ID sid="" tname=""
-  if [ -n "${CODEX_THREAD_ID:-}" ]; then
-    if find_codex_pane; then
-      pane=$CODEX_PANE
-    elif [ "${1:-}" = soft ]; then
-      pane=""
-    else
-      die "Cannot tell which pane this Codex session is in: several Codex sessions are working at once, and the background process they share carries only one of their HERDR_PANE_IDs. Retry in a few seconds."
+  local pane=${HERDR_PANE_ID:-} sid="" tname="" found=0
+  if [ "$BACKEND" = hc ]; then
+    # Any terminal can carry a card in herdr-core, so read our own even when it is not on the roster
+    # yet: a CLI that reports no status joins by posting a card.
+    pane=$HC_TERMINAL_ID
+    if hc_call get "$pane"; then
+      HOUT=$(jq -c --argjson ttl "$DOING_TTL_MS" "$HC_AGENT"'{result: {agent: agent}}' <<<"$HOUT")
+      found=1
     fi
+  else
+    if [ -n "${CODEX_THREAD_ID:-}" ]; then
+      if find_codex_pane; then
+        pane=$CODEX_PANE
+      elif [ "${1:-}" = soft ]; then
+        pane=""
+      else
+        die "Cannot tell which pane this Codex session is in: several Codex sessions are working at once, and the background process they share carries only one of their HERDR_PANE_IDs. Retry in a few seconds."
+      fi
+    fi
+    if [ -n "$pane" ] && herdr_call agent get "$pane"; then found=1; fi
   fi
-  if [ -n "$pane" ] && herdr_call agent get "$pane"; then
+  if [ "$found" = 1 ]; then
     SELF_NAME=$(jq -r '.result.agent.name // empty' <<<"$HOUT")
     SELF_KIND=$(jq -r '.result.agent.agent // "agent"' <<<"$HOUT")
     SELF_PANE=$(jq -r '.result.agent.pane_id' <<<"$HOUT")
@@ -147,7 +250,7 @@ load_self() {
   else
     SELF_NAME="" SELF_KIND=shell SELF_PANE=$pane SELF_CWD=$PWD SELF_IS_AGENT=0
   fi
-  if [ "$SELF_IS_AGENT" = 1 ] && [ -n "${CODEX_THREAD_ID:-}" ]; then
+  if [ "$BACKEND" = herdr ] && [ "$SELF_IS_AGENT" = 1 ] && [ -n "${CODEX_THREAD_ID:-}" ]; then
     [ -n "$SELF_NAME" ] || auto_name || die "Automatic naming failed; set a full name with patmat card --full-name."
     if [ "$sid" != "$CODEX_THREAD_ID" ] || [ "$tname" != "$SELF_NAME" ]; then
       herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --token "sid=$CODEX_THREAD_ID" --token "name=$SELF_NAME" || die "Failed to claim pane ${SELF_PANE}: ${HERR_MSG}"
@@ -164,7 +267,7 @@ load_self() {
 resolve() {
   local to=$1 first=${1%%@*} pane="" cur
   case "$to" in *@*) pane=${to#*@} ;; esac
-  if [ -n "$pane" ] && herdr_call agent get "$pane"; then
+  if [ -n "$pane" ] && agent_get "$pane"; then
     cur=$(jq -r '.result.agent.name // empty' <<<"$HOUT")
     if [ -z "$cur" ] || [ "$cur" = "$first" ]; then
       TGT=$pane TGT_JSON=$HOUT
@@ -172,7 +275,7 @@ resolve() {
     fi
     die "Pane ${pane} is now ${cur}, not ${first}; the message was not delivered. Run patmat who to check."
   fi
-  if herdr_call agent get "$first"; then
+  if agent_get "$first"; then
     TGT=$first TGT_JSON=$HOUT
     return 0
   fi
@@ -194,6 +297,26 @@ read_body() {
 # until it turns working, or its state sequence number advances.
 deliver() {
   local before after tries=0
+  if [ "$BACKEND" = hc ]; then
+    # hc send holds the text while a person is typing there, refuses a blocked program, and says whether
+    # the recipient started. hc addresses terminals, not full names.
+    local addr
+    addr=$(jq -r '.result.agent.pane_id' <<<"$TGT_JSON")
+    while :; do
+      if ! hc_call send "$addr" "$2"; then
+        [ "$HERR_CODE" = blocked ] || die "Delivery to $1 failed: ${HERR_MSG:-unknown error}"
+        die "$1 is stopped at a confirmation or question prompt (blocked); the message was not delivered. Ask the user to handle that terminal, then resend."
+      fi
+      # started is null when the recipient reports no status: nobody can tell, so take hc's word that the text went in.
+      [ "$(jq -r '.started' <<<"$HOUT")" = false ] || return 0
+      if hc_call get "$addr" && [ "$(jq -r '.status | objects | .state' <<<"$HOUT")" = working ]; then return 0; fi
+      if hc_call read "$addr" && grep -qF "$3" <<<"$HOUT"; then
+        die "The message is on $1's screen, but it has not started on it. Check with hc read $addr before deciding whether to resend."
+      fi
+      tries=$((tries + 1))
+      [ "$tries" -lt 2 ] || die "$1 did not take the message (no response after one retry); it may still be starting or stopped at some prompt. Check with hc read $addr."
+    done
+  fi
   before=$(jq -r '.result.agent.state_change_seq // empty' <<<"$TGT_JSON")
   while :; do
     if herdr_call agent prompt "$1" "$2" --wait --until working --until blocked --timeout 30000; then return 0; fi
@@ -228,7 +351,7 @@ target_brief() {
 cmd_who() {
   need_herdr
   load_self soft
-  herdr_call agent list || die "Failed to read the roster: ${HERR_MSG}"
+  roster || die "Failed to read the roster: ${HERR_MSG}"
   if [ "${1:-}" = --json ]; then
     jq '.result.agents' <<<"$HOUT"
     return
@@ -272,26 +395,35 @@ cmd_card() {
   if [ -n "$name" ]; then
     [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
     if [ "$name" != "$SELF_NAME" ]; then
-      herdr_call agent rename "$SELF_PANE" "$name" || die "Failed to rename to ${name}: ${HERR_MSG}"
+      set_full_name "$name" || die "Failed to rename to ${name}: ${HERR_MSG}"
       SELF_NAME=$name
     fi
   elif [ -z "$SELF_NAME" ]; then
     auto_name || die "Automatic naming failed (all candidate names are taken); set one with --full-name."
   fi
 
-  local args=(--token "name=$SELF_NAME")
-  [ "$has_short" = 1 ] && args+=(--token "short=$short")
-  [ "$has_role" = 1 ] && args+=(--token "role=$role")
-  herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" "${args[@]}" || die "Failed to report the card: ${HERR_MSG}"
-  if [ "$has_doing" = 1 ]; then
-    if [ -n "$doing" ]; then
-      herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --token "doing=$doing" --ttl-ms "$DOING_TTL_MS" || die "Failed to report doing: ${HERR_MSG}"
-    else
-      herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --clear-token doing || die "Failed to clear doing: ${HERR_MSG}"
+  if [ "$BACKEND" = hc ]; then
+    # An empty value removes a label, which is what clearing a field means.
+    local labels=("patmat.name=$SELF_NAME")
+    [ "$has_short" = 1 ] && labels+=("patmat.short=$short")
+    [ "$has_role" = 1 ] && labels+=("patmat.role=$role")
+    [ "$has_doing" = 1 ] && labels+=("patmat.doing=$doing" "patmat.doing_at=${doing:+$(($(date +%s) * 1000))}")
+    hc_call label "$SELF_PANE" "${labels[@]}" || die "Failed to report the card: ${HERR_MSG}"
+  else
+    local args=(--token "name=$SELF_NAME")
+    [ "$has_short" = 1 ] && args+=(--token "short=$short")
+    [ "$has_role" = 1 ] && args+=(--token "role=$role")
+    herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" "${args[@]}" || die "Failed to report the card: ${HERR_MSG}"
+    if [ "$has_doing" = 1 ]; then
+      if [ -n "$doing" ]; then
+        herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --token "doing=$doing" --ttl-ms "$DOING_TTL_MS" || die "Failed to report doing: ${HERR_MSG}"
+      else
+        herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --clear-token doing || die "Failed to clear doing: ${HERR_MSG}"
+      fi
     fi
   fi
 
-  herdr_call agent get "$SELF_PANE" || die "Failed to read the card: ${HERR_MSG}"
+  agent_get "$SELF_PANE" || die "Failed to read the card: ${HERR_MSG}"
   jq -r '.result.agent | "card: \(.name)\(if .tokens.short then " \"" + .tokens.short + "\"" else "" end)  |  role: \(.tokens.role // "(none)")  |  doing: \(.tokens.doing // "(none)")"' <<<"$HOUT"
 }
 
@@ -382,17 +514,68 @@ cmd_spawn() {
   [ -z "$name" ] || [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
   load_self
 
+  local ws base tab pane try n started="" ready=1
+  base=${name:-$(slug "$SELF_ADDR-$kind")}
+
+  if [ "$BACKEND" = hc ]; then
+    # A terminal started from this one is this agent's child in herdr-core: the app lists it under this
+    # agent, and it ends when this agent does. Its full name is both its hc name and its patmat.name label.
+    [[ ! "$name" =~ ^t[0-9]+[a-z]*$ ]] || die "The full name ${name} looks like a terminal address; pick another."
+    # A shared Codex daemon would run this sub-agent's commands outside its terminal.
+    [ "$kind" != codex ] || extra=(--no-daemon ${extra[@]+"${extra[@]}"})
+    local labels=() names
+    [ -n "$short" ] && labels+=(--label "patmat.short=$short")
+    [ -n "$role" ] && labels+=(--label "patmat.role=$role")
+    roster || die "Failed to read the roster: ${HERR_MSG}"
+    names=$(jq -r '.result.agents[].name // empty' <<<"$HOUT")
+    for n in "" 2 3 4 5 6 7 8 9; do
+      try=$base${n:+-$n}
+      if ! grep -qxF "$try" <<<"$names"; then
+        if hc_call run --bg --json --name "$try" --cwd "$cwd" --label "patmat.name=$try" ${labels[@]+"${labels[@]}"} -- "$kind" ${extra[@]+"${extra[@]}"}; then
+          started=$try
+          break
+        fi
+        [ "$HERR_CODE" = name_taken ] || break
+      else
+        HERR_MSG="another agent is named $try"
+      fi
+      [ -z "$name" ] || break
+    done
+    [ -n "$started" ] || die "Failed to start ${kind}: ${HERR_MSG:-unknown error}"
+    pane=$(jq -r '.address' <<<"$HOUT")
+    # Wait for the CLI to come up. One that reports no status looks the same as one still starting.
+    hc_call wait "$pane" --timeout 30 || true
+    hc_call get "$pane" || die "Started ${started}, but cannot read it back: ${HERR_MSG}"
+    case "$(jq -r 'if .state != "live" then "gone" elif .reported | not then "silent" else .status | objects | .state end' <<<"$HOUT")" in
+      gone)
+        hc_call read "$pane" || true
+        die "${kind} exited right after starting. Its last output:
+$(tail -5 <<<"$HOUT")"
+        ;;
+      blocked)
+        printf 'Sub-agent %s (%s, "%s", terminal %s) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask %s once it is ready.\n' \
+          "$started" "$kind" "${short:-$started}" "$pane" "$started"
+        ;;
+      silent)
+        printf 'Started sub-agent %s (%s, "%s", terminal %s, cwd %s). It reports no status, so check with hc read %s that it is ready before you patmat ask %s; after you accept its work, patmat dismiss %s.\n' \
+          "$started" "$kind" "${short:-$started}" "$pane" "$(tilde "$cwd")" "$pane" "$started" "$started"
+        ;;
+      *)
+        printf 'Started sub-agent %s (%s, "%s", terminal %s, cwd %s; listed under you in the Agents list). Give it the task with patmat ask %s; after you accept its work, patmat dismiss %s.\n' \
+          "$started" "$kind" "${short:-$started}" "$pane" "$(tilde "$cwd")" "$started" "$started"
+        ;;
+    esac
+    return
+  fi
+
   # Each sub-agent gets its own tab in the caller's workspace, labelled with its name (or full name),
   # so the caller's tab keeps its layout and the user can switch to the sub-agent from the tab bar.
-  local ws base tab pane
   herdr_call pane get "$SELF_PANE" || die "Failed to look up your pane: ${HERR_MSG}"
   ws=$(jq -r '.result.pane.workspace_id' <<<"$HOUT")
-  base=${name:-$(slug "$SELF_ADDR-$kind")}
   herdr_call tab create --workspace "$ws" --cwd "$cwd" --label "${short:-$base}" --no-focus || die "Failed to create a new tab: ${HERR_MSG}"
   tab=$(jq -r '.result.tab.tab_id' <<<"$HOUT")
   pane=$(jq -r '.result.root_pane.pane_id' <<<"$HOUT")
 
-  local try n started="" ready=1
   for n in "" 2 3 4 5 6 7 8 9; do
     try=$base${n:+-$n}
     if herdr_call agent start "$try" --kind "$kind" --pane "$pane" ${extra[@]+-- "${extra[@]}"}; then
@@ -441,6 +624,12 @@ cmd_dismiss() {
   if [ "$status" = working ] && [ "$force" = 0 ]; then
     die "$1 is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it."
   fi
+  if [ "$BACKEND" = hc ]; then
+    hc_call kill "$pane" || die "Failed to close $1: ${HERR_MSG}"
+    hc_call rm "$pane" || true
+    printf 'Closed sub-agent %s (terminal %s).\n' "$1" "$pane"
+    return
+  fi
   # Close the whole tab when the sub-agent is alone in it (the tab spawn created); otherwise just its pane.
   local tab count
   tab=$(jq -r '.result.agent.tab_id' <<<"$TGT_JSON")
@@ -453,6 +642,107 @@ cmd_dismiss() {
     herdr_call pane close "$pane" || die "Failed to close $1: ${HERR_MSG}"
     printf 'Closed sub-agent %s (pane %s).\n' "$1" "$pane"
   fi
+}
+
+# The collaboration commands as MCP tools. A CLI starts its MCP servers outside its command sandbox,
+# so these reach herdr where a sandboxed shell cannot.
+mcp_tools() {
+  cat <<'EOF'
+[
+  {"name": "who", "description": "List the roster: each online agent's full name, name, CLI, status, directory, role and current task.",
+   "inputSchema": {"type": "object", "properties": {}}},
+  {"name": "card", "description": "Post or update your own card on the roster. Write name, role and doing in the user's language.",
+   "inputSchema": {"type": "object", "properties": {
+     "name": {"type": "string", "description": "Name shown to the user, at most 12 columns wide (about 6 CJK characters or 12 Latin letters)."},
+     "full_name": {"type": "string", "description": "Address between agents: lowercase ASCII, [a-z][a-z0-9_-]{0,31}. Derived from the project directory when omitted."},
+     "role": {"type": "string", "description": "What you own."},
+     "doing": {"type": "string", "description": "The task in hand; an empty string clears it."}}}},
+  {"name": "ask", "description": "Ask another agent a question or request work. Returns this ask's id; the reply arrives later in your conversation as a new message starting with [pat&mat reply <id>].",
+   "inputSchema": {"type": "object", "required": ["to", "body"], "properties": {
+     "to": {"type": "string", "description": "Full name from the roster, or a pane id."},
+     "subject": {"type": "string"},
+     "body": {"type": "string", "description": "The request with its own context: goal, scope, and what you need back."}}}},
+  {"name": "reply", "description": "Hand the final result of an ask back to the agent that asked.",
+   "inputSchema": {"type": "object", "required": ["to", "re", "body"], "properties": {
+     "to": {"type": "string", "description": "The address given in the ask's envelope."},
+     "re": {"type": "string", "description": "The ask's id, from the first line of the ask."},
+     "body": {"type": "string"}}}},
+  {"name": "tell", "description": "Send another agent a one-way notice; no reply is expected.",
+   "inputSchema": {"type": "object", "required": ["to", "body"], "properties": {
+     "to": {"type": "string", "description": "Full name from the roster, or a pane id."},
+     "body": {"type": "string"}}}},
+  {"name": "spawn", "description": "Start another CLI as your sub-agent. Give it the task with ask afterwards.",
+   "inputSchema": {"type": "object", "required": ["kind"], "properties": {
+     "kind": {"type": "string", "description": "The CLI to start: codex, claude, gemini, grok, kimi, agy."},
+     "name": {"type": "string", "description": "Name shown to the user."},
+     "full_name": {"type": "string", "description": "Address between agents; derived from yours when omitted."},
+     "cwd": {"type": "string", "description": "Working directory; yours when omitted."},
+     "role": {"type": "string", "description": "What it owns."},
+     "args": {"type": "array", "items": {"type": "string"}, "description": "Arguments for the CLI itself, such as a model choice."}}}},
+  {"name": "dismiss", "description": "Close a sub-agent you started, after you have accepted its work.",
+   "inputSchema": {"type": "object", "required": ["full_name"], "properties": {
+     "full_name": {"type": "string"},
+     "force": {"type": "boolean", "description": "Close it even while it is still working."}}}}
+]
+EOF
+}
+
+# A tools/call request as the shell-quoted patmat command line it stands for; prints nothing for an
+# unknown tool. A missing argument is left out, and the command reports it as it would on the command
+# line. The body travels on stdin.
+MCP_ARGV='
+  def opt($flag; $v): if $v == null then [] else [$flag, ($v | tostring)] end;
+  .params.arguments as $a
+  | .params.name as $n
+  | if $n == "who" then ["who"]
+    elif $n == "card" then ["card"] + opt("--name"; $a.name) + opt("--full-name"; $a.full_name) + opt("--role"; $a.role) + opt("--doing"; $a.doing)
+    elif $n == "ask" then ["ask", ($a.to | strings)] + opt("-s"; $a.subject)
+    elif $n == "reply" then ["reply", ($a.to | strings), "--re", ($a.re | strings)]
+    elif $n == "tell" then ["tell", ($a.to | strings)]
+    elif $n == "spawn" then ["spawn", ($a.kind | strings)] + opt("--name"; $a.name) + opt("--full-name"; $a.full_name) + opt("--cwd"; $a.cwd) + opt("--role"; $a.role)
+      + (if ($a.args // []) | length > 0 then ["--"] + ($a.args | map(tostring)) else [] end)
+    elif $n == "dismiss" then ["dismiss", ($a.full_name | strings)] + (if $a.force == true then ["--force"] else [] end)
+    else empty end
+  | @sh'
+
+# MCP server on stdin/stdout: one JSON-RPC message per line. Each tool call runs this script as the
+# command line it stands for, so a tool behaves exactly like its command.
+cmd_mcp() {
+  command -v jq >/dev/null 2>&1 || die "jq not found"
+  local self line method id argv out failed
+  self=$(script_path)
+  while IFS= read -r line; do
+    method=$(jq -r '.method // empty' <<<"$line" 2>/dev/null) || continue
+    id=$(jq -c 'select(has("id")) | .id' <<<"$line")
+    [ -n "$id" ] || continue # a notification: nothing to answer
+    case "$method" in
+      initialize)
+        jq -c --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {
+          protocolVersion: (.params.protocolVersion // "2025-06-18"),
+          capabilities: {tools: {}},
+          serverInfo: {name: "patmat", version: "1"},
+          instructions: "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool."}}' <<<"$line"
+        ;;
+      ping) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+      tools/list)
+        # Outside herdr and the Herdr app every tool could only fail, so offer none.
+        if [ "${HERDR_ENV:-}" = 1 ] || [ -n "${HC_TERMINAL_ID:-}" ]; then mcp_tools; else printf '[]\n'; fi |
+          jq -c --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {tools: .}}'
+        ;;
+      tools/call)
+        argv=$(jq -r "$MCP_ARGV" <<<"$line" 2>/dev/null || true)
+        if [ -z "$argv" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown tool"}}\n' "$id"
+          continue
+        fi
+        eval "set -- $argv"
+        failed=false
+        out=$(jq -j '.params.arguments.body // empty' <<<"$line" | "$self" "$@" 2>&1) || failed=true
+        jq -cn --argjson id "$id" --arg text "$out" --argjson failed "$failed" '{jsonrpc: "2.0", id: $id, result: {content: [{type: "text", text: $text}], isError: $failed}}'
+        ;;
+      *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+    esac
+  done
 }
 
 # Supported CLIs, one per line: command|herdr integration id|global skill directory|global instruction file
@@ -470,7 +760,7 @@ pointer_text() {
   cat <<'EOF'
 ## pat&mat
 
-When working inside herdr (environment variable HERDR_ENV=1), on receiving a task first run `patmat card --name "<a name that lets the user recognize this session at a glance, at most 12 columns wide: about 6 CJK characters or 12 Latin letters>" --role "<what you own>" --doing "<what you are doing>"` to post your card, and update --doing when you switch tasks. Write the name, role, and doing in the user's language, putting the key point first: the sidebar shows only the first ~20 columns of role and doing. To collaborate with other agents, or when you receive a message starting with [pat&mat, use the pat-mat skill; if that skill is not available, run `patmat help`.
+When working inside herdr or the Herdr app (environment variable HERDR_ENV=1, or HC_TERMINAL_ID set), on receiving a task first run `patmat card --name "<a name that lets the user recognize this session at a glance, at most 12 columns wide: about 6 CJK characters or 12 Latin letters>" --role "<what you own>" --doing "<what you are doing>"` to post your card, and update --doing when you switch tasks. Write the name, role, and doing in the user's language, putting the key point first: the sidebar shows only the first ~20 columns of role and doing. To collaborate with other agents, or when you receive a message starting with [pat&mat (the Herdr app wraps it in an <hc> tag), use the pat-mat skill; if that skill is not available, run `patmat help`.
 EOF
 }
 
@@ -512,7 +802,9 @@ ensure_link() {
 }
 
 cmd_install() {
-  command -v herdr >/dev/null 2>&1 || die "herdr not found; install it first: https://herdr.dev"
+  local has_herdr=0
+  command -v herdr >/dev/null 2>&1 && has_herdr=1
+  [ "$has_herdr" = 1 ] || command -v hc >/dev/null 2>&1 || die "neither herdr nor the Herdr app (hc) found; install one first: https://herdr.dev"
   command -v jq >/dev/null 2>&1 || die "jq not found; install it first (brew install jq)"
   local self root
   self=$(script_path)
@@ -526,8 +818,8 @@ cmd_install() {
     *) printf '  note       ~/.local/bin is not on PATH; add it in your shell config\n' ;;
   esac
 
-  local status bin id skills file line found=0
-  status=$(herdr integration status 2>/dev/null || true)
+  local status="" bin id skills file line found=0
+  [ "$has_herdr" = 0 ] || status=$(herdr integration status 2>/dev/null || true)
   while IFS='|' read -r bin id skills file; do
     command -v "$bin" >/dev/null 2>&1 || continue
     found=1
@@ -555,8 +847,10 @@ cmd_install() {
       } >>"$file"
       printf '  wrote      card pointer -> %s\n' "$file"
     fi
+    # The integration tells herdr this CLI's status; in the Herdr app the CLIs report it themselves.
     line=$(printf '%s\n' "$status" | grep "^$id[ :(]" | head -1 || true)
-    case "$line" in
+    case "$has_herdr:$line" in
+      0:*) ;;
       *": current"*) printf '  ready      herdr integration %s\n' "$id" ;;
       *)
         if herdr integration install "$id" </dev/null >/dev/null 2>&1; then
@@ -566,6 +860,27 @@ cmd_install() {
         fi
         ;;
     esac
+    # Codex starts each session's MCP servers itself, outside its sandbox, and passes them only the
+    # environment variables named in env_vars. As MCP tools, patmat therefore reaches herdr under the
+    # workspace-write sandbox, and knows its own pane even when sessions share a command daemon.
+    if [ "$bin" = codex ]; then
+      local cxcfg=$HOME/.codex/config.toml
+      if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
+        printf '  ready      %s has the patmat MCP server\n' "$cxcfg"
+      else
+        mkdir -p "$(dirname "$cxcfg")"
+        {
+          if [ -s "$cxcfg" ]; then printf '\n'; fi
+          cat <<EOF
+[mcp_servers.patmat]
+command = "$HOME/.local/bin/patmat"
+args = ["mcp"]
+env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]
+EOF
+        } >>"$cxcfg"
+        printf '  wrote      patmat MCP server -> %s\n' "$cxcfg"
+      fi
+    fi
     # Antigravity runs commands in a terminal sandbox that blocks the herdr socket. A command(patmat)
     # allow rule lets the agent rerun patmat outside the sandbox without an approval prompt.
     if [ "$bin" = agy ]; then
@@ -591,17 +906,18 @@ $(known_clis)
 EOF
   [ "$found" = 1 ] || printf 'No supported CLI found (claude, codex, grok, agy). Install one of them, then rerun patmat install.\n'
 
-  printf 'herdr sidebar:\n'
   local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
-  if [ -f "$cfg" ] && grep -q '\$short' "$cfg" && grep -q '\$role' "$cfg" && grep -q '\$doing' "$cfg"; then
-    printf '  ready      %s\n' "$cfg"
-  elif [ -f "$cfg" ] && grep -q '^\[ui\.sidebar\.agents\]' "$cfg"; then
-    printf '  todo       %s already has a custom [ui.sidebar.agents]; add %s to its rows by hand\n' "$cfg" "\$short, \$role, \$doing"
-  else
-    mkdir -p "$(dirname "$cfg")"
-    {
-      if [ -s "$cfg" ]; then printf '\n'; fi
-      cat <<'EOF'
+  if [ "$has_herdr" = 1 ]; then
+    printf 'herdr sidebar:\n'
+    if [ -f "$cfg" ] && grep -q '\$short' "$cfg" && grep -q '\$role' "$cfg" && grep -q '\$doing' "$cfg"; then
+      printf '  ready      %s\n' "$cfg"
+    elif [ -f "$cfg" ] && grep -q '^\[ui\.sidebar\.agents\]' "$cfg"; then
+      printf '  todo       %s already has a custom [ui.sidebar.agents]; add %s to its rows by hand\n' "$cfg" "\$short, \$role, \$doing"
+    else
+      mkdir -p "$(dirname "$cfg")"
+      {
+        if [ -s "$cfg" ]; then printf '\n'; fi
+        cat <<'EOF'
 [ui.sidebar.agents]
 rows = [
   ["state_icon", { token = "$short", bold = true }, { token = "workspace", bold = false }, "machine"],
@@ -609,13 +925,38 @@ rows = [
   ["$doing"],
 ]
 EOF
-    } >>"$cfg"
-    printf '  wrote      card rows -> %s\n' "$cfg"
-    herdr server reload-config >/dev/null 2>&1 || printf '  note       herdr is not running; the sidebar config takes effect on its next start\n'
+      } >>"$cfg"
+      printf '  wrote      card rows -> %s\n' "$cfg"
+      herdr server reload-config >/dev/null 2>&1 || printf '  note       herdr is not running; the sidebar config takes effect on its next start\n'
+    fi
   fi
 
-  printf '\nDone. Start or restart an agent inside herdr and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup.\n'
-  printf 'If Codex uses the workspace-write sandbox, it also needs access to the herdr socket; see %s/SETUP.md.\n' "$root"
+  # The Herdr app shows cards through a mod of its own. The app writes helper files into each mod
+  # folder, so the mod is copied there, not linked to this repository.
+  local app=${HERDR_APP_HOME:-$HOME/.config/herdr-app} f fresh=0 changed=0
+  if [ -d "$app" ]; then
+    printf 'Herdr app:\n'
+    [ -d "$app/mods/patmat" ] || fresh=1
+    mkdir -p "$app/mods/patmat"
+    for f in main.js mod.json; do
+      cmp -s "$root/mods/patmat/$f" "$app/mods/patmat/$f" && continue
+      cp "$root/mods/patmat/$f" "$app/mods/patmat/$f"
+      changed=1
+    done
+    if [ "$changed" = 0 ]; then
+      printf '  ready      %s\n' "$app/mods/patmat"
+    else
+      printf '  wrote      cards mod -> %s\n' "$app/mods/patmat"
+    fi
+    # Open the cards window on a first install only: a window the user closed later stays closed.
+    if [ "$fresh" = 1 ] && command -v herdr-app >/dev/null 2>&1 && herdr-app do mod.open --name patmat >/dev/null 2>&1; then
+      printf '  opened     the pat&mat cards window (reopen it from the command palette: pat&mat cards)\n'
+    else
+      printf '  note       open the cards window from the command palette: pat&mat cards\n'
+    fi
+  fi
+
+  printf '\nDone. Start or restart an agent inside herdr or the Herdr app and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup.\n'
 }
 
 cmd_doctor() {
@@ -627,7 +968,12 @@ cmd_doctor() {
   }
   note() { printf '  --  %s\n' "$*"; }
 
-  if command -v herdr >/dev/null 2>&1; then ok "herdr: $(herdr --version 2>/dev/null)"; else miss "herdr is not installed (https://herdr.dev)"; fi
+  local has_herdr=0 has_hc=0
+  command -v herdr >/dev/null 2>&1 && has_herdr=1
+  command -v hc >/dev/null 2>&1 && has_hc=1
+  [ "$has_herdr" = 0 ] || ok "herdr: $(herdr --version 2>/dev/null)"
+  [ "$has_hc" = 0 ] || ok "Herdr app backend: $(hc --version 2>/dev/null)"
+  [ "$has_herdr$has_hc" != 00 ] || miss "neither herdr nor the Herdr app is installed (https://herdr.dev)"
   if command -v jq >/dev/null 2>&1; then ok "jq"; else miss "jq is not installed"; fi
 
   local self onpath
@@ -635,7 +981,20 @@ cmd_doctor() {
   onpath=$(command -v patmat 2>/dev/null || true)
   if [ -n "$onpath" ]; then ok "patmat is on PATH: ${onpath}"; else miss "patmat is not on PATH: run \"$self\" install"; fi
 
-  if [ "${HERDR_ENV:-}" = 1 ]; then
+  if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
+    BACKEND=hc
+    ok "running inside the Herdr app (terminal ${HC_TERMINAL_ID})"
+    if [ "$has_hc" = 1 ] && command -v jq >/dev/null 2>&1; then
+      if roster; then
+        ok "herdr-core reachable, $(jq '.result.agents | length' <<<"$HOUT") agents online"
+        load_self soft
+        ok "this session is ${SELF_ADDR}, in terminal ${SELF_PANE}"
+      else
+        miss "herdr-core unreachable: ${HERR_MSG}. Inside a CLI sandbox this means the sandbox is blocking local sockets; see the sandbox section of SETUP.md"
+      fi
+    fi
+  elif [ "${HERDR_ENV:-}" = 1 ]; then
+    BACKEND=herdr
     ok "running inside herdr"
     if command -v herdr >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
       if herdr_call agent list; then
@@ -653,14 +1012,23 @@ cmd_doctor() {
       fi
     fi
   else
-    miss "not inside a herdr pane: run herdr first, then start the agent inside it"
+    miss "not inside herdr or the Herdr app: start the agent in a herdr pane or an app terminal"
   fi
 
-  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
-  if [ -f "$cfg" ] && grep -q '\$short' "$cfg" && grep -q '\$role' "$cfg" && grep -q '\$doing' "$cfg"; then
+  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml} app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+  if [ "$has_herdr" = 0 ]; then
+    :
+  elif [ -f "$cfg" ] && grep -q '\$short' "$cfg" && grep -q '\$role' "$cfg" && grep -q '\$doing' "$cfg"; then
     ok "sidebar is configured to show \$short / \$role / \$doing (${cfg})"
   else
     miss "sidebar does not show cards yet: add \$short, \$role, \$doing to the [ui.sidebar.agents] rows in $cfg"
+  fi
+  if [ ! -d "$app" ]; then
+    :
+  elif cmp -s "$(dirname "$(dirname "$self")")/mods/patmat/main.js" "$app/mods/patmat/main.js"; then
+    ok "the Herdr app has the cards mod ($app/mods/patmat)"
+  else
+    miss "the Herdr app's cards mod is missing or outdated: run patmat install"
   fi
 
   if command -v herdr >/dev/null 2>&1; then
@@ -693,6 +1061,9 @@ cmd_doctor() {
     if [ "$bin" = agy ]; then
       if grep -qF '"command(patmat)"' "$HOME/.gemini/antigravity-cli/settings.json" 2>/dev/null; then ok "agy allows patmat outside its sandbox"; else miss "agy lacks the command(patmat) allow rule: run patmat install"; fi
     fi
+    if [ "$bin" = codex ]; then
+      if grep -q '^\[mcp_servers\.patmat\]' "$HOME/.codex/config.toml" 2>/dev/null; then ok "codex has the patmat MCP server"; else miss "codex lacks the patmat MCP server: run patmat install"; fi
+    fi
   done <<EOF
 $(known_clis)
 EOF
@@ -717,6 +1088,7 @@ main() {
     tell) cmd_tell "$@" ;;
     spawn) cmd_spawn "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
+    mcp) cmd_mcp ;;
     install) cmd_install "$@" ;;
     pointer) pointer_text ;;
     doctor) cmd_doctor "$@" ;;
