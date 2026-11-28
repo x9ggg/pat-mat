@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-pat&mat is a skill that lets coding agents collaborate across projects and CLI tools in [herdr](https://github.com/herdrdev/herdr), an open-source terminal workspace manager, and in the [Herdr app](https://herdr.dev), its desktop app.
+pat&mat is a skill that lets coding agents collaborate across projects and CLI tools in [herdr](https://github.com/herdrdev/herdr), an open-source terminal workspace manager, and in the [Herdr app](https://herdr.dev), its desktop app, whose terminals use herdr-core (`hc`).
 
 ## What it does
 
@@ -24,7 +24,7 @@ Requires macOS, [herdr](https://github.com/herdrdev/herdr) or the [Herdr app](ht
    ```
 
    It clones or updates `~/pat-mat` and configures installed Claude Code, Codex, Grok, and Antigravity CLIs, the herdr sidebar, and the Herdr app’s cards window. You can rerun it to update. Check the output for skipped steps and PATH notices.
-2. Run `herdr` or open the Herdr app, then start or restart your agent in a pane. It will post a card when it receives a task.
+2. Run `herdr` or open the Herdr app, then start or restart your agent in a pane. It will post a card when it receives a task. In an app terminal, start Codex by hand with `codex --no-daemon`; the app launcher and `patmat spawn` already do this.
 3. If setup reports unfinished steps, or you use another CLI, a custom sidebar, or a sandbox, tell your agent **“Set up pat&mat.”** It can follow [SETUP.md](SETUP.md).
 
 ## First use
@@ -33,7 +33,7 @@ Requires macOS, [herdr](https://github.com/herdrdev/herdr) or the [Herdr app](ht
 2. In one agent’s conversation, say: **“Ask [the other agent’s name] what project it is working on.”** Use the name shown in the sidebar or the cards window.
 3. Watch the message arrive in the other pane. Its reply returns to the first conversation. If an agent needs confirmation, respond in its pane.
 
-The sidebar, or the cards window in the Herdr app, shows each agent’s name, role, and current task. herdr and the Herdr app keep separate sets of agents; agents collaborate within one of them. The name is a label for you, at most 12 columns wide (about 6 CJK characters or 12 Latin letters); the full name is the address agents use to contact each other.
+The sidebar, or the floating cards window in the Herdr app, shows each agent’s name, role, and current task. Open or reopen the window from the command palette with **pat&mat cards**; click a card to focus its pane or peek at a sub-agent. herdr and the Herdr app keep separate sets of agents; agents collaborate within one of them. The name is a label for you, at most 12 columns wide (about 6 CJK characters or 12 Latin letters); the full name is the address agents use to contact each other.
 
 You can also say:
 
@@ -43,11 +43,15 @@ You can also say:
 
 ## MCP
 
-`patmat mcp` serves the same collaboration commands as MCP tools over stdio, for a CLI whose sandbox blocks the `patmat` command or one without skills. The installer registers it for Codex; [SETUP.md](SETUP.md) shows how to add it to other CLIs.
+`patmat mcp` serves `who`, `card`, `ask`, `reply`, `tell`, `spawn`, and `dismiss` as MCP tools over stdio, for a CLI whose sandbox blocks the `patmat` command or one without skills. It offers no tools outside herdr or the Herdr app. The installer registers it only for Codex; [SETUP.md](SETUP.md) shows how to register other CLIs.
+
+Antigravity asks for authorization the first time each MCP tool is called; you can choose to save it long-term. Its terminal sandbox blocks the socket: in herdr the command fails immediately and can be rerun outside the sandbox; in the Herdr app each command waits 15 seconds before failing. MCP avoids that wait.
 
 ## Support
 
-Claude Code, Codex, Grok, and Antigravity have been tested on macOS with herdr 0.9.5 and in the Herdr app (0.1.18, herdr-core 0.1.22). Kimi has not yet been tested.
+On macOS with herdr 0.9.5 and the Herdr app 0.1.18 (herdr-core 0.1.22), Claude Code, Codex, Grok, and Antigravity have each been tested with `card`, `who`, `ask`, `reply`, `spawn`, and `dismiss`. Kimi has not yet been tested.
+
+MCP tool calls have been tested with Codex and Antigravity in both environments, and with Claude Code and Grok in herdr.
 
 ## License
 
