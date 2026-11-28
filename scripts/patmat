@@ -545,6 +545,9 @@ cmd_spawn() {
     pane=$(jq -r '.address' <<<"$HOUT")
     # Wait for the CLI to come up. One that reports no status looks the same as one still starting.
     hc_call wait "$pane" --timeout 30 || true
+    # Antigravity reports blocked ("Sign in required") for a moment while it signs in, which ends the
+    # wait early; a real prompt is still there two seconds later.
+    hc_call get "$pane" && [ "$(jq -r '.status | objects | .state' <<<"$HOUT")" = blocked ] && sleep 2
     hc_call get "$pane" || die "Started ${started}, but cannot read it back: ${HERR_MSG}"
     case "$(jq -r 'if .state != "live" then "gone" elif .reported | not then "silent" else .status | objects | .state end' <<<"$HOUT")" in
       gone)

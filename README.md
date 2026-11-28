@@ -47,7 +47,7 @@ You can also say:
 
 ## Support
 
-Claude Code, Codex, Grok, and Antigravity have been tested on macOS with herdr 0.9.5. In the Herdr app (0.1.18, herdr-core 0.1.22), Claude Code and Codex have been tested. Kimi has not yet been tested.
+Claude Code, Codex, Grok, and Antigravity have been tested on macOS with herdr 0.9.5 and in the Herdr app (0.1.18, herdr-core 0.1.22). Kimi has not yet been tested.
 
 ## License
 

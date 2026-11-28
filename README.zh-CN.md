@@ -47,7 +47,7 @@ skill 文档和 `patmat` 输出都是英文。agent 会用你的语言转述，�
 
 ## 支持情况
 
-Claude Code、Codex、Grok、Antigravity 已在 macOS + herdr 0.9.5 上实测；在 Herdr app（0.1.18，herdr-core 0.1.22）里实测过 Claude Code 和 Codex。Kimi 尚未实测。
+Claude Code、Codex、Grok、Antigravity 已在 macOS 上的 herdr 0.9.5 和 Herdr app（0.1.18，herdr-core 0.1.22）里实测。Kimi 尚未实测。
 
 ## 许可证
 
