@@ -9,7 +9,7 @@ pat&mat runs on herdr (the terminal workspace manager) and on the Herdr app (the
    - Links the `patmat` command into `~/.local/bin`, one entry point shared by every CLI.
    - For each supported CLI on this machine (Claude Code, Codex, Grok, Antigravity): links this skill into its global skill directory and appends the card pointer to the end of its global instruction file. For Antigravity it also adds a `command(patmat)` allow rule to `~/.gemini/antigravity-cli/settings.json`, so the agent can run patmat outside its terminal sandbox without an approval prompt. For Codex it also adds a `[mcp_servers.patmat]` table to `~/.codex/config.toml`, so Codex agents get patmat as MCP tools (see **MCP** below).
    - With herdr installed: installs each CLI's herdr integration, adds sidebar rows that show the card to the herdr config, and has herdr reload its config.
-   - With the Herdr app installed: copies the cards mod to `~/.config/herdr-app/mods/patmat` and, the first time, opens its window.
+   - With the Herdr app installed: copies the cards mod to `~/.config/herdr-app/mods/patmat` and, the first time, opens its window when the app is running.
 
    The command is safe to rerun: what is already in place is skipped, an outdated card pointer or cards mod is replaced in place, and paths occupied by something else are left untouched. When neither herdr nor the Herdr app is installed, first walk the user through installing one from https://herdr.dev.
 
@@ -27,7 +27,7 @@ pat&mat runs on herdr (the terminal workspace manager) and on the Herdr app (the
      ```
 
      For other CLIs, allow `~/.config/herdr/herdr.sock` (in the Herdr app, the path in `$HC_TERMINAL_SOCKET`) along the same lines, or register the MCP server. Loosening permissions is the user's call: explain the cost, and change it once they agree.
-   - **MCP**: `patmat mcp` serves the collaboration commands as MCP tools over stdio (`who`, `card`, `ask`, `reply`, `tell`, `spawn`, `dismiss`). It suits a CLI whose sandbox blocks the command, or one without a skill mechanism. Install registers it only for Codex, where it also fixes which pane a session is: Codex passes an MCP server only the environment variables named in `env_vars`, and each session starts its own server. Register it for another CLI when the user wants it there:
+   - **MCP**: `patmat mcp` serves the collaboration commands as MCP tools over stdio (`who`, `card`, `ask`, `reply`, `tell`, `spawn`, `dismiss`). It suits a CLI whose sandbox blocks the command, or one without a skill mechanism. Install registers it only for Codex, where the tools run outside the workspace-write sandbox; Codex passes an MCP server only the environment variables named in `env_vars`. Register it for another CLI when the user wants it there:
 
      ```bash
      claude mcp add --scope user patmat -- patmat mcp

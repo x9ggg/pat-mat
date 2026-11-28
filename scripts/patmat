@@ -30,6 +30,7 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat install                          install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
   patmat doctor                           check that the install on this machine is complete
+  patmat mcp                              serve the collaboration commands as MCP tools over stdio
 
 <target> is a full name from the roster or a pane id (e.g. db, w3:p1; in the Herdr app a terminal
 address such as t7); fullname@pane also works.
@@ -715,7 +716,7 @@ MCP_ARGV='
 # command line it stands for, so a tool behaves exactly like its command.
 cmd_mcp() {
   command -v jq >/dev/null 2>&1 || die "jq not found"
-  local self line method id argv out failed
+  local self line method id argv out failed thread
   self=$(script_path)
   while IFS= read -r line; do
     method=$(jq -r '.method // empty' <<<"$line" 2>/dev/null) || continue
@@ -743,7 +744,10 @@ cmd_mcp() {
         fi
         eval "set -- $argv"
         failed=false
-        out=$(jq -j '.params.arguments.body // empty' <<<"$line" | "$self" "$@" 2>&1) || failed=true
+        # Codex's shared daemon starts this server with another session's HERDR_PANE_ID, but each call
+        # names the calling thread, which is how patmat finds a Codex session's own pane.
+        thread=$(jq -r '.params._meta["x-codex-turn-metadata"].thread_id // empty' <<<"$line")
+        out=$(jq -j '.params.arguments.body // empty' <<<"$line" | CODEX_THREAD_ID=${thread:-${CODEX_THREAD_ID:-}} "$self" "$@" 2>&1) || failed=true
         jq -cn --argjson id "$id" --arg text "$out" --argjson failed "$failed" '{jsonrpc: "2.0", id: $id, result: {content: [{type: "text", text: $text}], isError: $failed}}'
         ;;
       *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
@@ -866,9 +870,8 @@ cmd_install() {
         fi
         ;;
     esac
-    # Codex starts each session's MCP servers itself, outside its sandbox, and passes them only the
-    # environment variables named in env_vars. As MCP tools, patmat therefore reaches herdr under the
-    # workspace-write sandbox, and knows its own pane even when sessions share a command daemon.
+    # Codex starts MCP servers outside its sandbox and passes them only the environment variables
+    # named in env_vars, so as MCP tools patmat reaches herdr under the workspace-write sandbox.
     if [ "$bin" = codex ]; then
       local cxcfg=$HOME/.codex/config.toml
       if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
