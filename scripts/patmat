@@ -949,7 +949,17 @@ EOF
       printf '  wrote      cards mod -> %s\n' "$app/mods/patmat"
     fi
     # Open the cards window on a first install only: a window the user closed later stays closed.
-    if [ "$fresh" = 1 ] && command -v herdr-app >/dev/null 2>&1 && herdr-app do mod.open --name patmat >/dev/null 2>&1; then
+    # A running app takes a moment to notice the new folder; one that is not running fails at once.
+    if [ "$fresh" = 1 ] && command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1; then
+      for f in 1 2 3 4 5; do
+        sleep 1
+        if herdr-app do mod.open --name patmat >/dev/null 2>&1; then
+          fresh=opened
+          break
+        fi
+      done
+    fi
+    if [ "$fresh" = opened ]; then
       printf '  opened     the pat&mat cards window (reopen it from the command palette: pat&mat cards)\n'
     else
       printf '  note       open the cards window from the command palette: pat&mat cards\n'
