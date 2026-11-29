@@ -1187,7 +1187,7 @@ cmd_install() {
       printf '  wrote      card pointer -> %s\n' "$file"
     fi
     # The integration tells herdr this CLI's status; in the Herdr app the CLIs report it themselves.
-    line=$(printf '%s\n' "$status" | grep "^$id[ :(]" | head -1 || true)
+    line=$(printf '%s\n' "$status" | grep "^${id}[ :(]" | head -1 || true)
     case "$has_herdr:$line" in
       0:*) ;;
       *": current"*) printf '  ready      herdr integration %s\n' "$id" ;;
@@ -1315,7 +1315,7 @@ EOF
     if [ "$fresh" = 1 ] && command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1; then
       for f in 1 2 3 4 5; do
         sleep 1
-        if herdr-app do mod.open --name patmat >/dev/null 2>&1; then
+        if herdr-app "do" mod.open --name patmat >/dev/null 2>&1; then
           fresh=opened
           break
         fi
@@ -1516,7 +1516,7 @@ cmd_doctor() {
       command -v "$bin" >/dev/null 2>&1 || continue
       id=$bin
       [ "$bin" = agy ] && id=antigravity-cli
-      line=$(printf '%s\n' "$status" | grep "^$id[ :(]" | head -1 || true)
+      line=$(printf '%s\n' "$status" | grep "^${id}[ :(]" | head -1 || true)
       case "$line" in
         *": current"*) ok "herdr integration $id" ;;
         *) miss "herdr integration $id is not ready: herdr integration install $id" ;;
