@@ -1,15 +1,49 @@
 #!/usr/bin/env bash
-# patmat: messenger between coding agents on herdr. See `patmat help` for usage.
+# patmat: messenger between coding agents on herdr and in the Herdr app. See `patmat help` for usage.
 set -euo pipefail
 
 SOURCE=patmat
+VERSION=0.1.0
 DOING_TTL_MS=21600000 # doing expires after 6 hours so stale status does not linger in the sidebar
 NAME_RE='^[a-z][a-z0-9_-]{0,31}$'
-BACKEND="" # herdr (the terminal herdr) or hc (herdr-core, which runs the Herdr app's terminals); set by need_herdr
+CODEX_MCP_ENV_LINE='env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]'
+BACKEND="" # herdr (the terminal herdr) or hc (herdr-core, which runs the Herdr app's terminals); set by detect_backend
+HERDR_ERRF=""
+CLEANUP_FILES=()
+
+cleanup_tmp() {
+  local f
+  [ -n "${HERDR_ERRF:-}" ] && rm -f "$HERDR_ERRF"
+  for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
+    [ -n "$f" ] && rm -f "$f"
+  done
+}
+trap cleanup_tmp EXIT
 
 die() {
   printf 'patmat: %s\n' "$*" >&2
   exit 1
+}
+
+need_val() {
+  if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi
+}
+
+need_arg() {
+  [ $# -ge 2 ] || die "$1 needs a value"
+}
+
+one_line() {
+  printf '%s' "$1" | tr '\r\n' '  '
+}
+
+valid_kind() {
+  case "$1" in
+    claude | codex | gemini | grok | kimi | agy | pi | cursor | devin | cline | omp | mastracode | opencode | copilot | kiro | droid | amp | hermes | kilo | qodercli | qwen | letta | maki | muse)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 usage() {
@@ -26,11 +60,13 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]
                                           start another CLI as a sub-agent: on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
-  patmat dismiss <full name> [--force]         close a sub-agent you started
+  patmat dismiss <full name> [--force]    close a sub-agent you started
   patmat install                          install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
+  patmat uninstall                        remove links, card pointers, MCP entry, and cards mod added by patmat install
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
   patmat doctor                           check that the install on this machine is complete
   patmat mcp                              serve the collaboration commands as MCP tools over stdio
+  patmat version                          print patmat version (also --version / -V)
 
 <target> is a full name from the roster or a pane id (e.g. db, w3:p1; in the Herdr app a terminal
 address such as t7); fullname@pane also works.
@@ -47,15 +83,18 @@ EOF
 herdr_call() {
   local bin=${HC_BIN:-herdr} errf
   errf=$(mktemp -t patmat.XXXXXX)
+  HERDR_ERRF=$errf
   HOUT="" HERR_CODE="" HERR_MSG=""
   if HOUT=$("$bin" "$@" 2>"$errf"); then
     rm -f "$errf"
+    HERDR_ERRF=""
     return 0
   fi
   HERR_CODE=$(jq -r '.error.code // .error.kind // empty' "$errf" 2>/dev/null || true)
   HERR_MSG=$(jq -r '.error.message // empty' "$errf" 2>/dev/null || true)
   [ -n "$HERR_MSG" ] || HERR_MSG=$(cat "$errf")
   rm -f "$errf"
+  HERDR_ERRF=""
   # A sandbox blocking the socket makes every call fail; say so plainly so the agent reruns outside it.
   # herdr reports the refused socket itself; hc only says the core is unavailable (after 15 s).
   # cmd_doctor sets PATMAT_SOFT_SOCKET=1 to report this as one checkup item instead.
@@ -75,24 +114,42 @@ hc_call() {
   HC_BIN=hc herdr_call "$@"
 }
 
-need_herdr() {
-  command -v jq >/dev/null 2>&1 || die "jq not found"
-  # With both set, herdr was started inside an app terminal and is the inner one.
+# detect_backend: set BACKEND to herdr or hc when running inside one; fail otherwise.
+# With both set, herdr was started inside an app terminal and is the inner one.
+detect_backend() {
+  BACKEND=""
   if [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ]; then
     BACKEND=herdr
-    command -v herdr >/dev/null 2>&1 || die "herdr not found. Install it from https://herdr.dev"
   elif [ -n "${HC_TERMINAL_ID:-}" ]; then
     BACKEND=hc
-    command -v hc >/dev/null 2>&1 || die "hc (herdr-core) not found. Install the Herdr app from https://herdr.dev"
   else
+    return 1
+  fi
+}
+
+need_herdr() {
+  command -v jq >/dev/null 2>&1 || die "jq not found"
+  if ! detect_backend; then
+    if [ "${HERDR_ENV:-}" = 1 ]; then
+      die "HERDR_ENV=1 is set, but HERDR_PANE_ID is empty. Start this agent inside a herdr pane (or pass HERDR_PANE_ID to the MCP server), then try again."
+    fi
     die "Not inside herdr or the Herdr app (neither HERDR_ENV=1 nor HC_TERMINAL_ID is set). Start this agent inside one of them, then try again."
+  fi
+  if [ "$BACKEND" = herdr ]; then
+    command -v herdr >/dev/null 2>&1 || die "herdr not found. Install it from https://herdr.dev"
+  else
+    command -v hc >/dev/null 2>&1 || die "hc (herdr-core) not found. Install the Herdr app from https://herdr.dev"
   fi
 }
 
 # Maps a herdr-core terminal to the shape herdr reports for an agent, so the rest of this script reads
 # one format. The card lives in patmat.* labels. Labels do not expire, so doing carries the time it was
-# set and is dropped here after DOING_TTL_MS.
-HC_AGENT='def agent: {
+# set and is dropped here after DOING_TTL_MS, and an unreporting terminal sitting at an interactive shell
+# is kept off the roster even if an earlier agent left a patmat.name label behind.
+HC_AGENT='def is_shell:
+  ((. // "") | sub("^.*/"; "") | sub("^-"; "") | ascii_downcase)
+  | test("^(sh|bash|zsh|fish|dash|ash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh)$");
+def agent: {
   pane_id: .address,
   name: (.labels["patmat.name"] // .name),
   agent: ((.status | objects | .app) // .foreground.name // "agent"),
@@ -101,15 +158,20 @@ HC_AGENT='def agent: {
   tab_id: null,
   state_change_seq: .turn,
   terminal_title_stripped: (if (.title // "") == "" then null else .title end),
-  listed: (.reported or .labels["patmat.name"] != null),
+  listed: (.reported or ((.labels["patmat.name"] != null) and (((.foreground.name // .program.name // "") | is_shell) | not))),
   tokens: ({
     name: .labels["patmat.name"],
     short: .labels["patmat.short"],
     role: .labels["patmat.role"],
-    doing: (if ((.labels["patmat.doing_at"] // "0" | tonumber) + $ttl) > (now * 1000) then .labels["patmat.doing"] else null end),
+    doing: (if ((.labels["patmat.doing_at"] | tonumber? // 0) + $ttl) > (now * 1000) then .labels["patmat.doing"] else null end),
     parent: .parent
   } | with_entries(select(.value != null)))
 };'
+
+hc_get_agent() {
+  hc_call get "$1" || return 1
+  HOUT=$(jq -c --argjson ttl "$DOING_TTL_MS" "$HC_AGENT"'{result: {agent: agent}}' <<<"$HOUT")
+}
 
 # roster: every agent online, as {"result":{"agents":[...]}} in HOUT.
 roster() {
@@ -118,8 +180,8 @@ roster() {
     return
   fi
   # hc ls leaves the labels out, so ask the API. An agent is a live terminal whose program reports a
-  # status, or one that posted a card. Anything else stays off the roster: a message pasted into a
-  # plain shell would run as commands.
+  # status, or one that posted a card and is not back at a plain shell. Anything else stays off the
+  # roster: a message pasted into a plain shell would run as commands.
   hc_call connect <<<'{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}' || return 1
   HOUT=$(jq -c --argjson ttl "$DOING_TTL_MS" "$HC_AGENT"'
     {result: {agents: [.result.terminals[] | select(.state == "live") | agent | select(.listed)]}}
@@ -136,11 +198,23 @@ agent_get() {
     return
   fi
   roster || return 1
-  HOUT=$(jq -c --arg t "$1" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result: {agent: .}}' <<<"$HOUT")
-  [ -n "$HOUT" ] || {
-    HERR_CODE=not_found HERR_MSG="no agent $1"
+  local by_pane by_name count
+  by_pane=$(jq -c --arg t "$1" '[.result.agents[] | select(.pane_id == $t)]' <<<"$HOUT")
+  if [ "$(jq 'length' <<<"$by_pane")" -gt 0 ]; then
+    HOUT=$(jq -c '{result: {agent: .[0]}}' <<<"$by_pane")
+    return 0
+  fi
+  by_name=$(jq -c --arg t "$1" '[.result.agents[] | select(.name == $t)]' <<<"$HOUT")
+  count=$(jq 'length' <<<"$by_name")
+  if [ "$count" -eq 1 ]; then
+    HOUT=$(jq -c '{result: {agent: .[0]}}' <<<"$by_name")
+    return 0
+  elif [ "$count" -gt 1 ]; then
+    HERR_CODE=ambiguous HERR_MSG="multiple agents are named $1; use a pane id from patmat who --json"
     return 1
-  }
+  fi
+  HERR_CODE=not_found HERR_MSG="no agent $1"
+  return 1
 }
 
 # set_full_name <name>: take a full name for this agent; fails when another agent holds it.
@@ -182,9 +256,8 @@ slug() {
 # working right now. Someone else's claim is still valid if the live name on that pane equals the name
 # token recorded at claim time (herdr clears the name when the agent exits). On success the result is in CODEX_PANE.
 find_codex_pane() {
-  local try
   CODEX_PANE=""
-  for try in 1 2 3 4 5 6; do
+  for _ in 1 2 3 4 5 6; do
     herdr_call agent list || return 1
     CODEX_PANE=$(jq -r --arg sid "$CODEX_THREAD_ID" '
       [.result.agents[] | select(.agent == "codex")] as $codex
@@ -206,7 +279,8 @@ find_codex_pane() {
 auto_name() {
   local base try n
   base=$(slug "$(basename "${SELF_CWD:-$PWD}")")
-  if [ -z "$base" ] || [ "${SELF_CWD:-$PWD}" = "$HOME" ]; then base=$SELF_KIND; fi
+  if [ -z "$base" ] || [ "${SELF_CWD:-$PWD}" = "$HOME" ]; then base=$(slug "$SELF_KIND"); fi
+  [ -n "$base" ] || base=agent
   for n in "" 2 3 4 5 6 7 8 9; do
     try=$base${n:+-$n}
     if set_full_name "$try"; then
@@ -224,8 +298,7 @@ load_self() {
     # Any terminal can carry a card in herdr-core, so read our own even when it is not on the roster
     # yet: a CLI that reports no status joins by posting a card.
     pane=$HC_TERMINAL_ID
-    if hc_call get "$pane"; then
-      HOUT=$(jq -c --argjson ttl "$DOING_TTL_MS" "$HC_AGENT"'{result: {agent: agent}}' <<<"$HOUT")
+    if hc_get_agent "$pane"; then
       found=1
     fi
   else
@@ -251,7 +324,7 @@ load_self() {
   else
     SELF_NAME="" SELF_KIND=shell SELF_PANE=$pane SELF_CWD=$PWD SELF_IS_AGENT=0
   fi
-  if [ "$BACKEND" = herdr ] && [ "$SELF_IS_AGENT" = 1 ] && [ -n "${CODEX_THREAD_ID:-}" ]; then
+  if [ "$BACKEND" = herdr ] && [ "$SELF_IS_AGENT" = 1 ] && [ -n "${CODEX_THREAD_ID:-}" ] && [ "${SKIP_AUTO_NAME:-0}" != 1 ]; then
     [ -n "$SELF_NAME" ] || auto_name || die "Automatic naming failed; set a full name with patmat card --full-name."
     if [ "$sid" != "$CODEX_THREAD_ID" ] || [ "$tname" != "$SELF_NAME" ]; then
       herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --token "sid=$CODEX_THREAD_ID" --token "name=$SELF_NAME" || die "Failed to claim pane ${SELF_PANE}: ${HERR_MSG}"
@@ -267,20 +340,32 @@ load_self() {
 # this name, or has restarted and is not yet named. Only when the pane no longer exists (moved or closed) fall back to the name.
 resolve() {
   local to=$1 first=${1%%@*} pane="" cur
+  case "$to" in "" | -*) die "Invalid target: ${to}" ;; esac
   case "$to" in *@*) pane=${to#*@} ;; esac
-  if [ -n "$pane" ] && agent_get "$pane"; then
-    cur=$(jq -r '.result.agent.name // empty' <<<"$HOUT")
-    if [ -z "$cur" ] || [ "$cur" = "$first" ]; then
-      TGT=$pane TGT_JSON=$HOUT
-      return 0
+  if [ -n "$pane" ]; then
+    case "$pane" in -*) die "Invalid target: ${to}" ;; esac
+    if agent_get "$pane"; then
+      cur=$(jq -r '.result.agent.name // empty' <<<"$HOUT")
+      if [ -z "$cur" ] || [ "$cur" = "$first" ]; then
+        TGT=$pane TGT_JSON=$HOUT
+        return 0
+      fi
+      die "Pane ${pane} is now ${cur}, not ${first}; the message was not delivered. Run patmat who to check."
     fi
-    die "Pane ${pane} is now ${cur}, not ${first}; the message was not delivered. Run patmat who to check."
   fi
-  if agent_get "$first"; then
+  if [ -n "$first" ] && agent_get "$first"; then
     TGT=$first TGT_JSON=$HOUT
     return 0
   fi
+  [ "$HERR_CODE" = ambiguous ] && die "$HERR_MSG"
   die "${to} is not on the roster. Run patmat who to see who is online."
+}
+
+reject_self() {
+  local tgt_pane
+  tgt_pane=$(jq -r '.result.agent.pane_id // empty' <<<"$TGT_JSON")
+  [ -n "${SELF_PANE:-}" ] && [ "$tgt_pane" = "$SELF_PANE" ] && die "Cannot send a message to yourself (${SELF_ADDR})."
+  return 0
 }
 
 new_id() {
@@ -298,6 +383,7 @@ read_body() {
 # until it turns working, or its state sequence number advances.
 deliver() {
   local before after tries=0
+  before=$(jq -r '.result.agent.state_change_seq // empty' <<<"$TGT_JSON")
   if [ "$BACKEND" = hc ]; then
     # hc send holds the text while a person is typing there, refuses a blocked program, and says whether
     # the recipient started. hc addresses terminals, not full names.
@@ -310,15 +396,21 @@ deliver() {
       fi
       # started is null when the recipient reports no status: nobody can tell, so take hc's word that the text went in.
       [ "$(jq -r '.started' <<<"$HOUT")" = false ] || return 0
-      if hc_call get "$addr" && [ "$(jq -r '.status | objects | .state' <<<"$HOUT")" = working ]; then return 0; fi
-      if hc_call read "$addr" && grep -qF "$3" <<<"$HOUT"; then
+      if hc_call get "$addr"; then
+        if [ "$(jq -r --argjson ttl "$DOING_TTL_MS" "$HC_AGENT"' if .state != "live" then "gone" elif (agent | .listed | not) then "shell" else "ok" end' <<<"$HOUT")" != ok ]; then
+          die "$1 is no longer running an agent (terminal $addr); the message was not retried."
+        fi
+        [ "$(jq -r '.status | objects | .state' <<<"$HOUT")" = working ] && return 0
+        after=$(jq -r '.turn // empty' <<<"$HOUT")
+        [ -n "$before" ] && [ -n "$after" ] && [ "$after" != "$before" ] && return 0
+      fi
+      if hc_call read "$addr" && grep -qF -- "$3" <<<"$HOUT"; then
         die "The message is on $1's screen, but it has not started on it. Check with hc read $addr before deciding whether to resend."
       fi
       tries=$((tries + 1))
       [ "$tries" -lt 2 ] || die "$1 did not take the message (no response after one retry); it may still be starting or stopped at some prompt. Check with hc read $addr."
     done
   fi
-  before=$(jq -r '.result.agent.state_change_seq // empty' <<<"$TGT_JSON")
   while :; do
     if herdr_call agent prompt "$1" "$2" --wait --until working --until blocked --timeout 30000; then return 0; fi
     case "$HERR_CODE" in
@@ -330,7 +422,7 @@ deliver() {
           after=$(jq -r '.result.agent.state_change_seq // empty' <<<"$HOUT")
           [ "$after" = "$before" ] || return 0
         fi
-        if herdr_call agent read "$1" --source visible && grep -qF "$3" <<<"$HOUT"; then
+        if herdr_call agent read "$1" --source visible && grep -qF -- "$3" <<<"$HOUT"; then
           die "The message is on $1's screen, but it has not started on it. Check with herdr agent read $1 --source visible before deciding whether to resend."
         fi
         tries=$((tries + 1))
@@ -351,24 +443,32 @@ target_brief() {
 
 cmd_who() {
   need_herdr
-  load_self soft
-  roster || die "Failed to read the roster: ${HERR_MSG}"
-  if [ "${1:-}" = --json ]; then
+  local json=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=1; shift ;;
+      *) die "who: unknown argument $1" ;;
+    esac
+  done
+  if [ "$json" = 1 ]; then
+    roster || die "Failed to read the roster: ${HERR_MSG}"
     jq '.result.agents' <<<"$HOUT"
     return
   fi
+  load_self soft
+  roster || die "Failed to read the roster: ${HERR_MSG}"
   jq -r --arg me "$SELF_PANE" --arg home "$HOME" '
     .result.agents as $all
     | ($all | map({key: .pane_id, value: (.name // .pane_id)}) | from_entries) as $names
     | $all[]
     | (.cwd // "") as $cwd
     | [
-        ((.name // .pane_id) + (if .tokens.short then " \"" + .tokens.short + "\"" else "" end) + (if .pane_id == $me then " (me)" else "" end)),
+        ((.name // .pane_id) + (if (.tokens.short // "") != "" then " \"" + .tokens.short + "\"" else "" end) + (if .pane_id == $me then " (me)" else "" end)),
         .agent,
         .agent_status,
         (if $cwd == $home then "~" elif ($cwd | startswith($home + "/")) then "~" + $cwd[($home | length):] else $cwd end),
-        ("role: " + (.tokens.role // "(none)")),
-        ("doing: " + (.tokens.doing // .terminal_title_stripped // "(none)")),
+        ("role: " + (if (.tokens.role // "") != "" then .tokens.role else "(none)" end)),
+        ("doing: " + (if (.tokens.doing // "") != "" then .tokens.doing else (.terminal_title_stripped // "(none)") end)),
         (if .tokens.parent then "sub-agent of " + ($names[.tokens.parent] // .tokens.parent) else "" end)
       ]
     | map(select(. != "")) | join("  |  ")
@@ -380,21 +480,24 @@ cmd_card() {
   # Variable and token names predate the current terms: short (token short, $short in the sidebar) holds
   # the name shown to the user; name (token name) holds the full name, the address between agents.
   # --short stays accepted as an old spelling of --name.
-  local name="" short="" role="" doing="" has_short=0 has_role=0 has_doing=0
+  local name="" short="" role="" doing="" has_short=0 has_role=0 has_doing=0 SKIP_AUTO_NAME=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --full-name) name=${2:?--full-name needs a value}; shift 2 ;;
-      --name | --short) short=${2?$1 needs a value}; has_short=1; shift 2 ;;
-      --role) role=${2?--role needs a value}; has_role=1; shift 2 ;;
-      --doing) doing=${2?--doing needs a value}; has_doing=1; shift 2 ;;
+      --full-name) need_val "$1" ${2+"$2"}; name=$2; shift 2 ;;
+      --name | --short) need_arg "$1" ${2+"$2"}; short=$(one_line "$2"); has_short=1; shift 2 ;;
+      --role) need_arg "$1" ${2+"$2"}; role=$(one_line "$2"); has_role=1; shift 2 ;;
+      --doing) need_arg "$1" ${2+"$2"}; doing=$(one_line "$2"); has_doing=1; shift 2 ;;
       *) die "card: unknown argument $1" ;;
     esac
   done
+  if [ -n "$name" ]; then
+    [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
+    SKIP_AUTO_NAME=1
+  fi
   load_self
   [ "$SELF_IS_AGENT" = 1 ] || die "herdr does not see an agent in this pane, so no card can be posted."
 
   if [ -n "$name" ]; then
-    [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
     if [ "$name" != "$SELF_NAME" ]; then
       set_full_name "$name" || die "Failed to rename to ${name}: ${HERR_MSG}"
       SELF_NAME=$name
@@ -410,10 +513,16 @@ cmd_card() {
     [ "$has_role" = 1 ] && labels+=("patmat.role=$role")
     [ "$has_doing" = 1 ] && labels+=("patmat.doing=$doing" "patmat.doing_at=${doing:+$(($(date +%s) * 1000))}")
     hc_call label "$SELF_PANE" "${labels[@]}" || die "Failed to report the card: ${HERR_MSG}"
+    hc_get_agent "$SELF_PANE" || die "Failed to read the card: ${HERR_MSG}"
   else
     local args=(--token "name=$SELF_NAME")
-    [ "$has_short" = 1 ] && args+=(--token "short=$short")
-    [ "$has_role" = 1 ] && args+=(--token "role=$role")
+    [ -n "${CODEX_THREAD_ID:-}" ] && args+=(--token "sid=$CODEX_THREAD_ID")
+    if [ "$has_short" = 1 ]; then
+      if [ -n "$short" ]; then args+=(--token "short=$short"); else args+=(--clear-token short); fi
+    fi
+    if [ "$has_role" = 1 ]; then
+      if [ -n "$role" ]; then args+=(--token "role=$role"); else args+=(--clear-token role); fi
+    fi
     herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" "${args[@]}" || die "Failed to report the card: ${HERR_MSG}"
     if [ "$has_doing" = 1 ]; then
       if [ -n "$doing" ]; then
@@ -422,10 +531,10 @@ cmd_card() {
         herdr_call pane report-metadata "$SELF_PANE" --source "$SOURCE" --clear-token doing || die "Failed to clear doing: ${HERR_MSG}"
       fi
     fi
+    agent_get "$SELF_PANE" || die "Failed to read the card: ${HERR_MSG}"
   fi
 
-  agent_get "$SELF_PANE" || die "Failed to read the card: ${HERR_MSG}"
-  jq -r '.result.agent | "card: \(.name)\(if .tokens.short then " \"" + .tokens.short + "\"" else "" end)  |  role: \(.tokens.role // "(none)")  |  doing: \(.tokens.doing // "(none)")"' <<<"$HOUT"
+  jq -r '.result.agent | "card: \(.name)\(if (.tokens.short // "") != "" then " \"" + .tokens.short + "\"" else "" end)  |  role: \(if (.tokens.role // "") != "" then .tokens.role else "(none)" end)  |  doing: \(if (.tokens.doing // "") != "" then .tokens.doing else "(none)" end)"' <<<"$HOUT"
 }
 
 cmd_ask() {
@@ -435,13 +544,14 @@ cmd_ask() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      -s | --subject) subject=${2:?-s needs a value}; shift 2 ;;
+      -s | --subject) need_val "$1" ${2+"$2"}; subject=$(one_line "$2"); shift 2 ;;
       *) die "ask: unknown argument $1" ;;
     esac
   done
   read_body ask
   load_self
   resolve "$to"
+  reject_self
   local id
   id=$(new_id)
   deliver "$TGT" "[pat&mat ask $id] from=${SELF_ADDR} (${SELF_DESC})${subject:+ subject: $subject}
@@ -461,14 +571,16 @@ cmd_reply() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      --re) re=${2:?"--re needs the ask's id"}; shift 2 ;;
+      --re) need_val "$1" ${2+"$2"}; re=$2; shift 2 ;;
       *) die "reply: unknown argument $1" ;;
     esac
   done
   [ -n "$re" ] || die "reply needs --re <id>; take the id from the first line of the ask."
+  case "$re" in *[[:space:]]*) die "--re id must not contain whitespace: ${re}" ;; esac
   read_body reply
   load_self
   resolve "$to"
+  reject_self
   deliver "$TGT" "[pat&mat reply $re] from=${SELF_ADDR} (${SELF_DESC})
 $BODY
 
@@ -482,6 +594,7 @@ cmd_tell() {
   read_body tell
   load_self
   resolve "$1"
+  reject_self
   local id
   id=$(new_id)
   deliver "$TGT" "[pat&mat tell $id] from=${SELF_ADDR} (${SELF_DESC})
@@ -498,10 +611,10 @@ cmd_spawn() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      --full-name) name=${2:?--full-name needs a value}; shift 2 ;;
-      --cwd) cwd=${2:?--cwd needs a value}; shift 2 ;;
-      --name | --short) short=${2:?$1 needs a value}; shift 2 ;;
-      --role) role=${2:?--role needs a value}; shift 2 ;;
+      --full-name) need_val "$1" ${2+"$2"}; name=$2; shift 2 ;;
+      --cwd) need_val "$1" ${2+"$2"}; cwd=$2; shift 2 ;;
+      --name | --short) need_val "$1" ${2+"$2"}; short=$(one_line "$2"); shift 2 ;;
+      --role) need_val "$1" ${2+"$2"}; role=$(one_line "$2"); shift 2 ;;
       --) shift; extra=("$@"); break ;;
       *) die "spawn: unknown argument $1" ;;
     esac
@@ -510,13 +623,16 @@ cmd_spawn() {
     antigravity | antigravity-cli) kind=agy ;;
     claude-code) kind=claude ;;
   esac
+  valid_kind "$kind" || die "Unsupported agent kind: ${kind}. Expected a supported coding agent CLI (e.g. codex, claude, gemini, grok, kimi, agy)."
   [ -d "$cwd" ] || die "Directory does not exist: ${cwd}"
-  cwd=$(cd "$cwd" && pwd)
+  cwd=$(cd -- "$cwd" && pwd)
   [ -z "$name" ] || [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
   load_self
 
   local ws base tab pane try n started="" ready=1
   base=${name:-$(slug "$SELF_ADDR-$kind")}
+  [ -n "$base" ] || base=$(slug "$kind")
+  [ -n "$base" ] || base=agent
 
   if [ "$BACKEND" = hc ]; then
     # A terminal started from this one is this agent's child in herdr-core: the app lists it under this
@@ -531,7 +647,7 @@ cmd_spawn() {
     names=$(jq -r '.result.agents[].name // empty' <<<"$HOUT")
     for n in "" 2 3 4 5 6 7 8 9; do
       try=$base${n:+-$n}
-      if ! grep -qxF "$try" <<<"$names"; then
+      if ! grep -qxF -- "$try" <<<"$names"; then
         if hc_call run --bg --json --name "$try" --cwd "$cwd" --label "patmat.name=$try" ${labels[@]+"${labels[@]}"} -- "$kind" ${extra[@]+"${extra[@]}"}; then
           started=$try
           break
@@ -548,10 +664,13 @@ cmd_spawn() {
     hc_call wait "$pane" --timeout 30 || true
     # Antigravity reports blocked ("Sign in required") for a few seconds while it signs in, which ends
     # the wait early; a real prompt is still there ten seconds later.
-    for n in 1 2 3 4 5 6 7 8 9 10; do
+    for n in 0 1 2 3 4 5 6 7 8 9 10; do
       hc_call get "$pane" || die "Started ${started}, but cannot read it back: ${HERR_MSG}"
-      [ "$(jq -r '.status | objects | .state' <<<"$HOUT")" = blocked ] || break
-      sleep 1
+      case "$(jq -r '.status | objects | .state' <<<"$HOUT")" in
+        blocked | error) ;;
+        *) break ;;
+      esac
+      [ "$n" -lt 10 ] && sleep 1
     done
     case "$(jq -r 'if .state != "live" then "gone" elif .reported | not then "silent" else .status | objects | .state end' <<<"$HOUT")" in
       gone)
@@ -559,7 +678,7 @@ cmd_spawn() {
         die "${kind} exited right after starting. Its last output:
 $(tail -5 <<<"$HOUT")"
         ;;
-      blocked)
+      blocked | error)
         printf 'Sub-agent %s (%s, "%s", terminal %s) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask %s once it is ready.\n' \
           "$started" "$kind" "${short:-$started}" "$pane" "$started"
         ;;
@@ -618,23 +737,33 @@ $(tail -5 <<<"$HOUT")"
 
 cmd_dismiss() {
   need_herdr
-  [ $# -ge 1 ] || die "usage: patmat dismiss <full name> [--force]"
-  local force=0
-  [ "${2:-}" = --force ] && force=1
+  local target="" force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      -*) die "dismiss: unknown argument $1" ;;
+      *)
+        [ -z "$target" ] || die "dismiss: unexpected argument $1"
+        target=$1
+        shift
+        ;;
+    esac
+  done
+  [ -n "$target" ] || die "usage: patmat dismiss <full name> [--force]"
   load_self
-  resolve "$1"
+  resolve "$target"
   local parent pane status
   parent=$(jq -r '.result.agent.tokens.parent // empty' <<<"$TGT_JSON")
   pane=$(jq -r '.result.agent.pane_id' <<<"$TGT_JSON")
   status=$(jq -r '.result.agent.agent_status' <<<"$TGT_JSON")
-  [ "$parent" = "$SELF_PANE" ] || die "$1 is not a sub-agent you started; only the agent that started it, or the user, can close it."
+  [ "$parent" = "$SELF_PANE" ] || die "$target is not a sub-agent you started; only the agent that started it, or the user, can close it."
   if [ "$status" = working ] && [ "$force" = 0 ]; then
-    die "$1 is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it."
+    die "$target is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it."
   fi
   if [ "$BACKEND" = hc ]; then
-    hc_call kill "$pane" || die "Failed to close $1: ${HERR_MSG}"
+    hc_call kill "$pane" || die "Failed to close $target: ${HERR_MSG}"
     hc_call rm "$pane" || true
-    printf 'Closed sub-agent %s (terminal %s).\n' "$1" "$pane"
+    printf 'Closed sub-agent %s (terminal %s).\n' "$target" "$pane"
     return
   fi
   # Close the whole tab when the sub-agent is alone in it (the tab spawn created); otherwise just its pane.
@@ -643,11 +772,11 @@ cmd_dismiss() {
   count=0
   if herdr_call tab get "$tab"; then count=$(jq -r '.result.tab.pane_count // 0' <<<"$HOUT"); fi
   if [ "$count" = 1 ]; then
-    herdr_call tab close "$tab" || die "Failed to close $1: ${HERR_MSG}"
-    printf 'Closed sub-agent %s (tab %s).\n' "$1" "$tab"
+    herdr_call tab close "$tab" || die "Failed to close $target: ${HERR_MSG}"
+    printf 'Closed sub-agent %s (tab %s).\n' "$target" "$tab"
   else
-    herdr_call pane close "$pane" || die "Failed to close $1: ${HERR_MSG}"
-    printf 'Closed sub-agent %s (pane %s).\n' "$1" "$pane"
+    herdr_call pane close "$pane" || die "Failed to close $target: ${HERR_MSG}"
+    printf 'Closed sub-agent %s (pane %s).\n' "$target" "$pane"
   fi
 }
 
@@ -657,7 +786,8 @@ mcp_tools() {
   cat <<'EOF'
 [
   {"name": "who", "description": "List the roster: each online agent's full name, name, CLI, status, directory, role and current task.",
-   "inputSchema": {"type": "object", "properties": {}}},
+   "inputSchema": {"type": "object", "properties": {
+     "json": {"type": "boolean", "description": "Return raw JSON including pane_id for each agent."}}}},
   {"name": "card", "description": "Post or update your own card on the roster. Write name, role and doing in the user's language.",
    "inputSchema": {"type": "object", "properties": {
      "name": {"type": "string", "description": "Name shown to the user, at most 12 columns wide (about 6 CJK characters or 12 Latin letters)."},
@@ -694,63 +824,152 @@ mcp_tools() {
 EOF
 }
 
-# A tools/call request as the shell-quoted patmat command line it stands for; prints nothing for an
-# unknown tool. A missing argument is left out, and the command reports it as it would on the command
-# line. The body travels on stdin.
-MCP_ARGV='
+# Parse a tools/call request into NUL-delimited fields:
+#   ok\0<subcommand>\0<arg1>\0...
+#   unknown\0
+#   invalid\0<message>\0
+# Emitting NUL-delimited tokens lets bash build argv directly without eval.
+MCP_CALL='
   def opt($flag; $v): if $v == null then [] else [$flag, ($v | tostring)] end;
-  .params.arguments as $a
-  | .params.name as $n
-  | if $n == "who" then ["who"]
-    elif $n == "card" then ["card"] + opt("--name"; $a.name) + opt("--full-name"; $a.full_name) + opt("--role"; $a.role) + opt("--doing"; $a.doing)
-    elif $n == "ask" then ["ask", ($a.to | strings)] + opt("-s"; $a.subject)
-    elif $n == "reply" then ["reply", ($a.to | strings), "--re", ($a.re | strings)]
-    elif $n == "tell" then ["tell", ($a.to | strings)]
-    elif $n == "spawn" then ["spawn", ($a.kind | strings)] + opt("--name"; $a.name) + opt("--full-name"; $a.full_name) + opt("--cwd"; $a.cwd) + opt("--role"; $a.role)
-      + (if ($a.args // []) | length > 0 then ["--"] + ($a.args | map(tostring)) else [] end)
-    elif $n == "dismiss" then ["dismiss", ($a.full_name | strings)] + (if $a.force == true then ["--force"] else [] end)
-    else empty end
-  | @sh'
+  def opt_ne($flag; $v): if $v == null or ($v | tostring) == "" then [] else [$flag, ($v | tostring)] end;
+  def req_str($v; $msg): if ($v | type) == "string" and $v != "" then {ok: $v} else {err: $msg} end;
+  def build:
+    if (.params | type) != "object" then {status: "invalid", msg: "invalid params: expected an object"}
+    else
+      .params as $p
+      | if ($p.name | type) != "string" then {status: "unknown"}
+        elif ($p.arguments != null) and (($p.arguments | type) != "object") then {status: "invalid", msg: "invalid arguments: expected an object"}
+        else
+          ($p.arguments // {}) as $a
+          | $p.name as $n
+          | if $n == "who" then
+              {status: "ok", argv: (["who"] + (if $a.json == true then ["--json"] else [] end))}
+            elif $n == "card" then
+              {status: "ok", argv: (["card"] + opt("--name"; $a.name) + opt_ne("--full-name"; $a.full_name) + opt("--role"; $a.role) + opt("--doing"; $a.doing))}
+            elif $n == "ask" then
+              req_str($a.to; "ask requires a non-empty string \"to\"") as $to
+              | if $to.err then {status: "invalid", msg: $to.err}
+                elif ($a.body != null) and (($a.body | type) != "string") then {status: "invalid", msg: "ask requires a string \"body\""}
+                else {status: "ok", argv: (["ask", $to.ok] + opt_ne("-s"; $a.subject))} end
+            elif $n == "reply" then
+              req_str($a.to; "reply requires a non-empty string \"to\"") as $to
+              | req_str($a.re; "reply requires a non-empty string \"re\"") as $re
+              | if $to.err then {status: "invalid", msg: $to.err}
+                elif $re.err then {status: "invalid", msg: $re.err}
+                elif ($a.body != null) and (($a.body | type) != "string") then {status: "invalid", msg: "reply requires a string \"body\""}
+                else {status: "ok", argv: ["reply", $to.ok, "--re", $re.ok]} end
+            elif $n == "tell" then
+              req_str($a.to; "tell requires a non-empty string \"to\"") as $to
+              | if $to.err then {status: "invalid", msg: $to.err}
+                elif ($a.body != null) and (($a.body | type) != "string") then {status: "invalid", msg: "tell requires a string \"body\""}
+                else {status: "ok", argv: ["tell", $to.ok]} end
+            elif $n == "spawn" then
+              req_str($a.kind; "spawn requires a non-empty string \"kind\"") as $kind
+              | if $kind.err then {status: "invalid", msg: $kind.err}
+                elif ($a.args != null) and (($a.args | type) != "array") then {status: "invalid", msg: "invalid arguments: args must be an array of strings"}
+                else
+                  {status: "ok", argv: (["spawn", $kind.ok]
+                    + opt_ne("--name"; $a.name) + opt_ne("--full-name"; $a.full_name) + opt_ne("--cwd"; $a.cwd) + opt_ne("--role"; $a.role)
+                    + (if ($a.args // []) | length > 0 then ["--"] + ($a.args | map(tostring)) else [] end))}
+                end
+            elif $n == "dismiss" then
+              req_str($a.full_name; "dismiss requires a non-empty string \"full_name\"") as $fn
+              | if $fn.err then {status: "invalid", msg: $fn.err}
+                else {status: "ok", argv: (["dismiss", $fn.ok] + (if $a.force == true then ["--force"] else [] end))} end
+            else {status: "unknown"} end
+        end
+    end;
+  build
+  | if .status == "ok" then
+      ("ok", .argv[]) | tostring | gsub("\u0000"; "") | ., "\u0000"
+    elif .status == "unknown" then
+      "unknown", "\u0000"
+    else
+      ("invalid", .msg) | tostring | gsub("\u0000"; "") | ., "\u0000"
+    end'
+
+mcp_log() {
+  [ -n "${PATMAT_MCP_LOG:-}" ] || return 0
+  printf '%s %s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$1" "$2" >>"$PATMAT_MCP_LOG" 2>/dev/null || true
+}
+
+mcp_send() {
+  mcp_log '->' "$1"
+  printf '%s\n' "$1"
+}
 
 # MCP server on stdin/stdout: one JSON-RPC message per line. Each tool call runs this script as the
-# command line it stands for, so a tool behaves exactly like its command.
+# command line it stands for, so a tool behaves exactly like its command. Set PATMAT_MCP_LOG=<path>
+# to log JSON-RPC traffic to a file (never stdout).
 cmd_mcp() {
   command -v jq >/dev/null 2>&1 || die "jq not found"
-  local self line method id argv out failed thread
+  local self line method id out resp failed thread argf bodyf item
+  local args=()
   self=$(script_path)
-  while IFS= read -r line; do
-    method=$(jq -r '.method // empty' <<<"$line" 2>/dev/null) || continue
-    id=$(jq -c 'select(has("id")) | .id' <<<"$line")
-    [ -n "$id" ] || continue # a notification: nothing to answer
+  argf=$(mktemp -t patmat-mcp-arg.XXXXXX)
+  bodyf=$(mktemp -t patmat-mcp-body.XXXXXX)
+  CLEANUP_FILES+=("$argf" "$bodyf")
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "${line//[[:space:]]/}" ] && mcp_log '<-' "$line"
+    method=$(jq -r 'if type == "object" then (.method | strings) else empty end' <<<"$line" 2>/dev/null) || continue
+    id=$(jq -c 'if type == "object" and has("id") then .id else empty end' <<<"$line" 2>/dev/null) || continue
+    [ -n "$id" ] || continue # a notification or blank line: nothing to answer
     case "$method" in
       initialize)
-        jq -c --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {
-          protocolVersion: (.params.protocolVersion // "2025-06-18"),
+        resp=$(jq -c --argjson id "$id" --arg ver "$VERSION" '{jsonrpc: "2.0", id: $id, result: {
+          protocolVersion: ((.params | objects | .protocolVersion | strings) // "2025-06-18"),
           capabilities: {tools: {}},
-          serverInfo: {name: "patmat", version: "1"},
-          instructions: "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool."}}' <<<"$line"
+          serverInfo: {name: "patmat", version: $ver},
+          instructions: "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool."}}' <<<"$line")
+        mcp_send "$resp"
         ;;
-      ping) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+      ping)
+        mcp_send "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{}}"
+        ;;
       tools/list)
         # Outside herdr and the Herdr app every tool could only fail, so offer none.
-        if [ "${HERDR_ENV:-}" = 1 ] || [ -n "${HC_TERMINAL_ID:-}" ]; then mcp_tools; else printf '[]\n'; fi |
-          jq -c --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {tools: .}}'
+        resp=$(if detect_backend; then mcp_tools; else printf '[]\n'; fi |
+          jq -c --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {tools: .}}')
+        mcp_send "$resp"
         ;;
       tools/call)
-        argv=$(jq -r "$MCP_ARGV" <<<"$line" 2>/dev/null || true)
-        if [ -z "$argv" ]; then
-          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown tool"}}\n' "$id"
-          continue
+        args=()
+        if jq -j "$MCP_CALL" <<<"$line" >"$argf" 2>/dev/null; then
+          while IFS= read -r -d '' item; do
+            args+=("$item")
+          done <"$argf"
         fi
-        eval "set -- $argv"
+        case "${args[0]:-}" in
+          ok) ;;
+          invalid)
+            resp=$(jq -cn --argjson id "$id" --arg text "${args[1]:-invalid arguments}" '{jsonrpc: "2.0", id: $id, result: {content: [{type: "text", text: $text}], isError: true}}')
+            mcp_send "$resp"
+            continue
+            ;;
+          *)
+            mcp_send "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32602,\"message\":\"unknown tool\"}}"
+            continue
+            ;;
+        esac
         failed=false
         # Codex's shared daemon starts this server with another session's HERDR_PANE_ID, but each call
         # names the calling thread, which is how patmat finds a Codex session's own pane.
-        thread=$(jq -r '.params._meta["x-codex-turn-metadata"].thread_id // empty' <<<"$line")
-        out=$(jq -j '.params.arguments.body // empty' <<<"$line" | CODEX_THREAD_ID=${thread:-${CODEX_THREAD_ID:-}} "$self" "$@" 2>&1) || failed=true
-        jq -cn --argjson id "$id" --arg text "$out" --argjson failed "$failed" '{jsonrpc: "2.0", id: $id, result: {content: [{type: "text", text: $text}], isError: $failed}}'
+        thread=$(jq -r '(.params | objects | ._meta | objects | .["x-codex-turn-metadata"] | objects | .thread_id | strings) // empty' <<<"$line" 2>/dev/null || true)
+        case "${args[1]}" in
+          ask | reply | tell)
+            jq -j '(.params | objects | .arguments | objects | .body | strings) // empty' <<<"$line" >"$bodyf" 2>/dev/null || : >"$bodyf"
+            out=$(CODEX_THREAD_ID=${thread:-${CODEX_THREAD_ID:-}} "$self" "${args[@]:1}" <"$bodyf" 2>&1) || failed=true
+            ;;
+          *)
+            out=$(CODEX_THREAD_ID=${thread:-${CODEX_THREAD_ID:-}} "$self" "${args[@]:1}" </dev/null 2>&1) || failed=true
+            ;;
+        esac
+        resp=$(jq -cn --argjson id "$id" --arg text "$out" --argjson failed "$failed" '{jsonrpc: "2.0", id: $id, result: {content: [{type: "text", text: $text}], isError: $failed}}')
+        mcp_send "$resp"
         ;;
-      *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+      *)
+        mcp_send "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+        ;;
     esac
   done
 }
@@ -778,7 +997,116 @@ EOF
 # or when the file has no such heading (a pointer added by hand is left alone).
 pointer_current() {
   grep -q '^## pat&mat$' "$1" || return 0
-  [ "$(awk '/^## pat&mat$/ { on = 1; print; next } on && /^## / { exit } on { print }' "$1" | grep -v '^[[:space:]]*$')" = "$(pointer_text | grep -v '^[[:space:]]*$')" ]
+  [ "$(awk '/^## pat&mat$/ { on = 1; print; next } on && (/^# / || /^## /) { exit } on { print }' "$1" | grep -v '^[[:space:]]*$')" = "$(pointer_text | grep -v '^[[:space:]]*$')" ]
+}
+
+agy_allows_patmat() {
+  [ -f "$1" ] && jq -e '(.permissions.allow // []) | arrays | index("command(patmat)") != null' "$1" >/dev/null 2>&1
+}
+
+codex_mcp_section() {
+  awk '
+    /^\[mcp_servers\.patmat\]([[:space:]]|$)/ { on = 1; next }
+    on && /^\[/ { exit }
+    on { print }
+  ' "$1"
+}
+
+codex_mcp_has_hc() {
+  codex_mcp_section "$1" | grep -q 'HC_TERMINAL_ID'
+}
+
+sidebar_config_text() {
+  cat <<'EOF'
+[ui.sidebar.agents]
+rows = [
+  ["state_icon", { token = "$short", bold = true }, { token = "workspace", bold = false }, "machine"],
+  ["agent", "$role"],
+  ["$doing"],
+]
+EOF
+}
+
+sidebar_is_default() {
+  [ -f "$1" ] && grep -q '^\[ui\.sidebar\.agents\]' "$1" || return 1
+  local cur
+  cur=$(awk '
+    /^\[ui\.sidebar\.agents\]([[:space:]]|$)/ { on = 1; print; next }
+    on && /^\[/ { exit }
+    on { print }
+  ' "$1" | grep -v '^[[:space:]]*$')
+  [ "$cur" = "$(sidebar_config_text | grep -v '^[[:space:]]*$')" ]
+}
+
+remove_toml_section() {
+  local file=$1 section=$2 tmp
+  tmp=$(mktemp "${file}.XXXXXX")
+  CLEANUP_FILES+=("$tmp")
+  PATMAT_SECTION=$section awk '
+    { lines[NR] = $0 }
+    END {
+      sec = ENVIRON["PATMAT_SECTION"]
+      skip = 0
+      out_n = 0
+      for (i = 1; i <= NR; i++) {
+        if (lines[i] == sec || index(lines[i], sec " ") == 1 || index(lines[i], sec "\t") == 1) {
+          if (out_n > 0 && out[out_n] == "") out_n--
+          skip = 1
+          continue
+        }
+        if (skip && lines[i] ~ /^\[/) {
+          skip = 0
+          if (out_n > 0 && out[out_n] != "") out[++out_n] = ""
+        }
+        if (!skip) out[++out_n] = lines[i]
+      }
+      for (i = 1; i <= out_n; i++) print out[i]
+    }
+  ' "$file" >"$tmp"
+  cat "$tmp" >"$file"
+  rm -f "$tmp"
+}
+
+remove_pointer_section() {
+  local file=$1 tmp
+  tmp=$(mktemp "${file}.XXXXXX")
+  CLEANUP_FILES+=("$tmp")
+  awk '
+    { lines[NR] = $0 }
+    END {
+      skip = 0
+      out_n = 0
+      for (i = 1; i <= NR; i++) {
+        if (lines[i] == "## pat&mat") {
+          if (out_n > 0 && out[out_n] == "") out_n--
+          skip = 1
+          continue
+        }
+        if (skip && (lines[i] ~ /^# / || lines[i] ~ /^## /)) {
+          skip = 0
+          if (out_n > 0 && out[out_n] != "") out[++out_n] = ""
+        }
+        if (!skip) out[++out_n] = lines[i]
+      }
+      for (i = 1; i <= out_n; i++) print out[i]
+    }
+  ' "$file" >"$tmp"
+  cat "$tmp" >"$file"
+  rm -f "$tmp"
+}
+
+patmat_version() {
+  local self root rev=""
+  self=$(script_path)
+  root=$(dirname "$(dirname "$self")")
+  if [ -d "$root/.git" ] && command -v git >/dev/null 2>&1; then
+    rev=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || true)
+  fi
+  if [ -n "$rev" ]; then
+    printf 'patmat %s (%s)\n' "$VERSION" "$rev"
+  else
+    printf 'patmat %s\n' "$VERSION"
+  fi
 }
 
 # Real path of this script (through symlinks).
@@ -838,12 +1166,13 @@ cmd_install() {
     if [ -f "$file" ] && grep -q 'patmat card' "$file" && pointer_current "$file"; then
       printf '  ready      %s has the card pointer\n' "$file"
     elif [ -f "$file" ] && grep -q 'patmat card' "$file"; then
-      # Replace the outdated "## pat&mat" section in place, up to the next "## " heading.
+      # Replace the outdated "## pat&mat" section in place, up to the next H1/H2 heading.
       local tmp
       tmp=$(mktemp "${file}.XXXXXX")
+      CLEANUP_FILES+=("$tmp")
       PATMAT_POINTER=$(pointer_text) awk '
         /^## pat&mat$/ { print ENVIRON["PATMAT_POINTER"]; skip = 1; next }
-        skip && /^## / { skip = 0; print "" }
+        skip && (/^# / || /^## /) { skip = 0; print "" }
         !skip { print }
       ' "$file" >"$tmp"
       cat "$tmp" >"$file"
@@ -873,18 +1202,45 @@ cmd_install() {
     # Codex starts MCP servers outside its sandbox and passes them only the environment variables
     # named in env_vars, so as MCP tools patmat reaches herdr under the workspace-write sandbox.
     if [ "$bin" = codex ]; then
-      local cxcfg=$HOME/.codex/config.toml
+      local cxcfg=$HOME/.codex/config.toml cmd_path=$HOME/.local/bin/patmat
       if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
-        printf '  ready      %s has the patmat MCP server\n' "$cxcfg"
+        if codex_mcp_has_hc "$cxcfg"; then
+          printf '  ready      %s has the patmat MCP server\n' "$cxcfg"
+        else
+          local sec tmp
+          sec=$(codex_mcp_section "$cxcfg")
+          if ! grep -q '^env_vars[[:space:]]*=' <<<"$sec" || grep -q '^env_vars[[:space:]]*=.*\]' <<<"$sec"; then
+            tmp=$(mktemp "${cxcfg}.XXXXXX")
+            CLEANUP_FILES+=("$tmp")
+            PATMAT_ENV_LINE=$CODEX_MCP_ENV_LINE awk '
+              /^\[mcp_servers\.patmat\]([[:space:]]|$)/ { in_sec = 1; saw_env = 0; print; next }
+              in_sec && /^env_vars[[:space:]]*=/ { print ENVIRON["PATMAT_ENV_LINE"]; saw_env = 1; next }
+              in_sec && /^\[/ {
+                if (!saw_env) print ENVIRON["PATMAT_ENV_LINE"]
+                in_sec = 0
+                print
+                next
+              }
+              { print }
+              END { if (in_sec && !saw_env) print ENVIRON["PATMAT_ENV_LINE"] }
+            ' "$cxcfg" >"$tmp"
+            cat "$tmp" >"$cxcfg"
+            rm -f "$tmp"
+            printf '  updated    patmat MCP server env_vars -> %s\n' "$cxcfg"
+          else
+            printf '  todo       %s has a custom multi-line env_vars under [mcp_servers.patmat]; add HC_TERMINAL_ID, HC_TERMINAL_SOCKET, HC_SCOPE by hand\n' "$cxcfg"
+          fi
+        fi
       else
+        if ! { [ -L "$cmd_path" ] && [ "$(readlink "$cmd_path")" = "$self" ]; }; then cmd_path=$self; fi
         mkdir -p "$(dirname "$cxcfg")"
         {
           if [ -s "$cxcfg" ]; then printf '\n'; fi
           cat <<EOF
 [mcp_servers.patmat]
-command = "$HOME/.local/bin/patmat"
+command = "$cmd_path"
 args = ["mcp"]
-env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]
+$CODEX_MCP_ENV_LINE
 EOF
         } >>"$cxcfg"
         printf '  wrote      patmat MCP server -> %s\n' "$cxcfg"
@@ -894,15 +1250,19 @@ EOF
     # allow rule lets the agent rerun patmat outside the sandbox without an approval prompt.
     if [ "$bin" = agy ]; then
       local agyset=$HOME/.gemini/antigravity-cli/settings.json tmp
-      if [ -f "$agyset" ] && grep -qF '"command(patmat)"' "$agyset"; then
+      if agy_allows_patmat "$agyset"; then
         printf '  ready      %s allows patmat\n' "$agyset"
       else
         mkdir -p "$(dirname "$agyset")"
-        [ -s "$agyset" ] || printf '{}\n' >"$agyset"
+        if [ ! -s "$agyset" ]; then
+          printf '{}\n' >"$agyset"
+          chmod 600 "$agyset"
+        fi
         tmp=$(mktemp "$agyset.XXXXXX")
-        if jq '.permissions.allow = ((.permissions.allow // []) + ["command(patmat)"] | unique)' "$agyset" >"$tmp" 2>/dev/null; then
-          chmod 600 "$tmp"
-          mv "$tmp" "$agyset"
+        CLEANUP_FILES+=("$tmp")
+        if jq '.permissions.allow = ((.permissions.allow // []) | if index("command(patmat)") then . else . + ["command(patmat)"] end)' "$agyset" >"$tmp" 2>/dev/null; then
+          cat "$tmp" >"$agyset"
+          rm -f "$tmp"
           printf '  wrote      command(patmat) allow rule -> %s\n' "$agyset"
         else
           rm -f "$tmp"
@@ -926,14 +1286,7 @@ EOF
       mkdir -p "$(dirname "$cfg")"
       {
         if [ -s "$cfg" ]; then printf '\n'; fi
-        cat <<'EOF'
-[ui.sidebar.agents]
-rows = [
-  ["state_icon", { token = "$short", bold = true }, { token = "workspace", bold = false }, "machine"],
-  ["agent", "$role"],
-  ["$doing"],
-]
-EOF
+        sidebar_config_text
       } >>"$cfg"
       printf '  wrote      card rows -> %s\n' "$cfg"
       herdr server reload-config >/dev/null 2>&1 || printf '  note       herdr is not running; the sidebar config takes effect on its next start\n'
@@ -970,12 +1323,111 @@ EOF
     fi
     if [ "$fresh" = opened ]; then
       printf '  opened     the pat&mat cards window (reopen it from the command palette: pat&mat cards)\n'
-    else
+    elif [ "$fresh" = 1 ]; then
       printf '  note       open the cards window from the command palette: pat&mat cards\n'
     fi
+  elif command -v hc >/dev/null 2>&1; then
+    printf 'Herdr app:\n'
+    printf '  note       %s does not exist yet; open the Herdr app once, then rerun patmat install\n' "$app"
   fi
 
   printf '\nDone. Start or restart an agent inside herdr or the Herdr app and it will post its card on its own; run patmat doctor inside an agent at any time for a checkup.\n'
+}
+
+ensure_unlink() {
+  local target=$1 path=$2 cur
+  if [ -L "$path" ]; then
+    cur=$(readlink "$path")
+    if [ "$cur" = "$target" ]; then
+      rm -f "$path"
+      printf '  removed    %s\n' "$path"
+    else
+      printf '  skipped    %s points to %s; left unchanged\n' "$path" "$cur"
+    fi
+  elif [ -e "$path" ]; then
+    printf '  skipped    %s is not a symlink; left unchanged\n' "$path"
+  fi
+}
+
+cmd_uninstall() {
+  local self root
+  self=$(script_path)
+  root=$(dirname "$(dirname "$self")")
+
+  printf 'patmat command:\n'
+  ensure_unlink "$self" "$HOME/.local/bin/patmat"
+
+  local bin skills file header_printed
+  show_cli() {
+    if [ "$header_printed" = 0 ]; then
+      printf '%s:\n' "$bin"
+      header_printed=1
+    fi
+  }
+  while IFS='|' read -r bin _ skills file; do
+    header_printed=0
+    if [ -L "$skills/pat-mat" ] || [ -e "$skills/pat-mat" ]; then
+      show_cli
+      ensure_unlink "$root" "$skills/pat-mat"
+    fi
+    if [ -f "$file" ] && grep -q '^## pat&mat$' "$file"; then
+      show_cli
+      remove_pointer_section "$file"
+      printf '  cleaned    removed card pointer from %s\n' "$file"
+    elif [ -f "$file" ] && grep -q 'patmat card' "$file"; then
+      show_cli
+      printf '  skipped    %s has a custom patmat card pointer; remove it by hand\n' "$file"
+    fi
+    if [ "$bin" = codex ]; then
+      local cxcfg=$HOME/.codex/config.toml
+      if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
+        show_cli
+        remove_toml_section "$cxcfg" "[mcp_servers.patmat]"
+        printf '  cleaned    removed [mcp_servers.patmat] from %s\n' "$cxcfg"
+      fi
+    fi
+    if [ "$bin" = agy ]; then
+      local agyset=$HOME/.gemini/antigravity-cli/settings.json tmp
+      if command -v jq >/dev/null 2>&1 && agy_allows_patmat "$agyset"; then
+        show_cli
+        tmp=$(mktemp "$agyset.XXXXXX")
+        CLEANUP_FILES+=("$tmp")
+        if jq '.permissions.allow |= map(select(. != "command(patmat)"))' "$agyset" >"$tmp" 2>/dev/null; then
+          cat "$tmp" >"$agyset"
+          rm -f "$tmp"
+          printf '  cleaned    removed command(patmat) allow rule from %s\n' "$agyset"
+        else
+          rm -f "$tmp"
+          printf '  skipped    could not update %s; remove "command(patmat)" by hand\n' "$agyset"
+        fi
+      fi
+    fi
+  done <<EOF
+$(known_clis)
+EOF
+
+  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml}
+  if [ -f "$cfg" ] && grep -q '^\[ui\.sidebar\.agents\]' "$cfg"; then
+    printf 'herdr sidebar:\n'
+    if sidebar_is_default "$cfg"; then
+      remove_toml_section "$cfg" "[ui.sidebar.agents]"
+      printf '  cleaned    removed default card rows from %s\n' "$cfg"
+      if command -v herdr >/dev/null 2>&1; then
+        herdr server reload-config >/dev/null 2>&1 || true
+      fi
+    else
+      printf '  skipped    %s has a custom [ui.sidebar.agents]; remove %s by hand\n' "$cfg" "\$short, \$role, \$doing"
+    fi
+  fi
+
+  local app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+  if [ -d "$app/mods/patmat" ] && [ -f "$app/mods/patmat/mod.json" ]; then
+    printf 'Herdr app:\n'
+    rm -rf "$app/mods/patmat"
+    printf '  removed    %s\n' "$app/mods/patmat"
+  fi
+
+  printf '\nDone. The repository at %s was left intact; remove it manually if you no longer need it.\n' "$root"
 }
 
 cmd_doctor() {
@@ -986,6 +1438,8 @@ cmd_doctor() {
     bad=1
   }
   note() { printf '  --  %s\n' "$*"; }
+
+  ok "$(patmat_version)"
 
   local has_herdr=0 has_hc=0
   command -v herdr >/dev/null 2>&1 && has_herdr=1
@@ -1000,8 +1454,7 @@ cmd_doctor() {
   onpath=$(command -v patmat 2>/dev/null || true)
   if [ -n "$onpath" ]; then ok "patmat is on PATH: ${onpath}"; else miss "patmat is not on PATH: run \"$self\" install"; fi
 
-  if [ "${HERDR_ENV:-}" != 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
-    BACKEND=hc
+  if detect_backend && [ "$BACKEND" = hc ]; then
     ok "running inside the Herdr app (terminal ${HC_TERMINAL_ID})"
     if [ "$has_hc" = 1 ] && command -v jq >/dev/null 2>&1; then
       if roster; then
@@ -1012,15 +1465,18 @@ cmd_doctor() {
         miss "herdr-core unreachable: ${HERR_MSG}. Inside a CLI sandbox this means the sandbox is blocking local sockets; see the sandbox section of SETUP.md"
       fi
     fi
-  elif [ "${HERDR_ENV:-}" = 1 ]; then
-    BACKEND=herdr
+  elif [ "$BACKEND" = herdr ]; then
     ok "running inside herdr"
     if command -v herdr >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
       if herdr_call agent list; then
         ok "herdr socket reachable, $(jq '.result.agents | length' <<<"$HOUT") agents online"
         load_self soft
         if [ -z "$SELF_PANE" ]; then
-          miss "cannot tell which pane this Codex session is in (several Codex sessions are working at once); rerun in a few seconds"
+          if [ -n "${CODEX_THREAD_ID:-}" ]; then
+            miss "cannot tell which pane this Codex session is in (several Codex sessions are working at once); rerun in a few seconds"
+          else
+            miss "cannot identify this pane (${HERDR_PANE_ID:-})"
+          fi
         elif [ "$SELF_PANE" != "${HERDR_PANE_ID:-}" ]; then
           ok "this session is ${SELF_ADDR}, in pane ${SELF_PANE} (identified by Codex thread id; the inherited HERDR_PANE_ID=${HERDR_PANE_ID:-} belongs to another Codex session)"
         else
@@ -1030,6 +1486,8 @@ cmd_doctor() {
         miss "herdr socket unreachable: ${HERR_MSG}. Operation not permitted means this CLI's sandbox is blocking the socket; see the sandbox section of SETUP.md"
       fi
     fi
+  elif [ "${HERDR_ENV:-}" = 1 ]; then
+    miss "HERDR_ENV=1 is set, but HERDR_PANE_ID is empty"
   else
     miss "not inside herdr or the Herdr app: start the agent in a herdr pane or an app terminal"
   fi
@@ -1043,8 +1501,9 @@ cmd_doctor() {
     miss "sidebar does not show cards yet: add \$short, \$role, \$doing to the [ui.sidebar.agents] rows in $cfg"
   fi
   if [ ! -d "$app" ]; then
-    :
-  elif cmp -s "$(dirname "$(dirname "$self")")/mods/patmat/main.js" "$app/mods/patmat/main.js"; then
+    [ "$has_hc" = 1 ] && note "Herdr app config directory ($app) does not exist yet; open the Herdr app once, then run patmat install"
+  elif cmp -s "$(dirname "$(dirname "$self")")/mods/patmat/main.js" "$app/mods/patmat/main.js" &&
+       cmp -s "$(dirname "$(dirname "$self")")/mods/patmat/mod.json" "$app/mods/patmat/mod.json"; then
     ok "the Herdr app has the cards mod ($app/mods/patmat)"
   else
     miss "the Herdr app's cards mod is missing or outdated: run patmat install"
@@ -1078,15 +1537,25 @@ cmd_doctor() {
       miss "$bin's card pointer is outdated (${file}): run patmat install"
     fi
     if [ "$bin" = agy ]; then
-      if grep -qF '"command(patmat)"' "$HOME/.gemini/antigravity-cli/settings.json" 2>/dev/null; then ok "agy allows patmat outside its sandbox"; else miss "agy lacks the command(patmat) allow rule: run patmat install"; fi
+      if agy_allows_patmat "$HOME/.gemini/antigravity-cli/settings.json"; then ok "agy allows patmat outside its sandbox"; else miss "agy lacks the command(patmat) allow rule: run patmat install"; fi
     fi
     if [ "$bin" = codex ]; then
-      if grep -q '^\[mcp_servers\.patmat\]' "$HOME/.codex/config.toml" 2>/dev/null; then ok "codex has the patmat MCP server"; else miss "codex lacks the patmat MCP server: run patmat install"; fi
+      local cxcfg=$HOME/.codex/config.toml
+      if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
+        if codex_mcp_has_hc "$cxcfg"; then
+          ok "codex has the patmat MCP server"
+        else
+          miss "codex's [mcp_servers.patmat] lacks HC_TERMINAL_ID / HC_TERMINAL_SOCKET / HC_SCOPE in env_vars (${cxcfg})"
+        fi
+      else
+        miss "codex lacks the patmat MCP server: run patmat install"
+      fi
     fi
   done <<EOF
 $(known_clis)
 EOF
   command -v kimi >/dev/null 2>&1 && note "kimi: check its docs for where its skill directory and global instruction file live, and confirm both are in place"
+  command -v gemini >/dev/null 2>&1 && note "gemini: check its docs for where its skill directory and global instruction file live, and confirm both are in place"
 
   if [ "$bad" = 0 ]; then
     printf 'All set.\n'
@@ -1109,8 +1578,10 @@ main() {
     dismiss) cmd_dismiss "$@" ;;
     mcp) cmd_mcp ;;
     install) cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
     pointer) pointer_text ;;
     doctor) cmd_doctor "$@" ;;
+    version | -v | -V | --version) patmat_version ;;
     help | -h | --help) usage ;;
     *) die "Unknown subcommand ${cmd}. Run patmat help for usage." ;;
   esac

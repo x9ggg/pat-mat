@@ -23,7 +23,7 @@ skill 文档和 `patmat` 输出都是英文。agent 会用你的语言转述，�
    curl -fsSL https://raw.githubusercontent.com/x9ggg/pat-mat/main/install.sh | bash
    ```
 
-   安装器会克隆或更新 `~/pat-mat`，配置已安装的 Claude Code、Codex、Grok、Antigravity，以及 herdr 侧边栏和 Herdr app 的名片窗口。重复运行可以更新。请留意输出中跳过的步骤和 PATH 提示。
+   安装器会克隆或更新 `~/pat-mat`，配置已安装的 Claude Code、Codex、Grok、Antigravity，以及 herdr 侧边栏和 Herdr app 的名片窗口。重复运行可以更新；需要移除它写入的配置时运行 `patmat uninstall`。请留意输出中跳过的步骤和 PATH 提示。
 2. 运行 `herdr` 或打开 Herdr app，在 pane 里启动或重启 agent。它接到任务后会挂出名片。在 app 终端里手动启动 Codex 时使用 `codex --no-daemon`；app 启动器和 `patmat spawn` 已自动处理。
 3. 如果安装有未完成的步骤，或你使用其他 CLI、自定义侧边栏或沙箱，对 agent 说 **“帮我设置 pat&mat”**，它可以按 [SETUP.md](SETUP.md) 帮你处理。
 
@@ -49,7 +49,7 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
 
 ## 支持情况
 
-在 macOS 上的 herdr 0.9.5 和 Herdr app 0.1.18（herdr-core 0.1.22）里，Claude Code、Codex、Grok、Antigravity 均已实测 `card`、`who`、`ask`、`reply`、`spawn`、`dismiss`。Kimi 尚未实测。
+在 macOS 上的 herdr 0.9.5 和 Herdr app 0.1.18（herdr-core 0.1.22）里，Claude Code、Codex、Grok、Antigravity 均已实测 `card`、`who`、`ask`、`reply`、`spawn`、`dismiss`。Gemini 和 Kimi 尚未实测。
 
 MCP 工具调用已在两种环境中实测 Codex 和 Antigravity，并在 herdr 中实测 Claude Code 和 Grok。
 

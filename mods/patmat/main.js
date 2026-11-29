@@ -7,6 +7,8 @@ import { agents, terminals, theme, run, props, closeOverlay } from "herdr";
 
 // Labels never expire, so patmat stamps doing with the time it was set and drops it after this long.
 const DOING_TTL_MS = 6 * 60 * 60 * 1000;
+const SHELL_RE = /^(sh|bash|zsh|fish|dash|ash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh)$/;
+const isShell = (name) => SHELL_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
 
 export default class PatMat extends View {
   init(_props, cx) {
@@ -18,8 +20,10 @@ export default class PatMat extends View {
     const t = theme();
     const now = Date.now();
     const paned = new Set(agents().map((a) => a.address));
-    // The roster as `patmat who` lists it: live terminals that report a status or carry a card.
-    const roster = terminals().filter((k) => k.state === "live" && (k.status || k.labels?.["patmat.name"]));
+    // The roster as `patmat who` lists it: live terminals that report a status, or carry a card while not back at a plain shell.
+    const roster = terminals().filter(
+      (k) => k.state === "live" && (k.status || (k.labels?.["patmat.name"] && !isShell(k.program?.name)))
+    );
     const listed = new Set(roster.map((k) => k.address));
 
     const card = (k, depth) => {
@@ -48,9 +52,13 @@ export default class PatMat extends View {
         .when(Boolean(l["patmat.role"]), (el) => el.child(div().pl(13).truncate().text_size(12).text_color(t.muted).child(l["patmat.role"] ?? "")))
         .when(Boolean(doing), (el) => el.child(div().pl(13).truncate().text_size(12).text_color(t.dim).child(doing ?? "")));
     };
+    const seen = new Set();
     const tree = (parent, depth) => roster
-      .filter((k) => (listed.has(k.parent) ? k.parent : null) === parent)
-      .flatMap((k) => [card(k, depth), ...tree(k.address, depth + 1)]);
+      .filter((k) => !seen.has(k.address) && (listed.has(k.parent) ? k.parent : null) === parent)
+      .flatMap((k) => {
+        seen.add(k.address);
+        return [card(k, depth), ...tree(k.address, depth + 1)];
+      });
     const rows = tree(null, 0);
 
     return v_flex()
@@ -69,7 +77,10 @@ export default class PatMat extends View {
           .cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => closeOverlay(props().overlay))
+          .on_click(() => {
+            const overlay = props()?.overlay;
+            if (overlay) closeOverlay(overlay);
+          })
           .child("×"))))
       .when(rows.length === 0, (el) => el.child(div().px(16).text_size(12).text_color(t.dim).child("No agents yet. An agent appears here once it reports a status or posts a card with patmat card.")))
       .child(v_flex().id("cards").flex_1().min_h(0).px(8).pb(8).overflow_y_scrollbar().children(rows));

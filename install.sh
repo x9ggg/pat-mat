@@ -13,7 +13,10 @@ command -v git >/dev/null 2>&1 || {
 }
 
 if [ -d "$dir/.git" ]; then
-  git -C "$dir" pull --ff-only
+  if ! git -C "$dir" pull --ff-only; then
+    echo "pat&mat: could not fast-forward $dir (local edits or non-default branch). Resolve git state or run \"$dir/scripts/patmat\" install directly." >&2
+    exit 1
+  fi
 elif [ -e "$dir" ]; then
   echo "pat&mat: $dir exists but is not a pat-mat repository. Set PATMAT_HOME=<dir> to use another location and retry." >&2
   exit 1
