@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check dependencies
+        run: |
+          command -v jq >/dev/null || brew install jq
+          command -v shellcheck >/dev/null || brew install shellcheck
+
+      - name: Lint shell scripts and JSON
+        run: |
+          /bin/bash -n scripts/patmat install.sh tests/run.sh tests/helpers.sh tests/test_*.sh
+          jq empty mods/patmat/mod.json
+          shellcheck -x -S warning scripts/patmat install.sh tests/run.sh tests/test_*.sh
+
+      - name: Run test suite (macOS Bash 3.2)
+        run: /bin/bash tests/run.sh

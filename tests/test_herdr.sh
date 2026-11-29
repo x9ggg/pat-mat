@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=tests/helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
+
+seed_herdr_agents() {
+  cat >"$MOCK_STATE/agents.json" <<'EOF'
+{
+  "result": {
+    "agents": [
+      {
+        "pane_id": "w1:p1",
+        "name": "web",
+        "agent": "claude",
+        "agent_status": "working",
+        "cwd": "/tmp/web",
+        "tab_id": "t1",
+        "state_change_seq": 3,
+        "tokens": { "name": "web", "short": "前端", "role": "Web UI", "doing": "修样式" }
+      },
+      {
+        "pane_id": "w1:p2",
+        "name": "db",
+        "agent": "codex",
+        "agent_status": "idle",
+        "cwd": "/tmp/db",
+        "tab_id": "t2",
+        "state_change_seq": 5,
+        "tokens": { "name": "db", "short": "数据库", "role": "SQL migrations", "doing": "" }
+      },
+      {
+        "pane_id": "w1:p3",
+        "name": "web-codex",
+        "agent": "codex",
+        "agent_status": "idle",
+        "cwd": "/tmp/web",
+        "tab_id": "t3",
+        "state_change_seq": 1,
+        "tokens": { "name": "web-codex", "parent": "w1:p1", "short": "审查", "role": "review" }
+      }
+    ]
+  }
+}
+EOF
+}
+
+test_detect_backend_errors() {
+  local out rc=0
+  out=$(PATH="$(mock_path)" HERDR_ENV=0 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" who 2>&1) || rc=$?
+  assert_eq 1 "$rc" "outside env should fail"
+  assert_contains "$out" "Not inside herdr or the Herdr app"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" who 2>&1) || rc=$?
+  assert_eq 1 "$rc" "HERDR_ENV=1 without HERDR_PANE_ID should fail"
+  assert_contains "$out" "HERDR_PANE_ID is empty"
+}
+
+test_who_format_and_flags() {
+  install_mock_herdr
+  seed_herdr_agents
+
+  local out rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" who)
+  assert_contains "$out" 'web "前端" (me)'
+  assert_contains "$out" 'db "数据库"'
+  assert_contains "$out" 'doing: (none)' "empty string doing should render as (none)"
+  assert_contains "$out" 'sub-agent of web'
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" who --json)
+  assert_eq 3 "$(jq 'length' <<<"$out")" "who --json returns 3 agents"
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" who --bogus 2>&1) || rc=$?
+  assert_eq 1 "$rc" "who --bogus should fail"
+  assert_contains "$out" "unknown argument --bogus"
+}
+
+test_card_update_clear_and_newline() {
+  install_mock_herdr
+  seed_herdr_agents
+
+  local out
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name $'新名\n换行' --role "API" --doing "写测试")
+  assert_contains "$out" 'card: web "新名 换行"'
+  assert_contains "$out" 'role: API'
+  assert_contains "$out" 'doing: 写测试'
+
+  # Clearing --name, --role, --doing in herdr mode must call --clear-token
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name "" --role "" --doing "")
+  assert_eq 'card: web  |  role: (none)  |  doing: (none)' "$out"
+  assert_contains "$(cat "$MOCK_STATE/log")" "--clear-token short"
+  assert_contains "$(cat "$MOCK_STATE/log")" "--clear-token role"
+  assert_contains "$(cat "$MOCK_STATE/log")" "--clear-token doing"
+}
+
+test_card_codex_explicit_full_name_skips_auto_name() {
+  install_mock_herdr
+  # Fill all 9 auto-name slots for directory "proj" so auto_name would fail if called.
+  cat >"$MOCK_STATE/agents.json" <<'EOF'
+{
+  "result": {
+    "agents": [
+      {"pane_id":"w1:p1","name":null,"agent":"codex","agent_status":"working","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p2","name":"proj","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p3","name":"proj-2","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p4","name":"proj-3","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p5","name":"proj-4","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p6","name":"proj-5","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p7","name":"proj-6","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p8","name":"proj-7","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p9","name":"proj-8","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}},
+      {"pane_id":"w1:p10","name":"proj-9","agent":"claude","agent_status":"idle","cwd":"/tmp/proj","tokens":{}}
+    ]
+  }
+}
+EOF
+  local out
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p2 CODEX_THREAD_ID=thread-abc \
+    "$PATMAT" card --full-name custom-codex --name "定制" --role "测试")
+  assert_contains "$out" 'card: custom-codex "定制"'
+  assert_contains "$(cat "$MOCK_STATE/log")" "sid=thread-abc"
+}
+
+test_auto_name_non_ascii_dir() {
+  install_mock_herdr
+  cat >"$MOCK_STATE/agents.json" <<'EOF'
+{
+  "result": {
+    "agents": [
+      {"pane_id":"w1:p1","name":null,"agent":"Claude Code","agent_status":"working","cwd":"/tmp/测试项目","tokens":{}}
+    ]
+  }
+}
+EOF
+  local out
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name "中文项目" --role "开发")
+  assert_contains "$out" 'card: claude-code "中文项目"'
+}
+
+test_ask_reply_tell_and_guards() {
+  install_mock_herdr
+  seed_herdr_agents
+
+  local out rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" ask db -s $'line1\nline2' <<<'Please check migration 001')
+  assert_contains "$out" "Delivered ask web-"
+  assert_contains "$(cat "$MOCK_STATE/last_prompt")" "subject: line1 line2"
+  assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply web@w1:p1 --re "
+
+  # Self-messaging must be blocked
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" ask web <<<'hello self' 2>&1) || rc=$?
+  assert_eq 1 "$rc" "self-ask should fail"
+  assert_contains "$out" "Cannot send a message to yourself"
+
+  # Reply rejects whitespace in --re and missing value cleanly (no bash line number)
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" reply db --re "bad id" <<<'ok' 2>&1) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" "must not contain whitespace"
+
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" reply db --re 2>&1 <<<'ok') || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" "patmat: --re needs a value"
+  assert_not_contains "$out" "line "
+
+  # Stalled prompt that advanced state_change_seq succeeds
+  printf 'stalled_advance\n' >"$MOCK_STATE/prompt_mode"
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" tell db <<<'schema changed')
+  assert_contains "$out" "Delivered tell web-"
+
+  # Blocked recipient fails clearly
+  printf 'blocked\n' >"$MOCK_STATE/prompt_mode"
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" tell db <<<'ping' 2>&1) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" "stopped at a confirmation or question prompt"
+}
+
+test_spawn_and_dismiss_herdr() {
+  install_mock_herdr
+  seed_herdr_agents
+
+  local out rc=0
+  # Unsupported kind rejected
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" spawn sh -- -c "echo hi" 2>&1) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" "Unsupported agent kind"
+
+  # Alias normalization + name collision fallback
+  printf 'name_taken_once\n' >"$MOCK_STATE/start_mode"
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" spawn antigravity --cwd /tmp --name "助手" --role "review")
+  assert_contains "$out" "Started sub-agent web-agy-2 (agy,"
+
+  # Dismiss flag order (--force before name) works; unknown flag fails
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" dismiss web-codex --typo 2>&1) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" "unknown argument --typo"
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" dismiss --force web-codex)
+  assert_contains "$out" "Closed sub-agent web-codex (tab t3)"
+}
+
+echo "Running herdr backend tests..."
+run_test "detect_backend_errors" test_detect_backend_errors
+run_test "who_format_and_flags" test_who_format_and_flags
+run_test "card_update_clear_and_newline" test_card_update_clear_and_newline
+run_test "card_codex_explicit_full_name_skips_auto_name" test_card_codex_explicit_full_name_skips_auto_name
+run_test "auto_name_non_ascii_dir" test_auto_name_non_ascii_dir
+run_test "ask_reply_tell_and_guards" test_ask_reply_tell_and_guards
+run_test "spawn_and_dismiss_herdr" test_spawn_and_dismiss_herdr
+
+printf 'herdr tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
+[ "$TESTS_FAILED" -eq 0 ]

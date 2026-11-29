@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=tests/helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
+
+seed_mcp_herdr() {
+  install_mock_herdr
+  cat >"$MOCK_STATE/agents.json" <<'EOF'
+{
+  "result": {
+    "agents": [
+      {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"tokens":{"name":"web","short":"前端"}},
+      {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":2,"tokens":{"name":"db","short":"数据"}},
+      {"pane_id":"w1:p3","name":"worker","agent":"codex","agent_status":"working","cwd":"/tmp/worker","tab_id":"t3","state_change_seq":1,"tokens":{"name":"worker","sid":"thread-999"}}
+    ]
+  }
+}
+EOF
+}
+
+test_mcp_resilience_and_protocol() {
+  seed_mcp_herdr
+  local out
+  out=$(
+    printf '%s\n' \
+      '' \
+      'not valid json' \
+      '[]' \
+      '123' \
+      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":"bad"}' \
+      '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","_meta":"bad"}}' \
+      '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"who","_meta":{"x-codex-turn-metadata":"stringified"}}}' \
+      '{"jsonrpc":"2.0","id":4,"method":"unknown/method"}' \
+      '{"jsonrpc":"2.0","id":5,"method":"ping"}' \
+      | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp
+  )
+  # Must get 5 responses (ids 1..5), proving server never crashed!
+  assert_eq 5 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "all 5 requests must receive responses"
+  assert_eq "2025-06-18" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.protocolVersion')"
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')"
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.isError')"
+  assert_eq "-32601" "$(printf '%s\n' "$out" | sed -n '4p' | jq -r '.error.code')"
+  assert_eq "5" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.id')"
+}
+
+test_mcp_tools_list_env_gating() {
+  local out
+  # Outside herdr/hc: 0 tools
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    | PATH="$(mock_path)" HERDR_ENV=0 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" mcp)
+  assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "outside env must expose 0 tools"
+
+  # HERDR_ENV=1 without HERDR_PANE_ID: 0 tools (matches need_herdr!)
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" mcp)
+  assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "missing HERDR_PANE_ID must expose 0 tools"
+
+  # Inside herdr with HERDR_PANE_ID: 7 tools, who has json property
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
+  assert_eq 7 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
+}
+
+test_mcp_who_json_and_sigpipe_safety() {
+  seed_mcp_herdr
+  local bigbody out
+  bigbody=$(awk 'BEGIN { for (i = 0; i < 200000; i++) printf "A" }')
+  out=$(
+    printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{"body":"%s"}}}\n' "$bigbody"
+    printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{"json":true}}}\n'
+  )
+  out=$(printf '%s\n' "$out" | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')" "large body on who must not trigger SIGPIPE isError"
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')"
+  assert_contains "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.content[0].text')" '"pane_id": "w1:p2"'
+}
+
+test_mcp_argument_validation_and_injection_safety() {
+  seed_mcp_herdr
+  local pwn_marker="$TEST_SANDBOX/pwned"
+  local out
+  out=$(
+    cat <<EOF | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reply","arguments":{"to":"db","body":"hi"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"codex","args":"--model o3"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"","body":"hello"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"card","arguments":{"name":"安全","full_name":"","role":"audit"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"x'\$(touch $pwn_marker)","body":"literal \$(touch $pwn_marker) \`id\`"}}}
+EOF
+  )
+
+  # id 1: reply missing re -> clean isError, no bash line leak
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')"
+  assert_contains "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.content[0].text')" 'requires a non-empty string "re"'
+  assert_not_contains "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.content[0].text')" "line "
+
+  # id 2: spawn non-array args -> clear isError, NOT unknown tool
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')"
+  assert_contains "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.content[0].text')" "args must be an array"
+
+  # id 3: unknown tool -> JSON-RPC -32602
+  assert_eq "-32602" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.error.code')"
+
+  # id 4 & 5: empty optional strings treated as omitted
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '4p' | jq -r '.result.isError')"
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.isError')"
+
+  # id 6: shell metacharacters delivered literally, never executed
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '6p' | jq -r '.result.isError')"
+  [ ! -e "$pwn_marker" ] || fail "command substitution executed!"
+  assert_contains "$(cat "$MOCK_STATE/last_prompt")" "literal \$(touch $pwn_marker)"
+}
+
+test_mcp_codex_thread_id_and_hc_spawn_block() {
+  seed_mcp_herdr
+  # HERDR_PANE_ID belongs to w1:p1 ("web"), but x-codex-turn-metadata names thread-999 ("worker" on w1:p3).
+  local out
+  out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"from codex"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-999"}}}}' \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$out")"
+  assert_contains "$(cat "$MOCK_STATE/last_prompt")" "from=worker"
+
+  # In hc mode, MCP spawn with kind=sh must be rejected
+  install_mock_hc
+  cat >"$MOCK_STATE/terminals.json" <<'EOF'
+{"result":{"terminals":[{"address":"t1","name":"t1","state":"live","reported":true,"turn":1,"cwd":"/tmp","foreground":{"name":"codex"},"status":{"app":"codex","state":"working"},"labels":{"patmat.name":"cx"}}]}}
+EOF
+  out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"sh","args":["-c","id"]}}}' \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$out")"
+  assert_contains "$(jq -r '.result.content[0].text' <<<"$out")" "Unsupported agent kind"
+}
+
+test_mcp_log_file_and_version() {
+  seed_mcp_herdr
+  local logfile="$TEST_SANDBOX/mcp.log" out
+  out=$(
+    printf '%s\n%s\n' \
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+      '{"jsonrpc":"2.0","id":2,"method":"ping"}' \
+      | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 PATMAT_MCP_LOG="$logfile" "$PATMAT" mcp
+  )
+  # stdout must remain valid JSON-RPC only, with real serverInfo.version
+  assert_eq "0.1.0" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.serverInfo.version')"
+  assert_eq "2" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.id')"
+  # log file must record both inbound (<-) and outbound (->) traffic
+  local log_content
+  log_content=$(cat "$logfile")
+  assert_contains "$log_content" '<- {"jsonrpc":"2.0","id":1,"method":"initialize"'
+  assert_contains "$log_content" '-> {"jsonrpc":"2.0","id":1,"result":'
+  assert_contains "$log_content" '-> {"jsonrpc":"2.0","id":2,"result":{}}'
+}
+
+echo "Running MCP server tests..."
+run_test "mcp_resilience_and_protocol" test_mcp_resilience_and_protocol
+run_test "mcp_tools_list_env_gating" test_mcp_tools_list_env_gating
+run_test "mcp_who_json_and_sigpipe_safety" test_mcp_who_json_and_sigpipe_safety
+run_test "mcp_argument_validation_and_injection_safety" test_mcp_argument_validation_and_injection_safety
+run_test "mcp_codex_thread_id_and_hc_spawn_block" test_mcp_codex_thread_id_and_hc_spawn_block
+run_test "mcp_log_file_and_version" test_mcp_log_file_and_version
+
+printf 'MCP tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
+[ "$TESTS_FAILED" -eq 0 ]
