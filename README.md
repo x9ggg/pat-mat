@@ -23,7 +23,7 @@ Requires macOS, [herdr](https://github.com/herdrdev/herdr) or the [Herdr app](ht
    curl -fsSL https://raw.githubusercontent.com/x9ggg/pat-mat/main/install.sh | bash
    ```
 
-   It clones or updates `~/pat-mat` and configures installed Claude Code, Codex, Grok, and Antigravity CLIs, the herdr sidebar, and the Herdr app’s cards window. You can rerun it to update, or run `patmat uninstall` to remove the configuration it added. Check the output for skipped steps and PATH notices.
+   It clones or updates `~/pat-mat` and configures installed Claude Code, Codex, Grok, and Antigravity CLIs, the herdr sidebar, and the Herdr app’s cards window. You can rerun it to update (set `PATMAT_REF=<tag>` to pin a release), or run `patmat uninstall` to remove the configuration it added. Check the output for skipped steps and PATH notices.
 2. Run `herdr` or open the Herdr app, then start or restart your agent in a pane. It will post a card when it receives a task. In an app terminal, start Codex by hand with `codex --no-daemon`; the app launcher and `patmat spawn` already do this.
 3. If setup reports unfinished steps, or you use another CLI, a custom sidebar, or a sandbox, tell your agent **“Set up pat&mat.”** It can follow [SETUP.md](SETUP.md).
 
