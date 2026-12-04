@@ -94,11 +94,11 @@ test_hc_spawn_allowlist_blocks_arbitrary_commands() {
   done
   [ ! -f "$MOCK_STATE/log" ] || assert_eq 0 "$(grep -c '^run ' "$MOCK_STATE/log" || true)" "hc run must never be called for disallowed kinds"
 
-  # Supported kind (codex) succeeds and injects --no-daemon
+  # Supported kind (codex) succeeds and injects --no-daemon and startup update opt-out
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" spawn codex --cwd /tmp --name "审查" --role "code review" -- --model o3)
   assert_contains "$out" "Started sub-agent app-codex (codex,"
-  assert_contains "$(cat "$MOCK_STATE/log")" "-- codex --no-daemon --model o3"
+  assert_contains "$(cat "$MOCK_STATE/log")" "-- codex --no-daemon -c check_for_update_on_startup=false --model o3"
 }
 
 test_hc_deliver_turn_advance_and_shell_exit_guard() {

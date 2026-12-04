@@ -2,6 +2,16 @@
 
 All notable changes to pat&mat are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Guided project pre-authorization and cross-CLI warm-up workflow in `SETUP.md` (step 4), triggered when setting up, initializing, or pre-authorizing `pat&mat`.
+
+### Changed
+- `patmat spawn codex` automatically passes `-c check_for_update_on_startup=false` (before caller-supplied args) so spawned Codex sub-agents do not stall on the interactive update menu.
+- Clarified self-contained Markdown `ask` / `reply` structure in `SKILL.md` and `patmat mcp` tool schemas, and unified `patmat ask` reply hints to support both the MCP `reply` tool and the CLI command.
+- Broadened `SKILL.md` and `patmat pointer` trigger wording so mentioning `patmat` or asking to initialize/pre-authorize it reliably activates the skill.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

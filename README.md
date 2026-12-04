@@ -25,7 +25,7 @@ Requires macOS, [herdr](https://github.com/herdrdev/herdr) or the [Herdr app](ht
 
    It clones or updates `~/pat-mat` and configures installed Claude Code, Codex, Grok, and Antigravity CLIs, the herdr sidebar, and the Herdr app’s cards window. You can rerun it to update (set `PATMAT_REF=<tag>` to pin a release), or run `patmat uninstall` to remove the configuration it added. Check the output for skipped steps and PATH notices.
 2. Run `herdr` or open the Herdr app, then start or restart your agent in a pane. It will post a card when it receives a task. In an app terminal, start Codex by hand with `codex --no-daemon`; the app launcher and `patmat spawn` already do this.
-3. If setup reports unfinished steps, or you use another CLI, a custom sidebar, or a sandbox, tell your agent **“Set up pat&mat.”** It can follow [SETUP.md](SETUP.md).
+3. If setup reports unfinished steps, you use another CLI, a custom sidebar, or a sandbox, or you want to pre-authorize and warm up CLIs for a project up front (directory trust, first-time MCP approvals), tell your agent **“Set up pat&mat”** or **“Pre-authorize pat&mat for this project.”** It follows [SETUP.md](SETUP.md).
 
 ## First use
 
@@ -38,6 +38,7 @@ The sidebar, or the floating cards window in the Herdr app, shows each agent’s
 You can also say:
 
 - **“Which agents are online?”**
+- **“Pre-authorize pat&mat for this project.”**
 - **“Have Codex fix this bug.”**
 - **“Ask Grok to review this diff.”**
 

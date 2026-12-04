@@ -1,8 +1,8 @@
 # Setting up pat&mat
 
-Done when: `patmat doctor` prints "All set.", and the user sees your card in the herdr sidebar or, in the Herdr app, in the pat&mat cards window.
+Done when: `patmat doctor` prints "All set.", the user sees your card in the herdr sidebar or the Herdr app's pat&mat cards window, and—when the user asked to pre-authorize or warm up a project—every CLI they chose has completed a clean round-trip in that project directory.
 
-pat&mat runs on herdr (the terminal workspace manager) and on the Herdr app (the desktop app, whose terminals run in herdr-core, `hc`). The two do not share agents; `patmat` uses whichever one the agent is running in.
+pat&mat runs on herdr (the terminal workspace manager) and on the Herdr app (the desktop app, whose terminals run in herdr-core, `hc`). The two do not share agents; `patmat` uses whichever one the agent is running in. If `patmat doctor` already prints "All set." and the user only wants to pre-authorize or warm up CLIs for a project, skip straight to step 4.
 
 1. **Install**. First tell the user what `patmat install` will change; once they agree, run `scripts/patmat install` from this skill's directory:
 
@@ -38,3 +38,16 @@ pat&mat runs on herdr (the terminal workspace manager) and on the Herdr app (the
      The server needs the session's `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH` (herdr) or `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SCOPE` (Herdr app) in its environment; Claude Code, Grok, and Antigravity pass them through on their own. Antigravity asks the user to approve each MCP tool on its first call, where the allow rule above already covers the command. Outside herdr and the Herdr app the server offers no tools. Set `PATMAT_MCP_LOG=/path/to/log` to record MCP JSON-RPC traffic to a file when troubleshooting.
 
 3. **Verify**. Run `patmat doctor` inside herdr or the Herdr app until it prints "All set.". Run `patmat card --name "<name>" --role "<what you own>" --doing "setting up pat&mat"`, and ask the user to confirm the card appears in the sidebar or the cards window. Finally, ask the user to open a new session in each CLI and ask "which agents are online right now": if it runs `patmat who`, that CLI knows pat&mat. Sessions already open read the newly added pointer only after a restart.
+
+4. **Pre-authorize & warm up a project (optional, run when initializing or asked to pre-authorize)**. New CLIs or new project directories often pause on one-time confirmation prompts (directory trust, sign-in, first MCP tool approval, or startup update checks). Handle them up front in one pass so later collaboration is uninterrupted:
+
+   - **Confirm scope first**: detect which supported CLIs are installed on this machine (`codex`, `claude`, `agy`, `grok`, etc.) and ask the user which CLIs and which **specific project directory** (never `~` or a broad parent directory) to pre-authorize.
+   - **Pre-configure what is safe to persist (only after explaining the effect and getting the user's agreement)**:
+     - Register `patmat mcp` for any additional CLI the user wants (see **MCP** in step 2).
+     - For Codex (`~/.codex/config.toml`): optionally add `check_for_update_on_startup = false` for interactive sessions (`patmat spawn codex` already skips startup update checks automatically) and/or add `[projects."<project path>"]` with `trust_level = "trusted"` for the specific directory the user named.
+   - **Concentrated interactive warm-up (one CLI at a time in the chosen project directory)**:
+     1. Start a probe sub-agent with `patmat spawn <kind> --cwd <project> --name "<short warm-up label>" --role "patmat warm-up"`.
+     2. If `spawn` reports it is stopped at a confirmation prompt (directory trust, sign-in, terms, etc.), tell the user to handle it in that tab (or click it under you in the Herdr app's Agents list) and let you know when done.
+     3. Once ready, send a tiny probe via `patmat ask <full name>` asking it to reply "ready" using `patmat reply` (or the `reply` MCP tool). If the CLI pauses on a first-time command or MCP tool approval, ask the user to approve (and save, if desired) it now.
+     4. When the reply arrives, close the probe with `patmat dismiss <full name>` before moving to the next CLI.
+   - **Done when**: every chosen CLI has completed one `spawn → ask → reply → dismiss` round-trip in the target project directory with no warm-up tabs left open. Report any CLI the user skipped or that still requires manual sign-in.

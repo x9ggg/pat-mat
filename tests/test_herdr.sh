@@ -150,6 +150,7 @@ test_ask_reply_tell_and_guards() {
     "$PATMAT" ask db -s $'line1\nline2' <<<'Please check migration 001')
   assert_contains "$out" "Delivered ask web-"
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "subject: line1 line2"
+  assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply tool (to=web@w1:p1, re="
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply web@w1:p1 --re "
 
   # Self-messaging must be blocked
@@ -203,6 +204,12 @@ test_spawn_and_dismiss_herdr() {
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn antigravity --cwd /tmp --name "助手" --role "review")
   assert_contains "$out" "Started sub-agent web-agy-2 (agy,"
+
+  # Codex spawn skips the interactive startup update prompt while preserving caller args
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" spawn codex --cwd /tmp --name "审查" -- -m gpt-6.2-astra)
+  assert_contains "$out" "Started sub-agent web-codex (codex,"
+  assert_contains "$(cat "$MOCK_STATE/log")" "agent start web-codex --kind codex --pane w1:p99 -- -c check_for_update_on_startup=false -m gpt-6.2-astra"
 
   # Dismiss flag order (--force before name) works; unknown flag fails
   rc=0
