@@ -172,10 +172,21 @@ EOF
     "$PATMAT" card --name "测试" --role "后端" --doing "跑单测")
   assert_contains "$out" 'card: demo "测试"  |  role: 后端  |  doing: 跑单测'
 
-  # Spawn then dismiss in hc mode
+  # Spawn rejects >12 display column --name, then succeeds with valid --name and dismisses in hc mode
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" spawn claude --cwd /tmp --name "超过十二列宽的名字" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "spawn --name > 12 cols must fail"
+  assert_contains "$out" "at most 12 display columns wide"
+
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" spawn claude --cwd /tmp --name "子任务")
   assert_contains "$out" "Started sub-agent demo-claude"
+
+  # Addressing by unique --name ("子任务") resolves to demo-claude
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" tell "子任务" <<<'hello child')
+  assert_contains "$out" "→ demo-claude"
 
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" dismiss demo-claude)

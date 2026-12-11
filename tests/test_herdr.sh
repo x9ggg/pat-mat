@@ -94,6 +94,27 @@ test_card_update_clear_and_newline() {
   assert_contains "$(cat "$MOCK_STATE/log")" "--clear-token short"
   assert_contains "$(cat "$MOCK_STATE/log")" "--clear-token role"
   assert_contains "$(cat "$MOCK_STATE/log")" "--clear-token doing"
+
+  # --name mechanical 12-display-column limit: 6 CJK (12 cols) and 12 ASCII pass; 7 CJK (14 cols) and 13 ASCII fail
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name "六个汉字刚好")
+  assert_contains "$out" 'card: web "六个汉字刚好"'
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name "twelve-chars")
+  assert_contains "$out" 'card: web "twelve-chars"'
+
+  local rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name "七个汉字超出了" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "7 CJK chars (14 cols) must fail"
+  assert_contains "$out" "at most 12 display columns wide (got 14)"
+
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" card --name "thirteenchars" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "13 ASCII chars must fail"
+  assert_contains "$out" "at most 12 display columns wide (got 13)"
 }
 
 test_card_codex_explicit_full_name_skips_auto_name() {
@@ -153,11 +174,23 @@ test_ask_reply_tell_and_guards() {
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply tool (to=web@w1:p1, re="
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply web@w1:p1 --re "
 
-  # Self-messaging must be blocked
+  # Self-messaging must be blocked (both by full name and by --name label)
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" ask web <<<'hello self' 2>&1) || rc=$?
   assert_eq 1 "$rc" "self-ask should fail"
   assert_contains "$out" "Cannot send a message to yourself"
+
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" ask "前端" <<<'hello self by label' 2>&1) || rc=$?
+  assert_eq 1 "$rc" "self-ask via --name label should fail"
+  assert_contains "$out" "Cannot send a message to yourself"
+
+  # Resolving a peer by unique --name label ("数据库" -> db) succeeds automatically
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" tell "数据库" <<<'ping via label')
+  assert_contains "$out" "Delivered tell web-"
+  assert_contains "$out" "→ db (codex, idle)"
 
   # Reply rejects whitespace in --re and missing value cleanly (no bash line number)
   rc=0

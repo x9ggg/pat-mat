@@ -9,6 +9,11 @@ printf 'Using bash: %s\n' "$("$bash_bin" --version | head -1)"
 "$bash_bin" -n "$dir/../scripts/patmat"
 "$bash_bin" -n "$dir/../install.sh"
 jq empty "$dir/../mods/patmat/mod.json"
+if command -v node >/dev/null 2>&1; then
+  node --check "$dir/../mods/patmat/main.js"
+elif [ -x /opt/homebrew/bin/node ]; then
+  /opt/homebrew/bin/node --check "$dir/../mods/patmat/main.js"
+fi
 
 for t in "$dir"/test_*.sh; do
   "$bash_bin" -n "$t"

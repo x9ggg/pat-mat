@@ -25,7 +25,7 @@ skill 文档和 `patmat` 输出都是英文。agent 会用你的语言转述，�
 
    安装器会克隆或更新 `~/pat-mat`，配置已安装的 Claude Code、Codex、Grok、Antigravity，以及 herdr 侧边栏和 Herdr app 的名片窗口。重复运行可以更新（如需固定版本可设置 `PATMAT_REF=<tag>`）；需要移除它写入的配置时运行 `patmat uninstall`。请留意输出中跳过的步骤和 PATH 提示。
 2. 运行 `herdr` 或打开 Herdr app，在 pane 里启动或重启 agent。它接到任务后会挂出名片。在 app 终端里手动启动 Codex 时使用 `codex --no-daemon`；app 启动器和 `patmat spawn` 已自动处理。
-3. 如果安装有未完成的步骤，你使用其他 CLI、自定义侧边栏或沙箱，或者想提前给当前项目做一次**预授权/预热**（集中完成各 CLI 的首次目录信任与 MCP 授权），对 agent 说 **“帮我设置 pat&mat”** 或 **“帮我给这个项目预授权 patmat”**，它会按 [SETUP.md](SETUP.md) 引导完成。
+3. 如果安装有未完成的步骤，你使用其他 CLI、自定义侧边栏或沙箱，或者想提前给当前项目做一次**预授权/预热**（集中完成各 CLI 的首次目录信任与 MCP 授权），对 agent 说 **“帮我设置 pat&mat”** 或 **“帮我给这个项目预授权 patmat”**，它会通过 [pat-mat skill](SKILL.md) 和 `patmat doctor` 引导完成。
 
 ## 第一次使用
 
@@ -44,7 +44,7 @@ skill 文档和 `patmat` 输出都是英文。agent 会用你的语言转述，�
 
 ## MCP
 
-`patmat mcp` 通过 stdio 提供 `who`、`card`、`ask`、`reply`、`tell`、`spawn`、`dismiss` MCP 工具，适合沙箱拦截 `patmat` 命令或没有 skill 机制的 CLI。在 herdr 和 Herdr app 之外不会提供工具。安装器只为 Codex 自动注册；其他 CLI 的注册方法见 [SETUP.md](SETUP.md)。
+`patmat mcp` 通过 stdio 提供 `who`、`card`、`ask`、`reply`、`tell`、`spawn`、`dismiss` MCP 工具，适合沙箱拦截 `patmat` 命令或没有 skill 机制的 CLI。在 herdr 和 Herdr app 之外不会提供工具。安装器只为 Codex 自动注册；其他 CLI 的注册命令见 `patmat help`。
 
 Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择长期保存。它的终端沙箱会拦截 socket：在 herdr 里命令立即报错，可在沙箱外重跑；在 Herdr app 里每条命令要等 15 秒才报错。使用 MCP 可以避免等待。
 

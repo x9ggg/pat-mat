@@ -25,7 +25,7 @@ Requires macOS, [herdr](https://github.com/herdrdev/herdr) or the [Herdr app](ht
 
    It clones or updates `~/pat-mat` and configures installed Claude Code, Codex, Grok, and Antigravity CLIs, the herdr sidebar, and the Herdr app’s cards window. You can rerun it to update (set `PATMAT_REF=<tag>` to pin a release), or run `patmat uninstall` to remove the configuration it added. Check the output for skipped steps and PATH notices.
 2. Run `herdr` or open the Herdr app, then start or restart your agent in a pane. It will post a card when it receives a task. In an app terminal, start Codex by hand with `codex --no-daemon`; the app launcher and `patmat spawn` already do this.
-3. If setup reports unfinished steps, you use another CLI, a custom sidebar, or a sandbox, or you want to pre-authorize and warm up CLIs for a project up front (directory trust, first-time MCP approvals), tell your agent **“Set up pat&mat”** or **“Pre-authorize pat&mat for this project.”** It follows [SETUP.md](SETUP.md).
+3. If setup reports unfinished steps, you use another CLI, a custom sidebar, or a sandbox, or you want to pre-authorize and warm up CLIs for a project up front (directory trust, first-time MCP approvals), tell your agent **“Set up pat&mat”** or **“Pre-authorize pat&mat for this project.”** It uses the [pat-mat skill](SKILL.md) and `patmat doctor`.
 
 ## First use
 
@@ -44,7 +44,7 @@ You can also say:
 
 ## MCP
 
-`patmat mcp` serves `who`, `card`, `ask`, `reply`, `tell`, `spawn`, and `dismiss` as MCP tools over stdio, for a CLI whose sandbox blocks the `patmat` command or one without skills. It offers no tools outside herdr or the Herdr app. The installer registers it only for Codex; [SETUP.md](SETUP.md) shows how to register other CLIs.
+`patmat mcp` serves `who`, `card`, `ask`, `reply`, `tell`, `spawn`, and `dismiss` as MCP tools over stdio, for a CLI whose sandbox blocks the `patmat` command or one without skills. It offers no tools outside herdr or the Herdr app. The installer registers it only for Codex; `patmat help` shows the commands to register other CLIs.
 
 Antigravity asks for authorization the first time each MCP tool is called; you can choose to save it long-term. Its terminal sandbox blocks the socket: in herdr the command fails immediately and can be rerun outside the sandbox; in the Herdr app each command waits 15 seconds before failing. MCP avoids that wait.
 
