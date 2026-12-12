@@ -36,11 +36,11 @@ use_hc() {
   now_ms=$(($(date +%s) * 1000))
   cat >"$MOCK_STATE/terminals.json" <<EOF
 {"result":{"terminals":[
-  {"address":"t1","name":"t1","state":"live","reported":true,"turn":2,"pid":42001,"created_ms":1700000001000,"cwd":"/tmp/app","foreground":{"name":"claude","cwd":"/tmp/app"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"app","patmat.short":"主控","patmat.doing":"协调","patmat.doing_at":"$now_ms"}},
-  {"address":"t2","name":"t2","state":"live","reported":true,"turn":4,"pid":42002,"created_ms":1700000002000,"cwd":"/tmp/api","foreground":{"name":"codex","cwd":"/tmp/api"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"api","patmat.short":"后端"}},
-  {"address":"t3","name":"t3","state":"live","reported":false,"turn":1,"pid":42003,"created_ms":1700000003000,"cwd":"/tmp/ghost","foreground":{"name":"-zsh","cwd":"/tmp/ghost"},"status":null,"labels":{"patmat.name":"ghost-shell","patmat.short":"已退出"}},
-  {"address":"t5","name":"t5","state":"live","reported":true,"turn":1,"pid":42005,"created_ms":1700000005000,"cwd":"/tmp/a","foreground":{"name":"claude"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"dup"}},
-  {"address":"t6","name":"t6","state":"live","reported":true,"turn":1,"pid":42006,"created_ms":1700000006000,"cwd":"/tmp/b","foreground":{"name":"grok"},"status":{"app":"grok","state":"idle"},"labels":{"patmat.name":"dup"}}
+  {"address":"t1","name":"t1","state":"live","reported":true,"turn":2,"pid":1001,"created_ms":1700000001000,"cwd":"/tmp/app","foreground":{"name":"claude","cwd":"/tmp/app"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"app","patmat.short":"主控","patmat.doing":"协调","patmat.doing_at":"$now_ms"}},
+  {"address":"t2","name":"t2","state":"live","reported":true,"turn":4,"pid":1002,"created_ms":1700000002000,"cwd":"/tmp/api","foreground":{"name":"codex","cwd":"/tmp/api"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"api","patmat.short":"后端"}},
+  {"address":"t3","name":"t3","state":"live","reported":false,"turn":1,"pid":1003,"created_ms":1700000003000,"cwd":"/tmp/ghost","foreground":{"name":"-zsh","cwd":"/tmp/ghost"},"status":null,"labels":{"patmat.name":"ghost-shell","patmat.short":"已退出"}},
+  {"address":"t5","name":"t5","state":"live","reported":true,"turn":1,"pid":1005,"created_ms":1700000005000,"cwd":"/tmp/a","foreground":{"name":"claude"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"dup"}},
+  {"address":"t6","name":"t6","state":"live","reported":true,"turn":1,"pid":1006,"created_ms":1700000006000,"cwd":"/tmp/b","foreground":{"name":"grok"},"status":{"app":"grok","state":"idle"},"labels":{"patmat.name":"dup"}}
 ]}}
 EOF
   ASKER=app ASKER_PANE=t1 PEER=api PEER_PANE=t2 PEER_SHORT=后端

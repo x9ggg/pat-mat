@@ -17,7 +17,7 @@ seed_herdr_agents() {
         "cwd": "/tmp/web",
         "tab_id": "t1",
         "state_change_seq": 3,
-        "agent_session": { "value": "sess-web-1" },
+        "agent_session": { "value": "sess-web-1", "source": "herdr:agent_session" },
         "tokens": { "name": "web", "short": "前端", "role": "Web UI", "doing": "修样式" }
       },
       {
@@ -28,7 +28,7 @@ seed_herdr_agents() {
         "cwd": "/tmp/db",
         "tab_id": "t2",
         "state_change_seq": 5,
-        "agent_session": { "value": "sess-db-1" },
+        "agent_session": { "value": "sess-db-1", "source": "herdr:agent_session" },
         "tokens": { "name": "db", "short": "数据库", "role": "SQL migrations", "doing": "" }
       },
       {
@@ -39,7 +39,7 @@ seed_herdr_agents() {
         "cwd": "/tmp/web",
         "tab_id": "t3",
         "state_change_seq": 1,
-        "agent_session": { "value": "sess-sub-1" },
+        "agent_session": { "value": "sess-web-codex-1", "source": "herdr:agent_session" },
         "tokens": { "name": "web-codex", "parent": "w1:p1", "short": "审查", "role": "review" }
       }
     ]
@@ -285,11 +285,18 @@ test_spawn_and_dismiss_herdr() {
   seed_herdr_agents
 
   local out rc=0
-  # Unsupported kind rejected
+  # Unsupported kind rejected with Q20 exit 2 (`unsupported_kind`)
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn sh -- -c "echo hi" 2>&1) || rc=$?
-  assert_eq 1 "$rc"
+  assert_eq 2 "$rc" "unsupported kind should exit 2 (Q20)"
   assert_contains "$out" "Unsupported agent kind"
+
+  # dsh remains disabled per Q25 (`client_unsupported`, exit 12)
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" spawn dsh --cwd /tmp 2>&1) || rc=$?
+  assert_eq 12 "$rc" "dsh spawn must exit 12 (client_unsupported, Q25)"
+  assert_contains "$out" "client_unsupported"
 
   # Alias normalization + name collision fallback
   printf 'name_taken_once\n' >"$MOCK_STATE/start_mode"
@@ -297,22 +304,31 @@ test_spawn_and_dismiss_herdr() {
     "$PATMAT" spawn antigravity --cwd /tmp --name "助手" --role "review")
   assert_contains "$out" "Started sub-agent web-agy-2 (agy,"
 
-  # Codex spawn skips the interactive startup update prompt while preserving caller args
+  # Codex spawn skips the interactive startup update prompt while preserving caller args;
+  # existing pre-seeded `web-codex` collides so auto-naming picks `web-codex-2`
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn codex --cwd /tmp --name "审查" -- -m gpt-6.2-astra)
-  assert_contains "$out" "Started sub-agent web-codex (codex,"
-  assert_contains "$(cat "$MOCK_STATE/log")" "agent start web-codex --kind codex --pane w1:p99 -- -c check_for_update_on_startup=false -m gpt-6.2-astra"
+  assert_contains "$out" "Started sub-agent web-codex-2 (codex,"
+  assert_contains "$(cat "$MOCK_STATE/log")" "agent start web-codex-2 --kind codex --pane w1:p100 -- -c check_for_update_on_startup=false -m gpt-6.2-astra"
 
-  # Dismiss flag order (--force before name) works; unknown flag fails
+  # Q24: pre-seeded label-only `web-codex` (tokens.parent=w1:p1 without daemon creation record)
+  # MUST NOT authorize dismiss, even with --force!
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
-    "$PATMAT" dismiss web-codex --typo 2>&1) || rc=$?
-  assert_eq 1 "$rc"
+    "$PATMAT" dismiss --force web-codex 2>&1) || rc=$?
+  assert_eq 9 "$rc" "label-only parent must be rejected with exit 9 (not_parent, Q24)"
+  assert_contains "$out" "not_parent"
+
+  # Dismiss flag order (--force before name) works; unknown flag fails with Q20 exit 2
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" dismiss web-codex-2 --typo 2>&1) || rc=$?
+  assert_eq 2 "$rc" "unknown dismiss flag should exit 2 (Q20 usage)"
   assert_contains "$out" "unknown argument --typo"
 
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
-    "$PATMAT" dismiss --force web-codex)
-  assert_contains "$out" "Closed sub-agent web-codex (tab t3)"
+    "$PATMAT" dismiss --force web-codex-2)
+  assert_contains "$out" "Closed sub-agent web-codex-2 (tab tab-new-2)"
 }
 
 echo "Running herdr backend tests..."

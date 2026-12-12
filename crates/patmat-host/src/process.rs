@@ -20,6 +20,12 @@ pub const INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Host message delivery timeout (rulings Q5: 35,000 ms).
 pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// Spawn and readiness timeout (rulings Q5: 55,000 ms).
+pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(55);
+
+/// Dismiss timeout (rulings Q5: 15,000 ms).
+pub const DISMISS_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Counting semaphore bounding host subprocesses.
 pub struct SubprocessLimiter {
     max: usize,

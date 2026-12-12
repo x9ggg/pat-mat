@@ -17,7 +17,7 @@ seed_hc_terminals() {
         "state": "live",
         "reported": true,
         "turn": 2,
-        "pid": 41001,
+        "pid": 1001,
         "created_ms": 1700000001000,
         "cwd": "/tmp/app",
         "foreground": { "name": "claude", "cwd": "/tmp/app" },
@@ -30,7 +30,7 @@ seed_hc_terminals() {
         "state": "live",
         "reported": true,
         "turn": 4,
-        "pid": 41002,
+        "pid": 1002,
         "created_ms": 1700000002000,
         "cwd": "/tmp/api",
         "foreground": { "name": "codex", "cwd": "/tmp/api" },
@@ -43,7 +43,7 @@ seed_hc_terminals() {
         "state": "live",
         "reported": false,
         "turn": 1,
-        "pid": 41003,
+        "pid": 1003,
         "created_ms": 1700000003000,
         "cwd": "/tmp/ghost",
         "foreground": { "name": "-zsh", "cwd": "/tmp/ghost" },
@@ -56,7 +56,7 @@ seed_hc_terminals() {
         "state": "live",
         "reported": false,
         "turn": 1,
-        "pid": 41004,
+        "pid": 1004,
         "created_ms": 1700000004000,
         "cwd": "/tmp/kimi",
         "foreground": { "name": "kimi", "cwd": "/tmp/kimi" },
@@ -97,9 +97,14 @@ test_hc_spawn_allowlist_blocks_arbitrary_commands() {
     rc=0
     out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
       "$PATMAT" spawn "$bad" -- -c "echo pwn" 2>&1) || rc=$?
-    assert_eq 1 "$rc" "spawn $bad must be rejected"
+    assert_eq 2 "$rc" "spawn $bad must be rejected with Q20 exit 2 (unsupported_kind)"
     assert_contains "$out" "Unsupported agent kind"
   done
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" spawn dsh --cwd /tmp 2>&1) || rc=$?
+  assert_eq 12 "$rc" "spawn dsh must be rejected with Q25 exit 12 (client_unsupported)"
+  assert_contains "$out" "client_unsupported"
   [ ! -f "$MOCK_STATE/log" ] || assert_eq 0 "$(grep -c '^run ' "$MOCK_STATE/log" || true)" "hc run must never be called for disallowed kinds"
 
   # Supported kind (codex) succeeds and injects --no-daemon and startup update opt-out
@@ -189,6 +194,12 @@ EOF
   assert_contains "$out" "identity_unverified"
   assert_eq 0 "$(grep -c '^label ' "$MOCK_STATE/log" || true)" "plain bash must cause zero hc label writes"
 
+  # Plain-shell hc terminal must also be rejected on spawn (Q12 exit 9)
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" spawn claude --cwd /tmp --name "子任务" 2>&1) || rc=$?
+  assert_eq 9 "$rc" "plain-shell hc terminal must be rejected on spawn (Q12)"
+
   # Positive test (board #43 Q2): transient bash wrapper WITH verified agent program (kimi) + real live ancestor PID + incarnation succeeds
   local my_pid=$$
   cat >"$MOCK_STATE/terminals.json" <<EOF
@@ -232,13 +243,23 @@ EOF
     assert_eq '{"full":"demo","name":"测试","role":"后端","doing":null}' "$js_card" "mods/patmat/main.js card projection must match cleared doing and Chinese card"
   fi
 
-  # Spawn rejects >12 display column --name, then succeeds with valid --name and dismisses in hc mode
+  # Spawn rejects >12 display column --name (Q20 exit 2), then succeeds from a verified live agent and dismisses in hc mode
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" spawn claude --cwd /tmp --name "超过十二列宽的名字" 2>&1) || rc=$?
-  assert_eq 1 "$rc" "spawn --name > 12 cols must fail"
+  assert_eq 2 "$rc" "spawn --name > 12 cols must fail with Q20 exit 2"
   assert_contains "$out" "at most 12 display columns wide"
 
+  # Verified live agent in t1 spawns and dismisses its child
+  cat >"$MOCK_STATE/terminals.json" <<'EOF'
+{
+  "result": {
+    "terminals": [
+      {"address":"t1","name":"demo","state":"live","reported":true,"turn":1,"pid":1001,"created_ms":1700000001000,"cwd":"/tmp/demo","foreground":{"name":"claude","cwd":"/tmp/demo"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"demo","patmat.short":"测试"}}
+    ]
+  }
+}
+EOF
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" spawn claude --cwd /tmp --name "子任务")
   assert_contains "$out" "Started sub-agent demo-claude"

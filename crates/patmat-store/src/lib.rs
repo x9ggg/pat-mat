@@ -82,6 +82,18 @@ pub enum NoticeAdmission {
     },
 }
 
+/// A persisted authoritative parent-child ownership record (rulings Q8, Q24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnRelationRecord {
+    pub child_instance_id: String,
+    pub parent_instance_id: String,
+    pub session_id: String,
+    pub operation_id: String,
+    pub created_tab_id: Option<String>,
+    pub created_at: i64,
+    pub ended_at: Option<i64>,
+}
+
 /// Summary returned by [`Store::run_cleanup`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -584,6 +596,225 @@ impl Store {
                 params![state, request_id, outcome_json, now_ms, operation_id],
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("finish operation: {e}")))?;
+        Ok(())
+    }
+
+    /// Atomically bind a newly spawned child instance, its authoritative parent-child ownership
+    /// row (`spawn_relations`), and the completed `spawn` operation in one transaction (rulings Q8,
+    /// Q24).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_spawn_child(
+        &mut self,
+        parent_instance_id: &str,
+        session_id: &str,
+        child_pane_id: &str,
+        child_kind: &str,
+        child_incarnation: &Incarnation,
+        child_name: Option<&str>,
+        operation_id: &str,
+        created_tab_id: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit_spawn_child tx: {e}"),
+                )
+            })?;
+
+        // End any stale live instance previously recorded at `(session_id, child_pane_id)`.
+        tx.execute(
+            "UPDATE instances SET ended_at = ?1 WHERE session_id = ?2 AND pane_id = ?3 AND ended_at IS NULL",
+            params![now_ms, session_id, child_pane_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end stale child pane instance: {e}")))?;
+
+        let child_instance_id = format_id(IdKind::Instance, new_random());
+        tx.execute(
+            "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![
+                child_instance_id,
+                session_id,
+                child_pane_id,
+                child_kind,
+                child_incarnation.kind,
+                child_incarnation.value,
+                child_name,
+                now_ms,
+                now_ms
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert child instance: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO spawn_relations (child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                child_instance_id,
+                parent_instance_id,
+                session_id,
+                operation_id,
+                created_tab_id,
+                now_ms
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert spawn_relation: {e}")))?;
+
+        let outcome_json = build_outcome_json(&child_instance_id);
+        tx.execute(
+            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+            params![outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete spawn operation: {e}")))?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit_spawn_child commit: {e}"),
+            )
+        })?;
+
+        let child_rec = InstanceRecord {
+            instance_id: child_instance_id.clone(),
+            session_id: session_id.to_string(),
+            pane_id: child_pane_id.to_string(),
+            kind: child_kind.to_string(),
+            incarnation_kind: child_incarnation.kind.clone(),
+            incarnation_value: child_incarnation.value.clone(),
+            current_name: child_name.map(str::to_string),
+            first_seen_at: now_ms,
+            last_seen_at: now_ms,
+            ended_at: None,
+        };
+        let rel_rec = SpawnRelationRecord {
+            child_instance_id,
+            parent_instance_id: parent_instance_id.to_string(),
+            session_id: session_id.to_string(),
+            operation_id: operation_id.to_string(),
+            created_tab_id: created_tab_id.map(str::to_string),
+            created_at: now_ms,
+            ended_at: None,
+        };
+        Ok((child_rec, rel_rec))
+    }
+
+    /// Look up the active authoritative parent-child ownership record for `child_instance_id`
+    /// (rulings Q24). Returns `None` if this instance was not spawned through the daemon or its
+    /// relation has already ended.
+    pub fn get_active_spawn_relation(
+        &self,
+        child_instance_id: &str,
+    ) -> Result<Option<SpawnRelationRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at
+                 FROM spawn_relations
+                 WHERE child_instance_id = ?1 AND ended_at IS NULL",
+                params![child_instance_id],
+                |row| {
+                    Ok(SpawnRelationRecord {
+                        child_instance_id: row.get(0)?,
+                        parent_instance_id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        operation_id: row.get(3)?,
+                        created_tab_id: row.get(4)?,
+                        created_at: row.get(5)?,
+                        ended_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select spawn_relation: {e}")))
+    }
+
+    /// Returns true if `parent_instance_id` previously owned a different (now-ended) child
+    /// instance on `(session_id, pane_id)`, indicating the pane now holds a replacement
+    /// incarnation (`stale_instance`, rulings Q11 & Q24).
+    pub fn has_replaced_child_on_pane(
+        &self,
+        session_id: &str,
+        pane_id: &str,
+        parent_instance_id: &str,
+        current_child_instance_id: &str,
+    ) -> Result<bool, PatmatError> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sr.child_instance_id
+                 FROM spawn_relations sr
+                 JOIN instances i ON i.instance_id = sr.child_instance_id
+                 WHERE sr.session_id = ?1
+                   AND i.pane_id = ?2
+                   AND sr.parent_instance_id = ?3
+                   AND sr.child_instance_id != ?4
+                 LIMIT 1",
+                params![
+                    session_id,
+                    pane_id,
+                    parent_instance_id,
+                    current_child_instance_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check replaced child on pane: {e}"),
+                )
+            })?;
+        Ok(found.is_some())
+    }
+
+    /// Mark an authoritative parent-child relation and its child instance ended after confirmed
+    /// host termination, and complete the `dismiss` operation atomically (rulings Q24 step 8).
+    pub fn end_spawn_relation(
+        &mut self,
+        child_instance_id: &str,
+        dismiss_operation_id: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("end_spawn_relation tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id = ?2 AND ended_at IS NULL",
+            params![now_ms, child_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end spawn_relation: {e}")))?;
+
+        tx.execute(
+            "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+            params![now_ms, child_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
+
+        tx.execute(
+            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+            params![outcome_json, now_ms, dismiss_operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete dismiss operation: {e}")))?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("end_spawn_relation commit: {e}"),
+            )
+        })?;
         Ok(())
     }
 
@@ -1447,6 +1678,119 @@ mod tests {
         assert_eq!(
             deliv_count, 0,
             "notice delivery metadata must expire with notices"
+        );
+    }
+
+    #[test]
+    fn spawn_relations_persist_ownership_detect_replacement_and_end_atomically() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let parent_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "p-sess-1".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &parent_inc,
+                Some("web"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+
+        store
+            .reserve_operation("op_spawn_1", &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+
+        let child_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "c-sess-1".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let (child, rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p99",
+                "codex",
+                &child_inc,
+                Some("web-codex"),
+                "op_spawn_1",
+                Some("tab-99"),
+                1_200,
+                || [3u8; 16],
+                |cid| format!("{{\"child\":\"{cid}\"}}"),
+            )
+            .unwrap();
+
+        assert_eq!(rel.parent_instance_id, parent.instance_id);
+        assert_eq!(rel.child_instance_id, child.instance_id);
+        assert_eq!(rel.created_tab_id.as_deref(), Some("tab-99"));
+
+        let loaded = store
+            .get_active_spawn_relation(&child.instance_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, rel);
+
+        // Replacement incarnation on same pane creates a NEW instance_id with NO active relation,
+        // and `has_replaced_child_on_pane` flags it as a replaced child (`stale_instance`).
+        let child_inc2 = Incarnation {
+            kind: "host_session".into(),
+            value: "c-sess-2".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let replacement = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p99",
+                "codex",
+                &child_inc2,
+                Some("web-codex"),
+                2_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+        assert_ne!(replacement.instance_id, child.instance_id);
+        assert!(
+            store
+                .get_active_spawn_relation(&replacement.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .has_replaced_child_on_pane(
+                    &sess.session_id,
+                    "w1:p99",
+                    &parent.instance_id,
+                    &replacement.instance_id,
+                )
+                .unwrap()
+        );
+
+        // Ending the original relation marks it inactive and records the dismiss operation.
+        store
+            .reserve_operation("op_dismiss_1", &parent.instance_id, "dismiss", b"{}", 3_000)
+            .unwrap();
+        store
+            .end_spawn_relation(&child.instance_id, "op_dismiss_1", "{\"ok\":true}", 3_100)
+            .unwrap();
+        assert!(
+            store
+                .get_active_spawn_relation(&child.instance_id)
+                .unwrap()
+                .is_none()
         );
     }
 }

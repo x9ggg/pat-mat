@@ -436,7 +436,6 @@ impl PatmatError {
         self.delivery = Some(delivery);
         self
     }
-
     pub fn with_next_step(mut self, next: impl Into<String>) -> Self {
         self.next_step = Some(next.into().into_boxed_str());
         self

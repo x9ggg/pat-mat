@@ -10,15 +10,17 @@ use patmat_core::address::validate_full_name;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{HerdrDeliveryObservation, classify_herdr_delivery};
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation, is_shell_name};
+use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::Value;
 
 use crate::process::{
-    DELIVERY_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SubprocessLimiter, endpoint_generation,
-    run_host_command,
+    DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT,
+    SubprocessLimiter, endpoint_generation, run_host_command,
 };
 use crate::{
-    CallerEvidence, CardPatch, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
-    HostResult, VerifiedInstance, WorkspaceSession,
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
+    HostAddress, HostAgent, HostResult, HostSpawnReadiness, SpawnEvidence, SpawnSpec,
+    VerifiedInstance, WorkspaceSession,
 };
 
 pub struct HerdrAdapter {
@@ -49,8 +51,13 @@ impl HerdrAdapter {
         })
     }
 
-    fn call(&self, session: Option<&WorkspaceSession>, args: &[&str]) -> HostResult<Value> {
-        let bin = self.bin()?;
+    fn call_with_timeout(
+        &self,
+        session: Option<&WorkspaceSession>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Value, Box<(Option<String>, PatmatError)>> {
+        let bin = self.bin().map_err(|e| Box::new((None, e)))?;
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if let Some(s) = session {
             if !s.endpoint.is_empty() {
@@ -63,23 +70,32 @@ impl HerdrAdapter {
             &self.exec_env,
             &extra,
             None,
-            INSPECT_TIMEOUT,
+            timeout,
             &self.limiter,
-        )?;
+        )
+        .map_err(|e| Box::new((None, e)))?;
         if out.status == Some(0) {
             if out.stdout.trim().is_empty() {
                 return Ok(Value::Null);
             }
             return serde_json::from_str::<Value>(&out.stdout).map_err(|e| {
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    format!("herdr returned malformed JSON: {e}"),
-                )
-                .with_stage("host")
-                .with_host("herdr")
+                Box::new((
+                    None,
+                    PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!("herdr returned malformed JSON: {e}"),
+                    )
+                    .with_stage("host")
+                    .with_host("herdr"),
+                ))
             });
         }
-        Err(classify_herdr_error(&out.stderr))
+        Err(Box::new(classify_herdr_error_with_code(&out.stderr)))
+    }
+
+    fn call(&self, session: Option<&WorkspaceSession>, args: &[&str]) -> HostResult<Value> {
+        self.call_with_timeout(session, args, INSPECT_TIMEOUT)
+            .map_err(|e| e.1)
     }
 
     /// Resolve the session for an ordinary caller against daemon-discovered sessions (rulings Q12).
@@ -599,6 +615,307 @@ impl HostAdapter for HerdrAdapter {
         )?;
         Ok(())
     }
+
+    fn spawn(&self, parent: &VerifiedInstance, spec: &SpawnSpec) -> HostResult<SpawnEvidence> {
+        let session = &parent.session;
+
+        // 1. Resolve the verified caller's workspace ID in the same named herdr session.
+        let pane_val = self
+            .call(Some(session), &["pane", "get", &parent.pane_id])
+            .map_err(|e| {
+                PatmatError::new(
+                    e.code,
+                    format!("Failed to look up your pane: {}", e.message),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+                .with_target(&parent.pane_id)
+            })?;
+        let ws_id = pane_val
+            .get("result")
+            .and_then(|r| r.get("pane"))
+            .and_then(|p| p.get("workspace_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    format!("herdr pane get {} missing workspace_id", parent.pane_id),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+
+        // 2. Create a new unfocused tab in the caller's workspace with the requested cwd & label.
+        let tab_label = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&spec.base_name);
+        let tab_val = self
+            .call(
+                Some(session),
+                &[
+                    "tab",
+                    "create",
+                    "--workspace",
+                    &ws_id,
+                    "--cwd",
+                    &spec.cwd,
+                    "--label",
+                    tab_label,
+                    "--no-focus",
+                ],
+            )
+            .map_err(|e| {
+                PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
+                    .with_stage("spawn")
+                    .with_host("herdr")
+            })?;
+        let tab_id = tab_val
+            .get("result")
+            .and_then(|r| r.get("tab"))
+            .and_then(|t| t.get("tab_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.tab.tab_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+        let new_pane = tab_val
+            .get("result")
+            .and_then(|r| r.get("root_pane"))
+            .and_then(|p| p.get("pane_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.root_pane.pane_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+
+        // 3. Start the requested CLI with Codex startup flags and collision fallback (rulings Q24).
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let cli_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
+        let mut started: Option<String> = None;
+        let mut readiness = HostSpawnReadiness::Ready;
+        let mut last_err: Option<PatmatError> = None;
+
+        for candidate in &candidates {
+            let mut argv: Vec<&str> = vec![
+                "agent",
+                "start",
+                candidate.as_str(),
+                "--kind",
+                &spec.kind,
+                "--pane",
+                &new_pane,
+            ];
+            if !cli_args.is_empty() {
+                argv.push("--");
+                for a in &cli_args {
+                    argv.push(a.as_str());
+                }
+            }
+            match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
+                Ok(_) => {
+                    started = Some(candidate.clone());
+                    readiness = HostSpawnReadiness::Ready;
+                    break;
+                }
+                Err(boxed) => match *boxed {
+                    (Some(code), _) if code == "agent_not_ready" => {
+                        started = Some(candidate.clone());
+                        readiness = HostSpawnReadiness::Blocked;
+                        break;
+                    }
+                    (Some(code), err) if code == "agent_name_taken" => {
+                        last_err = Some(err);
+                        if spec.explicit_name.is_some() {
+                            break;
+                        }
+                    }
+                    (_, err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                },
+            }
+        }
+
+        let Some(started_name) = started else {
+            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+            let why = last_err
+                .as_ref()
+                .map(|e| e.message.as_str())
+                .unwrap_or("unknown error");
+            let code = last_err
+                .as_ref()
+                .map(|e| e.code)
+                .unwrap_or(ErrorCode::HostUnavailable);
+            return Err(
+                PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
+                    .with_stage("spawn")
+                    .with_host("herdr"),
+            );
+        };
+
+        // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
+        if spec.short.as_deref().unwrap_or("").is_empty() && started_name != spec.base_name {
+            let _ = self.call(Some(session), &["tab", "rename", &tab_id, &started_name]);
+        }
+
+        // 5. Project corroborating metadata onto the new pane (parent token is projection only;
+        //    daemon SQLite `spawn_relations` is authoritative per Q24).
+        let tok_name = format!("name={started_name}");
+        let tok_parent = format!("parent={}", parent.pane_id);
+        let tok_short = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("short={s}"));
+        let tok_role = spec
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("role={r}"));
+        let mut meta_args: Vec<&str> = vec![
+            "pane",
+            "report-metadata",
+            &new_pane,
+            "--source",
+            "patmat",
+            "--token",
+            &tok_name,
+            "--token",
+            &tok_parent,
+        ];
+        if let Some(ref s) = tok_short {
+            meta_args.push("--token");
+            meta_args.push(s);
+        }
+        if let Some(ref r) = tok_role {
+            meta_args.push("--token");
+            meta_args.push(r);
+        }
+        let _ = self.call(Some(session), &meta_args);
+
+        // 6. Inspect the newly spawned child to capture its verified Q11 incarnation.
+        let child_agent = self
+            .inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: new_pane.clone(),
+                },
+                0,
+            )
+            .ok()
+            .or_else(|| {
+                self.roster(session, 0)
+                    .ok()
+                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane))
+            });
+
+        Ok(SpawnEvidence {
+            pane_id: new_pane,
+            tab_id: Some(tab_id),
+            name: started_name,
+            readiness,
+            child_agent,
+            native_parent: Some(parent.pane_id.clone()),
+        })
+    }
+
+    fn dismiss(&self, child: &VerifiedInstance, spec: &DismissSpec) -> HostResult<CloseEvidence> {
+        let session = &child.session;
+
+        // Per Q24 step 6: close the original created tab ONLY when it still contains exactly that
+        // one verified child pane (and the child has not moved to a different tab). Otherwise
+        // close only the child pane so peers/unrelated panes are never affected.
+        let mut close_created_tab: Option<String> = None;
+        if let Some(ref created_tab) = spec.created_tab_id {
+            let tab_still_matches = spec
+                .current_tab_id
+                .as_deref()
+                .is_none_or(|cur| cur == created_tab);
+            if tab_still_matches {
+                if let Ok(tab_val) = self.call_with_timeout(
+                    Some(session),
+                    &["tab", "get", created_tab],
+                    DISMISS_TIMEOUT,
+                ) {
+                    let tab_obj = tab_val.get("result").and_then(|r| r.get("tab"));
+                    let pane_count = tab_obj
+                        .and_then(|t| t.get("pane_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let panes_match = tab_obj
+                        .and_then(|t| t.get("panes"))
+                        .and_then(Value::as_array)
+                        .is_none_or(|panes| {
+                            panes.len() == 1
+                                && panes[0]
+                                    .get("pane_id")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| panes[0].as_str())
+                                    == Some(child.pane_id.as_str())
+                        });
+                    if pane_count == 1 && panes_match {
+                        close_created_tab = Some(created_tab.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(tab_id) = close_created_tab {
+            self.call_with_timeout(Some(session), &["tab", "close", &tab_id], DISMISS_TIMEOUT)
+                .map_err(|boxed| {
+                    let e = boxed.1;
+                    PatmatError::new(
+                        e.code,
+                        format!("Failed to close {}: {}", child.pane_id, e.message),
+                    )
+                    .with_stage("dismiss")
+                    .with_host("herdr")
+                    .with_target(&child.pane_id)
+                })?;
+            Ok(CloseEvidence {
+                closed_tab: true,
+                closed_tab_id: Some(tab_id),
+            })
+        } else {
+            self.call_with_timeout(
+                Some(session),
+                &["pane", "close", &child.pane_id],
+                DISMISS_TIMEOUT,
+            )
+            .map_err(|boxed| {
+                let e = boxed.1;
+                PatmatError::new(
+                    e.code,
+                    format!("Failed to close {}: {}", child.pane_id, e.message),
+                )
+                .with_stage("dismiss")
+                .with_host("herdr")
+                .with_target(&child.pane_id)
+            })?;
+            Ok(CloseEvidence {
+                closed_tab: false,
+                closed_tab_id: None,
+            })
+        }
+    }
 }
 
 impl HerdrAdapter {
@@ -830,6 +1147,10 @@ fn normalize_path_str(path: &str) -> String {
 }
 
 fn classify_herdr_error(stderr: &str) -> PatmatError {
+    classify_herdr_error_with_code(stderr).1
+}
+
+fn classify_herdr_error_with_code(stderr: &str) -> (Option<String>, PatmatError) {
     if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
         let code = v
             .get("error")
@@ -845,32 +1166,46 @@ fn classify_herdr_error(stderr: &str) -> PatmatError {
             "not_found" => ErrorCode::TargetNotFound,
             "agent_blocked" => ErrorCode::Blocked,
             "ambiguous" => ErrorCode::AmbiguousTarget,
-            "agent_name_taken" => ErrorCode::InvalidArgument,
+            "agent_name_taken" => ErrorCode::OperationConflict,
             _ => ErrorCode::HostUnavailable,
         };
-        return PatmatError::new(mapped, msg.to_string())
-            .with_stage("host")
-            .with_host("herdr");
+        let host_code = if code.is_empty() {
+            None
+        } else {
+            Some(code.to_string())
+        };
+        return (
+            host_code,
+            PatmatError::new(mapped, msg.to_string())
+                .with_stage("host")
+                .with_host("herdr"),
+        );
     }
     let msg = stderr.trim();
     if msg.contains("Operation not permitted") {
-        return PatmatError::new(
+        return (
+            None,
+            PatmatError::new(
+                ErrorCode::HostUnavailable,
+                "cannot reach the herdr socket (Operation not permitted)",
+            )
+            .with_stage("host")
+            .with_host("herdr"),
+        );
+    }
+    (
+        None,
+        PatmatError::new(
             ErrorCode::HostUnavailable,
-            "cannot reach the herdr socket (Operation not permitted)",
+            if msg.is_empty() {
+                "herdr command failed".to_string()
+            } else {
+                msg.to_string()
+            },
         )
         .with_stage("host")
-        .with_host("herdr");
-    }
-    PatmatError::new(
-        ErrorCode::HostUnavailable,
-        if msg.is_empty() {
-            "herdr command failed".to_string()
-        } else {
-            msg.to_string()
-        },
+        .with_host("herdr"),
     )
-    .with_stage("host")
-    .with_host("herdr")
 }
 
 #[cfg(test)]

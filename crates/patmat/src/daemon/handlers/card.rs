@@ -256,6 +256,7 @@ pub fn handle_card(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
             let definitive_failure = matches!(
                 e.code,
                 ErrorCode::InvalidArgument
+                    | ErrorCode::OperationConflict
                     | ErrorCode::TargetNotFound
                     | ErrorCode::Blocked
                     | ErrorCode::CapabilityUnverified

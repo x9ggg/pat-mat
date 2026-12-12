@@ -103,14 +103,24 @@ pub struct DeliveryEvidence {
     pub classification: DeliveryClassification,
 }
 
+/// Observed readiness after spawning a child agent on a host (rulings Q24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostSpawnReadiness {
+    Ready,
+    Blocked,
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 pub struct SpawnSpec {
     pub kind: String,
-    pub name: Option<String>,
+    pub explicit_name: Option<String>,
+    pub base_name: String,
     pub short: Option<String>,
     pub cwd: String,
     pub role: Option<String>,
     pub args: Vec<String>,
+    pub hc_scope: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,17 +128,22 @@ pub struct SpawnEvidence {
     pub pane_id: String,
     pub tab_id: Option<String>,
     pub name: String,
+    pub readiness: HostSpawnReadiness,
+    pub child_agent: Option<HostAgent>,
+    pub native_parent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DismissSpec {
     pub force: bool,
-    pub tab_id: Option<String>,
+    pub created_tab_id: Option<String>,
+    pub current_tab_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CloseEvidence {
     pub closed_tab: bool,
+    pub closed_tab_id: Option<String>,
 }
 
 /// Foundational host adapter interface (rulings sequencing section).
