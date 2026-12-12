@@ -126,33 +126,26 @@ test_mcp_schema_and_runtime_contract_sync() {
   ' "$REPO_ROOT/scripts/patmat" | sort -u)
   assert_eq "$mcp_names" "$parser_names" "mcp_tools() names must match MCP_CALL branches"
 
-  # spawn.kind.enum must match valid_kind() + cmd_spawn aliases.
+  # spawn.kind.enum must match the shared Rust allowlist (patmat-core/src/spawn.rs) and exclude dsh (Q25).
   valid_kinds=$(awk '
-    /^valid_kind\(\)/ { in_vk = 1; next }
-    in_vk && /^}/ { in_vk = 0 }
-    in_vk && /\|/ {
+    /^pub const SPAWNABLE_KINDS:/ { in_kinds = 1; next }
+    in_kinds && /^\];/ { in_kinds = 0; next }
+    in_kinds && /"[a-z0-9-]+"/ {
       line = $0
-      sub(/\).*/, "", line)
-      n = split(line, parts, /\|/)
-      for (i = 1; i <= n; i++) {
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i])
-        if (parts[i] != "" && parts[i] != "*") print parts[i]
-      }
+      gsub(/^[^"]*"|".*$/, "", line)
+      if (line != "") print line
     }
-    /^cmd_spawn\(\)/ { in_sp = 1; next }
-    in_sp && /valid_kind/ { in_sp = 0 }
-    in_sp && /\)[[:space:]]*kind=/ {
+    /^pub const SPAWN_KIND_ALIASES:/ { in_alias = 1; next }
+    in_alias && /^\];/ { in_alias = 0; next }
+    in_alias && /\("[a-z0-9-]+",/ {
       line = $0
-      sub(/\).*/, "", line)
-      n = split(line, parts, /\|/)
-      for (i = 1; i <= n; i++) {
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i])
-        if (parts[i] != "") print parts[i]
-      }
+      gsub(/^[^"]*"|".*$/, "", line)
+      if (line != "") print line
     }
-  ' "$REPO_ROOT/scripts/patmat" | sort -u)
+  ' "$REPO_ROOT/crates/patmat-core/src/spawn.rs" | sort -u)
   enum_kinds=$(jq -r '.[] | select(.name=="spawn") | .inputSchema.properties.kind.enum[]' <<<"$tools" | sort -u)
-  assert_eq "$valid_kinds" "$enum_kinds" "spawn.kind.enum must match valid_kind() + aliases"
+  assert_eq "$valid_kinds" "$enum_kinds" "spawn.kind.enum must match Rust SPAWNABLE_KINDS + SPAWN_KIND_ALIASES"
+  assert_not_contains "$enum_kinds" "dsh" "dsh must remain excluded from spawn.kind.enum per Q25"
 }
 
 test_cross_file_hc_and_mod_js_parity() {

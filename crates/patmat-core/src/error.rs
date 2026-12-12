@@ -152,6 +152,11 @@ impl PatmatError {
         self
     }
 
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into().into_boxed_str());
+        self
+    }
+
     pub fn with_next_step(mut self, next: impl Into<String>) -> Self {
         self.next_step = Some(next.into().into_boxed_str());
         self

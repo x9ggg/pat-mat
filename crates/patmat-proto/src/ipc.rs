@@ -299,6 +299,74 @@ pub struct DaemonStatusResult {
     pub active_connections: usize,
 }
 
+/// Arguments for the `spawn` RPC method (rulings Q24, Q25).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnArgs {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+/// Observed readiness after spawning a child agent (rulings Q24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnReadiness {
+    Ready,
+    Blocked,
+    Unknown,
+}
+
+/// Result returned by the `spawn` RPC method.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub full_name: String,
+    pub kind: String,
+    pub display_name: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub cwd: String,
+    pub readiness: SpawnReadiness,
+    pub message: String,
+}
+
+/// Arguments for the `dismiss` RPC method (rulings Q24).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DismissArgs {
+    pub full_name: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result returned by the `dismiss` RPC method.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub full_name: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub closed_tab: bool,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
