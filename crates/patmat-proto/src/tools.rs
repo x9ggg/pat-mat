@@ -29,8 +29,7 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools for Phase 1 Stage #6 (7 tools: who, card, ask, reply, tell, spawn,
-/// dismiss). #9 adds `get_result`; #12 adds `doctor`.
+/// Ordinary in-host MCP tools for Phase 1 (#6 baseline 7 tools + #12 `doctor`; #9 adds `get_result`).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -198,6 +197,21 @@ pub fn ordinary_mcp_tools() -> Value {
                     }
                 }
             }
+        },
+        {
+            "name": "doctor",
+            "description": "Run layered pat&mat diagnostics (install, version, daemon, host, identity, login, management) without calling paid models.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "no_start": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Passive inspection: do not start the daemon or wake host services."
+                    }
+                }
+            }
         }
     ])
 }
@@ -207,10 +221,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_tools_have_expected_seven_and_exclude_dsh() {
+    fn ordinary_tools_include_doctor_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 7);
+        assert_eq!(arr.len(), 8);
+        let doctor = arr.iter().find(|t| t["name"] == "doctor").unwrap();
+        assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            doctor["inputSchema"]["properties"]["no_start"]["type"],
+            "boolean"
+        );
         let spawn = arr.iter().find(|t| t["name"] == "spawn").unwrap();
         let kinds: Vec<&str> = spawn["inputSchema"]["properties"]["kind"]["enum"]
             .as_array()

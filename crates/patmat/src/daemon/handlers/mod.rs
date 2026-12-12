@@ -5,6 +5,7 @@
 //! parallel with minimal edits to the dispatch table below.
 
 pub mod control;
+pub mod doctor;
 pub mod who;
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -34,13 +35,13 @@ pub fn dispatch(state: &DaemonState, peer: PeerCreds, req: RpcRequest) -> RpcRes
         Method::DaemonStatus => control::handle_status(state),
         Method::DaemonStop => control::handle_stop(state),
         Method::Who => who::handle_who(state, peer, req.params),
+        Method::Doctor => doctor::handle_doctor(state, peer, req.params),
         // Downstream Phase 1 tickets register their handlers here:
         //   #7:  Method::Card, Method::Tell
         //   #8:  Method::Ask, Method::Reply
         //   #9:  Method::GetResult
         //   #10: Method::Spawn, Method::Dismiss
         //   #11: Method::Manage*, Method::ListAgents, Method::AskAgent
-        //   #12: Method::Doctor
         //   #13: Method::Selftest
         _ => Err(RpcError::application(
             &PatmatError::new(
