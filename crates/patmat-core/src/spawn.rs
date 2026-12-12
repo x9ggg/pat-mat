@@ -7,6 +7,11 @@
 use crate::error::{ErrorCode, PatmatError};
 use crate::identity::HostKind;
 
+pub use crate::address::{
+    MAX_DISPLAY_COLS, display_cols, is_hc_reserved_name, is_valid_full_name, slug,
+    validate_display_name as check_display_name_width,
+};
+
 /// Canonical coding-agent kinds allowed for `patmat spawn` (excludes `dsh` per rulings Q25).
 pub const SPAWNABLE_KINDS: &[&str] = &[
     "claude",
@@ -42,9 +47,6 @@ pub const SPAWN_KIND_ALIASES: &[(&str, &str)] = &[
     ("antigravity-cli", "agy"),
 ];
 
-/// Maximum display columns allowed for `--name` / short label (rulings Q13).
-pub const MAX_DISPLAY_COLS: usize = 12;
-
 /// Normalize and validate a `spawn` kind against the allowlist (rulings Q24, Q25).
 ///
 /// - `dsh` returns `client_unsupported` (exit 12, rulings Q25).
@@ -75,96 +77,6 @@ pub fn normalize_spawn_kind(raw: &str) -> Result<&'static str, PatmatError> {
     .with_stage("validation"))
 }
 
-/// Returns true when `name` matches `^[a-z][a-z0-9_-]{0,31}$` (rulings Q13).
-pub fn is_valid_full_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-/// Returns true when `name` matches `^t[0-9]+[a-z]*$` (reserved Herdr app terminal address shape,
-/// rulings Q13).
-pub fn is_hc_reserved_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('t') else {
-        return false;
-    };
-    let mut chars = rest.bytes().peekable();
-    let mut digits = 0usize;
-    while let Some(&b) = chars.peek() {
-        if b.is_ascii_digit() {
-            digits += 1;
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if digits == 0 {
-        return false;
-    }
-    chars.all(|b| b.is_ascii_lowercase())
-}
-
-/// Compute display column width matching baseline `scripts/patmat:display_cols` (rulings Q13).
-pub fn display_cols(s: &str) -> usize {
-    s.chars()
-        .map(|ch| {
-            let cp = ch as u32;
-            if (768..=879).contains(&cp)
-                || (6832..=6911).contains(&cp)
-                || (7616..=7679).contains(&cp)
-                || (8400..=8447).contains(&cp)
-                || (65024..=65039).contains(&cp)
-                || (65056..=65071).contains(&cp)
-            {
-                0
-            } else if (4352..=4447).contains(&cp)
-                || cp == 9001
-                || cp == 9002
-                || (11904..=12350).contains(&cp)
-                || (12352..=13247).contains(&cp)
-                || (13312..=19903).contains(&cp)
-                || (19968..=42191).contains(&cp)
-                || (43360..=43388).contains(&cp)
-                || (44032..=55203).contains(&cp)
-                || (63744..=64255).contains(&cp)
-                || (65040..=65049).contains(&cp)
-                || (65072..=65131).contains(&cp)
-                || (65281..=65376).contains(&cp)
-                || (65504..=65510).contains(&cp)
-                || (126976..=129791).contains(&cp)
-                || (131072..=262141).contains(&cp)
-            {
-                2
-            } else {
-                1
-            }
-        })
-        .sum()
-}
-
-/// Enforce the 12-display-column limit on `--name` (rulings Q13).
-pub fn check_display_name_width(name: &str) -> Result<(), PatmatError> {
-    if name.is_empty() {
-        return Ok(());
-    }
-    let cols = display_cols(name);
-    if cols > MAX_DISPLAY_COLS {
-        return Err(PatmatError::new(
-            ErrorCode::InvalidArgument,
-            format!("--name must be at most {MAX_DISPLAY_COLS} display columns wide (got {cols}): {name}"),
-        )
-        .with_stage("validation"));
-    }
-    Ok(())
-}
-
 /// Flatten newlines and control characters into a single safe line (matches baseline `one_line`
 /// and rulings Q19 single-line sanitization).
 pub fn sanitize_one_line(raw: &str) -> Result<String, PatmatError> {
@@ -184,26 +96,6 @@ pub fn sanitize_one_line(raw: &str) -> Result<String, PatmatError> {
         }
     }
     Ok(out)
-}
-
-/// Squash arbitrary text into a valid agent name prefix of at most 28 ASCII bytes (mirrors
-/// baseline `scripts/patmat:slug`).
-pub fn slug(input: &str) -> String {
-    let mut collapsed = String::with_capacity(input.len());
-    let mut prev_sep = false;
-    for ch in input.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' || lower == '-' {
-            collapsed.push(lower);
-            prev_sep = false;
-        } else if !prev_sep {
-            collapsed.push('-');
-            prev_sep = true;
-        }
-    }
-    let trimmed_start = collapsed.trim_start_matches(|c: char| !c.is_ascii_lowercase());
-    let trimmed = trimmed_start.trim_end_matches('-');
-    trimmed.chars().take(28).collect()
 }
 
 /// Derive the spawn base name: explicit `--full-name` when given, else `slug("{parent}-{kind}")`,

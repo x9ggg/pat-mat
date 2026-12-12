@@ -1,0 +1,514 @@
+//! Target addressing, disambiguation, card name validation, and auto-name derivation (rulings Q13).
+
+use crate::error::{ErrorCode, PatmatError};
+use crate::identity::HostKind;
+
+/// Maximum display columns for `--name` / short label (mirrors `scripts/patmat` and `patmat-proto`).
+pub const MAX_DISPLAY_COLS: usize = 12;
+
+/// Validate an agent full name against `^[a-z][a-z0-9_-]{0,31}$` (rulings Q13).
+pub fn is_valid_full_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Validate a full name and return a structured `InvalidArgument` error on failure.
+pub fn validate_full_name(name: &str) -> Result<(), PatmatError> {
+    if !is_valid_full_name(name) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("The full name must match [a-z][a-z0-9_-]{{0,31}}: {name}"),
+        )
+        .with_stage("validation"));
+    }
+    Ok(())
+}
+
+/// True when `name` matches the reserved `hc` terminal-address pattern `^t[0-9]+[a-z]*$` (Q13).
+pub fn is_hc_reserved_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('t') else {
+        return false;
+    };
+    let mut digits = 0usize;
+    let mut in_suffix = false;
+    for b in rest.bytes() {
+        if !in_suffix && b.is_ascii_digit() {
+            digits += 1;
+        } else if digits > 0 && b.is_ascii_lowercase() {
+            in_suffix = true;
+        } else {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+/// Validate a full name against host-specific rules (e.g. `hc` rejects `^t[0-9]+[a-z]*$`).
+pub fn validate_full_name_for_host(name: &str, host: HostKind) -> Result<(), PatmatError> {
+    validate_full_name(name)?;
+    if host == HostKind::Hc && is_hc_reserved_name(name) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{name} looks like a terminal address"),
+        )
+        .with_stage("validation")
+        .with_host("hc"));
+    }
+    Ok(())
+}
+
+/// Display column width matching the baseline `display_cols` table in `scripts/patmat`.
+pub fn display_cols(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        768..=879
+            | 6832..=6911
+            | 7616..=7679
+            | 8400..=8447
+            | 65024..=65039
+            | 65056..=65071
+    ) {
+        0
+    } else if matches!(
+        cp,
+        4352..=4447
+            | 9001
+            | 9002
+            | 11904..=12350
+            | 12352..=13247
+            | 13312..=19903
+            | 19968..=42191
+            | 43360..=43388
+            | 44032..=55203
+            | 63744..=64255
+            | 65040..=65049
+            | 65072..=65131
+            | 65281..=65376
+            | 65504..=65510
+            | 126976..=129791
+            | 131072..=262141
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Validate a `--name` / short label against the 12-display-column limit (empty is allowed to clear).
+pub fn validate_display_name(short: &str) -> Result<(), PatmatError> {
+    if short.is_empty() {
+        return Ok(());
+    }
+    let cols = display_cols(short);
+    if cols > MAX_DISPLAY_COLS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--name must be at most {MAX_DISPLAY_COLS} display columns wide (got {cols}): {short}"),
+        )
+        .with_stage("validation"));
+    }
+    Ok(())
+}
+
+/// Squash arbitrary text into a valid agent name base (up to 28 ASCII chars); returns empty when
+/// impossible (matches `slug()` in `scripts/patmat`).
+pub fn slug(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_lowercase() || lc.is_ascii_digit() || lc == '_' || lc == '-' {
+            out.push(lc);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out
+        .trim_start_matches(|c: char| !c.is_ascii_lowercase())
+        .trim_end_matches('-');
+    trimmed.chars().take(28).collect()
+}
+
+/// Candidate full names for automatic naming (`base`, `base-2` .. `base-9`, rulings Q13).
+pub fn auto_name_candidates(cwd: Option<&str>, home: Option<&str>, kind: &str) -> Vec<String> {
+    let cwd_trimmed = cwd.map(|c| c.trim_end_matches('/'));
+    let home_trimmed = home.map(|h| h.trim_end_matches('/'));
+    let mut base = if let Some(c) = cwd_trimmed.filter(|s| !s.is_empty()) {
+        if home_trimmed == Some(c) {
+            String::new()
+        } else {
+            let bn = c.rsplit('/').next().unwrap_or(c);
+            slug(bn)
+        }
+    } else {
+        String::new()
+    };
+    if base.is_empty() {
+        base = slug(kind);
+    }
+    if base.is_empty() {
+        base = "agent".to_string();
+    }
+
+    let mut out = Vec::with_capacity(9);
+    out.push(base.clone());
+    for n in 2..=9 {
+        out.push(format!("{base}-{n}"));
+    }
+    out
+}
+
+/// A live same-session roster entry considered during target resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RosterCandidate {
+    pub pane_id: String,
+    pub full_name: Option<String>,
+    pub short_label: Option<String>,
+    pub kind: String,
+    pub status: String,
+    pub cwd: Option<String>,
+    pub delivery_eligible: bool,
+    pub identity_verified: bool,
+    pub instance_id: Option<String>,
+}
+
+impl RosterCandidate {
+    /// Human-readable display address (`name` if present, else `pane_id`).
+    pub fn display_addr(&self) -> &str {
+        self.full_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.pane_id)
+    }
+
+    /// Qualified address (`name@pane` if named, else `pane`).
+    pub fn qualified_addr(&self) -> String {
+        match self.full_name.as_deref().filter(|s| !s.is_empty()) {
+            Some(n) => format!("{n}@{}", self.pane_id),
+            None => self.pane_id.clone(),
+        }
+    }
+
+    /// Baseline target summary used in `Delivered tell <id> → <brief>.`
+    pub fn brief(&self) -> String {
+        format!("{} ({}, {})", self.display_addr(), self.kind, self.status)
+    }
+}
+
+/// Parsed ordinary target selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetQuery<'a> {
+    /// `fullname@pane`: requires that exact live pane and its matching live full name.
+    Qualified {
+        full_name: &'a str,
+        pane_id: &'a str,
+    },
+    /// Unqualified: matched in order pane/terminal -> full name -> unique short label.
+    Unqualified(&'a str),
+}
+
+/// Parse an ordinary target string (rulings Q13).
+pub fn parse_target(raw: &str) -> Result<TargetQuery<'_>, PatmatError> {
+    if raw.is_empty() || raw.starts_with('-') {
+        return Err(
+            PatmatError::new(ErrorCode::InvalidArgument, format!("Invalid target: {raw}"))
+                .with_stage("address")
+                .with_target(raw),
+        );
+    }
+    if let Some((first, pane)) = raw.split_once('@') {
+        if first.is_empty() || pane.is_empty() || pane.starts_with('-') || pane.contains('@') {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("Invalid target: {raw}"),
+            )
+            .with_stage("address")
+            .with_target(raw));
+        }
+        return Ok(TargetQuery::Qualified {
+            full_name: first,
+            pane_id: pane,
+        });
+    }
+    Ok(TargetQuery::Unqualified(raw))
+}
+
+/// Resolve an ordinary same-session target per rulings Q13:
+/// 1. `fullname@pane`: exact live pane + exact matching live full name. Missing pane or changed
+///    name returns `stale_instance` (NEVER silently falls back to full name!).
+/// 2. Exact pane or terminal address.
+/// 3. Exact full name (multiple matches -> `ambiguous_target` listing candidates).
+/// 4. Unique short label (multiple matches -> `ambiguous_target` listing candidates).
+///
+/// Also enforces self-delivery rejection (by instance ID or pane ID).
+pub fn resolve_target<'a>(
+    raw: &str,
+    candidates: &'a [RosterCandidate],
+    self_pane_id: &str,
+    self_instance_id: Option<&str>,
+    self_addr: &str,
+) -> Result<&'a RosterCandidate, PatmatError> {
+    let query = parse_target(raw)?;
+    let matched = match query {
+        TargetQuery::Qualified { full_name, pane_id } => {
+            let Some(found) = candidates.iter().find(|c| c.pane_id == pane_id) else {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "{raw} is not on the roster (pane {pane_id} is no longer a live agent). Run patmat who to see who is online."
+                    ),
+                )
+                .with_stage("address")
+                .with_target(raw)
+                .with_next_step("Run patmat who to check live panes before resending."));
+            };
+            let cur = found.full_name.as_deref().unwrap_or("");
+            if cur != full_name {
+                let msg = if cur.is_empty() {
+                    format!(
+                        "Pane {pane_id} is no longer {full_name} (now unnamed); the message was not delivered. Run patmat who to check."
+                    )
+                } else {
+                    format!(
+                        "Pane {pane_id} is now {cur}, not {full_name}; the message was not delivered. Run patmat who to check."
+                    )
+                };
+                return Err(PatmatError::new(ErrorCode::StaleInstance, msg)
+                    .with_stage("address")
+                    .with_target(raw)
+                    .with_next_step("Run patmat who to verify the recipient's current address."));
+            }
+            found
+        }
+        TargetQuery::Unqualified(tok) => {
+            if let Some(by_pane) = candidates.iter().find(|c| c.pane_id == tok) {
+                by_pane
+            } else {
+                let by_name: Vec<&RosterCandidate> = candidates
+                    .iter()
+                    .filter(|c| c.full_name.as_deref() == Some(tok))
+                    .collect();
+                if by_name.len() == 1 {
+                    by_name[0]
+                } else if by_name.len() > 1 {
+                    let list = format_candidate_list(&by_name);
+                    return Err(PatmatError::new(
+                        ErrorCode::AmbiguousTarget,
+                        format!(
+                            "multiple agents are named {tok}: {list}; use a pane id or fullname@pane from patmat who --json"
+                        ),
+                    )
+                    .with_stage("address")
+                    .with_target(raw)
+                    .with_next_step("Specify a pane id or fullname@pane from patmat who --json."));
+                } else {
+                    let by_short: Vec<&RosterCandidate> = candidates
+                        .iter()
+                        .filter(|c| c.short_label.as_deref() == Some(tok))
+                        .collect();
+                    if by_short.len() == 1 {
+                        by_short[0]
+                    } else if by_short.len() > 1 {
+                        let list = format_candidate_list(&by_short);
+                        return Err(PatmatError::new(
+                            ErrorCode::AmbiguousTarget,
+                            format!(
+                                "multiple agents have --name {tok}: {list}; use a full name or pane id from patmat who"
+                            ),
+                        )
+                        .with_stage("address")
+                        .with_target(raw)
+                        .with_next_step("Specify a full name or pane id from patmat who."));
+                    } else {
+                        return Err(PatmatError::new(
+                            ErrorCode::TargetNotFound,
+                            format!(
+                                "{raw} is not on the roster. Run patmat who to see who is online."
+                            ),
+                        )
+                        .with_stage("address")
+                        .with_target(raw)
+                        .with_next_step("Run patmat who to see who is online."));
+                    }
+                }
+            }
+        }
+    };
+
+    // Reject self-delivery by instance ID (Q13) or pane ID.
+    let same_instance = match (self_instance_id, matched.instance_id.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if same_instance || matched.pane_id == self_pane_id {
+        return Err(PatmatError::new(
+            ErrorCode::SelfTarget,
+            format!("Cannot send a message to yourself ({self_addr})."),
+        )
+        .with_stage("address")
+        .with_target(raw));
+    }
+
+    Ok(matched)
+}
+
+fn format_candidate_list(cands: &[&RosterCandidate]) -> String {
+    cands
+        .iter()
+        .map(|c| {
+            let cwd = c.cwd.as_deref().unwrap_or("?");
+            format!("{} ({cwd})", c.qualified_addr())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(
+        pane: &str,
+        name: Option<&str>,
+        short: Option<&str>,
+        cwd: &str,
+        inst: &str,
+    ) -> RosterCandidate {
+        RosterCandidate {
+            pane_id: pane.into(),
+            full_name: name.map(str::to_string),
+            short_label: short.map(str::to_string),
+            kind: "codex".into(),
+            status: "idle".into(),
+            cwd: Some(cwd.into()),
+            delivery_eligible: true,
+            identity_verified: true,
+            instance_id: Some(inst.into()),
+        }
+    }
+
+    #[test]
+    fn validates_full_names_display_widths_and_slugs() {
+        assert!(is_valid_full_name("web"));
+        assert!(is_valid_full_name("a_1-2"));
+        assert!(!is_valid_full_name(""));
+        assert!(!is_valid_full_name("1abc"));
+        assert!(!is_valid_full_name("Web"));
+        assert!(!is_valid_full_name(&"a".repeat(33)));
+
+        assert!(is_hc_reserved_name("t7"));
+        assert!(is_hc_reserved_name("t12a"));
+        assert!(!is_hc_reserved_name("team1"));
+        assert_eq!(
+            validate_full_name_for_host("t9", HostKind::Hc)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert!(validate_full_name_for_host("t9", HostKind::Herdr).is_ok());
+
+        assert_eq!(display_cols("六个汉字刚好"), 12);
+        assert!(validate_display_name("六个汉字刚好").is_ok());
+        assert_eq!(display_cols("七个汉字超出了"), 14);
+        assert_eq!(
+            validate_display_name("七个汉字超出了").unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert!(validate_display_name("twelve-chars").is_ok());
+        assert!(validate_display_name("thirteenchars").is_err());
+
+        assert_eq!(slug("Claude Code"), "claude-code");
+        assert_eq!(slug("测试项目"), "");
+        assert_eq!(slug("123-My_App---"), "my_app");
+        let auto = auto_name_candidates(Some("/tmp/测试项目"), Some("/home/u"), "Claude Code");
+        assert_eq!(auto[0], "claude-code");
+        assert_eq!(auto[1], "claude-code-2");
+        assert_eq!(auto[8], "claude-code-9");
+    }
+
+    #[test]
+    fn resolves_targets_in_q13_precedence_and_forbids_stale_qualified_fallback() {
+        let roster = vec![
+            cand("w1:p1", Some("web"), Some("前端"), "/tmp/web", "i_1"),
+            cand("w1:p2", Some("db"), Some("数据库"), "/tmp/db", "i_2"),
+            cand("w1:p3", Some("rev-a"), Some("审查"), "/tmp/a", "i_3"),
+            cand("w1:p4", Some("rev-b"), Some("审查"), "/tmp/b", "i_4"),
+            cand("w1:p5", Some("dup"), Some("重复A"), "/tmp/d1", "i_5"),
+            cand("w1:p6", Some("dup"), Some("重复B"), "/tmp/d2", "i_6"),
+        ];
+
+        // 1. Qualified match
+        assert_eq!(
+            resolve_target("db@w1:p2", &roster, "w1:p1", Some("i_1"), "web")
+                .unwrap()
+                .pane_id,
+            "w1:p2"
+        );
+        // Qualified with disappeared pane MUST NOT fall back to `db` on another pane!
+        let err = resolve_target("db@w1:p99", &roster, "w1:p1", Some("i_1"), "web").unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleInstance);
+        // Qualified where pane changed name -> StaleInstance
+        let err =
+            resolve_target("someone@w1:p2", &roster, "w1:p1", Some("i_1"), "web").unwrap_err();
+        assert_eq!(err.code, ErrorCode::StaleInstance);
+        assert!(err.message.contains("Pane w1:p2 is now db, not someone"));
+
+        // 2. Exact pane
+        assert_eq!(
+            resolve_target("w1:p2", &roster, "w1:p1", Some("i_1"), "web")
+                .unwrap()
+                .pane_id,
+            "w1:p2"
+        );
+        // 3. Exact full name (unique vs duplicate)
+        assert_eq!(
+            resolve_target("db", &roster, "w1:p1", Some("i_1"), "web")
+                .unwrap()
+                .pane_id,
+            "w1:p2"
+        );
+        let err = resolve_target("dup", &roster, "w1:p1", Some("i_1"), "web").unwrap_err();
+        assert_eq!(err.code, ErrorCode::AmbiguousTarget);
+        assert!(err.message.contains("dup@w1:p5") && err.message.contains("/tmp/d1"));
+
+        // 4. Unique short label vs duplicate short label
+        assert_eq!(
+            resolve_target("数据库", &roster, "w1:p1", Some("i_1"), "web")
+                .unwrap()
+                .pane_id,
+            "w1:p2"
+        );
+        let err = resolve_target("审查", &roster, "w1:p1", Some("i_1"), "web").unwrap_err();
+        assert_eq!(err.code, ErrorCode::AmbiguousTarget);
+        assert!(err.message.contains("rev-a@w1:p3") && err.message.contains("/tmp/a"));
+
+        // Self-target rejection
+        assert_eq!(
+            resolve_target("web", &roster, "w1:p1", Some("i_1"), "web")
+                .unwrap_err()
+                .code,
+            ErrorCode::SelfTarget
+        );
+        assert_eq!(
+            resolve_target("前端", &roster, "w1:p1", Some("i_1"), "web")
+                .unwrap_err()
+                .code,
+            ErrorCode::SelfTarget
+        );
+    }
+}

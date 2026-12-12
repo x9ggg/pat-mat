@@ -19,8 +19,8 @@ use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id};
 use patmat_core::roster::render_who_lines;
 use patmat_proto::{
-    ClientKind, DismissArgs, DismissResult, OrdinaryParams, SpawnArgs, SpawnResult, WhoArgs,
-    WhoResult, ordinary_mcp_tools,
+    CardArgs, CardResult, ClientKind, DismissArgs, DismissResult, OrdinaryParams, SpawnArgs,
+    SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, ordinary_mcp_tools,
 };
 use serde_json::{Value, json};
 
@@ -30,6 +30,8 @@ use crate::doctor::{DoctorOptions, run_doctor};
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, random_16};
 
+const CARD_IPC_TIMEOUT: Duration = Duration::from_secs(15);
+const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -46,6 +48,8 @@ pub fn run(args: &[String]) -> i32 {
 
     match args[0].as_str() {
         "who" => run_who(&args[1..]),
+        "card" => run_card(&args[1..]),
+        "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
@@ -58,6 +62,8 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "mcp-who" => run_mcp_who(&args[1..]),
+        "mcp-card" => run_mcp_card(&args[1..]),
+        "mcp-tell" => run_mcp_tell(&args[1..]),
         "mcp-spawn" => run_mcp_spawn(&args[1..]),
         "mcp-dismiss" => run_mcp_dismiss(&args[1..]),
         "mcp-doctor" => run_mcp_doctor(&args[1..]),
@@ -815,6 +821,377 @@ fn run_mcp_dismiss(args: &[String]) -> i32 {
             });
             let out = json!({
                 "text": res.message,
+                "isError": false,
+                "structuredContent": structured,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            emit_mcp_error(&err);
+            err.exit_code
+        }
+    }
+}
+
+fn call_card(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: CardArgs,
+) -> Result<CardResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("card", &params, CARD_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+fn call_tell(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: TellArgs,
+) -> Result<TellResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("tell", &params, TELL_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+/// If an IPC transport failure occurred after a mutation may already have been sent to the daemon,
+/// surface `operation_unknown` (exit 7) carrying the client-generated `operation_id` (Q5, Q20).
+fn attach_uncertain_op_id(err: PatmatError, op_id: &str) -> PatmatError {
+    if err.code == ErrorCode::IpcError {
+        return PatmatError::new(
+            ErrorCode::OperationUnknown,
+            format!(
+                "IPC connection failed after transmitting operation {op_id}: {}",
+                err.message
+            ),
+        )
+        .with_stage("ipc")
+        .with_operation_id(op_id)
+        .with_next_step("Check the target/roster before deciding whether to resend.");
+    }
+    err
+}
+
+fn run_card(args: &[String]) -> i32 {
+    let mut as_json = false;
+    let mut card_args = CardArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--full-name" => {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    let err = PatmatError::new(ErrorCode::Usage, "--full-name needs a value");
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                card_args.full_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--name" | "--short" => {
+                if i + 1 >= args.len() {
+                    let err =
+                        PatmatError::new(ErrorCode::Usage, format!("{} needs a value", args[i]));
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                card_args.name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--role" => {
+                if i + 1 >= args.len() {
+                    let err = PatmatError::new(ErrorCode::Usage, "--role needs a value");
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                card_args.role = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--doing" => {
+                if i + 1 >= args.len() {
+                    let err = PatmatError::new(ErrorCode::Usage, "--doing needs a value");
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                card_args.doing = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                let err =
+                    PatmatError::new(ErrorCode::Usage, format!("card: unknown argument {other}"));
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+    }
+
+    match call_card(ClientKind::Cli, None, card_args) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_tell(args: &[String]) -> i32 {
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other if other.starts_with('-') => {
+                let err =
+                    PatmatError::new(ErrorCode::Usage, format!("tell: unknown argument {other}"));
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+            other => {
+                if target.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "usage: patmat tell <target> [--json] <<'EOF' ...",
+                    );
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                target = Some(other.to_string());
+            }
+        }
+    }
+    let Some(to) = target else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat tell <target> [--json] <<'EOF' ...",
+        );
+        print_daemon_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "The body goes on stdin: patmat tell ... <<'EOF', then the body on the following lines, ending with EOF",
+        );
+        print_daemon_err(&err, as_json);
+        return err.exit_code;
+    }
+    let mut raw_bytes = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut raw_bytes) {
+        let err = PatmatError::new(ErrorCode::InvalidBody, format!("failed to read stdin: {e}"));
+        print_daemon_err(&err, as_json);
+        return err.exit_code;
+    }
+    let body = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let err = PatmatError::new(ErrorCode::InvalidBody, "message body must be valid UTF-8");
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    match call_tell(ClientKind::Cli, None, TellArgs { to, body }) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_mcp_card(args: &[String]) -> i32 {
+    let thread_override = match parse_mcp_thread_flag(args) {
+        Ok(t) => t,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+    let obj = match read_mcp_arguments_from_stdin() {
+        Ok(m) => m,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+
+    let mut card_args = CardArgs::default();
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        let Some(s) = v.as_str() else {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("card: {k} must be a string"),
+            )
+            .with_stage("mcp");
+            emit_mcp_error(&err);
+            return err.exit_code;
+        };
+        match k.as_str() {
+            "name" => card_args.name = Some(s.to_string()),
+            "full_name" => {
+                if !s.is_empty() {
+                    card_args.full_name = Some(s.to_string());
+                }
+            }
+            "role" => card_args.role = Some(s.to_string()),
+            "doing" => card_args.doing = Some(s.to_string()),
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("card: unknown argument {other}"),
+                )
+                .with_stage("mcp");
+                emit_mcp_error(&err);
+                return err.exit_code;
+            }
+        }
+    }
+
+    match call_card(ClientKind::Mcp, thread_override, card_args) {
+        Ok(res) => {
+            let text = res.cli_line();
+            let structured = json!({
+                "ok": true,
+                "data": res,
+                "warnings": [],
+            });
+            let out = json!({
+                "text": text,
+                "isError": false,
+                "structuredContent": structured,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            emit_mcp_error(&err);
+            err.exit_code
+        }
+    }
+}
+
+fn run_mcp_tell(args: &[String]) -> i32 {
+    let thread_override = match parse_mcp_thread_flag(args) {
+        Ok(t) => t,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+    let obj = match read_mcp_arguments_from_stdin() {
+        Ok(m) => m,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+
+    let mut to: Option<String> = None;
+    let mut body: Option<String> = None;
+    for (k, v) in obj {
+        match k.as_str() {
+            "to" => match v.as_str() {
+                Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                _ => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "tell requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            "body" => match v.as_str() {
+                Some(s) => body = Some(s.to_string()),
+                None => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "tell requires a string \"body\"",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("tell: unknown argument {other}"),
+                )
+                .with_stage("mcp");
+                emit_mcp_error(&err);
+                return err.exit_code;
+            }
+        }
+    }
+
+    let Some(to) = to else {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "tell requires a non-empty string \"to\"",
+        )
+        .with_stage("mcp");
+        emit_mcp_error(&err);
+        return err.exit_code;
+    };
+    let Some(body) = body else {
+        let err = PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp");
+        emit_mcp_error(&err);
+        return err.exit_code;
+    };
+
+    match call_tell(ClientKind::Mcp, thread_override, TellArgs { to, body }) {
+        Ok(res) => {
+            let text = res.cli_line();
+            let structured = json!({
+                "ok": true,
+                "data": res,
+                "warnings": [],
+            });
+            let out = json!({
+                "text": text,
                 "isError": false,
                 "structuredContent": structured,
             });

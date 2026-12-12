@@ -19,10 +19,10 @@ use_herdr() {
   install_mock_herdr
   cat >"$MOCK_STATE/agents.json" <<'EOF'
 {"result":{"agents":[
-  {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":3,"tokens":{"name":"web","short":"前端","role":"Web UI"}},
-  {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":5,"tokens":{"name":"db","short":"数据库","role":"SQL"}},
-  {"pane_id":"w1:p5","name":"rev-a","agent":"claude","agent_status":"idle","cwd":"/tmp/a","tab_id":"t5","state_change_seq":1,"tokens":{"name":"rev-a","short":"审查"}},
-  {"pane_id":"w1:p6","name":"rev-b","agent":"grok","agent_status":"idle","cwd":"/tmp/b","tab_id":"t6","state_change_seq":1,"tokens":{"name":"rev-b","short":"审查"}}
+  {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":3,"agent_session":{"value":"sess-r-1"},"tokens":{"name":"web","short":"前端","role":"Web UI"}},
+  {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":5,"agent_session":{"value":"sess-r-2"},"tokens":{"name":"db","short":"数据库","role":"SQL"}},
+  {"pane_id":"w1:p5","name":"rev-a","agent":"claude","agent_status":"idle","cwd":"/tmp/a","tab_id":"t5","state_change_seq":1,"agent_session":{"value":"sess-r-5"},"tokens":{"name":"rev-a","short":"审查"}},
+  {"pane_id":"w1:p6","name":"rev-b","agent":"grok","agent_status":"idle","cwd":"/tmp/b","tab_id":"t6","state_change_seq":1,"agent_session":{"value":"sess-r-6"},"tokens":{"name":"rev-b","short":"审查"}}
 ]}}
 EOF
   ASKER=web ASKER_PANE=w1:p1 PEER=db PEER_PANE=w1:p2 PEER_SHORT=数据库
@@ -154,7 +154,7 @@ refused() {
   [ "$cmd" != reply ] || re=web-00000a
   n=$(deliveries)
   via "$entry" "$pane" "$cmd" "$to" "$re" <<<"must not arrive"
-  assert_eq 1 "$RC" "$cmd via $entry to $to must fail" || return 1
+  [ "$RC" -ne 0 ] || { fail "$cmd via $entry to $to must fail"; return 1; }
   assert_contains "$OUT" "$want" "$cmd via $entry to $to"
   assert_eq "$n" "$(deliveries)" "$cmd via $entry to $to must deliver nothing"
 }
@@ -243,10 +243,10 @@ seed_codex_panes() {
   # Codex sessions cx-a (w1:p3) and cx-b (w1:p4) share one command process that inherited w1:p3.
   cat >"$MOCK_STATE/agents.json" <<'EOF'
 {"result":{"agents":[
-  {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"tokens":{"name":"web"}},
-  {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":1,"tokens":{"name":"db"}},
-  {"pane_id":"w1:p3","name":"cx-a","agent":"codex","agent_status":"working","cwd":"/tmp/a","tab_id":"t3","state_change_seq":1,"tokens":{"name":"cx-a","sid":"thread-a"}},
-  {"pane_id":"w1:p4","name":"cx-b","agent":"codex","agent_status":"working","cwd":"/tmp/b","tab_id":"t4","state_change_seq":1,"tokens":{"name":"cx-b","sid":"thread-b"}}
+  {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"agent_session":{"value":"sess-cx-1"},"tokens":{"name":"web"}},
+  {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":1,"agent_session":{"value":"sess-cx-2"},"tokens":{"name":"db"}},
+  {"pane_id":"w1:p3","name":"cx-a","agent":"codex","agent_status":"working","cwd":"/tmp/a","tab_id":"t3","state_change_seq":1,"agent_session":{"value":"sess-cx-3"},"tokens":{"name":"cx-a","sid":"thread-a"}},
+  {"pane_id":"w1:p4","name":"cx-b","agent":"codex","agent_status":"working","cwd":"/tmp/b","tab_id":"t4","state_change_seq":1,"agent_session":{"value":"sess-cx-4"},"tokens":{"name":"cx-b","sid":"thread-b"}}
 ]}}
 EOF
 }

@@ -17,6 +17,9 @@ pub const MAX_HOST_SUBPROCESSES: usize = 16;
 /// Ordinary host inspection timeout (rulings Q5).
 pub const INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Host message delivery timeout (rulings Q5: 35,000 ms).
+pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(35);
+
 /// Spawn and readiness timeout (rulings Q5: 55,000 ms).
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(55);
 

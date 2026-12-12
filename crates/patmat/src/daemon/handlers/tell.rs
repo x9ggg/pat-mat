@@ -1,0 +1,664 @@
+//! `tell` IPC handler (Issue #7; rulings Q5, Q8, Q10–Q14, Q17, Q19, Q20, and board #43 Q1/Q3).
+//!
+//! Enforces same-workspace-session scope, verifies caller & target by `(host, session, instance)`,
+//! follows Q8 Transactions A -> B -> host delivery (once, never retried) -> C, persists notices
+//! with 7-day retention (discarding bodies after the host attempt, creating ZERO ask records),
+//! and distinguishes confirmed delivery, explicit failure (blocked/rejected), and delivery_unknown.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+
+use patmat_core::address::{
+    RosterCandidate, TargetQuery, auto_name_candidates, parse_target, resolve_target,
+};
+use patmat_core::envelope::{format_sender_desc, normalize_body, render_tell_envelope};
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::DeliveryState;
+use patmat_core::identity::HostKind;
+use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
+use patmat_host::{CardPatch, Envelope, HostAddress, VerifiedInstance};
+use patmat_proto::{OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code};
+use patmat_store::{InstanceRecord, NoticeAdmission};
+use serde_json::Value;
+
+use crate::daemon::state::DaemonState;
+use crate::sys::{PeerCreds, now_utc_ms, random_16};
+
+struct MutationGuard<'a>(&'a DaemonState);
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Result<Value, RpcError> {
+    let parsed: OrdinaryParams<TellArgs> = serde_json::from_value(params).map_err(|e| {
+        RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            format!("invalid tell parameters: {e}"),
+        )
+    })?;
+
+    state
+        .check_accepting_mutations()
+        .map_err(|e| RpcError::application(&e))?;
+    state.active_mutations.fetch_add(1, Ordering::SeqCst);
+    let _mut_guard = MutationGuard(state);
+
+    let Some(op_id) = parsed.operation_id.as_deref() else {
+        return Err(RpcError::application(
+            &PatmatError::new(ErrorCode::InvalidArgument, "tell requires an operation_id")
+                .with_stage("admission"),
+        ));
+    };
+    if !is_id(IdKind::Operation, op_id) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid operation_id: {op_id}"),
+            )
+            .with_stage("admission"),
+        ));
+    }
+
+    let Some(host_kind) = parsed.caller.host else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotInHost,
+                "Not inside herdr or the Herdr app (neither HERDR_ENV=1 nor HC_TERMINAL_ID is set). Start this agent inside one of them, then try again.",
+            )
+            .with_stage("identity"),
+        ));
+    };
+
+    // 1. Validate target syntax and normalize body before calling host or store.
+    let parsed_query = parse_target(&parsed.args.to).map_err(|e| RpcError::application(&e))?;
+    let qualified_expected_name = match parsed_query {
+        TargetQuery::Qualified { full_name, .. } => Some(full_name.to_string()),
+        TargetQuery::Unqualified(_) => None,
+    };
+    let normalized_body =
+        normalize_body(&parsed.args.body).map_err(|e| RpcError::application(&e))?;
+
+    let now = now_utc_ms();
+    let adapter = state.adapter(host_kind);
+
+    // 2. Verify caller identity & require verified incarnation (board #43 Q1).
+    let caller = adapter
+        .identify_caller(&parsed.caller, peer.pid, now)
+        .map_err(|e| RpcError::application(&e))?;
+    let Some(caller_pane) = caller.pane_id.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                "caller pane could not be verified for tell",
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let Some(mut caller_agent) = caller.agent.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("no verified agent is running in {caller_pane}"),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let Some(caller_inc) = caller_agent.incarnation.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!(
+                    "caller in {caller_pane} lacks verified agent incarnation evidence; tell refused"
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+
+    // 3. Codex thread initial claim projection on herdr when needed (rulings Q12 L1165).
+    if host_kind == HostKind::Herdr {
+        if let Some(tid) = parsed.caller.thread_id.as_deref().filter(|s| !s.is_empty()) {
+            let cur_sid = caller_agent
+                .raw
+                .get("tokens")
+                .and_then(|t| t.get("sid"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cur_tname = caller_agent
+                .raw
+                .get("tokens")
+                .and_then(|t| t.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cur_name = caller_agent.name.as_deref().unwrap_or("");
+            if cur_name.is_empty() || cur_sid != tid || cur_tname != cur_name {
+                let home = std::env::var("HOME").ok();
+                let cwd = caller_agent
+                    .raw
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .or(parsed.caller.cwd.as_deref());
+                let temp_verified = VerifiedInstance {
+                    instance_id: String::new(),
+                    session: caller.session.clone(),
+                    pane_id: caller_pane.clone(),
+                    kind: caller_agent.kind.clone(),
+                    incarnation: caller_inc.clone(),
+                };
+                if cur_name.is_empty() {
+                    let patch = CardPatch {
+                        current_name: None,
+                        auto_name_candidates: auto_name_candidates(
+                            cwd,
+                            home.as_deref(),
+                            &caller_agent.kind,
+                        ),
+                        codex_thread_id: Some(tid.to_string()),
+                        now_ms: now,
+                        ..CardPatch::default()
+                    };
+                    caller_agent = adapter
+                        .update_card(&temp_verified, &patch)
+                        .map_err(|e| RpcError::application(&e))?;
+                } else {
+                    adapter
+                        .claim_codex_thread(&temp_verified, tid, cur_name)
+                        .map_err(|e| RpcError::application(&e))?;
+                }
+            }
+        }
+    }
+
+    // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite.
+    let roster = adapter
+        .roster(&caller.session, now)
+        .map_err(|e| RpcError::application(&e))?;
+
+    let (caller_inst, inst_by_pane): (InstanceRecord, HashMap<String, InstanceRecord>) = {
+        let mut store = state.store();
+        let sess_rec = store
+            .upsert_workspace_session(
+                caller.session.host,
+                &caller.session.session_name,
+                &caller.session.endpoint,
+                &caller.session.host_generation,
+                now,
+                random_16,
+            )
+            .map_err(|e| RpcError::application(&e))?;
+        let live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+
+        let c_inst = store
+            .reconcile_instance(
+                &sess_rec.session_id,
+                &caller_pane,
+                &caller_agent.kind,
+                &caller_inc,
+                caller_agent.name.as_deref(),
+                now,
+                random_16,
+            )
+            .map_err(|e| RpcError::application(&e))?;
+
+        let mut map = HashMap::new();
+        for a in &roster {
+            if let Some(inc) = &a.incarnation {
+                if let Ok(rec) = store.reconcile_instance(
+                    &sess_rec.session_id,
+                    &a.pane_id,
+                    &a.kind,
+                    inc,
+                    a.name.as_deref(),
+                    now,
+                    random_16,
+                ) {
+                    map.insert(a.pane_id.clone(), rec);
+                }
+            }
+        }
+        (c_inst, map)
+    };
+
+    // 5. Resolve target within the verified workspace session (rulings Q13).
+    let caller_addr = caller_agent
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&caller_pane)
+        .to_string();
+    let candidates: Vec<RosterCandidate> = roster
+        .iter()
+        .map(|a| RosterCandidate {
+            pane_id: a.pane_id.clone(),
+            full_name: a.name.clone(),
+            short_label: a
+                .raw
+                .get("tokens")
+                .and_then(|t| t.get("short"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            kind: a.kind.clone(),
+            status: a.status.clone(),
+            cwd: a.raw.get("cwd").and_then(Value::as_str).map(str::to_string),
+            delivery_eligible: a.delivery_eligible,
+            identity_verified: a.identity_verified,
+            instance_id: inst_by_pane.get(&a.pane_id).map(|r| r.instance_id.clone()),
+        })
+        .collect();
+
+    let resolved = resolve_target(
+        &parsed.args.to,
+        &candidates,
+        &caller_pane,
+        Some(&caller_inst.instance_id),
+        &caller_addr,
+    )
+    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+
+    let target_host_agent = roster
+        .iter()
+        .find(|a| a.pane_id == resolved.pane_id)
+        .expect("resolved candidate came from roster");
+
+    // 6. Enforce R1 delivery eligibility & verified target incarnation BEFORE admitting/sending.
+    if !target_host_agent.delivery_eligible {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!(
+                    "{} is not a verified delivery-eligible agent (terminal {}); the message was not delivered.",
+                    parsed.args.to, target_host_agent.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to),
+        ));
+    }
+    let (Some(target_inc), Some(target_inst)) = (
+        target_host_agent.incarnation.clone(),
+        inst_by_pane.get(&target_host_agent.pane_id).cloned(),
+    ) else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!(
+                    "{} ({}) lacks verified agent incarnation evidence; the message was not delivered.",
+                    parsed.args.to, target_host_agent.pane_id
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to),
+        ));
+    };
+
+    // 7. Serialize deliveries to the target instance (no SQLite tx held across host calls).
+    let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
+    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 8. Live target re-inspection immediately before Transaction A (catch replacement/exit/blocked).
+    let fresh_target = adapter
+        .inspect(
+            &HostAddress {
+                session: caller.session.clone(),
+                pane_id: target_host_agent.pane_id.clone(),
+            },
+            now,
+        )
+        .map_err(|e| {
+            let mapped = if e.code == ErrorCode::TargetNotFound {
+                PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "{} (pane {}) is no longer live; the message was not delivered.",
+                        parsed.args.to, target_host_agent.pane_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to)
+            } else {
+                e
+            };
+            RpcError::application(&mapped)
+        })?;
+
+    if !fresh_target.delivery_eligible {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!(
+                    "{} is no longer a verified delivery-eligible agent (terminal {}); the message was not delivered.",
+                    parsed.args.to, fresh_target.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to),
+        ));
+    }
+    if fresh_target.kind != target_host_agent.kind
+        || fresh_target.incarnation.as_ref() != Some(&target_inc)
+    {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "target in {} was replaced by a new agent instance before delivery; the message was not delivered.",
+                    fresh_target.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to)
+            .with_next_step("Run patmat who to confirm the new agent instance before resending."),
+        ));
+    }
+    if let Some(expected_name) = qualified_expected_name.as_deref() {
+        if fresh_target.name.as_deref() != Some(expected_name) {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "Pane {} is no longer {}; the message was not delivered.",
+                        fresh_target.pane_id, expected_name
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to),
+            ));
+        }
+    }
+    if fresh_target.status == "blocked" {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::Blocked,
+                format!(
+                    "{} is stopped at a confirmation or question prompt (blocked); the message was not delivered.",
+                    parsed.args.to
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to)
+            .with_delivery(DeliveryState::Failed)
+            .with_next_step("Ask the user to handle that pane/terminal, then resend."),
+        ));
+    }
+
+    // 9. Prepare sender description & validate rendered message size before Transaction A.
+    let home = std::env::var("HOME").ok();
+    let caller_cwd = caller_agent
+        .raw
+        .get("cwd")
+        .and_then(Value::as_str)
+        .or(parsed.caller.cwd.as_deref());
+    let from_desc = format_sender_desc(
+        &caller_agent.kind,
+        caller_cwd,
+        home.as_deref(),
+        &caller_pane,
+    )
+    .map_err(|e| RpcError::application(&e))?;
+    let id_prefix = derive_message_prefix(caller_agent.name.as_deref(), Some(&caller_pane), false);
+    let probe_id = format_message_id(&id_prefix, [0u8; 16]);
+    render_tell_envelope(&probe_id, &caller_addr, &from_desc, &normalized_body)
+        .map_err(|e| RpcError::application(&e))?;
+
+    // 10. Transaction A: admit notice + queued delivery (ZERO ask rows created).
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let admission = {
+        let mut store = state.store();
+        store
+            .admit_notice(
+                op_id,
+                &caller_inst.instance_id,
+                &canonical_args,
+                &caller_inst.instance_id,
+                &target_inst.instance_id,
+                &id_prefix,
+                now,
+                || Ok(random_16()),
+            )
+            .map_err(|e| RpcError::application(&e))?
+    };
+
+    let message_id = match admission {
+        NoticeAdmission::Admitted { message_id } => message_id,
+        NoticeAdmission::Replay {
+            state: op_state,
+            request_id,
+            outcome_json,
+        } => {
+            return replay_tell_outcome(
+                op_id,
+                &op_state,
+                request_id.as_deref(),
+                outcome_json.as_deref(),
+                host_kind,
+                &parsed.args.to,
+            );
+        }
+    };
+
+    // 11. Render final envelope with the admitted unique Q14 message ID.
+    let rendered = render_tell_envelope(&message_id, &caller_addr, &from_desc, &normalized_body)
+        .map_err(|e| RpcError::application(&e))?;
+
+    // 12. Transaction B: conditionally claim `deliveries.state = 'sending'`.
+    let claimed = {
+        let mut store = state.store();
+        store
+            .claim_delivery_sending(&message_id, now_utc_ms())
+            .map_err(|e| RpcError::application(&e))?
+    };
+    if !claimed {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::OperationUnknown,
+                format!("notice {message_id} was already claimed; not dispatching again"),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to)
+            .with_request_id(&message_id)
+            .with_operation_id(op_id),
+        ));
+    }
+
+    // 13. External host delivery (ONCE, no SQLite lock held, never auto-retried).
+    let target_display = fresh_target
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fresh_target.pane_id)
+        .to_string();
+    let target_qualified = match fresh_target.name.as_deref().filter(|s| !s.is_empty()) {
+        Some(n) => format!("{n}@{}", fresh_target.pane_id),
+        None => fresh_target.pane_id.clone(),
+    };
+    let seq_before = fresh_target
+        .raw
+        .get("state_change_seq")
+        .and_then(Value::as_i64);
+    let verified_target = VerifiedInstance {
+        instance_id: target_inst.instance_id.clone(),
+        session: caller.session.clone(),
+        pane_id: fresh_target.pane_id.clone(),
+        kind: fresh_target.kind.clone(),
+        incarnation: target_inc,
+    };
+    let envelope = Envelope {
+        marker: rendered.marker,
+        text: rendered.text,
+        seq_before,
+        target_label: target_display.clone(),
+    };
+
+    let delivery_evidence = match adapter.deliver(&verified_target, &envelope) {
+        Ok(ev) => ev,
+        Err(err) => {
+            let err = err
+                .with_request_id(&message_id)
+                .with_operation_id(op_id)
+                .with_delivery(DeliveryState::Failed);
+            let err_json = serde_json::to_string(&err).ok();
+            let ev_json = serde_json::json!({
+                "host": host_kind.as_str(),
+                "receipt": false,
+                "pre_dispatch_error": err.code.as_str(),
+            })
+            .to_string();
+            let mut store = state.store();
+            let _ = store.record_delivery_outcome(
+                &message_id,
+                op_id,
+                DeliveryState::Failed,
+                Some(err.code.as_str()),
+                &ev_json,
+                "failed",
+                err_json.as_deref(),
+                now_utc_ms(),
+            );
+            return Err(RpcError::application(&err));
+        }
+    };
+
+    let class = delivery_evidence.classification;
+    let evidence_json = serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
+
+    let to_brief = format!(
+        "{target_display} ({}, {})",
+        fresh_target.kind, fresh_target.status
+    );
+    let from_qualified = match caller_agent.name.as_deref().filter(|s| !s.is_empty()) {
+        Some(n) => format!("{n}@{caller_pane}"),
+        None => caller_pane.clone(),
+    };
+
+    let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
+        let res = TellResult {
+            id: message_id.clone(),
+            operation_id: op_id.to_string(),
+            from_instance_id: caller_inst.instance_id.clone(),
+            from_address: from_qualified,
+            to_instance_id: target_inst.instance_id.clone(),
+            to_pane_id: fresh_target.pane_id.clone(),
+            to_address: target_qualified.clone(),
+            to_brief,
+            delivery: class.delivery.as_str().to_string(),
+            execution: class.execution.as_str().to_string(),
+            session: SessionSummary {
+                host: caller.session.host,
+                name: Some(caller.session.session_name),
+                endpoint: Some(caller.session.endpoint),
+            },
+        };
+        let json = serde_json::to_string(&res).ok();
+        ("completed", json, Ok(res))
+    } else {
+        let err = class
+            .into_error(host_kind.as_str(), &target_qualified, &message_id, op_id)
+            .unwrap_or_else(|| {
+                PatmatError::new(ErrorCode::DeliveryUnknown, class.message.clone())
+                    .with_stage("delivery")
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_qualified)
+                    .with_request_id(&message_id)
+                    .with_operation_id(op_id)
+                    .with_delivery(class.delivery)
+            });
+        let json = serde_json::to_string(&err).ok();
+        let st = match class.delivery {
+            DeliveryState::Failed => "failed",
+            _ => "unknown",
+        };
+        (st, json, Err(err))
+    };
+
+    // 14. Transaction C: persist observed delivery & execution evidence.
+    {
+        let mut store = state.store();
+        if let Err(e) = store.record_delivery_outcome(
+            &message_id,
+            op_id,
+            class.delivery,
+            class.host_code.as_deref(),
+            &evidence_json,
+            op_state,
+            outcome_json.as_deref(),
+            now_utc_ms(),
+        ) {
+            let store_err = PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "failed to persist delivery outcome for notice {message_id}: {}; host delivery may already have occurred",
+                    e.message
+                ),
+            )
+            .with_stage("store")
+            .with_host(host_kind.as_str())
+            .with_target(&target_qualified)
+            .with_request_id(&message_id)
+            .with_operation_id(op_id)
+            .with_delivery(class.delivery)
+            .with_next_step("Check the original target and notice ID before deciding whether to resend.");
+            return Err(RpcError::application(&store_err));
+        }
+    }
+
+    match response_result {
+        Ok(res) => serde_json::to_value(res)
+            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string())),
+        Err(err) => Err(RpcError::application(&err)),
+    }
+}
+
+fn replay_tell_outcome(
+    op_id: &str,
+    op_state: &str,
+    request_id: Option<&str>,
+    outcome_json: Option<&str>,
+    host_kind: HostKind,
+    target: &str,
+) -> Result<Value, RpcError> {
+    if op_state == "completed" {
+        if let Some(json) = outcome_json {
+            if let Ok(res) = serde_json::from_str::<TellResult>(json) {
+                return serde_json::to_value(res)
+                    .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+            }
+        }
+    }
+    if op_state == "failed" || op_state == "unknown" {
+        if let Some(json) = outcome_json {
+            if let Ok(err) = serde_json::from_str::<PatmatError>(json) {
+                return Err(RpcError::application(&err));
+            }
+        }
+    }
+    let mut err = PatmatError::new(
+        ErrorCode::OperationUnknown,
+        format!("tell operation {op_id} is in {op_state} state; delivery outcome is unknown"),
+    )
+    .with_stage("delivery")
+    .with_host(host_kind.as_str())
+    .with_target(target)
+    .with_operation_id(op_id)
+    .with_delivery(DeliveryState::Unknown)
+    .with_next_step("Check the original target and notice ID before deciding whether to resend.");
+    if let Some(rid) = request_id {
+        err = err.with_request_id(rid);
+    }
+    Err(RpcError::application(&err))
+}

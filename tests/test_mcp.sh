@@ -10,9 +10,9 @@ seed_mcp_herdr() {
 {
   "result": {
     "agents": [
-      {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"tokens":{"name":"web","short":"前端"}},
-      {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":2,"tokens":{"name":"db","short":"数据"}},
-      {"pane_id":"w1:p3","name":"worker","agent":"codex","agent_status":"working","cwd":"/tmp/worker","tab_id":"t3","state_change_seq":1,"tokens":{"name":"worker","sid":"thread-999"}}
+      {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"agent_session":{"value":"sess-mcp-1"},"tokens":{"name":"web","short":"前端"}},
+      {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":2,"agent_session":{"value":"sess-mcp-2"},"tokens":{"name":"db","short":"数据"}},
+      {"pane_id":"w1:p3","name":"worker","agent":"codex","agent_status":"working","cwd":"/tmp/worker","tab_id":"t3","state_change_seq":1,"agent_session":{"value":"sess-mcp-3"},"tokens":{"name":"worker","sid":"thread-999"}}
     ]
   }
 }
@@ -123,9 +123,11 @@ EOF
   # id 3: unknown tool -> JSON-RPC -32602
   assert_eq "-32602" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.error.code')"
 
-  # id 4 & 5: empty optional strings treated as omitted
+  # id 4 & 5: empty optional strings treated as omitted; card returns Q20 structuredContent
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '4p' | jq -r '.result.isError')"
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.isError')"
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.structuredContent.ok')"
+  assert_eq "安全" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.structuredContent.data.short')"
 
   # id 6: shell metacharacters delivered literally, never executed
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '6p' | jq -r '.result.isError')"
@@ -141,6 +143,8 @@ test_mcp_codex_thread_id_and_hc_spawn_block() {
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"from codex"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-999"}}}}' \
     | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
   assert_eq "false" "$(jq -r '.result.isError' <<<"$out")"
+  assert_eq "true" "$(jq -r '.result.structuredContent.ok' <<<"$out")"
+  assert_eq "delivered" "$(jq -r '.result.structuredContent.data.delivery' <<<"$out")"
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "from=worker"
 
   # In hc mode, MCP spawn with kind=sh must be rejected

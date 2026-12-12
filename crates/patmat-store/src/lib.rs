@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::DeliveryState;
 use patmat_core::identity::{HostKind, Incarnation};
-use patmat_core::ids::{IdKind, format_id};
+use patmat_core::ids::{IdKind, format_id, format_message_id};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
 };
@@ -61,6 +62,19 @@ pub enum OperationReservation {
     /// Newly reserved in `pending` state.
     Admitted,
     /// Exact replay (same `operation_id`, `principal_id`, `method`, and canonical `args_sha256`).
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Result of Transaction A for a one-way `tell` notice (rulings Q8, Q14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeAdmission {
+    /// Newly admitted in `deliveries.state = 'queued'` with a unique Q14 message ID.
+    Admitted { message_id: String },
+    /// Exact replay of an already admitted `operation_id`.
     Replay {
         state: String,
         request_id: Option<String>,
@@ -804,6 +818,247 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically persist `instances.current_name` and mark the card operation `completed`
+    /// (board #43 Q4; keeps SCHEMA_VERSION=1 without a separate cards table).
+    pub fn complete_card_update(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        current_name: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete_card tx: {e}")))?;
+        let inst_rows = tx
+            .execute(
+                "UPDATE instances SET current_name = ?1, last_seen_at = ?2 WHERE instance_id = ?3",
+                params![current_name, now_ms, instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update instance name: {e}"),
+                )
+            })?;
+        if inst_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 instance row for {instance_id}, updated {inst_rows}"),
+            ));
+        }
+        let op_rows = tx
+            .execute(
+                "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+                params![outcome_json, now_ms, operation_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete card op: {e}")))?;
+        if op_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 operation row for {operation_id}, updated {op_rows}"),
+            ));
+        }
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit card update: {e}")))?;
+        Ok(())
+    }
+
+    /// Transaction A for one-way `tell` notices (rulings Q8, Q10, Q14):
+    /// - Reserves `operation_id` (handling replay / `operation_conflict`).
+    /// - Allocates a unique Q14 message ID (retrying up to 3 times on collision; `id_generation_failed` on exhaustion).
+    /// - Inserts into `notices` (7-day retention, body discarded per Q10) and `deliveries` (`state='queued'`).
+    /// - NEVER inserts into `asks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<NoticeAdmission, PatmatError> {
+        let digest = sha256_hex(canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("admit_notice tx: {e}")))?;
+
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select notice op: {e}")))?;
+
+        if let Some(row) = existing {
+            if row.principal_id == principal_id && row.method == "tell" && row.args_sha256 == digest
+            {
+                return Ok(NoticeAdmission::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!("operation_id {operation_id} was already used for a different request"),
+            )
+            .with_stage("admission"));
+        }
+
+        // Q14: allocate unique message ID in the shared deliveries namespace (up to 3 retries).
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deliveries WHERE message_id = ?1 UNION ALL SELECT 1 FROM notices WHERE id = ?1)",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(ErrorCode::StoreFailure, format!("check message_id uniqueness: {e}"))
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(message_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique notice id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'tell', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![operation_id, principal_id, digest, message_id, now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notice op: {e}")))?;
+
+        let expires_at = now_ms.saturating_add(RETENTION_NOTICE_MS);
+        tx.execute(
+            "INSERT INTO notices (id, operation_id, from_instance_id, to_instance_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                message_id,
+                operation_id,
+                from_instance_id,
+                to_instance_id,
+                now_ms,
+                expires_at
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notice: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'tell', ?3, 'queued', NULL, NULL, NULL, NULL)",
+            params![message_id, operation_id, to_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert delivery: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_notice: {e}")))?;
+
+        Ok(NoticeAdmission::Admitted { message_id })
+    }
+
+    /// Transaction B: conditionally claim `deliveries.state = 'sending'` before invoking the host
+    /// (rulings Q8). Returns `false` if another worker or restart already claimed/finished it.
+    pub fn claim_delivery_sending(
+        &mut self,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("claim_delivery tx: {e}")))?;
+        let changed = tx
+            .execute(
+                "UPDATE deliveries SET state = 'sending', started_at = ?1 WHERE message_id = ?2 AND state = 'queued'",
+                params![now_ms, message_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("claim_delivery update: {e}")))?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("claim_delivery commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Transaction C: persist the observed delivery evidence and finish the operation record
+    /// (rulings Q8, Q17).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_delivery_outcome(
+        &mut self,
+        message_id: &str,
+        operation_id: &str,
+        delivery_state: DeliveryState,
+        host_code: Option<&str>,
+        evidence_json: &str,
+        op_state: &str,
+        outcome_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("record_delivery tx: {e}")))?;
+        tx.execute(
+            "UPDATE deliveries SET state = ?1, host_code = ?2, evidence_json = ?3, finished_at = ?4 WHERE message_id = ?5",
+            params![delivery_state.as_str(), host_code, evidence_json, now_ms, message_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update delivery: {e}")))?;
+        tx.execute(
+            "UPDATE operations SET state = ?1, request_id = ?2, outcome_json = ?3, updated_at = ?4 WHERE operation_id = ?5",
+            params![op_state, message_id, outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update delivery op: {e}")))?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit record_delivery: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
     /// Run retention cleanup per rulings Q10. Preserves rows referenced by foreign keys.
     pub fn run_cleanup(&mut self, now_ms: i64) -> Result<CleanupReport, PatmatError> {
         let mut report = CleanupReport::default();
@@ -819,6 +1074,20 @@ impl Store {
                 params![tombstone_cutoff],
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tombstones: {e}")))?;
+
+        // Delete notice delivery metadata alongside expired notices (rulings Q10: 7 days).
+        tx.execute(
+            "DELETE FROM deliveries
+             WHERE message_kind = 'tell'
+               AND message_id IN (SELECT id FROM notices WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cleanup notice deliveries: {e}"),
+            )
+        })?;
 
         report.expired_notices = tx
             .execute(
@@ -1244,6 +1513,172 @@ mod tests {
         assert_eq!(r1.expired_tombstones, 1);
         assert_eq!(r1.expired_instances, 1);
         assert_eq!(r1.expired_operations, 1);
+    }
+
+    #[test]
+    fn card_update_and_notice_lifecycle_create_zero_asks_and_respect_q10_and_q14() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        let s = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-a".into(),
+            source: "herdr".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b".into(),
+            source: "herdr".into(),
+        };
+        let a = store
+            .reconcile_instance(
+                &s.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let b = store
+            .reconcile_instance(
+                &s.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                1_000,
+                || [3u8; 16],
+            )
+            .unwrap();
+
+        // Card update atomically updates current_name and completes operation without changing instance_id.
+        store
+            .reserve_operation(
+                "op_card1",
+                &a.instance_id,
+                "card",
+                b"{\"full_name\":\"web2\"}",
+                1_100,
+            )
+            .unwrap();
+        store
+            .complete_card_update("op_card1", &a.instance_id, "web2", "{\"ok\":true}", 1_200)
+            .unwrap();
+        let a_after = store
+            .reconcile_instance(
+                &s.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web2"),
+                1_300,
+                || [9u8; 16],
+            )
+            .unwrap();
+        assert_eq!(a_after.instance_id, a.instance_id);
+        assert_eq!(a_after.current_name.as_deref(), Some("web2"));
+
+        // Notice admission (Tx A -> Tx B -> Tx C) creates zero ask records.
+        let adm = store
+            .admit_notice(
+                "op_tell1",
+                &a.instance_id,
+                b"{\"to\":\"db\"}",
+                &a.instance_id,
+                &b.instance_id,
+                "web2",
+                2_000,
+                || Ok([0xaa; 16]),
+            )
+            .unwrap();
+        let msg_id = match adm {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(msg_id, "web2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(store.claim_delivery_sending(&msg_id, 2_100).unwrap());
+        // Second claim must fail (already sending).
+        assert!(!store.claim_delivery_sending(&msg_id, 2_150).unwrap());
+        store
+            .record_delivery_outcome(
+                &msg_id,
+                "op_tell1",
+                DeliveryState::Delivered,
+                None,
+                "{\"receipt\":true}",
+                "completed",
+                Some("{\"id\":\"ok\"}"),
+                2_200,
+            )
+            .unwrap();
+
+        let ask_count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM asks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ask_count, 0, "tell MUST create zero ask records");
+
+        // Q14 collision retry: first attempt collides with [0xaa; 16], second [0xbb; 16] succeeds.
+        let mut seq = 0u8;
+        let adm2 = store
+            .admit_notice(
+                "op_tell2",
+                &a.instance_id,
+                b"{\"to\":\"db\",\"n\":2}",
+                &a.instance_id,
+                &b.instance_id,
+                "web2",
+                2_500,
+                || {
+                    seq += 1;
+                    Ok(if seq == 1 { [0xaa; 16] } else { [0xbb; 16] })
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            adm2,
+            NoticeAdmission::Admitted { ref message_id } if message_id == "web2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ));
+
+        // 3 consecutive collisions -> id_generation_failed (exit 10).
+        let err = store
+            .admit_notice(
+                "op_tell3",
+                &a.instance_id,
+                b"{\"to\":\"db\",\"n\":3}",
+                &a.instance_id,
+                &b.instance_id,
+                "web2",
+                2_600,
+                || Ok([0xaa; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IdGenerationFailed);
+        assert_eq!(err.exit_code, 10);
+
+        // Q10 retention: notices and their tell deliveries expire after 7 days.
+        let before = store.run_cleanup(2_000 + 6 * DAY_MS).unwrap();
+        assert_eq!(before.expired_notices, 0);
+        let after = store.run_cleanup(2_500 + 7 * DAY_MS).unwrap();
+        assert_eq!(after.expired_notices, 2);
+        let deliv_count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE message_kind = 'tell'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            deliv_count, 0,
+            "notice delivery metadata must expire with notices"
+        );
     }
 
     #[test]

@@ -119,18 +119,23 @@ test_hc_deliver_turn_advance_and_shell_exit_guard() {
   seed_hc_terminals
 
   local out rc=0
-  # Fast recipient whose turn advances before hc get must succeed
+  # Board #43 Q3: started:false is ALWAYS delivery_unknown (exit 7) even if follow-up turn advances, with 0 retries
+  : >"$MOCK_STATE/log"
   printf 'not_started_turn_advances\n' >"$MOCK_STATE/send_mode"
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
-    "$PATMAT" tell api <<<'deployed')
-  assert_contains "$out" "Delivered tell app-"
+    "$PATMAT" tell api <<<'deployed' 2>&1) || rc=$?
+  assert_eq 7 "$rc" "started:false with turn advance must exit 7 (delivery_unknown)"
+  assert_contains "$out" "delivery_unknown"
+  assert_not_contains "$out" "Delivered tell"
+  assert_eq 1 "$(grep -c '^send ' "$MOCK_STATE/log")" "hc send must never auto-retry on started:false"
 
-  # Recipient that exits back to zsh mid-delivery must abort instead of retrying
+  # Recipient that exits back to zsh mid-delivery must abort with exit 7 instead of retrying
   : >"$MOCK_STATE/log"
+  rc=0
   printf 'not_started_exits_to_shell\n' >"$MOCK_STATE/send_mode"
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" tell api <<<'hello' 2>&1) || rc=$?
-  assert_eq 1 "$rc" "delivery retry into exited shell must fail"
+  assert_eq 7 "$rc" "delivery into exited shell must exit 7 (delivery_unknown)"
   assert_contains "$out" "no longer running an agent"
   assert_eq 1 "$(grep -c '^send ' "$MOCK_STATE/log")" "hc send must not retry after exit to shell"
 }
@@ -141,9 +146,9 @@ test_hc_duplicate_name_ambiguity() {
 {
   "result": {
     "terminals": [
-      {"address":"t1","name":"t1","state":"live","reported":true,"turn":1,"cwd":"/tmp","foreground":{"name":"claude"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"me"}},
-      {"address":"t2","name":"t2","state":"live","reported":true,"turn":1,"cwd":"/tmp","foreground":{"name":"codex"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"dup"}},
-      {"address":"t3","name":"t3","state":"live","reported":true,"turn":1,"cwd":"/tmp","foreground":{"name":"grok"},"status":{"app":"grok","state":"idle"},"labels":{"patmat.name":"dup"}}
+      {"address":"t1","name":"t1","state":"live","reported":true,"turn":1,"pid":41101,"created_ms":1700000101000,"cwd":"/tmp","foreground":{"name":"claude"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"me"}},
+      {"address":"t2","name":"t2","state":"live","reported":true,"turn":1,"pid":41102,"created_ms":1700000102000,"cwd":"/tmp","foreground":{"name":"codex"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"dup"}},
+      {"address":"t3","name":"t3","state":"live","reported":true,"turn":1,"pid":41103,"created_ms":1700000103000,"cwd":"/tmp","foreground":{"name":"grok"},"status":{"app":"grok","state":"idle"},"labels":{"patmat.name":"dup"}}
     ]
   }
 }
@@ -151,7 +156,7 @@ EOF
   local out rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" tell dup <<<'hi' 2>&1) || rc=$?
-  assert_eq 1 "$rc" "duplicate name should fail"
+  assert_eq 5 "$rc" "duplicate name should fail with Q20 exit 5 (ambiguous_target)"
   assert_contains "$out" "multiple agents are named dup"
 
   # Addressing by pane id still works unambiguously
@@ -165,13 +170,14 @@ test_hc_card_and_dismiss() {
   seed_hc_terminals
 
   local out rc=0
-  # Reject terminal-address-shaped full name
+  # Reject terminal-address-shaped full name with Q20 exit 2 (invalid_argument)
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" card --full-name t9 2>&1) || rc=$?
-  assert_eq 1 "$rc"
+  assert_eq 2 "$rc" "terminal-address-shaped full name must fail with exit 2"
   assert_contains "$out" "looks like a terminal address"
 
-  # Card succeeds even if caller's foreground is transient bash (unnamed terminal has name: null)
+  # Negative test (board #43 Q2): plain bash foreground without verified agent program & ancestry MUST FAIL (exit 9)
+  : >"$MOCK_STATE/log"
   cat >"$MOCK_STATE/terminals.json" <<'EOF'
 {
   "result": {
@@ -181,22 +187,68 @@ test_hc_card_and_dismiss() {
   }
 }
 EOF
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" card --name "测试" --role "后端" --doing "跑单测" 2>&1) || rc=$?
+  assert_eq 9 "$rc" "plain bash without agent program/ancestry must fail with exit 9 (identity_unverified)"
+  assert_contains "$out" "identity_unverified"
+  assert_eq 0 "$(grep -c '^label ' "$MOCK_STATE/log" || true)" "plain bash must cause zero hc label writes"
+
+  # Plain-shell hc terminal must also be rejected on spawn (Q12 exit 9)
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" spawn claude --cwd /tmp --name "子任务" 2>&1) || rc=$?
+  assert_eq 9 "$rc" "plain-shell hc terminal must be rejected on spawn (Q12)"
+
+  # Positive test (board #43 Q2): transient bash wrapper WITH verified agent program (kimi) + real live ancestor PID + incarnation succeeds
+  local my_pid=$$
+  cat >"$MOCK_STATE/terminals.json" <<EOF
+{
+  "result": {
+    "terminals": [
+      {"address":"t1","name":null,"state":"live","reported":false,"turn":1,"pid":${my_pid},"created_ms":1700000200000,"cwd":"/tmp/demo","program":{"name":"kimi","pid":${my_pid}},"foreground":{"name":"bash","cwd":"/tmp/demo"},"status":null,"labels":{}}
+    ]
+  }
+}
+EOF
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" card --name "测试" --role "后端" --doing "跑单测")
   assert_contains "$out" 'card: demo "测试"  |  role: 后端  |  doing: 跑单测'
 
-  # Spawn rejects >12 display column --name (Q20 exit 2), rejects plain-shell caller (Q12 exit 9),
-  # then succeeds from a verified live agent and dismisses in hc mode
+  # Clearing --doing "" clears both patmat.doing and patmat.doing_at
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" card --doing "")
+  assert_eq 'card: demo "测试"  |  role: 后端  |  doing: (none)' "$out"
+
+  # Verify mods/patmat/main.js sees the synced card labels (short/role updated, doing cleared)
+  local node_bin=""
+  if command -v node >/dev/null 2>&1; then
+    node_bin=$(command -v node)
+  elif [ -x /opt/homebrew/bin/node ]; then
+    node_bin=/opt/homebrew/bin/node
+  fi
+  if [ -n "$node_bin" ]; then
+    local js_card
+    js_card=$("$node_bin" -e '
+      const fs = require("fs");
+      const term = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).result.terminals[0];
+      const l = term.labels || {};
+      const now = Date.now();
+      const DOING_TTL_MS = 6 * 60 * 60 * 1000;
+      const full = l["patmat.name"] || term.name || term.address;
+      const name = l["patmat.short"] || full;
+      const doing = Number(l["patmat.doing_at"] ?? 0) + DOING_TTL_MS > now ? l["patmat.doing"] : null;
+      console.log(JSON.stringify({full, name, role: l["patmat.role"] || null, doing: doing || null}));
+    ' "$MOCK_STATE/terminals.json")
+    assert_eq '{"full":"demo","name":"测试","role":"后端","doing":null}' "$js_card" "mods/patmat/main.js card projection must match cleared doing and Chinese card"
+  fi
+
+  # Spawn rejects >12 display column --name (Q20 exit 2), then succeeds from a verified live agent and dismisses in hc mode
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" spawn claude --cwd /tmp --name "超过十二列宽的名字" 2>&1) || rc=$?
   assert_eq 2 "$rc" "spawn --name > 12 cols must fail with Q20 exit 2"
   assert_contains "$out" "at most 12 display columns wide"
-
-  rc=0
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
-    "$PATMAT" spawn claude --cwd /tmp --name "子任务" 2>&1) || rc=$?
-  assert_eq 9 "$rc" "plain-shell hc terminal must be rejected on spawn (Q12)"
 
   # Verified live agent in t1 spawns and dismisses its child
   cat >"$MOCK_STATE/terminals.json" <<'EOF'
@@ -222,12 +274,45 @@ EOF
   assert_contains "$out" "Closed sub-agent demo-claude (terminal t99)"
 }
 
+test_hc_missing_incarnation_and_r1_tell_blocked() {
+  install_mock_hc
+  # Missing pid/created_ms -> card and tell fail closed with exit 9 and ZERO host writes/sends
+  cat >"$MOCK_STATE/terminals.json" <<'EOF'
+{"result":{"terminals":[
+  {"address":"t1","name":"t1","state":"live","reported":true,"turn":1,"cwd":"/tmp/app","foreground":{"name":"claude"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"app"}},
+  {"address":"t2","name":"t2","state":"live","reported":true,"turn":1,"cwd":"/tmp/api","foreground":{"name":"codex"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"api"}}
+]}}
+EOF
+  : >"$MOCK_STATE/log"
+  local out rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" card --role "nope" 2>&1) || rc=$?
+  assert_eq 9 "$rc" "hc card without incarnation must fail with exit 9"
+  assert_eq 0 "$(grep -c '^label ' "$MOCK_STATE/log" || true)"
+
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" tell api <<<'nope' 2>&1) || rc=$?
+  assert_eq 9 "$rc" "hc tell without incarnation must fail with exit 9"
+  assert_eq 0 "$(grep -c '^send ' "$MOCK_STATE/log" || true)"
+
+  # R1 safety on migrated tell: kimi-dev (reported=false) must get exit 12 & ZERO hc send
+  seed_hc_terminals
+  : >"$MOCK_STATE/log"
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
+    "$PATMAT" tell kimi-dev <<<'must not send' 2>&1) || rc=$?
+  assert_eq 12 "$rc" "tell to non-reporting kimi-dev must fail with exit 12 (capability_unverified)"
+  assert_eq 0 "$(grep -c '^send ' "$MOCK_STATE/log" || true)"
+}
+
 echo "Running hc (Herdr app) backend tests..."
 run_test "hc_ghost_shell_excluded_and_bad_doing_at_safe" test_hc_ghost_shell_excluded_and_bad_doing_at_safe
 run_test "hc_spawn_allowlist_blocks_arbitrary_commands" test_hc_spawn_allowlist_blocks_arbitrary_commands
 run_test "hc_deliver_turn_advance_and_shell_exit_guard" test_hc_deliver_turn_advance_and_shell_exit_guard
 run_test "hc_duplicate_name_ambiguity" test_hc_duplicate_name_ambiguity
 run_test "hc_card_and_dismiss" test_hc_card_and_dismiss
+run_test "hc_missing_incarnation_and_r1_tell_blocked" test_hc_missing_incarnation_and_r1_tell_blocked
 
 printf 'hc tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

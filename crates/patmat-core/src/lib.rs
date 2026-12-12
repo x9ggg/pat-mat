@@ -3,8 +3,11 @@
 //! This crate performs no filesystem, socket, process, database or environment access: callers pass
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
+pub mod address;
 pub mod doctor;
+pub mod envelope;
 pub mod error;
+pub mod evidence;
 pub mod identity;
 pub mod ids;
 pub mod roster;
