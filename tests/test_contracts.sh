@@ -220,11 +220,26 @@ test_pointer_skill_and_markdown_links() {
   [ -z "$missing" ] || fail "Broken relative Markdown links: $missing"
 }
 
+test_host_calls_stay_in_the_host_adapter() {
+  # CLI and MCP reach herdr / hc only through the host adapter section, the seam the Daemon (#6) replaces.
+  local f="$REPO_ROOT/scripts/patmat" markers leaks
+  markers=$(grep -cE '^# (>>>|<<<) host adapter$' "$f" || true)
+  assert_eq 2 "$markers" "scripts/patmat must have exactly one host adapter section"
+  leaks=$(awk '
+    /^# >>> host adapter$/ { on = 1; next }
+    /^# <<< host adapter$/ { on = 0; next }
+    on || /^[[:space:]]*#/ { next }
+    /herdr_call|hc_call|hc_get_agent|find_codex_pane|\$BACKEND|\$\{BACKEND/ { print FILENAME ":" NR ": " $0 }
+  ' "$f")
+  [ -z "$leaks" ] || fail "host calls outside the host adapter section: $leaks"
+}
+
 echo "Running static lint & cross-file contract tests..."
 run_test "bash32_and_set_u_static_lint" test_bash32_and_set_u_static_lint
 run_test "cli_usage_and_main_dispatch_sync" test_cli_usage_and_main_dispatch_sync
 run_test "mcp_schema_and_runtime_contract_sync" test_mcp_schema_and_runtime_contract_sync
 run_test "cross_file_hc_and_mod_js_parity" test_cross_file_hc_and_mod_js_parity
+run_test "host_calls_stay_in_the_host_adapter" test_host_calls_stay_in_the_host_adapter
 run_test "pointer_skill_and_markdown_links" test_pointer_skill_and_markdown_links
 
 printf 'contract tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
