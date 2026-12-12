@@ -413,3 +413,78 @@ fn stale_socket_recovery_and_protocol_mismatch_and_oversized_frame() {
         assert!(read_frame(&mut r, MAX_FRAME_BYTES).unwrap().is_none());
     }
 }
+
+#[test]
+fn detached_daemon_closes_inherited_pipe_fds_so_caller_reaches_eof() {
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tokens":{}}]}}"#,
+    )
+    .unwrap();
+
+    // Create a pipe whose write-end does NOT have FD_CLOEXEC set, simulating a shell or
+    // multi-threaded caller leaking an extra FD >= 3 into `patmat-rs who`, which then
+    // auto-starts the detached `patmat-rs daemon run` process.
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    // Explicitly ensure write_fd is NOT FD_CLOEXEC so the child inherits it across exec.
+    unsafe {
+        let flags = libc::fcntl(write_fd, libc::F_GETFD);
+        assert!(flags >= 0);
+        assert_eq!(
+            libc::fcntl(write_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+            0
+        );
+    }
+
+    let mut cmd = sb.cmd(&["who", "--json"]);
+    cmd.env("HERDR_ENV", "1").env("HERDR_PANE_ID", "w1:p1");
+    unsafe {
+        cmd.pre_exec(move || {
+            // Child closes only the read end; it inherits write_fd (>= 3) across exec and
+            // passes it through to `spawn_detached_daemon`.
+            libc::close(read_fd);
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    // Parent closes its copy of write_fd immediately after the client exits.
+    unsafe {
+        libc::close(write_fd);
+    }
+    assert!(
+        out.status.success(),
+        "who failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Daemon MUST still be alive AND must have closed the inherited write_fd so reading from
+    // read_fd hits immediate EOF instead of blocking forever.
+    let mut reader = unsafe { fs::File::from_raw_fd(read_fd) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = reader.read_to_end(&mut buf);
+        let _ = tx.send(res.map(|_| buf));
+    });
+    let eof = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("timed out waiting for EOF: detached daemon leaked inherited pipe FD >= 3!")
+        .unwrap();
+    assert!(eof.is_empty());
+
+    // Confirm the resident daemon is still alive after EOF.
+    let st = sb.cmd(&["daemon", "status"]).output().unwrap();
+    assert!(
+        st.status.success(),
+        "daemon should remain alive after client EOF"
+    );
+}

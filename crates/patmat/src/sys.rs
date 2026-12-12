@@ -161,6 +161,49 @@ pub fn random_16() -> [u8; 16] {
     buf
 }
 
+/// Close all inherited file descriptors `>= 3` right after `exec` in the daemon process so a
+/// resident daemon never holds a caller's pipe write-end (e.g. from shell command substitution or
+/// concurrent `Command::output()`) open past client exit.
+pub fn close_inherited_fds() {
+    let fd_dirs = ["/dev/fd", "/proc/self/fd"];
+    for dir in fd_dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut fds: Vec<libc::c_int> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| e.file_name().to_str()?.parse::<libc::c_int>().ok())
+                .filter(|&fd| fd >= 3)
+                .collect();
+            // Drop `entries` (closing the directory handle FD) before closing the collected FDs.
+            fds.sort_unstable();
+            fds.dedup();
+            for fd in fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            return;
+        }
+    }
+
+    // Fallback when `/dev/fd` and `/proc/self/fd` are unavailable: bounded rlimit sweep.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0
+        && limit.rlim_cur != libc::RLIM_INFINITY
+    {
+        (limit.rlim_cur as usize).min(65_536) as libc::c_int
+    } else {
+        4096
+    };
+    for fd in 3..max_fd {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 /// Current UTC Unix milliseconds.
 pub fn now_utc_ms() -> i64 {
     SystemTime::now()

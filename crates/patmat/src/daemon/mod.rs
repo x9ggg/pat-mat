@@ -26,7 +26,7 @@ use patmat_store::Store;
 use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS};
 use crate::paths::{RuntimePaths, open_private_lock_file, set_private_umask};
 use crate::sys::{
-    FlockGuard, RedactedLogEntry, append_redacted_log, now_utc_ms, random_16,
+    FlockGuard, RedactedLogEntry, append_redacted_log, close_inherited_fds, now_utc_ms, random_16,
     verify_peer_credentials,
 };
 
@@ -58,6 +58,9 @@ fn install_signal_handlers() {
 
 /// Run the daemon in the foreground until graceful stop or fatal error (rulings Q4, Q7, Q9).
 pub fn run_foreground() -> Result<(), PatmatError> {
+    // Close any inherited FDs >= 3 immediately after exec (before opening daemon.lock, SQLite, or
+    // the listener socket) so callers waiting on pipe EOF can never hang on the resident daemon.
+    close_inherited_fds();
     set_private_umask();
     install_signal_handlers();
 
