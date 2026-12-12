@@ -5,14 +5,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use patmat_core::DOING_TTL_MS;
+use patmat_core::address::validate_full_name;
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::{HerdrDeliveryObservation, classify_herdr_delivery};
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation, is_shell_name};
 use serde_json::Value;
 
 use crate::process::{
-    HostExecEnv, INSPECT_TIMEOUT, SubprocessLimiter, endpoint_generation, run_host_command,
+    DELIVERY_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SubprocessLimiter, endpoint_generation,
+    run_host_command,
 };
-use crate::{CallerEvidence, HostAdapter, HostAddress, HostAgent, HostResult, WorkspaceSession};
+use crate::{
+    CallerEvidence, CardPatch, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
+    HostResult, VerifiedInstance, WorkspaceSession,
+};
 
 pub struct HerdrAdapter {
     exec_env: HostExecEnv,
@@ -351,6 +358,332 @@ impl HostAdapter for HerdrAdapter {
             .with_stage("identity")
             .with_host("herdr"))
     }
+
+    fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
+        let final_name = if let Some(explicit) = card.full_name.as_deref() {
+            validate_full_name(explicit)?;
+            if card.current_name.as_deref() != Some(explicit) {
+                self.rename_pane(&target.session, &target.pane_id, explicit)?;
+            }
+            explicit.to_string()
+        } else if let Some(cur) = card.current_name.as_deref().filter(|s| !s.is_empty()) {
+            cur.to_string()
+        } else {
+            self.auto_name_pane(&target.session, &target.pane_id, &card.auto_name_candidates)?
+        };
+
+        let mut meta_args: Vec<String> = vec![
+            "pane".into(),
+            "report-metadata".into(),
+            target.pane_id.clone(),
+            "--source".into(),
+            "patmat".into(),
+            "--token".into(),
+            format!("name={final_name}"),
+        ];
+        if let Some(sid) = card.codex_thread_id.as_deref().filter(|s| !s.is_empty()) {
+            meta_args.push("--token".into());
+            meta_args.push(format!("sid={sid}"));
+        }
+        if let Some(short_opt) = &card.short {
+            match short_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    meta_args.push("--token".into());
+                    meta_args.push(format!("short={s}"));
+                }
+                None => {
+                    meta_args.push("--clear-token".into());
+                    meta_args.push("short".into());
+                }
+            }
+        }
+        if let Some(role_opt) = &card.role {
+            match role_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(r) => {
+                    meta_args.push("--token".into());
+                    meta_args.push(format!("role={r}"));
+                }
+                None => {
+                    meta_args.push("--clear-token".into());
+                    meta_args.push("role".into());
+                }
+            }
+        }
+        let arg_refs: Vec<&str> = meta_args.iter().map(String::as_str).collect();
+        self.call(Some(&target.session), &arg_refs)?;
+
+        if let Some(doing_opt) = &card.doing {
+            let ttl_str = DOING_TTL_MS.to_string();
+            match doing_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(d) => {
+                    let tok = format!("doing={d}");
+                    self.call(
+                        Some(&target.session),
+                        &[
+                            "pane",
+                            "report-metadata",
+                            &target.pane_id,
+                            "--source",
+                            "patmat",
+                            "--token",
+                            &tok,
+                            "--ttl-ms",
+                            &ttl_str,
+                        ],
+                    )?;
+                }
+                None => {
+                    self.call(
+                        Some(&target.session),
+                        &[
+                            "pane",
+                            "report-metadata",
+                            &target.pane_id,
+                            "--source",
+                            "patmat",
+                            "--clear-token",
+                            "doing",
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        self.inspect(
+            &HostAddress {
+                session: target.session.clone(),
+                pane_id: target.pane_id.clone(),
+            },
+            card.now_ms,
+        )
+    }
+
+    fn deliver(
+        &self,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+    ) -> HostResult<DeliveryEvidence> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+
+        // Baseline herdr invocation (rulings Q17): NEVER retry automatically after an attempt.
+        let args = [
+            "agent",
+            "prompt",
+            target.pane_id.as_str(),
+            envelope.text.as_str(),
+            "--wait",
+            "--until",
+            "working",
+            "--until",
+            "blocked",
+            "--timeout",
+            "30000",
+        ];
+
+        let out = match run_host_command(
+            bin,
+            &args,
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(e) if e.code == ErrorCode::MessageTooLarge => return Err(e),
+            Err(e) => {
+                let obs = if e.message.contains("timed out") {
+                    let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
+                    HerdrDeliveryObservation::StalledOrTimeout {
+                        host_code: "timeout".into(),
+                        seq_before: envelope.seq_before,
+                        seq_after,
+                        observed_status,
+                        marker_on_screen: None,
+                    }
+                } else {
+                    HerdrDeliveryObservation::TransportLost {
+                        message: e.message.clone(),
+                    }
+                };
+                return Ok(DeliveryEvidence {
+                    classification: classify_herdr_delivery(&envelope.target_label, &obs),
+                });
+            }
+        };
+
+        if out.status == Some(0) {
+            let parsed = serde_json::from_str::<Value>(&out.stdout).ok();
+            let observed_working = parsed
+                .as_ref()
+                .and_then(|v| v.get("result"))
+                .and_then(|r| {
+                    r.get("agent_status")
+                        .or_else(|| r.get("status"))
+                        .and_then(Value::as_str)
+                })
+                .is_some_and(|s| s == "working");
+            let obs = HerdrDeliveryObservation::PromptAccepted { observed_working };
+            return Ok(DeliveryEvidence {
+                classification: classify_herdr_delivery(&envelope.target_label, &obs),
+            });
+        }
+
+        let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+            let code = v
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let msg = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(out.stderr.trim())
+                .to_string();
+            match code {
+                "agent_blocked" => HerdrDeliveryObservation::ExplicitBlocked { message: msg },
+                "agent_prompt_stalled" | "timeout" => {
+                    // At most one read-only host inspection; NEVER auto-retry (rulings Q17).
+                    let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
+                    HerdrDeliveryObservation::StalledOrTimeout {
+                        host_code: code.to_string(),
+                        seq_before: envelope.seq_before,
+                        seq_after,
+                        observed_status,
+                        marker_on_screen: None,
+                    }
+                }
+                "" => HerdrDeliveryObservation::TransportLost { message: msg },
+                other => HerdrDeliveryObservation::ExplicitRejected {
+                    host_code: Some(other.to_string()),
+                    message: msg,
+                },
+            }
+        } else {
+            HerdrDeliveryObservation::TransportLost {
+                message: out.stderr.trim().to_string(),
+            }
+        };
+
+        Ok(DeliveryEvidence {
+            classification: classify_herdr_delivery(&envelope.target_label, &obs),
+        })
+    }
+
+    fn claim_codex_thread(
+        &self,
+        target: &VerifiedInstance,
+        thread_id: &str,
+        full_name: &str,
+    ) -> HostResult<()> {
+        let sid_tok = format!("sid={thread_id}");
+        let name_tok = format!("name={full_name}");
+        self.call(
+            Some(&target.session),
+            &[
+                "pane",
+                "report-metadata",
+                &target.pane_id,
+                "--source",
+                "patmat",
+                "--token",
+                &sid_tok,
+                "--token",
+                &name_tok,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+impl HerdrAdapter {
+    fn rename_pane(&self, session: &WorkspaceSession, pane_id: &str, name: &str) -> HostResult<()> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &session.endpoint));
+        }
+        let out = run_host_command(
+            bin,
+            &["agent", "rename", pane_id, name],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status == Some(0) {
+            return Ok(());
+        }
+        Err(classify_herdr_error(&out.stderr))
+    }
+
+    fn auto_name_pane(
+        &self,
+        session: &WorkspaceSession,
+        pane_id: &str,
+        candidates: &[String],
+    ) -> HostResult<String> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &session.endpoint));
+        }
+        for cand in candidates {
+            let out = run_host_command(
+                bin,
+                &["agent", "rename", pane_id, cand],
+                &self.exec_env,
+                &extra,
+                None,
+                INSPECT_TIMEOUT,
+                &self.limiter,
+            )?;
+            if out.status == Some(0) {
+                return Ok(cand.clone());
+            }
+            let code = serde_json::from_str::<Value>(out.stderr.trim())
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            if code.as_deref() == Some("agent_name_taken") {
+                continue;
+            }
+            return Err(classify_herdr_error(&out.stderr));
+        }
+        Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "Automatic naming failed (all candidate names are taken); set one with --full-name.",
+        )
+        .with_stage("card")
+        .with_host("herdr"))
+    }
+
+    fn inspect_after_inconclusive(
+        &self,
+        target: &VerifiedInstance,
+    ) -> (Option<i64>, Option<String>) {
+        let addr = HostAddress {
+            session: target.session.clone(),
+            pane_id: target.pane_id.clone(),
+        };
+        match self.inspect(&addr, 0) {
+            Ok(agent) => {
+                let seq = agent.raw.get("state_change_seq").and_then(Value::as_i64);
+                (seq, Some(agent.status))
+            }
+            Err(_) => (None, None),
+        }
+    }
 }
 
 /// Disambiguate a Codex caller on herdr per rulings Q12:
@@ -512,6 +845,7 @@ fn classify_herdr_error(stderr: &str) -> PatmatError {
             "not_found" => ErrorCode::TargetNotFound,
             "agent_blocked" => ErrorCode::Blocked,
             "ambiguous" => ErrorCode::AmbiguousTarget,
+            "agent_name_taken" => ErrorCode::InvalidArgument,
             _ => ErrorCode::HostUnavailable,
         };
         return PatmatError::new(mapped, msg.to_string())

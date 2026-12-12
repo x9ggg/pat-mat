@@ -4,7 +4,9 @@
 //! #9 `get_result`, #10 `spawn`/`dismiss`, #11 management, #12 `doctor`) can add handlers in
 //! parallel with minimal edits to the dispatch table below.
 
+pub mod card;
 pub mod control;
+pub mod tell;
 pub mod who;
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -34,8 +36,9 @@ pub fn dispatch(state: &DaemonState, peer: PeerCreds, req: RpcRequest) -> RpcRes
         Method::DaemonStatus => control::handle_status(state),
         Method::DaemonStop => control::handle_stop(state),
         Method::Who => who::handle_who(state, peer, req.params),
+        Method::Card => card::handle_card(state, peer, req.params),
+        Method::Tell => tell::handle_tell(state, peer, req.params),
         // Downstream Phase 1 tickets register their handlers here:
-        //   #7:  Method::Card, Method::Tell
         //   #8:  Method::Ask, Method::Reply
         //   #9:  Method::GetResult
         //   #10: Method::Spawn, Method::Dismiss

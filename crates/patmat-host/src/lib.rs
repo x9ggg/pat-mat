@@ -9,6 +9,7 @@ pub mod herdr;
 pub mod process;
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::DeliveryClassification;
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,25 +68,39 @@ pub struct VerifiedInstance {
     pub incarnation: Incarnation,
 }
 
-/// Placeholder input/output types for #7 and #10 methods on `HostAdapter`.
+/// Card update specification passed to `HostAdapter::update_card` (Issue #7; rulings Q13).
 #[derive(Clone, Debug, Default)]
 pub struct CardPatch {
     pub full_name: Option<String>,
+    /// Current live full name on the host before this update, if known.
+    pub current_name: Option<String>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(v))` = set.
     pub short: Option<Option<String>>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(v))` = set.
     pub role: Option<Option<String>>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(v))` = set.
     pub doing: Option<Option<String>>,
+    /// Auto-name candidates (`base`, `base-2`..`base-9`) used only when unnamed and `full_name` is `None`.
+    pub auto_name_candidates: Vec<String>,
+    /// Verified Codex thread ID to project onto the pane on `herdr` (rulings Q12).
+    pub codex_thread_id: Option<String>,
+    /// Current UTC timestamp in ms (used for `patmat.doing_at` on `hc`).
+    pub now_ms: i64,
 }
 
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub marker: String,
     pub text: String,
+    /// Target's pre-dispatch sequence/turn number for Q17 follow-up evidence recording.
+    pub seq_before: Option<i64>,
+    /// Human-readable target label for diagnostics.
+    pub target_label: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct DeliveryEvidence {
-    pub accepted: Option<bool>,
-    pub host_code: Option<String>,
+    pub classification: DeliveryClassification,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +166,16 @@ pub trait HostAdapter: Send + Sync {
             ErrorCode::CapabilityUnverified,
             "delivery migration not yet enabled on this adapter",
         ))
+    }
+
+    /// Project a verified Codex thread claim (`sid` + `name`) onto a host pane when required (herdr).
+    fn claim_codex_thread(
+        &self,
+        _target: &VerifiedInstance,
+        _thread_id: &str,
+        _full_name: &str,
+    ) -> HostResult<()> {
+        Ok(())
     }
 
     fn spawn(&self, _parent: &VerifiedInstance, _spec: &SpawnSpec) -> HostResult<SpawnEvidence> {

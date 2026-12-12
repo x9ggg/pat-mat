@@ -4,17 +4,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use patmat_core::DOING_TTL_MS;
+use patmat_core::address::{is_hc_reserved_name, validate_full_name_for_host};
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::{HcDeliveryObservation, HcFollowupObservation, classify_hc_delivery};
 use patmat_core::identity::{
-    CallerClaims, HostKind, Incarnation, classify_hc_terminal, is_shell_name,
+    CallerClaims, HostKind, Incarnation, classify_hc_terminal, is_shell_name, recognize_agent_name,
 };
 use serde_json::{Map, Value, json};
 
 use crate::process::{
-    HostExecEnv, INSPECT_TIMEOUT, SubprocessLimiter, endpoint_generation,
-    process_start_time_and_ppid, run_host_command,
+    DELIVERY_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SubprocessLimiter, endpoint_generation,
+    is_process_descendant, process_start_time_and_ppid, run_host_command,
 };
-use crate::{CallerEvidence, HostAdapter, HostAddress, HostAgent, HostResult, WorkspaceSession};
+use crate::{
+    CallerEvidence, CardPatch, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
+    HostResult, VerifiedInstance, WorkspaceSession,
+};
 
 pub struct HcAdapter {
     exec_env: HostExecEnv,
@@ -227,7 +232,7 @@ impl HostAdapter for HcAdapter {
             .with_host("hc"));
         }
 
-        let agent = normalize_hc_terminal(&term, now_ms).ok_or_else(|| {
+        let mut agent = normalize_hc_terminal(&term, now_ms).ok_or_else(|| {
             PatmatError::new(
                 ErrorCode::IdentityUnverified,
                 format!("cannot parse hc terminal {term_id}"),
@@ -236,25 +241,41 @@ impl HostAdapter for HcAdapter {
             .with_host("hc")
         })?;
 
-        // Reject shell-only callers on hc (rulings Q12 & board #25 Q2).
+        // Reject shell-only callers on hc (rulings Q12 & board #43 Q2):
+        // A transient shell wrapper (e.g. an agent invoking `patmat card` via bash) is permitted
+        // ONLY when:
+        //   1. `term.program.name` is a non-shell verified agent (exact known agent/alias or
+        //      reported agent program), AND
+        //   2. Kernel process ancestry independently links `peer_pid` as a descendant of the
+        //      terminal's agent PID (`program.pid` or `term.pid`), AND
+        //   3. Kernel process creation time verifies a live agent incarnation.
+        // Neither `reported=true` nor `program.name=kimi` alone authorizes a shell wrapper!
         let fg_name = term
             .get("foreground")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                term.get("program")
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            });
-        if fg_name.is_some_and(is_shell_name) {
-            return Err(PatmatError::new(
-                ErrorCode::IdentityUnverified,
-                format!("hc terminal {term_id} is sitting at a plain shell, not an agent"),
-            )
-            .with_stage("identity")
-            .with_host("hc"));
+            .filter(|s| !s.is_empty());
+        let prog_name = term
+            .get("program")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let effective_fg = fg_name.or(prog_name);
+        if effective_fg.is_some_and(is_shell_name) {
+            if let Some((verified_kind, verified_inc)) =
+                verify_hc_transient_shell_caller(&term, peer_pid)
+            {
+                agent.kind = verified_kind;
+                agent.incarnation = Some(verified_inc);
+                agent.identity_verified = true;
+            } else {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    format!("hc terminal {term_id} is sitting at a plain shell, not an agent"),
+                )
+                .with_stage("identity")
+                .with_host("hc"));
+            }
         }
 
         // Handle hc manual shared-process Codex risk (board #10 handoff to #6):
@@ -281,6 +302,318 @@ impl HostAdapter for HcAdapter {
             agent: Some(agent),
         })
     }
+
+    fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
+        let final_name = if let Some(explicit) = card.full_name.as_deref() {
+            validate_full_name_for_host(explicit, HostKind::Hc)?;
+            let roster = self.roster(&target.session, card.now_ms)?;
+            if roster
+                .iter()
+                .any(|a| a.pane_id != target.pane_id && a.name.as_deref() == Some(explicit))
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("another agent is named {explicit}"),
+                )
+                .with_stage("card")
+                .with_host("hc"));
+            }
+            explicit.to_string()
+        } else if let Some(cur) = card.current_name.as_deref().filter(|s| !s.is_empty()) {
+            cur.to_string()
+        } else {
+            let roster = self.roster(&target.session, card.now_ms)?;
+            let mut chosen = None;
+            for cand in &card.auto_name_candidates {
+                if is_hc_reserved_name(cand) {
+                    continue;
+                }
+                if roster.iter().any(|a| {
+                    a.pane_id != target.pane_id && a.name.as_deref() == Some(cand.as_str())
+                }) {
+                    continue;
+                }
+                chosen = Some(cand.clone());
+                break;
+            }
+            chosen.ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "Automatic naming failed (all candidate names are taken); set one with --full-name.",
+                )
+                .with_stage("card")
+                .with_host("hc")
+            })?
+        };
+
+        let mut args: Vec<String> = vec![
+            "label".into(),
+            target.pane_id.clone(),
+            format!("patmat.name={final_name}"),
+        ];
+        if let Some(short_opt) = &card.short {
+            args.push(format!(
+                "patmat.short={}",
+                short_opt.as_deref().unwrap_or("")
+            ));
+        }
+        if let Some(role_opt) = &card.role {
+            args.push(format!("patmat.role={}", role_opt.as_deref().unwrap_or("")));
+        }
+        if let Some(doing_opt) = &card.doing {
+            match doing_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(d) => {
+                    args.push(format!("patmat.doing={d}"));
+                    args.push(format!("patmat.doing_at={}", card.now_ms));
+                }
+                None => {
+                    args.push("patmat.doing=".into());
+                    args.push("patmat.doing_at=".into());
+                }
+            }
+        }
+
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_host_command(
+            bin,
+            &arg_refs,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            return Err(classify_hc_error(&out.stderr));
+        }
+
+        self.inspect(
+            &HostAddress {
+                session: target.session.clone(),
+                pane_id: target.pane_id.clone(),
+            },
+            card.now_ms,
+        )
+    }
+
+    fn deliver(
+        &self,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+    ) -> HostResult<DeliveryEvidence> {
+        // R1 defense-in-depth (board #25 Q1): verify live terminal is delivery_eligible
+        // (reported=true & non-shell) immediately before invoking `hc send`.
+        let live_check = self.inspect(
+            &HostAddress {
+                session: target.session.clone(),
+                pane_id: target.pane_id.clone(),
+            },
+            0,
+        )?;
+        if !live_check.delivery_eligible {
+            return Err(PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!(
+                    "{} is not a verified delivery-eligible agent (terminal {}); the message was not delivered.",
+                    envelope.target_label, target.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host("hc")
+            .with_target(&envelope.target_label));
+        }
+
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+        }
+
+        // Invoke `hc send` ONCE — NEVER retry automatically (rulings Q17 & board #43 Q3).
+        let out = match run_host_command(
+            bin,
+            &["send", target.pane_id.as_str(), envelope.text.as_str()],
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(e) if e.code == ErrorCode::MessageTooLarge => return Err(e),
+            Err(e) => {
+                let obs = HcDeliveryObservation::TransportLost {
+                    message: e.message.clone(),
+                };
+                return Ok(DeliveryEvidence {
+                    classification: classify_hc_delivery(
+                        &envelope.target_label,
+                        &target.pane_id,
+                        &obs,
+                    ),
+                });
+            }
+        };
+
+        if out.status != Some(0) {
+            let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+                let kind = v
+                    .get("error")
+                    .and_then(|e| e.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(out.stderr.trim())
+                    .to_string();
+                match kind {
+                    "blocked" => HcDeliveryObservation::ExplicitBlocked { message: msg },
+                    "" => HcDeliveryObservation::TransportLost { message: msg },
+                    other => HcDeliveryObservation::ExplicitRejected {
+                        host_code: Some(other.to_string()),
+                        message: msg,
+                    },
+                }
+            } else {
+                HcDeliveryObservation::TransportLost {
+                    message: out.stderr.trim().to_string(),
+                }
+            };
+            return Ok(DeliveryEvidence {
+                classification: classify_hc_delivery(&envelope.target_label, &target.pane_id, &obs),
+            });
+        }
+
+        let obs = match serde_json::from_str::<Value>(out.stdout.trim()) {
+            Ok(v) => match v.get("started") {
+                Some(Value::Bool(true)) => HcDeliveryObservation::SendAccepted {
+                    started: Some(true),
+                    followup: None,
+                },
+                Some(Value::Null) | None => HcDeliveryObservation::SendAccepted {
+                    started: None,
+                    followup: None,
+                },
+                Some(Value::Bool(false)) => {
+                    // Board #43 Q3: started=false is ALWAYS delivery_unknown; perform at most one
+                    // read-only `hc get` to record follow-up evidence and never retry `hc send`.
+                    let followup = self.inspect_after_not_started(target, envelope.seq_before);
+                    HcDeliveryObservation::SendAccepted {
+                        started: Some(false),
+                        followup: Some(followup),
+                    }
+                }
+                _ => HcDeliveryObservation::TransportLost {
+                    message: "hc send returned unexpected started field".into(),
+                },
+            },
+            Err(e) => HcDeliveryObservation::TransportLost {
+                message: format!("hc send returned malformed JSON: {e}"),
+            },
+        };
+
+        Ok(DeliveryEvidence {
+            classification: classify_hc_delivery(&envelope.target_label, &target.pane_id, &obs),
+        })
+    }
+}
+
+impl HcAdapter {
+    fn inspect_after_not_started(
+        &self,
+        target: &VerifiedInstance,
+        turn_before: Option<i64>,
+    ) -> HcFollowupObservation {
+        match self.call_get(&target.session, &target.pane_id) {
+            Ok(term) => {
+                let state = term.get("state").and_then(Value::as_str).unwrap_or("");
+                let live = state == "live";
+                let fg_name = term
+                    .get("foreground")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let exited_to_shell = !live || fg_name.is_some_and(is_shell_name);
+                let observed_status = term
+                    .get("status")
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let turn_after = term.get("turn").and_then(Value::as_i64);
+                HcFollowupObservation {
+                    live: Some(live),
+                    exited_to_shell,
+                    observed_status,
+                    turn_before,
+                    turn_after,
+                    marker_on_screen: None,
+                }
+            }
+            Err(_) => HcFollowupObservation {
+                turn_before,
+                ..HcFollowupObservation::default()
+            },
+        }
+    }
+}
+
+/// Independently verify a transient shell wrapper inside an `hc` terminal (rulings Q12 & board #43 Q2).
+///
+/// Requires ALL of:
+/// 1. Non-shell agent `program.name` (exact known agent name/alias, or `reported == true` with
+///    non-shell `program.name`).
+/// 2. Kernel-verified process ancestry: `peer_pid` must be a live descendant of the terminal's
+///    agent process PID (`program.pid` or `term.pid`).
+/// 3. Kernel-verified process start time on that agent PID, yielding a verified `Incarnation`.
+fn verify_hc_transient_shell_caller(
+    term: &Value,
+    peer_pid: Option<u32>,
+) -> Option<(String, Incarnation)> {
+    let peer = peer_pid.filter(|&p| p > 0)? as i32;
+    let prog_name = term
+        .get("program")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    if is_shell_name(prog_name) {
+        return None;
+    }
+    let reported = term
+        .get("reported")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let canonical_kind = if let Some(known) = recognize_agent_name(prog_name) {
+        known.to_string()
+    } else if reported {
+        prog_name.to_string()
+    } else {
+        return None;
+    };
+
+    let agent_pid = term
+        .get("program")
+        .and_then(|p| p.get("pid"))
+        .and_then(Value::as_i64)
+        .or_else(|| term.get("pid").and_then(Value::as_i64))
+        .filter(|&p| p > 0)? as i32;
+
+    if !is_process_descendant(peer, agent_pid) {
+        return None;
+    }
+    let (start_us, _) = process_start_time_and_ppid(agent_pid)?;
+    let inc = Incarnation {
+        kind: "process".into(),
+        value: format!("{agent_pid}:{start_us}"),
+        source: "hc:agent_ancestry_pid".into(),
+    };
+    Some((canonical_kind, inc))
 }
 
 /// Normalize one `hc` terminal JSON object into the baseline `who --json` agent shape plus

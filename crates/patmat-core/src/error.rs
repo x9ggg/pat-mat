@@ -125,6 +125,12 @@ pub struct PatmatError {
     pub stage: Option<Box<str>>,
     pub host: Option<Box<str>>,
     pub target: Option<Box<str>>,
+    #[serde(default)]
+    pub request_id: Option<Box<str>>,
+    #[serde(default)]
+    pub operation_id: Option<Box<str>>,
+    #[serde(default)]
+    pub delivery: Option<Box<str>>,
     pub message: String,
     pub next_step: Option<Box<str>>,
 }
@@ -137,6 +143,9 @@ impl PatmatError {
             stage: None,
             host: None,
             target: None,
+            request_id: None,
+            operation_id: None,
+            delivery: None,
             message: message.into(),
             next_step: None,
         }
@@ -149,6 +158,26 @@ impl PatmatError {
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = Some(host.into().into_boxed_str());
+        self
+    }
+
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into().into_boxed_str());
+        self
+    }
+
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into().into_boxed_str());
+        self
+    }
+
+    pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into().into_boxed_str());
+        self
+    }
+
+    pub fn with_delivery(mut self, delivery: impl Into<String>) -> Self {
+        self.delivery = Some(delivery.into().into_boxed_str());
         self
     }
 

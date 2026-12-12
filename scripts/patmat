@@ -456,39 +456,6 @@ host_deliver() {
   done
 }
 
-# host_report_card <pane> <full name> <has label> <label> <has role> <role> <has doing> <doing>:
-# write the card fields given (an empty value clears one); the card read back is in HOUT.
-host_report_card() {
-  local pane=$1 name=$2 has_short=$3 short=$4 has_role=$5 role=$6 has_doing=$7 doing=$8
-  if [ "$BACKEND" = hc ]; then
-    # An empty value removes a label, which is what clearing a field means.
-    local labels=("patmat.name=$name")
-    [ "$has_short" = 1 ] && labels+=("patmat.short=$short")
-    [ "$has_role" = 1 ] && labels+=("patmat.role=$role")
-    [ "$has_doing" = 1 ] && labels+=("patmat.doing=$doing" "patmat.doing_at=${doing:+$(($(date +%s) * 1000))}")
-    hc_call label "$pane" "${labels[@]}" || die "Failed to report the card: ${HERR_MSG}"
-    hc_get_agent "$pane" || die "Failed to read the card: ${HERR_MSG}"
-    return
-  fi
-  local args=(--token "name=$name")
-  [ -n "${CODEX_THREAD_ID:-}" ] && args+=(--token "sid=$CODEX_THREAD_ID")
-  if [ "$has_short" = 1 ]; then
-    if [ -n "$short" ]; then args+=(--token "short=$short"); else args+=(--clear-token short); fi
-  fi
-  if [ "$has_role" = 1 ]; then
-    if [ -n "$role" ]; then args+=(--token "role=$role"); else args+=(--clear-token role); fi
-  fi
-  herdr_call pane report-metadata "$pane" --source "$SOURCE" "${args[@]}" || die "Failed to report the card: ${HERR_MSG}"
-  if [ "$has_doing" = 1 ]; then
-    if [ -n "$doing" ]; then
-      herdr_call pane report-metadata "$pane" --source "$SOURCE" --token "doing=$doing" --ttl-ms "$DOING_TTL_MS" || die "Failed to report doing: ${HERR_MSG}"
-    else
-      herdr_call pane report-metadata "$pane" --source "$SOURCE" --clear-token doing || die "Failed to clear doing: ${HERR_MSG}"
-    fi
-  fi
-  host_agent "$pane" || die "Failed to read the card: ${HERR_MSG}"
-}
-
 # host_spawn <parent pane> <kind> <full name> <label> <cwd> <role> <base name> [CLI args...]: start
 # <kind> as a sub-agent of <parent pane> and report where it runs. An empty full name takes the first
 # free name of base, base-2, ... base-9.
@@ -766,40 +733,11 @@ cmd_daemon() {
 }
 
 cmd_card() {
-  need_herdr
-  # Variable and token names predate the current terms: short (token short, $short in the sidebar) holds
-  # the name shown to the user; name (token name) holds the full name, the address between agents.
-  # --short stays accepted as an old spelling of --name.
-  local name="" short="" role="" doing="" has_short=0 has_role=0 has_doing=0 SKIP_AUTO_NAME=0
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --full-name) need_val "$1" ${2+"$2"}; name=$2; shift 2 ;;
-      --name | --short) need_arg "$1" ${2+"$2"}; short=$(one_line "$2"); has_short=1; shift 2 ;;
-      --role) need_arg "$1" ${2+"$2"}; role=$(one_line "$2"); has_role=1; shift 2 ;;
-      --doing) need_arg "$1" ${2+"$2"}; doing=$(one_line "$2"); has_doing=1; shift 2 ;;
-      *) die "card: unknown argument $1" ;;
-    esac
-  done
-  if [ -n "$name" ]; then
-    [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
-    SKIP_AUTO_NAME=1
-  fi
-  [ "$has_short" = 0 ] || check_name_width "$short"
-  load_self
-  [ "$SELF_IS_AGENT" = 1 ] || die "herdr does not see an agent in this pane, so no card can be posted."
-
-  if [ -n "$name" ]; then
-    if [ "$name" != "$SELF_NAME" ]; then
-      host_rename "$SELF_PANE" "$name" || die "Failed to rename to ${name}: ${HERR_MSG}"
-      SELF_NAME=$name
-    fi
-  elif [ -z "$SELF_NAME" ]; then
-    auto_name || die "Automatic naming failed (all candidate names are taken); set one with --full-name."
-  fi
-
-  host_report_card "$SELF_PANE" "$SELF_NAME" "$has_short" "$short" "$has_role" "$role" "$has_doing" "$doing"
-
-  jq -r '.result.agent | "card: \(.name)\(if (.tokens.short // "") != "" then " \"" + .tokens.short + "\"" else "" end)  |  role: \(if (.tokens.role // "") != "" then .tokens.role else "(none)" end)  |  doing: \(if (.tokens.doing // "") != "" then .tokens.doing else "(none)" end)"' <<<"$HOUT"
+  # Migrated to the resident Rust daemon in #7 (rulings Q2, Q3, Q13, board #43).
+  # Zero fallback to direct host calls when binary or daemon is unavailable.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" card "$@"
 }
 
 cmd_ask() {
@@ -854,19 +792,11 @@ $BODY
 }
 
 cmd_tell() {
-  need_herdr
-  [ $# -eq 1 ] || die "usage: patmat tell <target> <<'EOF' ..."
-  read_body tell
-  load_self
-  resolve "$1"
-  reject_self
-  local id
-  id=$(new_id)
-  host_deliver "$TGT" "[pat&mat tell $id] from=${SELF_ADDR} (${SELF_DESC})
-$BODY
-
-— pat&mat: a notice from a peer agent; no reply needed." "$id"
-  printf 'Delivered tell %s → %s.\n' "$id" "$(target_brief)"
+  # Migrated to the resident Rust daemon in #7 (rulings Q2, Q3, Q13, Q14, Q17, Q19, board #43).
+  # Zero fallback to direct host calls when binary or daemon is unavailable.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" tell "$@"
 }
 
 cmd_spawn() {
@@ -1136,7 +1066,8 @@ cmd_mcp() {
         # Codex's shared daemon starts this server with another session's HERDR_PANE_ID, but each call
         # names the calling thread, which is how patmat finds a Codex session's own pane.
         thread=$(jq -r '(.params | objects | ._meta | objects | .["x-codex-turn-metadata"] | objects | .thread_id | strings) // empty' <<<"$line" 2>/dev/null || true)
-        if [ "${args[1]}" = who ]; then
+        if [ "${args[1]}" = who ] || [ "${args[1]}" = card ] || [ "${args[1]}" = tell ]; then
+          local tool_name=${args[1]}
           if ! rust_bin=$(resolve_rust_bin 2>"$bodyf"); then
             out=$(cat "$bodyf")
             resp=$(jq -cn --argjson id "$id" --arg text "$out" '{
@@ -1150,13 +1081,19 @@ cmd_mcp() {
                 }
               }
             }')
-            mcp_send "$resp" "tools/call:who" "binary_missing"
+            mcp_send "$resp" "tools/call:${tool_name}" "binary_missing"
             continue
           fi
-          local who_args=()
-          [ "${args[2]:-}" = "--json" ] && who_args+=(--json)
-          [ -n "$thread" ] && who_args+=(--thread-id "$thread")
-          out=$("$rust_bin" mcp-who ${who_args[@]+"${who_args[@]}"} </dev/null 2>/dev/null || true)
+          local bridge_args=()
+          if [ "$tool_name" = who ]; then
+            [ "${args[2]:-}" = "--json" ] && bridge_args+=(--json)
+            [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
+            out=$("$rust_bin" mcp-who ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
+          else
+            [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
+            jq -c '(.params | objects | .arguments) // {}' <<<"$line" >"$bodyf" 2>/dev/null || printf '{}' >"$bodyf"
+            out=$("$rust_bin" "mcp-${tool_name}" ${bridge_args[@]+"${bridge_args[@]}"} <"$bodyf" 2>/dev/null || true)
+          fi
           if [ -z "$out" ] || ! jq -e 'type == "object" and has("text") and has("isError") and has("structuredContent")' <<<"$out" >/dev/null 2>&1; then
             local fallback_msg="patmat: daemon_unavailable: failed to get structured response from patmat-rs"
             resp=$(jq -cn --argjson id "$id" --arg text "$fallback_msg" '{
@@ -1170,7 +1107,7 @@ cmd_mcp() {
                 }
               }
             }')
-            mcp_send "$resp" "tools/call:who" "daemon_unavailable"
+            mcp_send "$resp" "tools/call:${tool_name}" "daemon_unavailable"
             continue
           fi
           local err_c
@@ -1183,12 +1120,12 @@ cmd_mcp() {
               structuredContent: $r.structuredContent
             }
           }')
-          mcp_send "$resp" "tools/call:who" "$err_c"
+          mcp_send "$resp" "tools/call:${tool_name}" "$err_c"
           continue
         fi
         failed=false
         case "${args[1]}" in
-          ask | reply | tell)
+          ask | reply)
             jq -j '(.params | objects | .arguments | objects | .body | strings) // empty' <<<"$line" >"$bodyf" 2>/dev/null || : >"$bodyf"
             out=$(CODEX_THREAD_ID=${thread:-${CODEX_THREAD_ID:-}} "$self" "${args[@]:1}" <"$bodyf" 2>&1) || failed=true
             ;;

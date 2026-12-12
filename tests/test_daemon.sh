@@ -26,12 +26,12 @@ seed_two_session_herdr() {
   }' >"$MOCK_STATE/sessions.json"
   jq -cn --arg sa "$sock_a" --arg sb "$sock_b" '{
     ($sa): {result: {agents: [
-      {pane_id:"w1:p1", name:"web-a", agent:"claude", agent_status:"working", cwd:"/tmp/a1", tab_id:"t1", state_change_seq:1, tokens:{name:"web-a", short:"前端A"}},
-      {pane_id:"w1:p2", name:"db-a", agent:"codex", agent_status:"idle", cwd:"/tmp/a2", tab_id:"t2", state_change_seq:2, tokens:{name:"db-a", short:"数据A", sid:"thread-A"}}
+      {pane_id:"w1:p1", name:"web-a", agent:"claude", agent_status:"working", cwd:"/tmp/a1", tab_id:"t1", state_change_seq:1, agent_session:{value:"sess-a1"}, tokens:{name:"web-a", short:"前端A"}},
+      {pane_id:"w1:p2", name:"db-a", agent:"codex", agent_status:"idle", cwd:"/tmp/a2", tab_id:"t2", state_change_seq:2, agent_session:{value:"sess-a2"}, tokens:{name:"db-a", short:"数据A", sid:"thread-A"}}
     ]}},
     ($sb): {result: {agents: [
-      {pane_id:"w2:p1", name:"web-b", agent:"claude", agent_status:"working", cwd:"/tmp/b1", tab_id:"t1", state_change_seq:1, tokens:{name:"web-b", short:"前端B"}},
-      {pane_id:"w2:p2", name:"db-b", agent:"codex", agent_status:"working", cwd:"/tmp/b2", tab_id:"t2", state_change_seq:3, tokens:{name:"db-b", short:"数据B", sid:"thread-B"}}
+      {pane_id:"w2:p1", name:"web-b", agent:"claude", agent_status:"working", cwd:"/tmp/b1", tab_id:"t1", state_change_seq:1, agent_session:{value:"sess-b1"}, tokens:{name:"web-b", short:"前端B"}},
+      {pane_id:"w2:p2", name:"db-b", agent:"codex", agent_status:"working", cwd:"/tmp/b2", tab_id:"t2", state_change_seq:3, agent_session:{value:"sess-b2"}, tokens:{name:"db-b", short:"数据B", sid:"thread-B"}}
     ]}}
   }' >"$MOCK_STATE/session_agents.json"
   SOCK_A=$sock_a
@@ -88,7 +88,7 @@ EOF
   assert_eq "binary_missing" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "MCP missing binary must never fall back to direct herdr calls"
 
-  # 3. Unreachable daemon (unsafe 0755 runtime dir blocks daemon startup/connect) -> CLI & MCP fail explicitly, ZERO host calls
+  # 3. Unreachable daemon (unsafe 0755 runtime dir blocks daemon startup/connect) -> CLI & MCP fail explicitly, ZERO host calls (who, card, tell)
   local bad_sock_dir
   bad_sock_dir=$(mktemp -d /private/tmp/pmbad-XXXXXX)
   chmod 755 "$bad_sock_dir"
@@ -97,14 +97,29 @@ EOF
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
     PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" who 2>&1) || rc=$?
-  [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail"
-  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI must not fall back to direct herdr"
+  [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail for who"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI who must not fall back"
 
-  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{"json":true}}}' \
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" card --role "x" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail for card"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI card must not fall back"
+
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" tell db <<<'hi' 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail for tell"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI tell must not fall back"
+
+  out=$(printf '%s\n%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{"json":true}}}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"card","arguments":{"role":"x"}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"hi"}}}' \
     | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
       PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
-  assert_eq "true" "$(jq -r '.result.isError' <<<"$out")"
-  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon MCP must not fall back to direct herdr"
+  assert_eq "3" "$(jq -s 'map(select(.result.isError == true)) | length' <<<"$out")" "unreachable daemon MCP who/card/tell must all fail"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon MCP who/card/tell must not fall back to direct herdr"
 
   rm -rf "$bad_sock_dir"
 }
@@ -223,12 +238,41 @@ EOF
   assert_eq "$rust_ids" "$js_ids" "Rust hc adapter and mods/patmat/main.js must agree on every vector"
 }
 
-echo "Running Issue #6 daemon & roster contract tests..."
+test_cross_session_card_and_tell_isolation() {
+  seed_two_session_herdr
+
+  # Session alpha can update its own Chinese card and tell its own same-session peer db-a
+  local out rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH="$SOCK_A" \
+    "$PATMAT" card --name "主前端" --role "界面" --doing "联调")
+  assert_contains "$out" 'card: web-a "主前端"  |  role: 界面  |  doing: 联调'
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH="$SOCK_A" \
+    "$PATMAT" tell "数据A" <<<'same-session ping')
+  assert_contains "$out" "Delivered tell web-a-"
+
+  # Session alpha MUST NOT reach session beta by full name, label, pane id, or qualified address
+  : >"$MOCK_STATE/deliveries"
+  local tgt
+  for tgt in web-b "前端B" w2:p1 "web-b@w2:p1"; do
+    rc=0
+    out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+      HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HERDR_SOCKET_PATH="$SOCK_A" \
+      "$PATMAT" tell "$tgt" <<<'cross-session must fail' 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] || fail "cross-session tell $tgt must fail"
+  done
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/deliveries" | tr -d ' ')" "zero cross-session deliveries permitted"
+}
+
+echo "Running Issue #6 & #7 daemon, roster, card & tell contract tests..."
 run_test "daemon_shared_session_scoped_and_survives_client_exit" test_daemon_shared_session_scoped_and_survives_client_exit
 run_test "daemon_unreachable_and_missing_binary_zero_fallback" test_daemon_unreachable_and_missing_binary_zero_fallback
 run_test "mcp_single_process_codex_thread_switch_on_who_and_json" test_mcp_single_process_codex_thread_switch_on_who_and_json
 run_test "hc_r1_dsh_excluded_from_roster_and_zero_hc_send" test_hc_r1_dsh_excluded_from_roster_and_zero_hc_send
 run_test "rust_and_js_card_classifier_parity" test_rust_and_js_card_classifier_parity
+run_test "cross_session_card_and_tell_isolation" test_cross_session_card_and_tell_isolation
 
 printf 'daemon tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

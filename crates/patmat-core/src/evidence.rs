@@ -1,0 +1,490 @@
+//! Independent delivery and execution evidence classifier (rulings Q17).
+//!
+//! Delivery certainty (`delivered` vs explicit `failed` vs `unknown`) is strictly separated from
+//! execution progress (`unknown`, `started`, `blocked`, `turn_ended`). A sequence advance, turn
+//! change, or visible screen marker without a confirmed host receipt is NEVER promoted to
+//! `delivered`, and uncertain delivery is never retried automatically.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::error::{ErrorCode, PatmatError};
+
+/// Persisted delivery state dimension (rulings Q8, Q17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    Sending,
+    Delivered,
+    Failed,
+    Unknown,
+}
+
+impl DeliveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryState::Queued => "queued",
+            DeliveryState::Sending => "sending",
+            DeliveryState::Delivered => "delivered",
+            DeliveryState::Failed => "failed",
+            DeliveryState::Unknown => "unknown",
+        }
+    }
+}
+
+/// Persisted execution state dimension (rulings Q8, Q17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionState {
+    Unknown,
+    Started,
+    Blocked,
+    TurnEnded,
+}
+
+impl ExecutionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionState::Unknown => "unknown",
+            ExecutionState::Started => "started",
+            ExecutionState::Blocked => "blocked",
+            ExecutionState::TurnEnded => "turn_ended",
+        }
+    }
+}
+
+/// Guidance strings prescribed by rulings Q17.
+pub const GUIDANCE_FAILED: &str =
+    "The host rejected delivery. Resolve the reported cause before submitting again.";
+pub const GUIDANCE_UNKNOWN: &str = "Delivery could not be confirmed. Check the original target and request ID before deciding whether to resend.";
+pub const GUIDANCE_DELIVERED: &str = "Delivered means the host acknowledged delivery. Execution and reply remain independently tracked.";
+
+/// Raw host observations captured during one `herdr agent prompt` attempt (plus at most one
+/// read-only inspection on inconclusive outcomes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HerdrDeliveryObservation {
+    PromptAccepted {
+        observed_working: bool,
+    },
+    ExplicitBlocked {
+        message: String,
+    },
+    StalledOrTimeout {
+        host_code: String,
+        seq_before: Option<i64>,
+        seq_after: Option<i64>,
+        observed_status: Option<String>,
+        marker_on_screen: Option<bool>,
+    },
+    TransportLost {
+        message: String,
+    },
+    ExplicitRejected {
+        host_code: Option<String>,
+        message: String,
+    },
+}
+
+/// Read-only follow-up observation after `hc send` returned `{"started":false}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HcFollowupObservation {
+    pub live: Option<bool>,
+    pub exited_to_shell: bool,
+    pub observed_status: Option<String>,
+    pub turn_before: Option<i64>,
+    pub turn_after: Option<i64>,
+    pub marker_on_screen: Option<bool>,
+}
+
+/// Raw host observations captured during one `hc send` attempt (plus at most one read-only
+/// inspection when `started == Some(false)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HcDeliveryObservation {
+    SendAccepted {
+        started: Option<bool>,
+        followup: Option<HcFollowupObservation>,
+    },
+    ExplicitBlocked {
+        message: String,
+    },
+    TransportLost {
+        message: String,
+    },
+    ExplicitRejected {
+        host_code: Option<String>,
+        message: String,
+    },
+}
+
+/// Classified delivery outcome for storage and client error mapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeliveryClassification {
+    pub delivery: DeliveryState,
+    pub execution: ExecutionState,
+    pub host_code: Option<String>,
+    pub evidence: Value,
+    pub error_code: Option<ErrorCode>,
+    pub message: String,
+    pub next_step: Option<String>,
+}
+
+impl DeliveryClassification {
+    /// Convert a non-delivered outcome into a Q20 structured `PatmatError`.
+    pub fn into_error(
+        &self,
+        host: &str,
+        target: &str,
+        request_id: &str,
+        operation_id: &str,
+    ) -> Option<PatmatError> {
+        let code = self.error_code?;
+        let mut err = PatmatError::new(code, self.message.clone())
+            .with_stage("delivery")
+            .with_host(host)
+            .with_target(target)
+            .with_request_id(request_id)
+            .with_operation_id(operation_id)
+            .with_delivery(self.delivery.as_str());
+        if let Some(next) = &self.next_step {
+            err = err.with_next_step(next.clone());
+        }
+        Some(err)
+    }
+}
+
+/// Classify a `herdr` delivery observation per rulings Q17.
+///
+/// Crucially: `agent_prompt_stalled` or `timeout` WITHOUT a host receipt is ALWAYS `unknown`,
+/// even when `state_change_seq` advanced or the marker is visible on screen.
+pub fn classify_herdr_delivery(
+    target_label: &str,
+    obs: &HerdrDeliveryObservation,
+) -> DeliveryClassification {
+    match obs {
+        HerdrDeliveryObservation::PromptAccepted { observed_working } => DeliveryClassification {
+            delivery: DeliveryState::Delivered,
+            execution: if *observed_working {
+                ExecutionState::Started
+            } else {
+                ExecutionState::Unknown
+            },
+            host_code: None,
+            evidence: json!({
+                "host": "herdr",
+                "receipt": true,
+                "observed_working": observed_working,
+            }),
+            error_code: None,
+            message: GUIDANCE_DELIVERED.to_string(),
+            next_step: None,
+        },
+        HerdrDeliveryObservation::ExplicitBlocked { message } => DeliveryClassification {
+            delivery: DeliveryState::Failed,
+            execution: ExecutionState::Blocked,
+            host_code: Some("agent_blocked".into()),
+            evidence: json!({
+                "host": "herdr",
+                "receipt": false,
+                "host_code": "agent_blocked",
+            }),
+            error_code: Some(ErrorCode::Blocked),
+            message: format!(
+                "{target_label} is stopped at a confirmation or question prompt (blocked); the message was not delivered ({message})."
+            ),
+            next_step: Some(format!(
+                "Ask the user to handle that pane, then resend. {GUIDANCE_FAILED}"
+            )),
+        },
+        HerdrDeliveryObservation::StalledOrTimeout {
+            host_code,
+            seq_before,
+            seq_after,
+            observed_status,
+            marker_on_screen,
+        } => {
+            let seq_advanced = match (seq_before, seq_after) {
+                (Some(b), Some(a)) => a != b,
+                _ => false,
+            };
+            let execution = match observed_status.as_deref() {
+                Some("blocked") => ExecutionState::Blocked,
+                _ => ExecutionState::Unknown,
+            };
+            let detail = if *marker_on_screen == Some(true) {
+                format!(
+                    "The message is on {target_label}'s screen, but host delivery receipt was not confirmed ({host_code})."
+                )
+            } else if seq_advanced {
+                format!(
+                    "Delivery to {target_label} timed out without a receipt ({host_code}); state_change_seq changed, which does not confirm delivery."
+                )
+            } else {
+                format!(
+                    "Delivery to {target_label} could not be confirmed ({host_code}); no automatic retry was performed."
+                )
+            };
+            DeliveryClassification {
+                delivery: DeliveryState::Unknown,
+                execution,
+                host_code: Some(host_code.clone()),
+                evidence: json!({
+                    "host": "herdr",
+                    "receipt": false,
+                    "host_code": host_code,
+                    "seq_before": seq_before,
+                    "seq_after": seq_after,
+                    "seq_advanced": seq_advanced,
+                    "observed_status": observed_status,
+                    "marker_on_screen": marker_on_screen,
+                }),
+                error_code: Some(ErrorCode::DeliveryUnknown),
+                message: detail,
+                next_step: Some(GUIDANCE_UNKNOWN.to_string()),
+            }
+        }
+        HerdrDeliveryObservation::TransportLost { message } => DeliveryClassification {
+            delivery: DeliveryState::Unknown,
+            execution: ExecutionState::Unknown,
+            host_code: Some("transport_lost".into()),
+            evidence: json!({
+                "host": "herdr",
+                "receipt": false,
+                "transport_lost": true,
+            }),
+            error_code: Some(ErrorCode::DeliveryUnknown),
+            message: format!(
+                "Connection to herdr was lost after dispatch to {target_label} began: {message}"
+            ),
+            next_step: Some(GUIDANCE_UNKNOWN.to_string()),
+        },
+        HerdrDeliveryObservation::ExplicitRejected { host_code, message } => {
+            DeliveryClassification {
+                delivery: DeliveryState::Failed,
+                execution: ExecutionState::Unknown,
+                host_code: host_code.clone(),
+                evidence: json!({
+                    "host": "herdr",
+                    "receipt": false,
+                    "host_code": host_code,
+                }),
+                error_code: Some(ErrorCode::DeliveryFailed),
+                message: format!("Delivery to {target_label} failed: {message}"),
+                next_step: Some(GUIDANCE_FAILED.to_string()),
+            }
+        }
+    }
+}
+
+/// Classify an `hc` delivery observation per rulings Q17.
+pub fn classify_hc_delivery(
+    target_label: &str,
+    addr: &str,
+    obs: &HcDeliveryObservation,
+) -> DeliveryClassification {
+    match obs {
+        HcDeliveryObservation::SendAccepted {
+            started: Some(true),
+            ..
+        } => DeliveryClassification {
+            delivery: DeliveryState::Delivered,
+            execution: ExecutionState::Started,
+            host_code: None,
+            evidence: json!({
+                "host": "hc",
+                "receipt": true,
+                "started": true,
+            }),
+            error_code: None,
+            message: GUIDANCE_DELIVERED.to_string(),
+            next_step: None,
+        },
+        HcDeliveryObservation::SendAccepted { started: None, .. } => DeliveryClassification {
+            delivery: DeliveryState::Delivered,
+            execution: ExecutionState::Unknown,
+            host_code: None,
+            evidence: json!({
+                "host": "hc",
+                "receipt": true,
+                "started": Value::Null,
+            }),
+            error_code: None,
+            message: GUIDANCE_DELIVERED.to_string(),
+            next_step: None,
+        },
+        HcDeliveryObservation::SendAccepted {
+            started: Some(false),
+            followup,
+        } => {
+            let f = followup.clone().unwrap_or_default();
+            let turn_advanced = match (f.turn_before, f.turn_after) {
+                (Some(b), Some(a)) => a != b,
+                _ => false,
+            };
+            let execution = match f.observed_status.as_deref() {
+                Some("working") => ExecutionState::Started,
+                Some("blocked") => ExecutionState::Blocked,
+                _ => ExecutionState::Unknown,
+            };
+            let detail = if f.exited_to_shell || f.live == Some(false) {
+                format!(
+                    "{target_label} is no longer running an agent (terminal {addr}); delivery outcome is unknown and was not retried."
+                )
+            } else if f.marker_on_screen == Some(true) {
+                format!(
+                    "The message is on {target_label}'s screen (terminal {addr}), but hc reported started=false."
+                )
+            } else {
+                format!(
+                    "hc send to {target_label} (terminal {addr}) returned started=false; delivery could not be confirmed and was not retried."
+                )
+            };
+            DeliveryClassification {
+                delivery: DeliveryState::Unknown,
+                execution,
+                host_code: Some("not_started".into()),
+                evidence: json!({
+                    "host": "hc",
+                    "receipt": false,
+                    "started": false,
+                    "live": f.live,
+                    "exited_to_shell": f.exited_to_shell,
+                    "observed_status": f.observed_status,
+                    "turn_before": f.turn_before,
+                    "turn_after": f.turn_after,
+                    "turn_advanced": turn_advanced,
+                    "marker_on_screen": f.marker_on_screen,
+                }),
+                error_code: Some(ErrorCode::DeliveryUnknown),
+                message: detail,
+                next_step: Some(GUIDANCE_UNKNOWN.to_string()),
+            }
+        }
+        HcDeliveryObservation::ExplicitBlocked { message } => DeliveryClassification {
+            delivery: DeliveryState::Failed,
+            execution: ExecutionState::Blocked,
+            host_code: Some("blocked".into()),
+            evidence: json!({
+                "host": "hc",
+                "receipt": false,
+                "host_code": "blocked",
+            }),
+            error_code: Some(ErrorCode::Blocked),
+            message: format!(
+                "{target_label} is stopped at a confirmation or question prompt (blocked); the message was not delivered ({message})."
+            ),
+            next_step: Some(format!(
+                "Ask the user to handle that terminal, then resend. {GUIDANCE_FAILED}"
+            )),
+        },
+        HcDeliveryObservation::TransportLost { message } => DeliveryClassification {
+            delivery: DeliveryState::Unknown,
+            execution: ExecutionState::Unknown,
+            host_code: Some("transport_lost".into()),
+            evidence: json!({
+                "host": "hc",
+                "receipt": false,
+                "transport_lost": true,
+            }),
+            error_code: Some(ErrorCode::DeliveryUnknown),
+            message: format!(
+                "Connection to herdr-core was lost after dispatch to {target_label} began: {message}"
+            ),
+            next_step: Some(GUIDANCE_UNKNOWN.to_string()),
+        },
+        HcDeliveryObservation::ExplicitRejected { host_code, message } => DeliveryClassification {
+            delivery: DeliveryState::Failed,
+            execution: ExecutionState::Unknown,
+            host_code: host_code.clone(),
+            evidence: json!({
+                "host": "hc",
+                "receipt": false,
+                "host_code": host_code,
+            }),
+            error_code: Some(ErrorCode::DeliveryFailed),
+            message: format!("Delivery to {target_label} failed: {message}"),
+            next_step: Some(GUIDANCE_FAILED.to_string()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn herdr_stalled_seq_advance_and_screen_marker_are_always_unknown() {
+        let c = classify_herdr_delivery(
+            "db",
+            &HerdrDeliveryObservation::StalledOrTimeout {
+                host_code: "agent_prompt_stalled".into(),
+                seq_before: Some(5),
+                seq_after: Some(6),
+                observed_status: Some("idle".into()),
+                marker_on_screen: Some(true),
+            },
+        );
+        assert_eq!(c.delivery, DeliveryState::Unknown);
+        assert_eq!(c.error_code, Some(ErrorCode::DeliveryUnknown));
+        assert_eq!(c.evidence["seq_advanced"], true);
+        assert_eq!(c.evidence["marker_on_screen"], true);
+    }
+
+    #[test]
+    fn herdr_blocked_is_explicit_failed_with_blocked_execution() {
+        let c = classify_herdr_delivery(
+            "db",
+            &HerdrDeliveryObservation::ExplicitBlocked {
+                message: "awaiting approval".into(),
+            },
+        );
+        assert_eq!(c.delivery, DeliveryState::Failed);
+        assert_eq!(c.execution, ExecutionState::Blocked);
+        assert_eq!(c.error_code, Some(ErrorCode::Blocked));
+    }
+
+    #[test]
+    fn hc_started_true_and_null_deliver_while_started_false_is_unknown() {
+        let ok = classify_hc_delivery(
+            "api",
+            "t2",
+            &HcDeliveryObservation::SendAccepted {
+                started: Some(true),
+                followup: None,
+            },
+        );
+        assert_eq!(ok.delivery, DeliveryState::Delivered);
+        assert_eq!(ok.execution, ExecutionState::Started);
+        assert_eq!(ok.error_code, None);
+
+        let null_started = classify_hc_delivery(
+            "api",
+            "t2",
+            &HcDeliveryObservation::SendAccepted {
+                started: None,
+                followup: None,
+            },
+        );
+        assert_eq!(null_started.delivery, DeliveryState::Delivered);
+        assert_eq!(null_started.execution, ExecutionState::Unknown);
+
+        let shell_exit = classify_hc_delivery(
+            "api",
+            "t2",
+            &HcDeliveryObservation::SendAccepted {
+                started: Some(false),
+                followup: Some(HcFollowupObservation {
+                    live: Some(true),
+                    exited_to_shell: true,
+                    observed_status: None,
+                    turn_before: Some(4),
+                    turn_after: Some(4),
+                    marker_on_screen: None,
+                }),
+            },
+        );
+        assert_eq!(shell_exit.delivery, DeliveryState::Unknown);
+        assert_eq!(shell_exit.error_code, Some(ErrorCode::DeliveryUnknown));
+        assert!(shell_exit.message.contains("no longer running an agent"));
+    }
+}

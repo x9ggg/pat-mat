@@ -285,6 +285,91 @@ pub struct WhoResult {
     pub session: SessionSummary,
 }
 
+/// Arguments for the `card` IPC method (Issue #7; rulings Q13).
+/// Each optional field distinguishes omitted (`None` = keep existing) from empty (`Some("")` = clear).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+}
+
+/// Result of the `card` IPC method.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardResult {
+    pub operation_id: String,
+    pub instance_id: Option<String>,
+    pub pane_id: String,
+    pub full_name: String,
+    pub short: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    /// Exact host-normalized agent object read back after updating the card.
+    pub agent: Value,
+    pub session: SessionSummary,
+}
+
+impl CardResult {
+    /// Baseline one-line card confirmation printed by `patmat card`.
+    pub fn cli_line(&self) -> String {
+        let short_part = match self.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let role = self
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        let doing = self
+            .doing
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        format!(
+            "card: {}{}  |  role: {}  |  doing: {}",
+            self.full_name, short_part, role, doing
+        )
+    }
+}
+
+/// Arguments for the `tell` IPC method (Issue #7; rulings Q13, Q14, Q17, Q19).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TellArgs {
+    pub to: String,
+    pub body: String,
+}
+
+/// Result of the `tell` IPC method.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TellResult {
+    pub id: String,
+    pub operation_id: String,
+    pub from_instance_id: String,
+    pub from_address: String,
+    pub to_instance_id: String,
+    pub to_pane_id: String,
+    pub to_address: String,
+    pub to_brief: String,
+    pub delivery: String,
+    pub execution: String,
+    pub session: SessionSummary,
+}
+
+impl TellResult {
+    /// Baseline one-line confirmation printed by `patmat tell` when delivery is confirmed.
+    pub fn cli_line(&self) -> String {
+        format!("Delivered tell {} → {}.", self.id, self.to_brief)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatusResult {
     pub daemon_id: String,

@@ -183,7 +183,11 @@ case "${1:-}" in
         ;;
       get)
         target=$1
-        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          out=$(jq -c --arg sock "$HERDR_SOCKET_PATH" --arg t "$target" '((.[$sock] // {"result":{"agents":[]}}).result.agents | map(select(.pane_id == $t or .name == $t)))[0] // empty | {result:{agent:.}}' "$state/session_agents.json")
+        else
+          out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        fi
         if [ -z "$out" ]; then
           printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
           exit 1
@@ -192,13 +196,23 @@ case "${1:-}" in
         ;;
       rename)
         pane=$1 newname=$2
-        if jq -e --arg n "$newname" --arg p "$pane" 'any(.result.agents[]; .pane_id != $p and .name == $n)' "$state/agents.json" >/dev/null; then
-          printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$newname" >&2
-          exit 1
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          if jq -e --arg sock "$HERDR_SOCKET_PATH" --arg n "$newname" --arg p "$pane" 'any((.[$sock].result.agents // [])[]; .pane_id != $p and .name == $n)' "$state/session_agents.json" >/dev/null; then
+            printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$newname" >&2
+            exit 1
+          fi
+          tmp=$(mktemp)
+          jq --arg sock "$HERDR_SOCKET_PATH" --arg p "$pane" --arg n "$newname" '.[$sock].result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/session_agents.json" >"$tmp"
+          mv "$tmp" "$state/session_agents.json"
+        else
+          if jq -e --arg n "$newname" --arg p "$pane" 'any(.result.agents[]; .pane_id != $p and .name == $n)' "$state/agents.json" >/dev/null; then
+            printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$newname" >&2
+            exit 1
+          fi
+          tmp=$(mktemp)
+          jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
         fi
-        tmp=$(mktemp)
-        jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
-        mv "$tmp" "$state/agents.json"
         printf '{"result":{"ok":true}}\n'
         ;;
       prompt)
@@ -207,7 +221,11 @@ case "${1:-}" in
         mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
         # herdr writes the text unless the agent is blocked; record which pane it went into.
         if [ "$mode" != blocked ]; then
-          pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/agents.json")
+          if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+            pane=$(jq -r --arg sock "$HERDR_SOCKET_PATH" --arg t "$target" '[((.[$sock] // {"result":{"agents":[]}}).result.agents[]) | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/session_agents.json")
+          else
+            pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/agents.json")
+          fi
           jq -cn --arg pane "$pane" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
         fi
         case "$mode" in
@@ -255,7 +273,7 @@ case "${1:-}" in
         fi
         tmp=$(mktemp)
         jq --arg n "$name" --arg k "$kind" --arg p "$pane" \
-          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:"tab-new", state_change_seq:1, tokens:{}}]' \
+          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:"tab-new", state_change_seq:1, agent_session:{value:("sess-" + $p)}, tokens:{}}]' \
           "$state/agents.json" >"$tmp"
         mv "$tmp" "$state/agents.json"
         if [ "$mode" = not_ready ]; then
@@ -277,32 +295,61 @@ case "${1:-}" in
         pane=$1
         shift
         tmp=$(mktemp)
-        cp "$state/agents.json" "$tmp"
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --token)
-              kv=$2
-              k=${kv%%=*}
-              v=${kv#*=}
-              jq --arg p "$pane" --arg k "$k" --arg v "$v" \
-                '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
-              mv "$tmp.2" "$tmp"
-              shift 2
-              ;;
-            --clear-token)
-              k=$2
-              jq --arg p "$pane" --arg k "$k" \
-                '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
-              mv "$tmp.2" "$tmp"
-              shift 2
-              ;;
-            --source | --ttl-ms)
-              shift 2
-              ;;
-            *) shift ;;
-          esac
-        done
-        mv "$tmp" "$state/agents.json"
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          cp "$state/session_agents.json" "$tmp"
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --token)
+                kv=$2
+                k=${kv%%=*}
+                v=${kv#*=}
+                jq --arg sock "$HERDR_SOCKET_PATH" --arg p "$pane" --arg k "$k" --arg v "$v" \
+                  '.[$sock].result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --clear-token)
+                k=$2
+                jq --arg sock "$HERDR_SOCKET_PATH" --arg p "$pane" --arg k "$k" \
+                  '.[$sock].result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --source | --ttl-ms)
+                shift 2
+                ;;
+              *) shift ;;
+            esac
+          done
+          mv "$tmp" "$state/session_agents.json"
+        else
+          cp "$state/agents.json" "$tmp"
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --token)
+                kv=$2
+                k=${kv%%=*}
+                v=${kv#*=}
+                jq --arg p "$pane" --arg k "$k" --arg v "$v" \
+                  '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --clear-token)
+                k=$2
+                jq --arg p "$pane" --arg k "$k" \
+                  '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --source | --ttl-ms)
+                shift 2
+                ;;
+              *) shift ;;
+            esac
+          done
+          mv "$tmp" "$state/agents.json"
+        fi
         printf '{"result":{"ok":true}}\n'
         ;;
       close)
@@ -443,7 +490,7 @@ case "${1:-}" in
     jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
       --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
       --arg parent "${HC_TERMINAL_ID:-}" \
-      '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
+      '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, pid:42099, created_ms:1700000099000, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
       "$state/terminals.json" >"$tmp"
     mv "$tmp" "$state/terminals.json"
     printf '{"address":"%s"}\n' "$addr"
