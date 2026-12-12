@@ -384,6 +384,56 @@ pub struct DaemonStatusResult {
     pub active_connections: usize,
 }
 
+/// Parameters for IPC `doctor` diagnostics (rulings Q26).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorParams {
+    /// Optional caller claims when running inside a host; `None` in an ordinary terminal.
+    #[serde(default)]
+    pub caller: Option<CallerClaims>,
+    /// Passive mode: do not run host commands that could wake a host service.
+    #[serde(default)]
+    pub no_start: bool,
+}
+
+/// Read-only summary of unconfirmed or failed delivery rows in the daemon store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorDeliverySummary {
+    pub unknown_deliveries: usize,
+    pub unknown_notifications: usize,
+    pub failed_deliveries: usize,
+}
+
+/// Read-only summary of a paired desktop management client (never includes credential material).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorManagementClientInfo {
+    pub client_id: String,
+    pub client_type: String,
+    pub display_name: String,
+    pub paired_at: i64,
+    pub revoked_at: Option<i64>,
+    pub active_connections: usize,
+}
+
+/// Daemon-side diagnostic payload returned by IPC `doctor` (rulings Q26).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorDaemonResult {
+    pub daemon_id: String,
+    pub pid: u32,
+    pub proto: u32,
+    pub daemon_version: String,
+    pub schema_version: i64,
+    pub socket: String,
+    pub state_dir: String,
+    pub test_mode: bool,
+    pub herdr_bin: Option<String>,
+    pub hc_bin: Option<String>,
+    pub host_checks: Vec<patmat_core::doctor::DoctorCheck>,
+    pub identity_checks: Vec<patmat_core::doctor::DoctorCheck>,
+    pub delivery_summary: DoctorDeliverySummary,
+    pub management_clients: Vec<DoctorManagementClientInfo>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

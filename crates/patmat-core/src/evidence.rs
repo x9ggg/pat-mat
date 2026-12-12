@@ -8,30 +8,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::{ErrorCode, PatmatError};
+use crate::error::{DeliveryCertainty, ErrorCode, PatmatError};
 
-/// Persisted delivery state dimension (rulings Q8, Q17).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryState {
-    Queued,
-    Sending,
-    Delivered,
-    Failed,
-    Unknown,
-}
-
-impl DeliveryState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DeliveryState::Queued => "queued",
-            DeliveryState::Sending => "sending",
-            DeliveryState::Delivered => "delivered",
-            DeliveryState::Failed => "failed",
-            DeliveryState::Unknown => "unknown",
-        }
-    }
-}
+/// Persisted delivery state dimension (rulings Q8, Q17) — unified with Q20 `DeliveryCertainty`.
+pub type DeliveryState = DeliveryCertainty;
 
 /// Persisted execution state dimension (rulings Q8, Q17).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +125,7 @@ impl DeliveryClassification {
             .with_target(target)
             .with_request_id(request_id)
             .with_operation_id(operation_id)
-            .with_delivery(self.delivery.as_str());
+            .with_delivery(self.delivery);
         if let Some(next) = &self.next_step {
             err = err.with_next_step(next.clone());
         }

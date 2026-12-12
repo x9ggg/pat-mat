@@ -6,6 +6,7 @@
 
 pub mod card;
 pub mod control;
+pub mod doctor;
 pub mod tell;
 pub mod who;
 
@@ -38,12 +39,12 @@ pub fn dispatch(state: &DaemonState, peer: PeerCreds, req: RpcRequest) -> RpcRes
         Method::Who => who::handle_who(state, peer, req.params),
         Method::Card => card::handle_card(state, peer, req.params),
         Method::Tell => tell::handle_tell(state, peer, req.params),
+        Method::Doctor => doctor::handle_doctor(state, peer, req.params),
         // Downstream Phase 1 tickets register their handlers here:
         //   #8:  Method::Ask, Method::Reply
         //   #9:  Method::GetResult
         //   #10: Method::Spawn, Method::Dismiss
         //   #11: Method::Manage*, Method::ListAgents, Method::AskAgent
-        //   #12: Method::Doctor
         //   #13: Method::Selftest
         _ => Err(RpcError::application(
             &PatmatError::new(

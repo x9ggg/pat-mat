@@ -115,9 +115,206 @@ impl<'de> Deserialize<'de> for ErrorCode {
     }
 }
 
+/// Delivery certainty dimension (rulings Q17, Q20). Kept independent from execution, answer,
+/// and acceptance so uncertain delivery never triggers blind retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryCertainty {
+    Queued,
+    Sending,
+    Delivered,
+    Failed,
+    Unknown,
+}
+
+impl DeliveryCertainty {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryCertainty::Queued => "queued",
+            DeliveryCertainty::Sending => "sending",
+            DeliveryCertainty::Delivered => "delivered",
+            DeliveryCertainty::Failed => "failed",
+            DeliveryCertainty::Unknown => "unknown",
+        }
+    }
+
+    /// Canonical user-facing guidance for this delivery certainty (rulings Q17).
+    pub fn guidance(self) -> &'static str {
+        match self {
+            DeliveryCertainty::Failed => {
+                "The host rejected delivery. Resolve the reported cause before submitting again."
+            }
+            DeliveryCertainty::Unknown => {
+                "Delivery could not be confirmed. Check the original target and request ID before deciding whether to resend."
+            }
+            DeliveryCertainty::Delivered => {
+                "Delivered means the host acknowledged delivery. Execution and reply remain independently tracked."
+            }
+            DeliveryCertainty::Queued => "The request was durably queued and awaits host dispatch.",
+            DeliveryCertainty::Sending => {
+                "Host dispatch started; check the original target and request ID before retrying."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryCertainty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ErrorCode {
+    /// Canonical diagnostic stage for this error code (rulings Q20, Q26).
+    pub fn default_stage(self) -> &'static str {
+        match self {
+            ErrorCode::InstallFailed | ErrorCode::BinaryMissing => "install",
+            ErrorCode::DoctorFailed => "doctor",
+            ErrorCode::InternalError => "internal",
+            ErrorCode::Usage
+            | ErrorCode::InvalidArgument
+            | ErrorCode::InvalidId
+            | ErrorCode::InvalidBody
+            | ErrorCode::MessageTooLarge
+            | ErrorCode::UnsupportedKind
+            | ErrorCode::SelfTarget => "input",
+            ErrorCode::NotInHost | ErrorCode::MissingPane => "identity",
+            ErrorCode::DaemonUnavailable | ErrorCode::DaemonStopping | ErrorCode::Busy => "daemon",
+            ErrorCode::ProtocolMismatch | ErrorCode::IpcError => "ipc",
+            ErrorCode::HostUnavailable | ErrorCode::HostUnsupported => "host",
+            ErrorCode::TargetNotFound | ErrorCode::AmbiguousTarget => "routing",
+            ErrorCode::UnknownId | ErrorCode::LegacyUnlinked | ErrorCode::RequestExpired => {
+                "request"
+            }
+            ErrorCode::Blocked
+            | ErrorCode::DeliveryFailed
+            | ErrorCode::TargetGone
+            | ErrorCode::DeliveryUnknown
+            | ErrorCode::OperationUnknown => "delivery",
+            ErrorCode::WaitTimeout => "wait",
+            ErrorCode::AuthDenied | ErrorCode::NotAuthorized | ErrorCode::CredentialRevoked => {
+                "auth"
+            }
+            ErrorCode::NotRecipient
+            | ErrorCode::StaleInstance
+            | ErrorCode::IdentityAmbiguous
+            | ErrorCode::IdentityUnverified
+            | ErrorCode::TargetMismatch
+            | ErrorCode::NotParent => "identity",
+            ErrorCode::StoreFailure
+            | ErrorCode::StoreCorrupt
+            | ErrorCode::SchemaTooNew
+            | ErrorCode::SchemaMigrationFailed
+            | ErrorCode::SchemaBackupFailed
+            | ErrorCode::IdGenerationFailed => "store",
+            ErrorCode::AlreadyAnswered | ErrorCode::OperationConflict | ErrorCode::ChildWorking => {
+                "state"
+            }
+            ErrorCode::ClientUnsupported | ErrorCode::CapabilityUnverified => "capability",
+            ErrorCode::SelftestIncomplete => "selftest",
+        }
+    }
+
+    /// Canonical delivery certainty implied by this error code, when applicable (rulings Q17, Q20).
+    pub fn default_delivery(self) -> Option<DeliveryCertainty> {
+        match self {
+            ErrorCode::Blocked
+            | ErrorCode::DeliveryFailed
+            | ErrorCode::TargetGone
+            | ErrorCode::LegacyUnlinked
+            | ErrorCode::UnknownId
+            | ErrorCode::RequestExpired => Some(DeliveryCertainty::Failed),
+            ErrorCode::DeliveryUnknown | ErrorCode::OperationUnknown => {
+                Some(DeliveryCertainty::Unknown)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical recovery next step for this error code, when no more specific guidance was given.
+    pub fn default_next_step(self) -> Option<&'static str> {
+        match self {
+            ErrorCode::InstallFailed | ErrorCode::BinaryMissing => Some("Run patmat install."),
+            ErrorCode::DoctorFailed => {
+                Some("Fix each item marked !! above, then rerun patmat doctor.")
+            }
+            ErrorCode::NotInHost | ErrorCode::MissingPane => {
+                Some("Start this agent inside herdr or the Herdr app, then retry.")
+            }
+            ErrorCode::DaemonUnavailable | ErrorCode::DaemonStopping | ErrorCode::IpcError => {
+                Some("Run patmat doctor --no-start, then patmat daemon run to diagnose.")
+            }
+            ErrorCode::ProtocolMismatch => {
+                Some("Restart the daemon with the matching installation (patmat daemon restart).")
+            }
+            ErrorCode::Busy => Some("Wait briefly and retry the command."),
+            ErrorCode::HostUnavailable | ErrorCode::HostUnsupported => {
+                Some("Run patmat doctor --no-start to check host availability and versions.")
+            }
+            ErrorCode::TargetNotFound | ErrorCode::AmbiguousTarget => {
+                Some("Run patmat who to inspect live targets and retry with a unique name or pane.")
+            }
+            ErrorCode::LegacyUnlinked | ErrorCode::UnknownId | ErrorCode::RequestExpired => Some(
+                "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+            ),
+            ErrorCode::Blocked | ErrorCode::DeliveryFailed | ErrorCode::TargetGone => {
+                Some(DeliveryCertainty::Failed.guidance())
+            }
+            ErrorCode::DeliveryUnknown | ErrorCode::OperationUnknown => {
+                Some(DeliveryCertainty::Unknown.guidance())
+            }
+            ErrorCode::WaitTimeout => Some(
+                "The request remains open; run patmat result <id> later to retrieve the reply.",
+            ),
+            ErrorCode::IdentityAmbiguous | ErrorCode::IdentityUnverified => {
+                Some("Run patmat doctor to inspect current host and pane identity.")
+            }
+            ErrorCode::StaleInstance => Some(
+                "Run patmat who to find the current target instance before sending a new request.",
+            ),
+            ErrorCode::SchemaTooNew => {
+                Some("Upgrade patmat to a version supporting this database schema.")
+            }
+            ErrorCode::ChildWorking => {
+                Some("Wait for the sub-agent to finish, or pass --force to abort it.")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Optional correlation IDs kept behind an `Option<Box<_>>` so `PatmatError` stays compact
+/// (< 128 bytes) while serializing flat Q20 `request_id` and `operation_id` fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ErrorCorrelation {
+    request_id: Option<Box<str>>,
+    operation_id: Option<Box<str>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PatmatErrorWire {
+    code: ErrorCode,
+    exit_code: i32,
+    #[serde(default)]
+    stage: Option<Box<str>>,
+    #[serde(default)]
+    host: Option<Box<str>>,
+    #[serde(default)]
+    target: Option<Box<str>>,
+    #[serde(default)]
+    request_id: Option<Box<str>>,
+    #[serde(default)]
+    operation_id: Option<Box<str>>,
+    #[serde(default)]
+    delivery: Option<DeliveryCertainty>,
+    message: String,
+    #[serde(default)]
+    next_step: Option<Box<str>>,
+}
+
 /// A structured application error (the Q20 `error` object). Unavailable fields are `None` and
 /// serialize as `null`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct PatmatError {
     pub code: ErrorCode,
@@ -125,14 +322,56 @@ pub struct PatmatError {
     pub stage: Option<Box<str>>,
     pub host: Option<Box<str>>,
     pub target: Option<Box<str>>,
-    #[serde(default)]
-    pub request_id: Option<Box<str>>,
-    #[serde(default)]
-    pub operation_id: Option<Box<str>>,
-    #[serde(default)]
-    pub delivery: Option<Box<str>>,
+    pub delivery: Option<DeliveryCertainty>,
     pub message: String,
     pub next_step: Option<Box<str>>,
+    correlation: Option<Box<ErrorCorrelation>>,
+}
+
+impl Serialize for PatmatError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = PatmatErrorWire {
+            code: self.code,
+            exit_code: self.exit_code,
+            stage: self.stage.clone(),
+            host: self.host.clone(),
+            target: self.target.clone(),
+            request_id: self.correlation.as_ref().and_then(|c| c.request_id.clone()),
+            operation_id: self
+                .correlation
+                .as_ref()
+                .and_then(|c| c.operation_id.clone()),
+            delivery: self.delivery,
+            message: self.message.clone(),
+            next_step: self.next_step.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PatmatError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PatmatErrorWire::deserialize(deserializer)?;
+        let correlation = if wire.request_id.is_some() || wire.operation_id.is_some() {
+            Some(Box::new(ErrorCorrelation {
+                request_id: wire.request_id,
+                operation_id: wire.operation_id,
+            }))
+        } else {
+            None
+        };
+        Ok(PatmatError {
+            code: wire.code,
+            exit_code: wire.exit_code,
+            stage: wire.stage,
+            host: wire.host,
+            target: wire.target,
+            delivery: wire.delivery,
+            message: wire.message,
+            next_step: wire.next_step,
+            correlation,
+        })
+    }
 }
 
 impl PatmatError {
@@ -143,11 +382,10 @@ impl PatmatError {
             stage: None,
             host: None,
             target: None,
-            request_id: None,
-            operation_id: None,
             delivery: None,
             message: message.into(),
             next_step: None,
+            correlation: None,
         }
     }
 
@@ -167,17 +405,35 @@ impl PatmatError {
     }
 
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        self.request_id = Some(request_id.into().into_boxed_str());
+        let corr = self
+            .correlation
+            .get_or_insert_with(|| Box::new(ErrorCorrelation::default()));
+        corr.request_id = Some(request_id.into().into_boxed_str());
         self
     }
 
     pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
-        self.operation_id = Some(operation_id.into().into_boxed_str());
+        let corr = self
+            .correlation
+            .get_or_insert_with(|| Box::new(ErrorCorrelation::default()));
+        corr.operation_id = Some(operation_id.into().into_boxed_str());
         self
     }
 
-    pub fn with_delivery(mut self, delivery: impl Into<String>) -> Self {
-        self.delivery = Some(delivery.into().into_boxed_str());
+    pub fn request_id(&self) -> Option<&str> {
+        self.correlation
+            .as_ref()
+            .and_then(|c| c.request_id.as_deref())
+    }
+
+    pub fn operation_id(&self) -> Option<&str> {
+        self.correlation
+            .as_ref()
+            .and_then(|c| c.operation_id.as_deref())
+    }
+
+    pub fn with_delivery(mut self, delivery: DeliveryCertainty) -> Self {
+        self.delivery = Some(delivery);
         self
     }
 
@@ -186,12 +442,55 @@ impl PatmatError {
         self
     }
 
-    /// The text a CLI prints to stderr: `patmat: <code>: <message>` and an optional next step.
-    pub fn cli_text(&self) -> String {
-        match &self.next_step {
-            Some(next) => format!("patmat: {}: {}\n{}", self.code, self.message, next),
-            None => format!("patmat: {}: {}", self.code, self.message),
+    /// Fill in missing canonical `stage`, `delivery`, and `next_step` defaults from `self.code`
+    /// without overwriting values already set by the caller (rulings Q20 & Issue #12 AC2).
+    pub fn normalized(mut self) -> Self {
+        if self.stage.is_none() {
+            self.stage = Some(self.code.default_stage().into());
         }
+        if self.delivery.is_none() {
+            self.delivery = self.code.default_delivery();
+        }
+        if self.next_step.is_none() {
+            if let Some(next) = self.code.default_next_step() {
+                self.next_step = Some(next.into());
+            }
+        }
+        self
+    }
+
+    /// The text a CLI prints to stderr (and MCP places in `content[0].text`):
+    /// `patmat: <code>: <message>`, optional diagnostic context line when `stage`/`target`/
+    /// `delivery`/`request_id`/`operation_id` are set, and an optional recovery `next_step`.
+    pub fn cli_text(&self) -> String {
+        let mut out = format!("patmat: {}: {}", self.code, self.message);
+        let mut details = Vec::new();
+        if let Some(stage) = &self.stage {
+            details.push(format!("stage={stage}"));
+        }
+        if let Some(host) = &self.host {
+            details.push(format!("host={host}"));
+        }
+        if let Some(target) = &self.target {
+            details.push(format!("target={target}"));
+        }
+        if let Some(delivery) = self.delivery {
+            details.push(format!("delivery={delivery}"));
+        }
+        if let Some(req) = self.request_id() {
+            details.push(format!("request_id={req}"));
+        }
+        if let Some(op) = self.operation_id() {
+            details.push(format!("operation_id={op}"));
+        }
+        if !details.is_empty() {
+            out.push_str(&format!("\n  [{}]", details.join(" ")));
+        }
+        if let Some(next) = &self.next_step {
+            out.push('\n');
+            out.push_str(next);
+        }
+        out
     }
 }
 
@@ -236,5 +535,35 @@ mod tests {
             err.cli_text(),
             "patmat: daemon_unavailable: cannot reach the daemon\nRun patmat daemon run to diagnose."
         );
+    }
+
+    #[test]
+    fn normalized_error_populates_q20_stage_delivery_and_next_step() {
+        let err = PatmatError::new(ErrorCode::DeliveryUnknown, "The host receipt was lost.")
+            .with_target("db@w1:p2")
+            .with_host("herdr")
+            .with_request_id("web-0123456789abcdef0123456789abcdef")
+            .with_operation_id("op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .normalized();
+        let json = serde_json::to_value(&err).unwrap();
+        assert_eq!(json["code"], "delivery_unknown");
+        assert_eq!(json["exit_code"], 7);
+        assert_eq!(json["stage"], "delivery");
+        assert_eq!(json["target"], "db@w1:p2");
+        assert_eq!(json["host"], "herdr");
+        assert_eq!(json["delivery"], "unknown");
+        assert_eq!(json["request_id"], "web-0123456789abcdef0123456789abcdef");
+        assert_eq!(json["operation_id"], "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(
+            json["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("Check the original target and request ID")
+        );
+        let text = err.cli_text();
+        assert!(text.contains("stage=delivery"));
+        assert!(text.contains("target=db@w1:p2"));
+        assert!(text.contains("delivery=unknown"));
+        assert!(text.contains("Check the original target and request ID"));
     }
 }

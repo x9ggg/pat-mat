@@ -69,11 +69,12 @@ test_mcp_tools_list_env_gating() {
   assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
 
-  # Inside herdr with HERDR_PANE_ID: 7 tools, who has json property
+  # Inside herdr with HERDR_PANE_ID: 8 tools (7 + doctor), who has json property, doctor has no_start
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 7 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 8 "$(jq '.result.tools | length' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="doctor") | .inputSchema.properties.no_start.type' <<<"$out")"
 }
 
 test_mcp_who_json_and_sigpipe_safety() {

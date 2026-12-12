@@ -390,7 +390,7 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
             .with_stage("delivery")
             .with_host(host_kind.as_str())
             .with_target(&parsed.args.to)
-            .with_delivery("failed")
+            .with_delivery(DeliveryState::Failed)
             .with_next_step("Ask the user to handle that pane/terminal, then resend."),
         ));
     }
@@ -511,7 +511,7 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
             let err = err
                 .with_request_id(&message_id)
                 .with_operation_id(op_id)
-                .with_delivery("failed");
+                .with_delivery(DeliveryState::Failed);
             let err_json = serde_json::to_string(&err).ok();
             let ev_json = serde_json::json!({
                 "host": host_kind.as_str(),
@@ -576,7 +576,7 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                     .with_target(&target_qualified)
                     .with_request_id(&message_id)
                     .with_operation_id(op_id)
-                    .with_delivery(class.delivery.as_str())
+                    .with_delivery(class.delivery)
             });
         let json = serde_json::to_string(&err).ok();
         let st = match class.delivery {
@@ -611,7 +611,7 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
             .with_target(&target_qualified)
             .with_request_id(&message_id)
             .with_operation_id(op_id)
-            .with_delivery(class.delivery.as_str())
+            .with_delivery(class.delivery)
             .with_next_step("Check the original target and notice ID before deciding whether to resend.");
             return Err(RpcError::application(&store_err));
         }
@@ -655,7 +655,7 @@ fn replay_tell_outcome(
     .with_host(host_kind.as_str())
     .with_target(target)
     .with_operation_id(op_id)
-    .with_delivery("unknown")
+    .with_delivery(DeliveryState::Unknown)
     .with_next_step("Check the original target and notice ID before deciding whether to resend.");
     if let Some(rid) = request_id {
         err = err.with_request_id(rid);
