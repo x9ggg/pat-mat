@@ -2,9 +2,9 @@
 //! feature-gated `test-support` overrides (rulings Q6).
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -264,7 +264,9 @@ pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 if !parent.exists() {
-                    fs::create_dir_all(parent).map_err(|err| {
+                    let mut pb = DirBuilder::new();
+                    pb.recursive(true).mode(0o700);
+                    pb.create(parent).map_err(|err| {
                         PatmatError::new(
                             ErrorCode::DaemonUnavailable,
                             format!("failed to create parent {}: {err}", parent.display()),
@@ -273,19 +275,10 @@ pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
                     })?;
                 }
             }
-            match fs::create_dir(path) {
-                Ok(()) => {
-                    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(
-                        |err| {
-                            PatmatError::new(
-                                ErrorCode::DaemonUnavailable,
-                                format!("failed to chmod 0700 {}: {err}", path.display()),
-                            )
-                            .with_stage("daemon")
-                        },
-                    )?;
-                    Ok(())
-                }
+            let mut db = DirBuilder::new();
+            db.mode(0o700);
+            match db.create(path) {
+                Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Concurrent directory creation race -> re-verify ownership & mode.
                     ensure_private_dir(path, uid)

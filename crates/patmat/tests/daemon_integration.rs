@@ -123,7 +123,29 @@ esac
     }
 
     fn stop_daemon(&self) {
-        let _ = self.cmd(&["daemon", "stop"]).output();
+        // Retry briefly in case a daemon is mid-startup when a test panics/exits, so no stray
+        // `patmat-rs daemon run` process can outlive the sandbox Drop guard.
+        for _ in 0..10 {
+            let stop_out = self.cmd(&["daemon", "stop"]).output();
+            if matches!(stop_out, Ok(ref o) if o.status.success()) {
+                return;
+            }
+            if !self.socket_path.exists() {
+                // Check if daemon.lock is held by a daemon still starting up.
+                let lock_path = self.state_dir.join("daemon.lock");
+                if !lock_path.exists() {
+                    return;
+                }
+                let status_out = self.cmd(&["daemon", "status"]).output();
+                if matches!(status_out, Ok(ref o) if !o.status.success()) {
+                    // Wait a tick once more in case it finishes binding, then exit if still absent.
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    let _ = self.cmd(&["daemon", "stop"]).output();
+                    return;
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -185,15 +207,24 @@ fn concurrent_32_clients_share_one_daemon_and_client_exit_preserves_it() {
         }));
     }
 
+    let mut failed = Vec::new();
     for h in handles {
         let out = h.join().unwrap();
-        assert!(
-            out.status.success(),
-            "client failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if !out.status.success() {
+            failed.push(format!(
+                "code={:?} stdout={} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
     }
+    assert!(
+        failed.is_empty(),
+        "{} of 32 concurrent clients failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
 
     // All 32 client processes have exited; daemon must still be alive with one consistent daemon_id.
     let st1 = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
