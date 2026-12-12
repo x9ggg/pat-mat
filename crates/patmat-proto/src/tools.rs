@@ -1,0 +1,228 @@
+//! Shared tool registry for ordinary MCP (rulings Q20, Q28, and board #25).
+//!
+//! Both `patmat-rs mcp` (and any transitional shim) and the contract tests derive tool schemas from
+//! this single source of truth so Bash and Rust never drift.
+
+use patmat_core::identity::{KNOWN_AGENT_NAMES, RECOGNIZABLE_AGENT_ALIASES};
+use serde_json::{Value, json};
+
+/// Regex for agent full names (`NAME_RE` in baseline `scripts/patmat`).
+pub const FULL_NAME_PATTERN: &str = "^[a-z][a-z0-9_-]{0,31}$";
+
+/// Maximum display columns for `--name` / short label.
+pub const MAX_DISPLAY_COLS: usize = 12;
+
+/// Returns the ordered list of spawnable kind strings (canonical + aliases) for the MCP `spawn`
+/// enum. Keeps `dsh` excluded per Q25.
+pub fn spawn_kind_enum() -> Vec<&'static str> {
+    // Preserve baseline ordering: claude, claude-code, codex, gemini, grok, kimi, agy,
+    // antigravity, antigravity-cli, pi, ...
+    let mut out = Vec::with_capacity(KNOWN_AGENT_NAMES.len() + RECOGNIZABLE_AGENT_ALIASES.len());
+    for &kind in KNOWN_AGENT_NAMES {
+        out.push(kind);
+        for &(alias, target) in RECOGNIZABLE_AGENT_ALIASES {
+            if target == kind {
+                out.push(alias);
+            }
+        }
+    }
+    out
+}
+
+/// Ordinary in-host MCP tools for Phase 1 Stage #6 (7 tools: who, card, ask, reply, tell, spawn,
+/// dismiss). #9 adds `get_result`; #12 adds `doctor`.
+pub fn ordinary_mcp_tools() -> Value {
+    let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
+    json!([
+        {
+            "name": "who",
+            "description": "List online agents (full name, label, CLI, status, cwd, role, doing).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "json": {
+                        "type": "boolean",
+                        "description": "Return raw JSON including pane_id."
+                    }
+                }
+            }
+        },
+        {
+            "name": "card",
+            "description": "Post or update your roster card. Write name, role, doing in the user's language.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "User-facing label (<=12 display cols)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "Agent address; derived from project dir when omitted."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "What you own (key point in first ~20 cols)."
+                    },
+                    "doing": {
+                        "type": "string",
+                        "description": "Current task (empty clears it)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "ask",
+            "description": "Send a question or work request; returns ask id (reply arrives later as [pat&mat reply <id>]).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target full name, label, or pane id."
+                    },
+                    "subject": {
+                        "type": "string"
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Self-contained Markdown in user's language: goal, context (paths/errors/facts), boundary (read-only vs allowed edits), and expected return."
+                    }
+                }
+            }
+        },
+        {
+            "name": "reply",
+            "description": "Deliver the final result of an ask back to the asker.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "re", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Reply address from the ask footer (e.g. name@pane)."
+                    },
+                    "re": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "description": "Ask id from the ask header."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Outcome first, then evidence (paths, diffs, checks) and open risks/blockers."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tell",
+            "description": "Send a one-way notice; no reply expected.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target full name, label, or pane id."
+                    },
+                    "body": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        {
+            "name": "spawn",
+            "description": "Start another CLI as a sub-agent; assign its task with ask afterwards.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": kinds,
+                        "description": "Coding agent CLI to start."
+                    },
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "User-facing label (<=12 display cols)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "Agent address; derived from yours when omitted."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Working directory; yours when omitted."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "What it owns."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Extra CLI flags (e.g. model choice)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "dismiss",
+            "description": "Close a sub-agent you started after verifying its work.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["full_name"],
+                "properties": {
+                    "full_name": {
+                        "type": "string"
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Close even if still working."
+                    }
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_tools_have_expected_seven_and_exclude_dsh() {
+        let tools = ordinary_mcp_tools();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 7);
+        let spawn = arr.iter().find(|t| t["name"] == "spawn").unwrap();
+        let kinds: Vec<&str> = spawn["inputSchema"]["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"claude"));
+        assert!(kinds.contains(&"claude-code"));
+        assert!(kinds.contains(&"agy"));
+        assert!(kinds.contains(&"antigravity"));
+        assert!(kinds.contains(&"antigravity-cli"));
+        assert!(!kinds.contains(&"dsh"));
+    }
+}

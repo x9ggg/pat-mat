@@ -1,0 +1,58 @@
+//! Per-command IPC handlers.
+//!
+//! Each command lives in its own module so downstream tickets (#7 `card`/`tell`, #8 `ask`/`reply`,
+//! #9 `get_result`, #10 `spawn`/`dismiss`, #11 management, #12 `doctor`) can add handlers in
+//! parallel with minimal edits to the dispatch table below.
+
+pub mod control;
+pub mod who;
+
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_proto::{Method, RpcError, RpcRequest, RpcResponse, rpc_code};
+
+use crate::daemon::state::DaemonState;
+use crate::sys::PeerCreds;
+
+/// Dispatch a post-`hello` RPC request to the owning handler module.
+pub fn dispatch(state: &DaemonState, peer: PeerCreds, req: RpcRequest) -> RpcResponse {
+    let Some(method) = Method::parse(&req.method) else {
+        return RpcResponse::err(
+            req.id,
+            RpcError::new(
+                rpc_code::UNKNOWN_METHOD,
+                format!("unknown method: {}", req.method),
+            ),
+        );
+    };
+
+    let result = match method {
+        Method::Hello => Err(RpcError::new(
+            rpc_code::INVALID_REQUEST,
+            "hello already completed on this connection",
+        )),
+        Method::Ping => control::handle_ping(),
+        Method::DaemonStatus => control::handle_status(state),
+        Method::DaemonStop => control::handle_stop(state),
+        Method::Who => who::handle_who(state, peer, req.params),
+        // Downstream Phase 1 tickets register their handlers here:
+        //   #7:  Method::Card, Method::Tell
+        //   #8:  Method::Ask, Method::Reply
+        //   #9:  Method::GetResult
+        //   #10: Method::Spawn, Method::Dismiss
+        //   #11: Method::Manage*, Method::ListAgents, Method::AskAgent
+        //   #12: Method::Doctor
+        //   #13: Method::Selftest
+        _ => Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!("method {} is not yet migrated to the daemon", req.method),
+            )
+            .with_stage("daemon"),
+        )),
+    };
+
+    match result {
+        Ok(val) => RpcResponse::ok(req.id, val),
+        Err(err) => RpcResponse::err(req.id, err),
+    }
+}

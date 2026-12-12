@@ -4,26 +4,61 @@ set -euo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 PATMAT="$REPO_ROOT/scripts/patmat"
+if [ -z "${PATMAT_BIN:-}" ] && [ -x "$REPO_ROOT/target/debug/patmat-rs" ]; then
+  export PATMAT_BIN="$REPO_ROOT/target/debug/patmat-rs"
+fi
 
 TESTS_RUN=0
 TESTS_FAILED=0
 CURRENT_TEST=""
 TEST_SANDBOX=""
+TEST_SOCK_DIR=""
+
+stop_sandbox_daemon() {
+  if [ -n "${PATMAT_SOCKET:-}" ] && [ -S "$PATMAT_SOCKET" ] && [ -n "${PATMAT_BIN:-}" ] && [ -x "$PATMAT_BIN" ]; then
+    # Verify this daemon runs in our isolated test namespace before stopping it (rulings Q28).
+    local st=""
+    st=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+      "$PATMAT_BIN" daemon status --json 2>/dev/null || true)
+    if [ -n "$st" ] && jq -e --arg sock "$PATMAT_SOCKET" '.ok == true and .data.test_mode == true and .data.socket == $sock' <<<"$st" >/dev/null 2>&1; then
+      PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+        "$PATMAT_BIN" daemon stop >/dev/null 2>&1 || true
+    fi
+  fi
+}
 
 cleanup_sandbox() {
+  stop_sandbox_daemon
+  if [ -n "${TEST_SOCK_DIR:-}" ] && [ -d "$TEST_SOCK_DIR" ]; then
+    rm -rf "$TEST_SOCK_DIR"
+    TEST_SOCK_DIR=""
+  fi
   if [ -n "${TEST_SANDBOX:-}" ] && [ -d "$TEST_SANDBOX" ]; then
     rm -rf "$TEST_SANDBOX"
+    TEST_SANDBOX=""
   fi
 }
 trap cleanup_sandbox EXIT
 
 new_sandbox() {
   cleanup_sandbox
+  # Scrub inherited host/thread/MCP env so no test leaks the host shell's identity (rulings Q28).
+  unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_BIN_PATH
+  unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HC_SESSION
+  unset CODEX_THREAD_ID PATMAT_MCP_LOG
+
   TEST_SANDBOX=$(mktemp -d -t patmat-test.XXXXXX)
   MOCK_BIN="$TEST_SANDBOX/bin"
   MOCK_HOME="$TEST_SANDBOX/home"
   MOCK_STATE="$TEST_SANDBOX/state"
-  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE"
+  PATMAT_STATE_DIR="$TEST_SANDBOX/daemon-state"
+  TEST_SOCK_DIR=$(mktemp -d /private/tmp/pmtest-XXXXXX)
+  chmod 700 "$TEST_SOCK_DIR"
+  PATMAT_SOCKET="$TEST_SOCK_DIR/d.sock"
+  PATMAT_TEST_MODE=1
+  export PATMAT_TEST_MODE PATMAT_STATE_DIR PATMAT_SOCKET
+  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE" "$PATMAT_STATE_DIR"
+  chmod 700 "$PATMAT_STATE_DIR"
 }
 
 fail() {
@@ -111,6 +146,15 @@ case "${1:-}" in
   --version)
     printf 'herdr 0.9.5-mock\n'
     ;;
+  session)
+    case "${2:-}" in
+      list)
+        if [ -f "$state/sessions.json" ]; then
+          cat "$state/sessions.json"
+        fi
+        ;;
+    esac
+    ;;
   integration)
     case "${2:-}" in
       status)
@@ -131,7 +175,11 @@ case "${1:-}" in
     shift 2
     case "$sub" in
       list)
-        cat "$state/agents.json"
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          jq -c --arg sock "$HERDR_SOCKET_PATH" '.[$sock] // {"result":{"agents":[]}}' "$state/session_agents.json"
+        else
+          cat "$state/agents.json"
+        fi
         ;;
       get)
         target=$1

@@ -1,0 +1,17 @@
+//! Deterministic pat-mat domain logic.
+//!
+//! This crate performs no filesystem, socket, process, database or environment access: callers pass
+//! in clocks, generated random bytes, environment snapshots and host roster data.
+
+pub mod error;
+pub mod identity;
+pub mod ids;
+pub mod roster;
+
+pub use error::{ErrorCode, PatmatError};
+
+/// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A card's `doing` field expires after six hours (mirrors `mods/patmat/main.js`).
+pub const DOING_TTL_MS: i64 = 21_600_000;

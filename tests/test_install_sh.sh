@@ -70,8 +70,29 @@ EOF
   assert_contains "$out" "exists but is not a pat-mat repository"
 }
 
+test_install_build_failure_leaves_configs_untouched() {
+  install_mock_herdr
+  make_dummy_bin claude
+  # A failing cargo stub without PATMAT_BIN must fail BEFORE changing ~/.local/bin/patmat or configs (rulings Q2).
+  cat >"$MOCK_BIN/cargo" <<'EOF'
+#!/usr/bin/env bash
+echo "simulated cargo failure" >&2
+exit 1
+EOF
+  chmod +x "$MOCK_BIN/cargo"
+
+  local out rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$PATMAT" install 2>&1) || rc=$?
+  assert_eq 1 "$rc" "failed cargo build during install must exit 1"
+  assert_contains "$out" "install_failed"
+  [ ! -e "$MOCK_HOME/.local/bin/patmat" ] || fail "failed build must NOT create ~/.local/bin/patmat symlink"
+  [ ! -e "$MOCK_HOME/.claude/CLAUDE.md" ] || fail "failed build must NOT modify CLI instruction files"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
+run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

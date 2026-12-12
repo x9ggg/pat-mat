@@ -1,0 +1,13 @@
+[package]
+name = "patmat-proto"
+description = "pat-mat local IPC protocol: bounded NDJSON JSON-RPC 2.0 frames, handshake and method payloads."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+patmat-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
