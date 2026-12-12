@@ -1,0 +1,16 @@
+[package]
+name = "patmat-host"
+description = "pat-mat host adapters for herdr and hc (herdr-core): discovery, roster normalization, incarnation and caller verification."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+patmat-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

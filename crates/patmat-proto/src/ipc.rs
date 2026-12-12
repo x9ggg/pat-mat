@@ -1,0 +1,364 @@
+//! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
+//! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
+
+use patmat_core::identity::{CallerClaims, HostKind};
+use patmat_core::{ErrorCode, PatmatError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// IPC protocol revision. Independent of the database `user_version`.
+pub const PROTO_VERSION: u32 = 1;
+
+/// JSON-RPC error codes (rulings Q5).
+pub mod rpc_code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const UNKNOWN_METHOD: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL_ERROR: i64 = -32603;
+    pub const PROTOCOL_MISMATCH: i64 = -32001;
+    pub const AUTH_FAILURE: i64 = -32002;
+    pub const APPLICATION_ERROR: i64 = -32003;
+    pub const FRAME_TOO_LARGE: i64 = -32004;
+}
+
+/// IPC method names (rulings Q5). Later issues implement the remaining methods; an unimplemented
+/// method answers `-32601`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    Hello,
+    Ping,
+    Who,
+    Card,
+    Ask,
+    Reply,
+    Tell,
+    GetResult,
+    Spawn,
+    Dismiss,
+    Doctor,
+    DaemonStatus,
+    DaemonStop,
+    ManageAuthorize,
+    ManagePair,
+    ManageConnections,
+    ManageRevoke,
+    ListAgents,
+    AskAgent,
+    Selftest,
+}
+
+impl Method {
+    pub const ALL: &'static [Method] = &[
+        Method::Hello,
+        Method::Ping,
+        Method::Who,
+        Method::Card,
+        Method::Ask,
+        Method::Reply,
+        Method::Tell,
+        Method::GetResult,
+        Method::Spawn,
+        Method::Dismiss,
+        Method::Doctor,
+        Method::DaemonStatus,
+        Method::DaemonStop,
+        Method::ManageAuthorize,
+        Method::ManagePair,
+        Method::ManageConnections,
+        Method::ManageRevoke,
+        Method::ListAgents,
+        Method::AskAgent,
+        Method::Selftest,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Hello => "hello",
+            Method::Ping => "ping",
+            Method::Who => "who",
+            Method::Card => "card",
+            Method::Ask => "ask",
+            Method::Reply => "reply",
+            Method::Tell => "tell",
+            Method::GetResult => "get_result",
+            Method::Spawn => "spawn",
+            Method::Dismiss => "dismiss",
+            Method::Doctor => "doctor",
+            Method::DaemonStatus => "daemon_status",
+            Method::DaemonStop => "daemon_stop",
+            Method::ManageAuthorize => "manage_authorize",
+            Method::ManagePair => "manage_pair",
+            Method::ManageConnections => "manage_connections",
+            Method::ManageRevoke => "manage_revoke",
+            Method::ListAgents => "list_agents",
+            Method::AskAgent => "ask_agent",
+            Method::Selftest => "selftest",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Method> {
+        Method::ALL.iter().copied().find(|m| m.as_str() == text)
+    }
+}
+
+/// `client_kind` selects protocol behavior and never establishes authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Cli,
+    Mcp,
+    ManageCli,
+    ManageMcp,
+    Doctor,
+    Selftest,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// An application failure carrying the Q20 error object.
+    pub fn application(err: &PatmatError) -> Self {
+        RpcError {
+            code: rpc_code::APPLICATION_ERROR,
+            message: err.message.clone(),
+            data: serde_json::to_value(err).ok(),
+        }
+    }
+
+    /// Convert any RPC failure into the shared error model for CLI and MCP presentation.
+    pub fn into_patmat_error(self) -> PatmatError {
+        if self.code == rpc_code::APPLICATION_ERROR {
+            if let Some(err) = self
+                .data
+                .and_then(|d| serde_json::from_value::<PatmatError>(d).ok())
+            {
+                return err;
+            }
+        }
+        let code = match self.code {
+            rpc_code::PROTOCOL_MISMATCH => ErrorCode::ProtocolMismatch,
+            rpc_code::AUTH_FAILURE => ErrorCode::AuthDenied,
+            rpc_code::INVALID_PARAMS => ErrorCode::InvalidArgument,
+            rpc_code::UNKNOWN_METHOD => ErrorCode::CapabilityUnverified,
+            _ => ErrorCode::IpcError,
+        };
+        PatmatError::new(code, self.message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, error: RpcError) -> Self {
+        RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Parse one request frame. Batches, non-objects and wrong `jsonrpc` versions are rejected.
+#[allow(clippy::result_large_err)]
+pub fn parse_request(frame: &[u8]) -> Result<RpcRequest, RpcResponse> {
+    let value: Value = serde_json::from_slice(frame).map_err(|e| {
+        RpcResponse::err(
+            Value::Null,
+            RpcError::new(rpc_code::PARSE_ERROR, format!("parse error: {e}")),
+        )
+    })?;
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    if !value.is_object() {
+        return Err(RpcResponse::err(
+            id,
+            RpcError::new(
+                rpc_code::INVALID_REQUEST,
+                "expected one JSON-RPC request object",
+            ),
+        ));
+    }
+    let req: RpcRequest = serde_json::from_value(value).map_err(|e| {
+        RpcResponse::err(
+            id.clone(),
+            RpcError::new(rpc_code::INVALID_REQUEST, format!("invalid request: {e}")),
+        )
+    })?;
+    if req.jsonrpc != "2.0" {
+        return Err(RpcResponse::err(
+            id,
+            RpcError::new(rpc_code::INVALID_REQUEST, "jsonrpc must be \"2.0\""),
+        ));
+    }
+    Ok(req)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloParams {
+    pub proto: u32,
+    pub client_version: String,
+    pub client_kind: ClientKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub proto: u32,
+    pub daemon_version: String,
+    pub schema_version: i64,
+    pub daemon_id: String,
+    pub pid: u32,
+    pub max_frame_bytes: usize,
+}
+
+/// Parameters of every ordinary collaboration request: optional mutation `operation_id`, the caller's
+/// claims, and method-specific arguments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryParams<A> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub caller: CallerClaims,
+    pub args: A,
+}
+
+/// `who` takes no arguments; text or JSON rendering is the client's choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoArgs {}
+
+/// The verified workspace session a request was scoped to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub host: HostKind,
+    pub name: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WhoResult {
+    /// The ordinary roster in the existing host-normalized shape (`who --json` prints it verbatim).
+    pub agents: Vec<Value>,
+    /// The caller's own pane when the daemon identified it.
+    pub me: Option<String>,
+    pub session: SessionSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatusResult {
+    pub daemon_id: String,
+    pub pid: u32,
+    pub proto: u32,
+    pub daemon_version: String,
+    pub schema_version: i64,
+    pub started_at_ms: i64,
+    pub socket: String,
+    pub state_dir: String,
+    pub test_mode: bool,
+    pub active_connections: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_names_round_trip() {
+        for m in Method::ALL {
+            assert_eq!(Method::parse(m.as_str()), Some(*m));
+        }
+        assert_eq!(Method::parse("nope"), None);
+    }
+
+    #[test]
+    fn rejects_batches_bad_json_and_wrong_version() {
+        assert_eq!(
+            parse_request(b"not json").unwrap_err().error.unwrap().code,
+            rpc_code::PARSE_ERROR
+        );
+        assert_eq!(
+            parse_request(b"[]").unwrap_err().error.unwrap().code,
+            rpc_code::INVALID_REQUEST
+        );
+        let bad = parse_request(br#"{"jsonrpc":"1.0","id":3,"method":"ping"}"#).unwrap_err();
+        assert_eq!(bad.id, Value::from(3));
+        let ok = parse_request(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
+        assert_eq!(ok.method, "ping");
+        assert!(ok.params.is_null());
+    }
+
+    #[test]
+    fn hello_and_ordinary_params_reject_unknown_fields() {
+        let bad = serde_json::from_str::<HelloParams>(
+            r#"{"proto":1,"client_version":"0.1.0","client_kind":"cli","x":1}"#,
+        );
+        assert!(bad.is_err());
+        let bad = serde_json::from_str::<OrdinaryParams<WhoArgs>>(
+            r#"{"caller":{},"args":{"json":true}}"#,
+        );
+        assert!(bad.is_err());
+        let kind = serde_json::from_str::<HelloParams>(
+            r#"{"proto":1,"client_version":"0.1.0","client_kind":"manage_mcp"}"#,
+        )
+        .unwrap();
+        assert_eq!(kind.client_kind, ClientKind::ManageMcp);
+    }
+
+    #[test]
+    fn application_errors_survive_the_wire() {
+        let err = PatmatError::new(
+            ErrorCode::HostUnavailable,
+            "Failed to read the roster: boom",
+        )
+        .with_host("herdr");
+        let back = RpcError::application(&err).into_patmat_error();
+        assert_eq!(back, err);
+        let generic = RpcError::new(
+            rpc_code::PROTOCOL_MISMATCH,
+            "client protocol 2, daemon protocol 1",
+        )
+        .into_patmat_error();
+        assert_eq!(generic.code, ErrorCode::ProtocolMismatch);
+    }
+}

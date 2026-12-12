@@ -9,6 +9,16 @@ import { agents, terminals, theme, run, props, closeOverlay } from "herdr";
 const DOING_TTL_MS = 6 * 60 * 60 * 1000;
 const SHELL_RE = /^(sh|bash|zsh|fish|dash|ash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh)$/;
 const isShell = (name) => SHELL_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
+const KNOWN_AGENT_RE = /^(claude|claude-code|codex|gemini|grok|kimi|agy|antigravity|antigravity-cli|pi|cursor|devin|cline|omp|mastracode|opencode|copilot|kiro|droid|amp|hermes|kilo|qodercli|qwen|letta|maki|muse)$/;
+const isKnownAgent = (name) => KNOWN_AGENT_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
+const procName = (k) => (k.foreground?.name ? k.foreground.name : (k.program?.name ?? ""));
+const isListedTerminal = (k) => {
+  if (k.state !== "live") return false;
+  const p = procName(k);
+  if (p && isShell(p)) return false;
+  if (k.reported === true || (k.reported === undefined && Boolean(k.status))) return true;
+  return Boolean(k.labels?.["patmat.name"]) && Boolean(p) && isKnownAgent(p);
+};
 
 export default class PatMat extends View {
   init(_props, cx) {
@@ -20,10 +30,8 @@ export default class PatMat extends View {
     const t = theme();
     const now = Date.now();
     const paned = new Set(agents().map((a) => a.address));
-    // The roster as `patmat who` lists it: live terminals that report a status, or carry a card while not back at a plain shell.
-    const roster = terminals().filter(
-      (k) => k.state === "live" && (k.status || (k.labels?.["patmat.name"] && !isShell(k.program?.name)))
-    );
+    // The roster as `patmat who` lists it: live terminals that report a status, or carry a card while running a known agent (never a plain shell or generic wrapper like node).
+    const roster = terminals().filter(isListedTerminal);
     const listed = new Set(roster.map((k) => k.address));
 
     const card = (k, depth) => {

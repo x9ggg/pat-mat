@@ -1,0 +1,492 @@
+//! Resident daemon server: lifetime `flock`, stale-socket validation, bounded IPC worker
+//! threads, same-UID handshake, periodic cleanup, and graceful shutdown (rulings Q1, Q4–Q10).
+
+pub mod handlers;
+pub mod state;
+
+use std::fs;
+use std::io::{BufReader, BufWriter};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use patmat_core::VERSION;
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::ids::{IdKind, format_id};
+use patmat_host::process::HostExecEnv;
+use patmat_proto::{
+    FrameError, HelloParams, HelloResult, MAX_FRAME_BYTES, PROTO_VERSION, RpcError, RpcResponse,
+    parse_request, read_frame, rpc_code, write_frame,
+};
+use patmat_store::Store;
+
+use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS};
+use crate::paths::{RuntimePaths, open_private_lock_file, set_private_umask};
+use crate::sys::{
+    FlockGuard, RedactedLogEntry, append_redacted_log, now_utc_ms, random_16,
+    verify_peer_credentials,
+};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(60);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_term_signal(_sig: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    SIGNAL_STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_term_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_term_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+/// Run the daemon in the foreground until graceful stop or fatal error (rulings Q4, Q7, Q9).
+pub fn run_foreground() -> Result<(), PatmatError> {
+    set_private_umask();
+    install_signal_handlers();
+
+    let paths = RuntimePaths::resolve()?;
+    paths.ensure_private_dirs()?;
+
+    // 1. Acquire permanent lifetime `daemon.lock` (never unlinked, rulings Q7).
+    let lock_file = open_private_lock_file(&paths.daemon_lock, paths.uid)?;
+    let _daemon_lock = match FlockGuard::try_lock_exclusive(lock_file)? {
+        Some(guard) => guard,
+        None => {
+            return Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!(
+                    "another patmat daemon already holds {}",
+                    paths.daemon_lock.display()
+                ),
+            )
+            .with_stage("daemon"));
+        }
+    };
+
+    // 2. Open and migrate SQLite before binding the socket (rulings Q9).
+    let started_at_ms = now_utc_ms();
+    let mut store = Store::open(&paths.state_dir, started_at_ms)?;
+    // Run startup cleanup; failure emits a redacted warning without blocking startup (rulings Q10).
+    let daemon_log = paths.log_dir.join("daemon.log");
+    if let Err(err) = store.run_cleanup(started_at_ms) {
+        append_redacted_log(
+            &daemon_log,
+            true,
+            &RedactedLogEntry {
+                direction: "internal",
+                method: "cleanup",
+                request_id: None,
+                operation_id: None,
+                host: None,
+                stage: Some("store"),
+                error_code: Some(err.code.as_str()),
+                duration_ms: None,
+                byte_count: None,
+            },
+        );
+    }
+
+    // 3. Validate runtime directory and remove a stale socket ONLY after holding daemon.lock
+    //    and confirming no listener answers (rulings Q7).
+    paths.verify_socket_path_safe()?;
+    if paths.socket_path.exists() {
+        match UnixStream::connect(&paths.socket_path) {
+            Ok(_) => {
+                // Live listener despite lock — never unlink!
+                return Err(PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!(
+                        "socket {} is already accepting connections",
+                        paths.socket_path.display()
+                    ),
+                )
+                .with_stage("daemon"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(&paths.socket_path).map_err(|rm_err| {
+                    PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!(
+                            "failed to remove stale socket {}: {rm_err}",
+                            paths.socket_path.display()
+                        ),
+                    )
+                    .with_stage("daemon")
+                })?;
+            }
+            Err(e) => {
+                // Never unlink on EACCES or unexpected errors (rulings Q7).
+                return Err(PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!(
+                        "cannot probe existing socket {}: {e}",
+                        paths.socket_path.display()
+                    ),
+                )
+                .with_stage("daemon"));
+            }
+        }
+    }
+
+    // 4. Resolve host binaries from the daemon's sanitized environment (rulings Q4).
+    let startup_path = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").ok();
+    let mock_state = if paths.test_mode {
+        std::env::var("MOCK_STATE").ok()
+    } else {
+        None
+    };
+    let exec_env =
+        HostExecEnv::resolve(&startup_path, home.as_deref(), mock_state, !paths.test_mode);
+
+    // 5. Bind listener socket with mode 0600 (rulings Q6, Q9 step 8).
+    let listener = UnixListener::bind(&paths.socket_path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to bind {}: {e}", paths.socket_path.display()),
+        )
+        .with_stage("daemon")
+    })?;
+    fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = fs::remove_file(&paths.socket_path);
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to chmod 0600 {}: {e}", paths.socket_path.display()),
+        )
+        .with_stage("daemon")
+    })?;
+    listener.set_nonblocking(true).map_err(|e| {
+        let _ = fs::remove_file(&paths.socket_path);
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to configure listener: {e}"),
+        )
+        .with_stage("daemon")
+    })?;
+
+    let daemon_id = format_id(IdKind::Daemon, random_16());
+    let state = Arc::new(DaemonState::new(
+        daemon_id,
+        started_at_ms,
+        paths.clone(),
+        store,
+        exec_env,
+    ));
+
+    append_redacted_log(
+        &daemon_log,
+        true,
+        &RedactedLogEntry {
+            direction: "internal",
+            method: "daemon_start",
+            request_id: None,
+            operation_id: None,
+            host: None,
+            stage: Some("daemon"),
+            error_code: None,
+            duration_ms: None,
+            byte_count: None,
+        },
+    );
+
+    let mut last_cleanup = Instant::now();
+
+    // 6. Accept loop: non-blocking poll so SIGTERM/SIGINT and `daemon_stop` wake cleanly.
+    while !state.is_stopping() && !SIGNAL_STOP.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let prev = state.active_connections.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_IPC_CONNECTIONS {
+                    state.active_connections.fetch_sub(1, Ordering::SeqCst);
+                    let busy = RpcResponse::err(
+                        serde_json::Value::Null,
+                        RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::Busy,
+                                "daemon connection capacity exhausted; retry shortly",
+                            )
+                            .with_stage("ipc"),
+                        ),
+                    );
+                    let mut w = BufWriter::new(stream);
+                    if let Ok(bytes) = serde_json::to_vec(&busy) {
+                        let _ = write_frame(&mut w, &bytes);
+                    }
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let log_path = daemon_log.clone();
+                if thread::Builder::new()
+                    .name("ipc-worker".into())
+                    .spawn(move || {
+                        handle_connection(st, stream, &log_path);
+                    })
+                    .is_err()
+                {
+                    state.active_connections.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if last_cleanup.elapsed() >= CLEANUP_INTERVAL {
+                    let _ = state.store().run_cleanup(now_utc_ms());
+                    last_cleanup = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    // 7. Graceful shutdown: mark stopping, drain active work within 60s, remove only our socket.
+    state.request_stop();
+    let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    while state.active_mutations.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(listener);
+    if paths.verify_socket_path_safe().is_ok() {
+        let _ = fs::remove_file(&paths.socket_path);
+    }
+    append_redacted_log(
+        &daemon_log,
+        true,
+        &RedactedLogEntry {
+            direction: "internal",
+            method: "daemon_stop",
+            request_id: None,
+            operation_id: None,
+            host: None,
+            stage: Some("daemon"),
+            error_code: None,
+            duration_ms: None,
+            byte_count: None,
+        },
+    );
+    Ok(())
+}
+
+struct ConnGuard(Arc<DaemonState>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &std::path::Path) {
+    let _guard = ConnGuard(Arc::clone(&state));
+    let _ = stream.set_nonblocking(false);
+
+    // 1. Authenticate peer UID BEFORE exchanging application data (rulings Q5).
+    let peer = match verify_peer_credentials(&stream, state.paths.uid) {
+        Ok(c) => c,
+        Err(err) => {
+            append_redacted_log(
+                daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "in",
+                    method: "peer_auth",
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("ipc"),
+                    error_code: Some(err.code.as_str()),
+                    duration_ms: None,
+                    byte_count: None,
+                },
+            );
+            return;
+        }
+    };
+
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut writer = BufWriter::new(writer_stream);
+
+    // 2. First request MUST be `hello` within 2s (rulings Q5).
+    let _ = reader.get_ref().set_read_timeout(Some(HELLO_TIMEOUT));
+    let _ = writer.get_ref().set_write_timeout(Some(HELLO_TIMEOUT));
+
+    let hello_frame = match read_frame(&mut reader, MAX_FRAME_BYTES) {
+        Ok(Some(f)) => f,
+        Ok(None) => return,
+        Err(FrameError::TooLarge { limit }) => {
+            let resp = RpcResponse::err(
+                serde_json::Value::Null,
+                RpcError::new(
+                    rpc_code::FRAME_TOO_LARGE,
+                    format!("frame exceeds {limit} bytes"),
+                ),
+            );
+            send_response(&mut writer, &resp);
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let hello_req = match parse_request(&hello_frame) {
+        Ok(r) => r,
+        Err(resp) => {
+            send_response(&mut writer, &resp);
+            return;
+        }
+    };
+
+    if hello_req.method != "hello" {
+        let resp = RpcResponse::err(
+            hello_req.id,
+            RpcError::new(rpc_code::INVALID_REQUEST, "first request must be hello"),
+        );
+        send_response(&mut writer, &resp);
+        return;
+    }
+
+    let hello_params: HelloParams = match serde_json::from_value(hello_req.params) {
+        Ok(p) => p,
+        Err(e) => {
+            let resp = RpcResponse::err(
+                hello_req.id,
+                RpcError::new(
+                    rpc_code::INVALID_PARAMS,
+                    format!("invalid hello params: {e}"),
+                ),
+            );
+            send_response(&mut writer, &resp);
+            return;
+        }
+    };
+
+    if hello_params.proto != PROTO_VERSION {
+        let resp = RpcResponse::err(
+            hello_req.id,
+            RpcError {
+                code: rpc_code::PROTOCOL_MISMATCH,
+                message: format!(
+                    "client protocol {}, daemon protocol {}. Restart the daemon with the matching installation.",
+                    hello_params.proto, PROTO_VERSION
+                ),
+                data: Some(serde_json::json!({
+                    "client_proto": hello_params.proto,
+                    "daemon_proto": PROTO_VERSION,
+                    "daemon_pid": state.pid,
+                })),
+            },
+        );
+        send_response(&mut writer, &resp);
+        return;
+    }
+
+    let schema_version = state.store().schema_version();
+    let hello_res = HelloResult {
+        proto: PROTO_VERSION,
+        daemon_version: VERSION.to_string(),
+        schema_version,
+        daemon_id: state.daemon_id.clone(),
+        pid: state.pid,
+        max_frame_bytes: MAX_FRAME_BYTES,
+    };
+    let ok_hello = RpcResponse::ok(
+        hello_req.id,
+        serde_json::to_value(hello_res).unwrap_or(serde_json::Value::Null),
+    );
+    if !send_response(&mut writer, &ok_hello) {
+        return;
+    }
+
+    // 3. Process subsequent requests on this connection (one outstanding request at a time).
+    let _ = reader.get_ref().set_read_timeout(Some(IDLE_CONN_TIMEOUT));
+    let _ = writer.get_ref().set_write_timeout(Some(IDLE_CONN_TIMEOUT));
+
+    loop {
+        let frame = match read_frame(&mut reader, MAX_FRAME_BYTES) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(FrameError::TooLarge { limit }) => {
+                let resp = RpcResponse::err(
+                    serde_json::Value::Null,
+                    RpcError::new(
+                        rpc_code::FRAME_TOO_LARGE,
+                        format!("frame exceeds {limit} bytes"),
+                    ),
+                );
+                send_response(&mut writer, &resp);
+                return;
+            }
+            Err(_) => return,
+        };
+
+        let start = Instant::now();
+        let byte_count = frame.len();
+        let req = match parse_request(&frame) {
+            Ok(r) => r,
+            Err(resp) => {
+                if !send_response(&mut writer, &resp) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let method_name = req.method.clone();
+        let resp = handlers::dispatch(&state, peer, req);
+        let err_code = resp
+            .error
+            .as_ref()
+            .and_then(|e| e.data.as_ref())
+            .and_then(|d| d.get("code"))
+            .and_then(|c| c.as_str())
+            .map(str::to_string);
+
+        if err_code.is_some() {
+            append_redacted_log(
+                daemon_log,
+                true,
+                &RedactedLogEntry {
+                    direction: "out",
+                    method: &method_name,
+                    request_id: None,
+                    operation_id: None,
+                    host: None,
+                    stage: Some("ipc"),
+                    error_code: err_code.as_deref(),
+                    duration_ms: Some(start.elapsed().as_millis() as u64),
+                    byte_count: Some(byte_count),
+                },
+            );
+        }
+
+        if !send_response(&mut writer, &resp) {
+            return;
+        }
+        if method_name == "daemon_stop" {
+            return;
+        }
+    }
+}
+
+fn send_response(writer: &mut BufWriter<UnixStream>, resp: &RpcResponse) -> bool {
+    let Ok(bytes) = serde_json::to_vec(resp) else {
+        return false;
+    };
+    write_frame(writer, &bytes).is_ok()
+}

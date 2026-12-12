@@ -57,6 +57,18 @@ test_mcp_tools_list_env_gating() {
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" mcp)
   assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "missing HERDR_PANE_ID must expose 0 tools"
 
+  # HERDR_ENV=1 without HERDR_PANE_ID must expose 0 tools even when HC_TERMINAL_ID is set (nested host, Q13)
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="t1" "$PATMAT" mcp)
+  assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "nested incomplete herdr must NOT fall back to hc"
+
+  # Direct tool call outside host returns Q20 structured not_in_host error (board #25 Q2)
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"who","arguments":{}}}' \
+    | PATH="$(mock_path)" HERDR_ENV=0 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$out")"
+  assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
+  assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
+
   # Inside herdr with HERDR_PANE_ID: 7 tools, who has json property
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
@@ -74,8 +86,12 @@ test_mcp_who_json_and_sigpipe_safety() {
   )
   out=$(printf '%s\n' "$out" | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
 
-  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')" "large body on who must not trigger SIGPIPE isError"
+  # Q28: additionalProperties:false rejects unknown `body` with controlled validation error (no crash/SIGPIPE),
+  # and the following valid `who {json:true}` succeeds on the same MCP process.
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')" "unknown who.body must be rejected cleanly"
+  assert_eq "invalid_argument" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.structuredContent.error.code')"
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')"
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.structuredContent.ok')"
   assert_contains "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.content[0].text')" '"pane_id": "w1:p2"'
 }
 
@@ -140,22 +156,27 @@ EOF
 
 test_mcp_log_file_and_version() {
   seed_mcp_herdr
-  local logfile="$TEST_SANDBOX/mcp.log" out
+  local logfile="$TEST_SANDBOX/mcp.log" out sentinel="SECRET_BODY_SENTINEL_98765"
   out=$(
-    printf '%s\n%s\n' \
+    printf '%s\n%s\n%s\n' \
       '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
       '{"jsonrpc":"2.0","id":2,"method":"ping"}' \
+      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tell\",\"arguments\":{\"to\":\"db\",\"body\":\"$sentinel\"}}}" \
       | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 PATMAT_MCP_LOG="$logfile" "$PATMAT" mcp
   )
   # stdout must remain valid JSON-RPC only, with real serverInfo.version
   assert_eq "0.1.0" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.serverInfo.version')"
   assert_eq "2" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.id')"
-  # log file must record both inbound (<-) and outbound (->) traffic
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.isError')"
+  # Q10 & board #25 Q2: log file must record redacted direction/method metadata and NEVER leak raw frames or bodies
   local log_content
   log_content=$(cat "$logfile")
-  assert_contains "$log_content" '<- {"jsonrpc":"2.0","id":1,"method":"initialize"'
-  assert_contains "$log_content" '-> {"jsonrpc":"2.0","id":1,"result":'
-  assert_contains "$log_content" '-> {"jsonrpc":"2.0","id":2,"result":{}}'
+  assert_contains "$log_content" '"direction":"in"'
+  assert_contains "$log_content" '"direction":"out"'
+  assert_contains "$log_content" '"method":"initialize"'
+  assert_contains "$log_content" '"method":"ping"'
+  assert_not_contains "$log_content" "$sentinel" "redacted MCP log must never leak message body"
+  assert_not_contains "$log_content" '"jsonrpc":"2.0"' "redacted MCP log must not dump raw JSON-RPC frames"
 }
 
 echo "Running MCP server tests..."

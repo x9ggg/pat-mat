@@ -48,12 +48,12 @@ EOF
 test_detect_backend_errors() {
   local out rc=0
   out=$(PATH="$(mock_path)" HERDR_ENV=0 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" who 2>&1) || rc=$?
-  assert_eq 1 "$rc" "outside env should fail"
+  assert_eq 3 "$rc" "outside env should fail with Q20 exit 3 (not_in_host)"
   assert_contains "$out" "Not inside herdr or the Herdr app"
 
   rc=0
   out=$(PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" who 2>&1) || rc=$?
-  assert_eq 1 "$rc" "HERDR_ENV=1 without HERDR_PANE_ID should fail"
+  assert_eq 3 "$rc" "HERDR_ENV=1 without HERDR_PANE_ID should fail with Q20 exit 3 (missing_pane)"
   assert_contains "$out" "HERDR_PANE_ID is empty"
 }
 
@@ -72,7 +72,7 @@ test_who_format_and_flags() {
   assert_eq 3 "$(jq 'length' <<<"$out")" "who --json returns 3 agents"
 
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" who --bogus 2>&1) || rc=$?
-  assert_eq 1 "$rc" "who --bogus should fail"
+  assert_eq 2 "$rc" "who --bogus should fail with Q20 exit 2 (usage)"
   assert_contains "$out" "unknown argument --bogus"
 }
 

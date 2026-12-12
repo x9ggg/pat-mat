@@ -1,0 +1,384 @@
+//! End-to-end Rust integration tests for the resident daemon (Issue #6, rulings Q1–Q13, Q20, Q28).
+//!
+//! Exercises the compiled `patmat-rs` binary in isolated `test-support` sandboxes:
+//! - 32 concurrent clients cold-starting -> single daemon ID, single `daemon.lock`, single SQLite DB
+//! - Client exit leaves daemon alive; `daemon status` / `stop` never auto-start
+//! - Daemon unreachable / missing / stale socket / protocol mismatch / oversized frame -> explicit failure
+//! - Multi-session herdr isolation & environment scrubbing (terminal A starts daemon, terminal B calls)
+//! - Caller verification: forged endpoint, shell-only caller, Codex thread disambiguation & switching
+//! - `hc` R1 regression & edge-case roster verification
+
+#![cfg(feature = "test-support")]
+
+use std::fs;
+use std::io::{BufReader, BufWriter};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use patmat_proto::{MAX_FRAME_BYTES, read_frame, rpc_code, write_frame};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Sandbox {
+    _root: TempDir,
+    _sock_dir: TempDir,
+    bin_dir: PathBuf,
+    home_dir: PathBuf,
+    mock_state: PathBuf,
+    state_dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pmint-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let mock_state = root.path().join("mock-state");
+        let state_dir = root.path().join("daemon-state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let socket_path = sock_dir.path().join("d.sock");
+        Sandbox {
+            _root: root,
+            _sock_dir: sock_dir,
+            bin_dir,
+            home_dir,
+            mock_state,
+            state_dir,
+            socket_path,
+        }
+    }
+
+    fn patmat_bin(&self) -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+    }
+
+    fn path_env(&self) -> String {
+        format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin_dir.display())
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(self.patmat_bin());
+        c.args(args);
+        c.env_clear();
+        c.env("PATH", self.path_env());
+        c.env("HOME", &self.home_dir);
+        c.env("MOCK_STATE", &self.mock_state);
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", &self.state_dir);
+        c.env("PATMAT_SOCKET", &self.socket_path);
+        c
+    }
+
+    fn install_mock_herdr(&self) {
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s | sock=%s | pane=%s\n' "$*" "${HERDR_SOCKET_PATH:-}" "${HERDR_PANE_ID:-}" >>"$state/herdr.log"
+case "${1:-}" in
+  session)
+    if [ "${2:-}" = list ] && [ -f "$state/sessions.json" ]; then
+      cat "$state/sessions.json"
+    fi
+    ;;
+  agent)
+    case "${2:-}" in
+      list)
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          jq -c --arg s "$HERDR_SOCKET_PATH" '.[$s] // {"result":{"agents":[]}}' "$state/session_agents.json"
+        else
+          cat "$state/agents.json"
+        fi
+        ;;
+    esac
+    ;;
+  pane)
+    if [ "${2:-}" = get ]; then
+      if [ -f "$state/pane_exists_${3}" ]; then
+        printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"w1"}}}\n' "$3"
+      else
+        printf '{"error":{"code":"not_found","message":"no pane"}}\n' >&2
+        exit 1
+      fi
+    fi
+    ;;
+esac
+"#;
+        write_exec(&self.bin_dir.join("herdr"), script);
+    }
+
+    fn stop_daemon(&self) {
+        let _ = self.cmd(&["daemon", "stop"]).output();
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn concurrent_32_clients_share_one_daemon_and_client_exit_preserves_it() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","agent_session":{"value":"sess-1"},"tokens":{"name":"web","short":"前端"}}]}}"#,
+    )
+    .unwrap();
+
+    // `daemon status` must NOT auto-start a daemon.
+    let st_before = sb.cmd(&["daemon", "status"]).output().unwrap();
+    assert_eq!(st_before.status.code(), Some(4));
+    assert!(!sb.socket_path.exists());
+
+    // Launch 32 concurrent cold-start clients (mix of `who` and `mcp-who`).
+    let barrier = Arc::new(Barrier::new(32));
+    let mut handles = Vec::new();
+    for i in 0..32 {
+        let b = Arc::clone(&barrier);
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock = sb.socket_path.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let mut cmd = Command::new(bin);
+            if i % 2 == 0 {
+                cmd.args(["who", "--json"]);
+            } else {
+                cmd.args(["mcp-who", "--json"]);
+            }
+            cmd.env_clear();
+            cmd.env("PATH", path_env);
+            cmd.env("HOME", home);
+            cmd.env("MOCK_STATE", mock_state);
+            cmd.env("PATMAT_TEST_MODE", "1");
+            cmd.env("PATMAT_STATE_DIR", state_dir);
+            cmd.env("PATMAT_SOCKET", sock);
+            cmd.env("HERDR_ENV", "1");
+            cmd.env("HERDR_PANE_ID", "w1:p1");
+            cmd.output().unwrap()
+        }));
+    }
+
+    for h in handles {
+        let out = h.join().unwrap();
+        assert!(
+            out.status.success(),
+            "client failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // All 32 client processes have exited; daemon must still be alive with one consistent daemon_id.
+    let st1 = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    assert!(st1.status.success());
+    let j1: Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let id1 = j1["data"]["daemon_id"].as_str().unwrap().to_string();
+    let pid1 = j1["data"]["pid"].as_u64().unwrap();
+
+    // Another client connects to the exact same daemon_id & pid.
+    let st2 = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    assert!(st2.status.success());
+    let j2: Value = serde_json::from_slice(&st2.stdout).unwrap();
+    assert_eq!(j2["data"]["daemon_id"].as_str().unwrap(), id1);
+    assert_eq!(j2["data"]["pid"].as_u64().unwrap(), pid1);
+
+    // SQLite database exists in state_dir.
+    assert!(sb.state_dir.join("state.sqlite3").exists());
+    assert!(sb.state_dir.join("daemon.lock").exists());
+
+    // Graceful stop removes socket and stops daemon; subsequent status fails exit 4 without auto-start.
+    let stop = sb.cmd(&["daemon", "stop"]).output().unwrap();
+    assert!(stop.status.success());
+    assert!(!sb.socket_path.exists());
+    let st_after = sb.cmd(&["daemon", "status"]).output().unwrap();
+    assert_eq!(st_after.status.code(), Some(4));
+}
+
+#[test]
+fn multi_session_isolation_scrubs_starter_identity_and_rejects_forged_endpoint() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+
+    let sock_a = sb.home_dir.join("herdr-a.sock");
+    let sock_b = sb.home_dir.join("herdr-b.sock");
+    fs::write(&sock_a, "").unwrap();
+    fs::write(&sock_b, "").unwrap();
+
+    let sessions = json!({
+        "sessions": [
+            {"name": "alpha", "running": true, "socket_path": sock_a.to_string_lossy()},
+            {"name": "beta", "running": true, "socket_path": sock_b.to_string_lossy()},
+        ]
+    });
+    fs::write(sb.mock_state.join("sessions.json"), sessions.to_string()).unwrap();
+
+    let session_agents = json!({
+        sock_a.to_string_lossy().to_string(): {
+            "result": {"agents": [
+                {"pane_id": "w1:p1", "name": "alice", "agent": "claude", "agent_status": "working", "cwd": "/tmp/a", "tokens": {"name": "alice"}}
+            ]}
+        },
+        sock_b.to_string_lossy().to_string(): {
+            "result": {"agents": [
+                {"pane_id": "w2:p1", "name": "bob", "agent": "codex", "agent_status": "idle", "cwd": "/tmp/b", "tokens": {"name": "bob"}}
+            ]}
+        }
+    });
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        session_agents.to_string(),
+    )
+    .unwrap();
+
+    // Terminal A starts the daemon with its own HERDR_PANE_ID & HERDR_SOCKET_PATH.
+    let out_a = sb
+        .cmd(&["who"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &sock_a)
+        .output()
+        .unwrap();
+    assert!(
+        out_a.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let txt_a = String::from_utf8_lossy(&out_a.stdout);
+    assert!(txt_a.contains("alice (me)"));
+    assert!(!txt_a.contains("bob"));
+
+    // Terminal B calls the SAME daemon from session beta — daemon must NOT inherit A's pane or socket!
+    let out_b = sb
+        .cmd(&["who"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w2:p1")
+        .env("HERDR_SOCKET_PATH", &sock_b)
+        .output()
+        .unwrap();
+    assert!(
+        out_b.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let txt_b = String::from_utf8_lossy(&out_b.stdout);
+    assert!(txt_b.contains("bob (me)"));
+    assert!(!txt_b.contains("alice"));
+
+    // Verify mock herdr NEVER saw an inherited HERDR_PANE_ID from the daemon process.
+    let log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
+    for line in log.lines() {
+        assert!(
+            line.ends_with("pane="),
+            "daemon leaked inherited HERDR_PANE_ID into host subprocess: {line}"
+        );
+    }
+
+    // Forged endpoint not in discovered sessions -> rejected with identity_unverified (exit 9).
+    let forged = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", "/tmp/forged-herdr.sock")
+        .output()
+        .unwrap();
+    assert_eq!(forged.status.code(), Some(9));
+    let err_doc: Value = serde_json::from_slice(&forged.stdout).unwrap();
+    assert_eq!(err_doc["error"]["code"], "identity_unverified");
+
+    // Plain-shell caller (pane exists in session, not running an agent) -> identity_unverified (exit 9).
+    fs::write(sb.mock_state.join("pane_exists_w1:p9"), "").unwrap();
+    let shell_caller = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p9")
+        .env("HERDR_SOCKET_PATH", &sock_a)
+        .output()
+        .unwrap();
+    assert_eq!(shell_caller.status.code(), Some(9));
+    let shell_err: Value = serde_json::from_slice(&shell_caller.stdout).unwrap();
+    assert_eq!(shell_err["error"]["code"], "identity_unverified");
+}
+
+#[test]
+fn stale_socket_recovery_and_protocol_mismatch_and_oversized_frame() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tokens":{}}]}}"#,
+    )
+    .unwrap();
+
+    // Create a stale socket file (bind and drop listener without unlinking).
+    {
+        let listener = UnixListener::bind(&sb.socket_path).unwrap();
+        drop(listener);
+    }
+    assert!(sb.socket_path.exists());
+
+    // Auto-start must detect stale socket under daemon.lock, replace it, and serve `who`.
+    let out = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Send a wrong protocol version in `hello` -> daemon returns -32001 (PROTOCOL_MISMATCH).
+    {
+        let stream = UnixStream::connect(&sb.socket_path).unwrap();
+        let mut w = BufWriter::new(stream.try_clone().unwrap());
+        let mut r = BufReader::new(stream);
+        let bad_hello = br#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"proto":99,"client_version":"9.9.9","client_kind":"cli"}}"#;
+        write_frame(&mut w, bad_hello).unwrap();
+        let resp_bytes = read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap();
+        let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["error"]["code"], rpc_code::PROTOCOL_MISMATCH);
+    }
+
+    // Send an oversized frame (> 1 MiB) -> daemon returns -32004 (FRAME_TOO_LARGE) and closes connection.
+    {
+        let stream = UnixStream::connect(&sb.socket_path).unwrap();
+        let mut w = BufWriter::new(stream.try_clone().unwrap());
+        let mut r = BufReader::new(stream);
+        let huge = vec![b'a'; MAX_FRAME_BYTES + 128];
+        let _ = write_frame(&mut w, &huge);
+        let resp_bytes = read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap();
+        let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["error"]["code"], rpc_code::FRAME_TOO_LARGE);
+        // Connection closed afterwards.
+        assert!(read_frame(&mut r, MAX_FRAME_BYTES).unwrap().is_none());
+    }
+}
