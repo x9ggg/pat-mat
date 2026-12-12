@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::client::{DaemonClient, wait_for_daemon_lock_release};
 use crate::daemon;
+use crate::doctor::{DoctorOptions, run_doctor};
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, random_16};
 
@@ -36,8 +37,9 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, daemon, version)",
-        );
+            "patmat-rs requires a subcommand (who, daemon, doctor, version)",
+        )
+        .normalized();
         eprintln!("{}", err.cli_text());
         return err.exit_code;
     }
@@ -47,6 +49,7 @@ pub fn run(args: &[String]) -> i32 {
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
+        "doctor" => run_doctor_cli(&args[1..]),
         "mcp-tools" => {
             println!(
                 "{}",
@@ -57,6 +60,7 @@ pub fn run(args: &[String]) -> i32 {
         "mcp-who" => run_mcp_who(&args[1..]),
         "mcp-spawn" => run_mcp_spawn(&args[1..]),
         "mcp-dismiss" => run_mcp_dismiss(&args[1..]),
+        "mcp-doctor" => run_mcp_doctor(&args[1..]),
         "mcp-log" => run_mcp_log(&args[1..]),
         "version" | "-v" | "-V" | "--version" => {
             println!("patmat {VERSION}");
@@ -66,7 +70,8 @@ pub fn run(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!("unknown patmat-rs subcommand: {other}"),
-            );
+            )
+            .normalized();
             eprintln!("{}", err.cli_text());
             err.exit_code
         }
@@ -131,6 +136,7 @@ fn run_who(args: &[String]) -> i32 {
             0
         }
         Err(err) => {
+            let err = err.normalized();
             if as_json {
                 let doc = json!({ "ok": false, "error": err });
                 println!("{}", serde_json::to_string(&doc).unwrap_or_default());
@@ -139,6 +145,93 @@ fn run_who(args: &[String]) -> i32 {
             err.exit_code
         }
     }
+}
+
+fn run_doctor_cli(args: &[String]) -> i32 {
+    let mut as_json = false;
+    let mut no_start = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--no-start" => no_start = true,
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("doctor: unknown argument {other}"),
+                )
+                .normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "error": err });
+                    println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+                }
+                eprintln!("{}", err.cli_text());
+                return err.exit_code;
+            }
+        }
+    }
+
+    let report = run_doctor(&DoctorOptions {
+        no_start,
+        thread_override: None,
+        client_kind: Some(ClientKind::Doctor),
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report.to_json_envelope()).unwrap_or_default()
+        );
+    } else {
+        println!("{}", report.render_text());
+    }
+    report.exit_code()
+}
+
+/// Bridge helper for `scripts/patmat mcp` `tools/call doctor` (rulings Q20, Q26):
+/// Uses the exact same layered diagnostic engine, text renderer, and JSON envelope as CLI `doctor`.
+fn run_mcp_doctor(args: &[String]) -> i32 {
+    let mut no_start = false;
+    let mut thread_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-start" => {
+                no_start = true;
+                i += 1;
+            }
+            "--thread-id" => {
+                if i + 1 < args.len() {
+                    if !args[i + 1].is_empty() {
+                        thread_override = Some(args[i + 1].clone());
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("doctor: unknown argument {other}"),
+                )
+                .normalized();
+                emit_mcp_error(&err);
+                return err.exit_code;
+            }
+        }
+    }
+
+    let report = run_doctor(&DoctorOptions {
+        no_start,
+        thread_override,
+        client_kind: Some(ClientKind::Mcp),
+    });
+    let out = json!({
+        "text": report.render_text(),
+        "isError": report.has_failures(),
+        "structuredContent": report.to_json_envelope(),
+    });
+    println!("{}", serde_json::to_string(&out).unwrap_or_default());
+    report.exit_code()
 }
 
 /// Bridge helper for `scripts/patmat mcp` `tools/call who` (board #25 Q2):
@@ -204,6 +297,7 @@ fn run_mcp_who(args: &[String]) -> i32 {
 }
 
 fn emit_mcp_error(err: &PatmatError) {
+    let err = err.clone().normalized();
     let structured = json!({
         "ok": false,
         "error": err,
@@ -242,6 +336,7 @@ fn call_spawn(
                     ),
                 )
                 .with_stage("ipc")
+                .with_operation_id(&op_id)
                 .with_next_step(
                     "Run patmat who to check whether the sub-agent was started before retrying.",
                 )
@@ -277,7 +372,10 @@ fn call_dismiss(
                     ),
                 )
                 .with_stage("ipc")
-                .with_next_step("Run patmat who to check whether the sub-agent was closed before retrying.")
+                .with_operation_id(&op_id)
+                .with_next_step(
+                    "Run patmat who to check whether the sub-agent was closed before retrying.",
+                )
             } else {
                 err
             }
@@ -375,6 +473,7 @@ fn run_spawn(args: &[String]) -> i32 {
             0
         }
         Err(err) => {
+            let err = err.normalized();
             if as_json {
                 let doc = json!({ "ok": false, "error": err });
                 println!("{}", serde_json::to_string(&doc).unwrap_or_default());
@@ -438,6 +537,7 @@ fn run_dismiss(args: &[String]) -> i32 {
             0
         }
         Err(err) => {
+            let err = err.normalized();
             if as_json {
                 let doc = json!({ "ok": false, "error": err });
                 println!("{}", serde_json::to_string(&doc).unwrap_or_default());
@@ -958,6 +1058,7 @@ fn run_daemon_restart(args: &[String]) -> i32 {
 }
 
 fn print_daemon_err(err: &PatmatError, as_json: bool) {
+    let err = err.clone().normalized();
     if as_json {
         let doc = json!({ "ok": false, "error": err });
         println!("{}", serde_json::to_string(&doc).unwrap_or_default());

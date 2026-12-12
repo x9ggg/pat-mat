@@ -4,6 +4,7 @@
 mod cli;
 mod client;
 mod daemon;
+mod doctor;
 mod paths;
 mod sys;
 

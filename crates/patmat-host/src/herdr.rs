@@ -52,8 +52,8 @@ impl HerdrAdapter {
         session: Option<&WorkspaceSession>,
         args: &[&str],
         timeout: Duration,
-    ) -> Result<Value, (Option<String>, PatmatError)> {
-        let bin = self.bin().map_err(|e| (None, e))?;
+    ) -> Result<Value, Box<(Option<String>, PatmatError)>> {
+        let bin = self.bin().map_err(|e| Box::new((None, e)))?;
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if let Some(s) = session {
             if !s.endpoint.is_empty() {
@@ -69,13 +69,13 @@ impl HerdrAdapter {
             timeout,
             &self.limiter,
         )
-        .map_err(|e| (None, e))?;
+        .map_err(|e| Box::new((None, e)))?;
         if out.status == Some(0) {
             if out.stdout.trim().is_empty() {
                 return Ok(Value::Null);
             }
             return serde_json::from_str::<Value>(&out.stdout).map_err(|e| {
-                (
+                Box::new((
                     None,
                     PatmatError::new(
                         ErrorCode::HostUnsupported,
@@ -83,15 +83,15 @@ impl HerdrAdapter {
                     )
                     .with_stage("host")
                     .with_host("herdr"),
-                )
+                ))
             });
         }
-        Err(classify_herdr_error_with_code(&out.stderr))
+        Err(Box::new(classify_herdr_error_with_code(&out.stderr)))
     }
 
     fn call(&self, session: Option<&WorkspaceSession>, args: &[&str]) -> HostResult<Value> {
         self.call_with_timeout(session, args, INSPECT_TIMEOUT)
-            .map_err(|(_, err)| err)
+            .map_err(|e| e.1)
     }
 
     /// Resolve the session for an ordinary caller against daemon-discovered sessions (rulings Q12).
@@ -489,21 +489,23 @@ impl HostAdapter for HerdrAdapter {
                     readiness = HostSpawnReadiness::Ready;
                     break;
                 }
-                Err((Some(code), _)) if code == "agent_not_ready" => {
-                    started = Some(candidate.clone());
-                    readiness = HostSpawnReadiness::Blocked;
-                    break;
-                }
-                Err((Some(code), err)) if code == "agent_name_taken" => {
-                    last_err = Some(err);
-                    if spec.explicit_name.is_some() {
+                Err(boxed) => match *boxed {
+                    (Some(code), _) if code == "agent_not_ready" => {
+                        started = Some(candidate.clone());
+                        readiness = HostSpawnReadiness::Blocked;
                         break;
                     }
-                }
-                Err((_, err)) => {
-                    last_err = Some(err);
-                    break;
-                }
+                    (Some(code), err) if code == "agent_name_taken" => {
+                        last_err = Some(err);
+                        if spec.explicit_name.is_some() {
+                            break;
+                        }
+                    }
+                    (_, err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                },
             }
         }
 
@@ -633,7 +635,8 @@ impl HostAdapter for HerdrAdapter {
 
         if let Some(tab_id) = close_created_tab {
             self.call_with_timeout(Some(session), &["tab", "close", &tab_id], DISMISS_TIMEOUT)
-                .map_err(|(_, e)| {
+                .map_err(|boxed| {
+                    let e = boxed.1;
                     PatmatError::new(
                         e.code,
                         format!("Failed to close {}: {}", child.pane_id, e.message),
@@ -652,7 +655,8 @@ impl HostAdapter for HerdrAdapter {
                 &["pane", "close", &child.pane_id],
                 DISMISS_TIMEOUT,
             )
-            .map_err(|(_, e)| {
+            .map_err(|boxed| {
+                let e = boxed.1;
                 PatmatError::new(
                     e.code,
                     format!("Failed to close {}: {}", child.pane_id, e.message),

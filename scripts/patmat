@@ -81,7 +81,7 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat install                          install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat uninstall                        remove links, card pointers, MCP entry, and cards mod added by patmat install
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
-  patmat doctor                           check that the install on this machine is complete
+  patmat doctor [--no-start] [--json]     layered diagnosis (install, version, daemon, host, identity, login, management)
   patmat mcp                              serve the collaboration commands as MCP tools over stdio
   patmat version                          print patmat version (also --version / -V)
 
@@ -803,6 +803,14 @@ MCP_CALL='
               {status: "ok", argv: ["spawn"]}
             elif $n == "dismiss" then
               {status: "ok", argv: ["dismiss"]}
+            elif $n == "doctor" then
+              if (($a | keys) - ["no_start"] | length) > 0 then
+                {status: "invalid", msg: "doctor: unknown argument"}
+              elif ($a.no_start != null) and (($a.no_start | type) != "boolean") then
+                {status: "invalid", msg: "doctor: no_start must be a boolean"}
+              else
+                {status: "ok", argv: (["doctor"] + (if $a.no_start == true then ["--no-start"] else [] end))}
+              end
             else {status: "unknown"} end
         end
     end;
@@ -905,7 +913,7 @@ cmd_mcp() {
                 isError: true,
                 structuredContent: {
                   ok: false,
-                  error: {code: "invalid_argument", exit_code: 2, stage: "mcp", host: null, target: null, message: $text, next_step: null}
+                  error: {code: "invalid_argument", exit_code: 2, stage: "input", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $text, next_step: null}
                 }
               }
             }')
@@ -920,18 +928,19 @@ cmd_mcp() {
         # Reject direct ordinary collaboration calls outside a host with Q20 not_in_host (board #25 Q2).
         if ! detect_backend; then
           local nh_code="not_in_host" nh_msg="Not inside herdr or the Herdr app (neither HERDR_ENV=1 nor HC_TERMINAL_ID is set). Start this agent inside one of them, then try again."
+          local nh_next="Start this agent inside herdr or the Herdr app, then retry."
           if [ "${HERDR_ENV:-}" = 1 ]; then
             nh_code="missing_pane"
             nh_msg="HERDR_ENV=1 is set, but HERDR_PANE_ID is empty. Start this agent inside a herdr pane (or pass HERDR_PANE_ID to the MCP server), then try again."
           fi
-          resp=$(jq -cn --argjson id "$id" --arg code "$nh_code" --arg msg "$nh_msg" '{
+          resp=$(jq -cn --argjson id "$id" --arg code "$nh_code" --arg msg "$nh_msg" --arg next "$nh_next" '{
             jsonrpc: "2.0", id: $id,
             result: {
-              content: [{type: "text", text: ("patmat: " + $code + ": " + $msg)}],
+              content: [{type: "text", text: ("patmat: " + $code + ": " + $msg + "\n  [stage=identity]\n" + $next)}],
               isError: true,
               structuredContent: {
                 ok: false,
-                error: {code: $code, exit_code: 3, stage: "identity", host: null, target: null, message: $msg, next_step: null}
+                error: {code: $code, exit_code: 3, stage: "identity", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $msg, next_step: $next}
               }
             }
           }')
@@ -941,8 +950,8 @@ cmd_mcp() {
         # Codex's shared daemon starts this server with another session's HERDR_PANE_ID, but each call
         # names the calling thread, which is how patmat finds a Codex session's own pane.
         thread=$(jq -r '(.params | objects | ._meta | objects | .["x-codex-turn-metadata"] | objects | .thread_id | strings) // empty' <<<"$line" 2>/dev/null || true)
-        if [ "${args[1]}" = who ] || [ "${args[1]}" = spawn ] || [ "${args[1]}" = dismiss ]; then
-          local rust_tool=${args[1]}
+        if [ "${args[1]}" = who ] || [ "${args[1]}" = spawn ] || [ "${args[1]}" = dismiss ] || [ "${args[1]}" = doctor ]; then
+          local tool_name=${args[1]}
           if ! rust_bin=$(resolve_rust_bin 2>"$bodyf"); then
             out=$(cat "$bodyf")
             resp=$(jq -cn --argjson id "$id" --arg text "$out" '{
@@ -952,21 +961,24 @@ cmd_mcp() {
                 isError: true,
                 structuredContent: {
                   ok: false,
-                  error: {code: "binary_missing", exit_code: 4, stage: "install", host: null, target: null, message: $text, next_step: null}
+                  error: {code: "binary_missing", exit_code: 4, stage: "install", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $text, next_step: "Run patmat install."}
                 }
               }
             }')
-            mcp_send "$resp" "tools/call:${rust_tool}" "binary_missing"
+            mcp_send "$resp" "tools/call:${tool_name}" "binary_missing"
             continue
           fi
-          local helper_args=()
-          [ -n "$thread" ] && helper_args+=(--thread-id "$thread")
-          if [ "$rust_tool" = who ]; then
-            [ "${args[2]:-}" = "--json" ] && helper_args+=(--json)
-            out=$("$rust_bin" mcp-who ${helper_args[@]+"${helper_args[@]}"} </dev/null 2>/dev/null || true)
+          local bridge_args=()
+          [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
+          if [ "$tool_name" = who ]; then
+            [ "${args[2]:-}" = "--json" ] && bridge_args+=(--json)
+            out=$("$rust_bin" mcp-who ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
+          elif [ "$tool_name" = doctor ]; then
+            [ "${args[2]:-}" = "--no-start" ] && bridge_args+=(--no-start)
+            out=$(PATMAT_SHIM_PATH="$self" "$rust_bin" mcp-doctor ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
           else
             jq -c '(.params | objects | .arguments) // {}' <<<"$line" >"$bodyf" 2>/dev/null || printf '{}' >"$bodyf"
-            out=$("$rust_bin" "mcp-${rust_tool}" ${helper_args[@]+"${helper_args[@]}"} <"$bodyf" 2>/dev/null || true)
+            out=$("$rust_bin" "mcp-${tool_name}" ${bridge_args[@]+"${bridge_args[@]}"} <"$bodyf" 2>/dev/null || true)
           fi
           if [ -z "$out" ] || ! jq -e 'type == "object" and has("text") and has("isError") and has("structuredContent")' <<<"$out" >/dev/null 2>&1; then
             local fallback_msg="patmat: daemon_unavailable: failed to get structured response from patmat-rs"
@@ -977,11 +989,11 @@ cmd_mcp() {
                 isError: true,
                 structuredContent: {
                   ok: false,
-                  error: {code: "daemon_unavailable", exit_code: 4, stage: "daemon", host: null, target: null, message: $text, next_step: null}
+                  error: {code: "daemon_unavailable", exit_code: 4, stage: "daemon", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $text, next_step: "Run patmat doctor --no-start, then patmat daemon run to diagnose."}
                 }
               }
             }')
-            mcp_send "$resp" "tools/call:${rust_tool}" "daemon_unavailable"
+            mcp_send "$resp" "tools/call:${tool_name}" "daemon_unavailable"
             continue
           fi
           local err_c
@@ -994,7 +1006,7 @@ cmd_mcp() {
               structuredContent: $r.structuredContent
             }
           }')
-          mcp_send "$resp" "tools/call:${rust_tool}" "$err_c"
+          mcp_send "$resp" "tools/call:${tool_name}" "$err_c"
           continue
         fi
         failed=false
@@ -1507,115 +1519,25 @@ EOF
 }
 
 cmd_doctor() {
-  local bad=0 PATMAT_SOFT_SOCKET=1
-  ok() { printf '  ok  %s\n' "$*"; }
-  miss() {
-    printf '  !!  %s\n' "$*"
-    bad=1
-  }
-  note() { printf '  --  %s\n' "$*"; }
-
-  ok "$(patmat_version)"
-
-  local has_herdr=0 has_hc=0
-  command -v herdr >/dev/null 2>&1 && has_herdr=1
-  command -v hc >/dev/null 2>&1 && has_hc=1
-  [ "$has_herdr" = 0 ] || ok "herdr: $(herdr --version 2>/dev/null)"
-  [ "$has_hc" = 0 ] || ok "Herdr app backend: $(hc --version 2>/dev/null)"
-  [ "$has_herdr$has_hc" != 00 ] || miss "neither herdr nor the Herdr app is installed (https://herdr.dev)"
-  if command -v jq >/dev/null 2>&1; then ok "jq"; else miss "jq is not installed"; fi
-
-  local self onpath
+  # Delegate layered diagnostics to `patmat-rs doctor` (rulings Q2, Q26).
+  # If the Rust runtime binary is missing, the shim supplies the install-layer failure (exit 4).
+  local self root bin want_json=0 arg
   self=$(script_path)
-  onpath=$(command -v patmat 2>/dev/null || true)
-  if [ -n "$onpath" ]; then ok "patmat is on PATH: ${onpath}"; else miss "patmat is not on PATH: run \"$self\" install"; fi
-
-  if host_check_reach; then
-    load_self soft
-    if [ -z "$SELF_PANE" ]; then
-      if [ -n "${CODEX_THREAD_ID:-}" ]; then
-        miss "cannot tell which pane this Codex session is in (several Codex sessions are working at once); rerun in a few seconds"
-      else
-        miss "cannot identify this pane (${HOST_ENV_PANE})"
-      fi
-    elif [ "$SELF_PANE" != "$HOST_ENV_PANE" ]; then
-      ok "this session is ${SELF_ADDR}, in pane ${SELF_PANE} (identified by Codex thread id; the inherited HERDR_PANE_ID=${HOST_ENV_PANE} belongs to another Codex session)"
-    else
-      ok "this session is ${SELF_ADDR}, in ${HOST_PANE_WORD} ${SELF_PANE}"
-    fi
-  fi
-
-  local cfg=${HERDR_CONFIG_PATH:-$HOME/.config/herdr/config.toml} app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
-  if [ "$has_herdr" = 0 ]; then
-    :
-  elif [ -f "$cfg" ] && grep -q '\$short' "$cfg" && grep -q '\$role' "$cfg" && grep -q '\$doing' "$cfg"; then
-    ok "sidebar is configured to show \$short / \$role / \$doing (${cfg})"
-  else
-    miss "sidebar does not show cards yet: add \$short (after state_icon), \$role, \$doing to [ui.sidebar.agents] rows in $cfg, then run herdr server reload-config"
-  fi
-  if [ ! -d "$app" ]; then
-    [ "$has_hc" = 1 ] && note "Herdr app config directory ($app) does not exist yet; open the Herdr app once, then run patmat install"
-  elif cmp -s "$(dirname "$(dirname "$self")")/mods/patmat/main.js" "$app/mods/patmat/main.js" &&
-       cmp -s "$(dirname "$(dirname "$self")")/mods/patmat/mod.json" "$app/mods/patmat/mod.json"; then
-    ok "the Herdr app has the cards mod ($app/mods/patmat)"
-  else
-    miss "the Herdr app's cards mod is missing or outdated: run patmat install"
-  fi
-
-  if command -v herdr >/dev/null 2>&1; then
-    local status bin id line
-    status=$(herdr integration status 2>/dev/null || true)
-    for bin in claude codex kimi grok agy; do
-      command -v "$bin" >/dev/null 2>&1 || continue
-      id=$bin
-      [ "$bin" = agy ] && id=antigravity-cli
-      line=$(printf '%s\n' "$status" | grep "^${id}[ :(]" | head -1 || true)
-      case "$line" in
-        *": current"*) ok "herdr integration $id" ;;
-        *) miss "herdr integration $id is not ready: herdr integration install $id" ;;
-      esac
-    done
-  fi
-
-  # Each supported CLI: the skill is readable and the global instructions have the card pointer.
-  local bin id skills file
-  while IFS='|' read -r bin id skills file; do
-    command -v "$bin" >/dev/null 2>&1 || continue
-    if [ -r "$skills/pat-mat/SKILL.md" ]; then ok "$bin can read the skill ($skills/pat-mat)"; else miss "$bin cannot read the skill: run patmat install"; fi
-    if ! { [ -f "$file" ] && grep -q 'patmat card' "$file"; }; then
-      miss "$bin's global instructions lack the card pointer: run patmat install"
-    elif pointer_current "$file"; then
-      ok "$bin's global instructions have the card pointer (${file})"
-    else
-      miss "$bin's card pointer is outdated (${file}): run patmat install"
-    fi
-    if [ "$bin" = agy ]; then
-      if agy_allows_patmat "$HOME/.gemini/antigravity-cli/settings.json"; then ok "agy allows patmat outside its sandbox"; else miss "agy lacks the command(patmat) allow rule: run patmat install"; fi
-    fi
-    if [ "$bin" = codex ]; then
-      local cxcfg=$HOME/.codex/config.toml
-      if [ -f "$cxcfg" ] && grep -q '^\[mcp_servers\.patmat\]' "$cxcfg"; then
-        if codex_mcp_has_hc "$cxcfg"; then
-          ok "codex has the patmat MCP server"
-        else
-          miss "codex's [mcp_servers.patmat] lacks HC_TERMINAL_ID / HC_TERMINAL_SOCKET / HC_SCOPE in env_vars (${cxcfg})"
-        fi
-      else
-        miss "codex lacks the patmat MCP server: run patmat install"
+  root=$(dirname "$(dirname "$self")")
+  for arg in "$@"; do
+    [ "$arg" = "--json" ] && want_json=1
+  done
+  if ! bin=$(resolve_rust_bin); then
+    if [ "$want_json" = 1 ]; then
+      local target_bin="${PATMAT_BIN:-$root/target/release/patmat-rs}"
+      if command -v jq >/dev/null 2>&1; then
+        jq -cn --arg target "$target_bin" --arg next "Run \"${root}/scripts/patmat\" install." \
+          '{ok:false, error:{code:"binary_missing", exit_code:4, stage:"install", host:null, target:$target, request_id:null, operation_id:null, delivery:null, message:($target + " is missing or not executable."), next_step:$next}}'
       fi
     fi
-  done <<EOF
-$(known_clis)
-EOF
-  command -v kimi >/dev/null 2>&1 && note "kimi: symlink this skill into its global skill dir and append 'patmat pointer' to its global instruction file"
-  command -v gemini >/dev/null 2>&1 && note "gemini: symlink this skill into its global skill dir and append 'patmat pointer' to its global instruction file"
-
-  if [ "$bad" = 0 ]; then
-    printf 'All set.\n'
-  else
-    printf 'Some items are missing; fix each item marked !! above, then rerun patmat doctor.\n'
-    return 1
+    return 4
   fi
+  PATMAT_SHIM_PATH="$self" exec "$bin" doctor "$@"
 }
 
 main() {

@@ -48,6 +48,8 @@ pub struct DaemonState {
     pub paths: RuntimePaths,
     /// Serialized database writer (rulings Q1). Never held across external host commands!
     store: Mutex<Store>,
+    /// Resolved host executable paths owned by the daemon (rulings Q4).
+    pub exec_env: HostExecEnv,
     pub herdr: HerdrAdapter,
     pub hc: HcAdapter,
     #[allow(dead_code)] // Consumed by mutating handlers in #7–#10.
@@ -74,7 +76,8 @@ impl DaemonState {
             paths,
             store: Mutex::new(store),
             herdr: HerdrAdapter::new(exec_env.clone(), Arc::clone(&limiter), test_mode),
-            hc: HcAdapter::new(exec_env, limiter, test_mode),
+            hc: HcAdapter::new(exec_env.clone(), limiter, test_mode),
+            exec_env,
             instance_locks: InstanceLockTable::default(),
             active_connections: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
