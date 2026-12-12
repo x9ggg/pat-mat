@@ -99,6 +99,7 @@ EOF
 #   start_mode       - ok | not_ready | name_taken_once
 #   integration_status - output of `herdr integration status`
 #   tab_pane_count   - integer for `herdr tab get` (default 1)
+#   deliveries       - one JSON line {pane, text} per prompt herdr wrote into an agent (written by the mock)
 install_mock_herdr() {
   cat >"$MOCK_BIN/herdr" <<'EOF'
 #!/usr/bin/env bash
@@ -156,6 +157,11 @@ case "${1:-}" in
         target=$1 text=$2
         printf '%s\n' "$text" >"$state/last_prompt"
         mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
+        # herdr writes the text unless the agent is blocked; record which pane it went into.
+        if [ "$mode" != blocked ]; then
+          pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/agents.json")
+          jq -cn --arg pane "$pane" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
+        fi
         case "$mode" in
           ok)
             printf '{"result":{"ok":true}}\n'
@@ -282,6 +288,7 @@ EOF
 #   terminals.json - {"result":{"terminals":[...]}}
 #   log            - recorded commands
 #   send_mode      - started | null_started | not_started_turn_advances | not_started_exits_to_shell | blocked
+#   deliveries     - one JSON line {pane, text} per message hc sent into a terminal (written by the mock)
 install_mock_hc() {
   cat >"$MOCK_BIN/hc" <<'EOF'
 #!/usr/bin/env bash
@@ -331,6 +338,8 @@ case "${1:-}" in
     text=$3
     printf '%s\n' "$text" >"$state/last_send"
     mode=$(cat "$state/send_mode" 2>/dev/null || echo started)
+    # hc refuses a blocked program; anything else goes into the terminal.
+    [ "$mode" = blocked ] || jq -cn --arg pane "$addr" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
     case "$mode" in
       started)
         printf '{"started":true}\n'
