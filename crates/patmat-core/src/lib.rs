@@ -8,6 +8,7 @@ pub mod error;
 pub mod identity;
 pub mod ids;
 pub mod roster;
+pub mod spawn;
 
 pub use error::{DeliveryCertainty, ErrorCode, PatmatError};
 

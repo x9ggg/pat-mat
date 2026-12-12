@@ -62,15 +62,6 @@ check_name_width() {
   [ "$cols" -le 12 ] || die "--name must be at most 12 display columns wide (got ${cols}): $1"
 }
 
-valid_kind() {
-  case "$1" in
-    claude | codex | gemini | grok | kimi | agy | pi | cursor | devin | cline | omp | mastracode | opencode | copilot | kiro | droid | amp | hermes | kilo | qodercli | qwen | letta | maki | muse)
-      return 0
-      ;;
-    *) return 1 ;;
-  esac
-}
-
 usage() {
   cat <<'EOF'
 patmat: messenger between coding agents on herdr and in the Herdr app
@@ -489,135 +480,6 @@ host_report_card() {
   host_agent "$pane" || die "Failed to read the card: ${HERR_MSG}"
 }
 
-# host_spawn <parent pane> <kind> <full name> <label> <cwd> <role> <base name> [CLI args...]: start
-# <kind> as a sub-agent of <parent pane> and report where it runs. An empty full name takes the first
-# free name of base, base-2, ... base-9.
-host_spawn() {
-  local parent=$1 kind=$2 name=$3 short=$4 cwd=$5 role=$6 base=$7 ws tab pane try n started="" ready=1
-  shift 7
-  local extra=("$@")
-
-  if [ "$BACKEND" = hc ]; then
-    # A terminal started from this one is this agent's child in herdr-core: the app lists it under this
-    # agent, and it ends when this agent does. Its full name is both its hc name and its patmat.name label.
-    [[ ! "$name" =~ ^t[0-9]+[a-z]*$ ]] || die "The full name ${name} looks like a terminal address; pick another."
-    # A shared Codex daemon would run this sub-agent's commands outside its terminal.
-    [ "$kind" != codex ] || extra=(--no-daemon ${extra[@]+"${extra[@]}"})
-    local labels=() names
-    [ -n "$short" ] && labels+=(--label "patmat.short=$short")
-    [ -n "$role" ] && labels+=(--label "patmat.role=$role")
-    host_roster || die "Failed to read the roster: ${HERR_MSG}"
-    names=$(jq -r '.result.agents[].name // empty' <<<"$HOUT")
-    for n in "" 2 3 4 5 6 7 8 9; do
-      try=$base${n:+-$n}
-      if ! grep -qxF -- "$try" <<<"$names"; then
-        if hc_call run --bg --json --name "$try" --cwd "$cwd" --label "patmat.name=$try" ${labels[@]+"${labels[@]}"} -- "$kind" ${extra[@]+"${extra[@]}"}; then
-          started=$try
-          break
-        fi
-        [ "$HERR_CODE" = name_taken ] || break
-      else
-        HERR_MSG="another agent is named $try"
-      fi
-      [ -z "$name" ] || break
-    done
-    [ -n "$started" ] || die "Failed to start ${kind}: ${HERR_MSG:-unknown error}"
-    pane=$(jq -r '.address' <<<"$HOUT")
-    # Wait for the CLI to come up. One that reports no status looks the same as one still starting.
-    hc_call wait "$pane" --timeout 30 || true
-    # Antigravity reports blocked ("Sign in required") for a few seconds while it signs in, which ends
-    # the wait early; a real prompt is still there ten seconds later.
-    for n in 0 1 2 3 4 5 6 7 8 9 10; do
-      hc_call get "$pane" || die "Started ${started}, but cannot read it back: ${HERR_MSG}"
-      case "$(jq -r '.status | objects | .state' <<<"$HOUT")" in
-        blocked | error) ;;
-        *) break ;;
-      esac
-      [ "$n" -lt 10 ] && sleep 1
-    done
-    case "$(jq -r 'if .state != "live" then "gone" elif .reported | not then "silent" else .status | objects | .state end' <<<"$HOUT")" in
-      gone)
-        hc_call read "$pane" || true
-        die "${kind} exited right after starting. Its last output:
-$(tail -5 <<<"$HOUT")"
-        ;;
-      blocked | error)
-        printf 'Sub-agent %s (%s, "%s", terminal %s) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask %s once it is ready.\n' \
-          "$started" "$kind" "${short:-$started}" "$pane" "$started"
-        ;;
-      silent)
-        printf 'Started sub-agent %s (%s, "%s", terminal %s, cwd %s). It reports no status, so check with hc read %s that it is ready before you patmat ask %s; after you accept its work, patmat dismiss %s.\n' \
-          "$started" "$kind" "${short:-$started}" "$pane" "$(tilde "$cwd")" "$pane" "$started" "$started"
-        ;;
-      *)
-        printf 'Started sub-agent %s (%s, "%s", terminal %s, cwd %s; listed under you in the Agents list). Give it the task with patmat ask %s; after you accept its work, patmat dismiss %s.\n' \
-          "$started" "$kind" "${short:-$started}" "$pane" "$(tilde "$cwd")" "$started" "$started"
-        ;;
-    esac
-    return
-  fi
-
-  # Each sub-agent gets its own tab in the caller's workspace, labelled with its name (or full name),
-  # so the caller's tab keeps its layout and the user can switch to the sub-agent from the tab bar.
-  herdr_call pane get "$parent" || die "Failed to look up your pane: ${HERR_MSG}"
-  ws=$(jq -r '.result.pane.workspace_id' <<<"$HOUT")
-  herdr_call tab create --workspace "$ws" --cwd "$cwd" --label "${short:-$base}" --no-focus || die "Failed to create a new tab: ${HERR_MSG}"
-  tab=$(jq -r '.result.tab.tab_id' <<<"$HOUT")
-  pane=$(jq -r '.result.root_pane.pane_id' <<<"$HOUT")
-
-  for n in "" 2 3 4 5 6 7 8 9; do
-    try=$base${n:+-$n}
-    if herdr_call agent start "$try" --kind "$kind" --pane "$pane" ${extra[@]+-- "${extra[@]}"}; then
-      started=$try
-      break
-    fi
-    case "$HERR_CODE" in
-      agent_not_ready) started=$try ready=0; break ;;
-      agent_name_taken) [ -z "$name" ] || break ;;
-      *) break ;;
-    esac
-  done
-  if [ -z "$started" ]; then
-    local why=$HERR_MSG
-    herdr_call tab close "$tab" || true
-    die "Failed to start ${kind}: ${why:-unknown error}"
-  fi
-  if [ -z "$short" ] && [ "$started" != "$base" ]; then herdr_call tab rename "$tab" "$started" || true; fi
-
-  local args=(--token "name=$started" --token "parent=$parent")
-  [ -n "$short" ] && args+=(--token "short=$short")
-  [ -n "$role" ] && args+=(--token "role=$role")
-  herdr_call pane report-metadata "$pane" --source "$SOURCE" "${args[@]}" || true
-
-  if [ "$ready" = 1 ]; then
-    printf 'Started sub-agent %s (%s, new tab "%s", pane %s, cwd %s). Give it the task with patmat ask %s; after you accept its work, patmat dismiss %s.\n' \
-      "$started" "$kind" "${short:-$started}" "$pane" "$(tilde "$cwd")" "$started" "$started"
-  else
-    printf 'Sub-agent %s (%s, new tab "%s", pane %s) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it in that tab, then patmat ask %s once it is ready.\n' \
-      "$started" "$kind" "${short:-$started}" "$pane" "$started"
-  fi
-}
-
-# host_close <full name> <pane> <tab>: close a sub-agent. In the Herdr app that is its terminal; on herdr
-# the whole tab when the sub-agent is alone in it (the tab spawn created), otherwise just its pane.
-host_close() {
-  local target=$1 pane=$2 tab=$3 count=0
-  if [ "$BACKEND" = hc ]; then
-    hc_call kill "$pane" || die "Failed to close $target: ${HERR_MSG}"
-    hc_call rm "$pane" || true
-    printf 'Closed sub-agent %s (terminal %s).\n' "$target" "$pane"
-    return
-  fi
-  if herdr_call tab get "$tab"; then count=$(jq -r '.result.tab.pane_count // 0' <<<"$HOUT"); fi
-  if [ "$count" = 1 ]; then
-    herdr_call tab close "$tab" || die "Failed to close $target: ${HERR_MSG}"
-    printf 'Closed sub-agent %s (tab %s).\n' "$target" "$tab"
-  else
-    herdr_call pane close "$pane" || die "Failed to close $target: ${HERR_MSG}"
-    printf 'Closed sub-agent %s (pane %s).\n' "$target" "$pane"
-  fi
-}
-
 # host_check_reach: cmd_doctor's host checkup items, printed with its ok / miss; true when the host
 # answered, so the caller can be identified next.
 host_check_reach() {
@@ -870,67 +732,19 @@ $BODY
 }
 
 cmd_spawn() {
-  need_herdr
-  [ $# -ge 1 ] || die "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]"
-  local kind=$1 name="" short="" cwd=$PWD role="" extra=()
-  shift
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --full-name) need_val "$1" ${2+"$2"}; name=$2; shift 2 ;;
-      --cwd) need_val "$1" ${2+"$2"}; cwd=$2; shift 2 ;;
-      --name | --short) need_val "$1" ${2+"$2"}; short=$(one_line "$2"); shift 2 ;;
-      --role) need_val "$1" ${2+"$2"}; role=$(one_line "$2"); shift 2 ;;
-      --) shift; extra=("$@"); break ;;
-      *) die "spawn: unknown argument $1" ;;
-    esac
-  done
-  case "$kind" in
-    antigravity | antigravity-cli) kind=agy ;;
-    claude-code) kind=claude ;;
-  esac
-  valid_kind "$kind" || die "Unsupported agent kind: ${kind}. Expected a supported coding agent CLI (e.g. codex, claude, gemini, grok, kimi, agy)."
-  [ -d "$cwd" ] || die "Directory does not exist: ${cwd}"
-  cwd=$(cd -- "$cwd" && pwd)
-  [ -z "$name" ] || [[ "$name" =~ $NAME_RE ]] || die 'The full name must match [a-z][a-z0-9_-]{0,31}: '"${name}"
-  check_name_width "$short"
-  load_self
-
-  local base
-  base=${name:-$(slug "$SELF_ADDR-$kind")}
-  [ -n "$base" ] || base=$(slug "$kind")
-  [ -n "$base" ] || base=agent
-
-  # Skip Codex's interactive startup update menu so a newly spawned sub-agent does not stall before its first ask.
-  [ "$kind" != codex ] || extra=(-c check_for_update_on_startup=false ${extra[@]+"${extra[@]}"})
-  host_spawn "$SELF_PANE" "$kind" "$name" "$short" "$cwd" "$role" "$base" ${extra[@]+"${extra[@]}"}
+  # Migrated to the resident Rust daemon in #10 (rulings Q3, Q24, Q25).
+  # Zero fallback to direct host calls when binary or daemon is unavailable.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" spawn "$@"
 }
 
 cmd_dismiss() {
-  need_herdr
-  local target="" force=0
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --force) force=1; shift ;;
-      -*) die "dismiss: unknown argument $1" ;;
-      *)
-        [ -z "$target" ] || die "dismiss: unexpected argument $1"
-        target=$1
-        shift
-        ;;
-    esac
-  done
-  [ -n "$target" ] || die "usage: patmat dismiss <full name> [--force]"
-  load_self
-  resolve "$target"
-  local parent pane status
-  parent=$(jq -r '.result.agent.tokens.parent // empty' <<<"$TGT_JSON")
-  pane=$(jq -r '.result.agent.pane_id' <<<"$TGT_JSON")
-  status=$(jq -r '.result.agent.agent_status' <<<"$TGT_JSON")
-  [ "$parent" = "$SELF_PANE" ] || die "$target is not a sub-agent you started; only the agent that started it, or the user, can close it."
-  if [ "$status" = working ] && [ "$force" = 0 ]; then
-    die "$target is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it."
-  fi
-  host_close "$target" "$pane" "$(jq -r '.result.agent.tab_id' <<<"$TGT_JSON")"
+  # Migrated to the resident Rust daemon in #10 (rulings Q3, Q24).
+  # Zero fallback to direct host calls when binary or daemon is unavailable.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" dismiss "$@"
 }
 
 # The collaboration commands as MCP tools, sourced from the shared Rust registry (board #25 Q2).
@@ -986,18 +800,9 @@ MCP_CALL='
                 elif ($a.body != null) and (($a.body | type) != "string") then {status: "invalid", msg: "tell requires a string \"body\""}
                 else {status: "ok", argv: ["tell", $to.ok]} end
             elif $n == "spawn" then
-              req_str($a.kind; "spawn requires a non-empty string \"kind\"") as $kind
-              | if $kind.err then {status: "invalid", msg: $kind.err}
-                elif ($a.args != null) and (($a.args | type) != "array") then {status: "invalid", msg: "invalid arguments: args must be an array of strings"}
-                else
-                  {status: "ok", argv: (["spawn", $kind.ok]
-                    + opt_ne("--name"; $a.name) + opt_ne("--full-name"; $a.full_name) + opt_ne("--cwd"; $a.cwd) + opt_ne("--role"; $a.role)
-                    + (if ($a.args // []) | length > 0 then ["--"] + ($a.args | map(tostring)) else [] end))}
-                end
+              {status: "ok", argv: ["spawn"]}
             elif $n == "dismiss" then
-              req_str($a.full_name; "dismiss requires a non-empty string \"full_name\"") as $fn
-              | if $fn.err then {status: "invalid", msg: $fn.err}
-                else {status: "ok", argv: (["dismiss", $fn.ok] + (if $a.force == true then ["--force"] else [] end))} end
+              {status: "ok", argv: ["dismiss"]}
             elif $n == "doctor" then
               if (($a | keys) - ["no_start"] | length) > 0 then
                 {status: "invalid", msg: "doctor: unknown argument"}
@@ -1145,7 +950,7 @@ cmd_mcp() {
         # Codex's shared daemon starts this server with another session's HERDR_PANE_ID, but each call
         # names the calling thread, which is how patmat finds a Codex session's own pane.
         thread=$(jq -r '(.params | objects | ._meta | objects | .["x-codex-turn-metadata"] | objects | .thread_id | strings) // empty' <<<"$line" 2>/dev/null || true)
-        if [ "${args[1]}" = who ] || [ "${args[1]}" = doctor ]; then
+        if [ "${args[1]}" = who ] || [ "${args[1]}" = spawn ] || [ "${args[1]}" = dismiss ] || [ "${args[1]}" = doctor ]; then
           local tool_name=${args[1]}
           if ! rust_bin=$(resolve_rust_bin 2>"$bodyf"); then
             out=$(cat "$bodyf")
@@ -1164,14 +969,16 @@ cmd_mcp() {
             continue
           fi
           local bridge_args=()
+          [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
           if [ "$tool_name" = who ]; then
             [ "${args[2]:-}" = "--json" ] && bridge_args+=(--json)
-            [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
             out=$("$rust_bin" mcp-who ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
-          else
+          elif [ "$tool_name" = doctor ]; then
             [ "${args[2]:-}" = "--no-start" ] && bridge_args+=(--no-start)
-            [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
             out=$(PATMAT_SHIM_PATH="$self" "$rust_bin" mcp-doctor ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
+          else
+            jq -c '(.params | objects | .arguments) // {}' <<<"$line" >"$bodyf" 2>/dev/null || printf '{}' >"$bodyf"
+            out=$("$rust_bin" "mcp-${tool_name}" ${bridge_args[@]+"${bridge_args[@]}"} <"$bodyf" 2>/dev/null || true)
           fi
           if [ -z "$out" ] || ! jq -e 'type == "object" and has("text") and has("isError") and has("structuredContent")' <<<"$out" >/dev/null 2>&1; then
             local fallback_msg="patmat: daemon_unavailable: failed to get structured response from patmat-rs"

@@ -253,10 +253,22 @@ case "${1:-}" in
           printf '{"error":{"code":"agent_name_taken","message":"taken"}}\n' >&2
           exit 1
         fi
+        if jq -e --arg n "$name" 'any(.result.agents[]; .name == $n)' "$state/agents.json" >/dev/null 2>&1; then
+          printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$name" >&2
+          exit 1
+        fi
+        tab_for_pane=$(cat "$state/tab_for_${pane}" 2>/dev/null || echo "tab-new")
+        sess_val="sess-${pane}-${name}"
         tmp=$(mktemp)
-        jq --arg n "$name" --arg k "$kind" --arg p "$pane" \
-          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:"tab-new", state_change_seq:1, tokens:{}}]' \
-          "$state/agents.json" >"$tmp"
+        if [ -f "$state/omit_spawn_incarnation" ]; then
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        else
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" --arg sv "$sess_val" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, agent_session:{value:$sv, source:"herdr:agent_session"}, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        fi
         mv "$tmp" "$state/agents.json"
         if [ "$mode" = not_ready ]; then
           printf '{"error":{"code":"agent_not_ready","message":"trust prompt"}}\n' >&2
@@ -306,6 +318,12 @@ case "${1:-}" in
         printf '{"result":{"ok":true}}\n'
         ;;
       close)
+        pane=$1
+        if [ -f "$state/agents.json" ]; then
+          tmp=$(mktemp)
+          jq --arg p "$pane" '.result.agents |= map(select(.pane_id != $p))' "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
+        fi
         printf '{"result":{"ok":true}}\n'
         ;;
     esac
@@ -315,13 +333,33 @@ case "${1:-}" in
     shift 2
     case "$sub" in
       create)
-        printf '{"result":{"tab":{"tab_id":"tab-new"},"root_pane":{"pane_id":"w1:p99"}}}\n'
+        seq=$(cat "$state/tab_seq" 2>/dev/null || echo 0)
+        seq=$((seq + 1))
+        printf '%s\n' "$seq" >"$state/tab_seq"
+        if [ "$seq" -eq 1 ]; then
+          tab_id="tab-new"
+          pane_id="w1:p99"
+        else
+          tab_id="tab-new-${seq}"
+          pane_id="w1:p$((98 + seq))"
+        fi
+        printf '%s\n' "$tab_id" >"$state/tab_for_${pane_id}"
+        printf '{"result":{"tab":{"tab_id":"%s"},"root_pane":{"pane_id":"%s"}}}\n' "$tab_id" "$pane_id"
         ;;
       get)
         cnt=$(cat "$state/tab_pane_count" 2>/dev/null || echo 1)
         printf '{"result":{"tab":{"tab_id":"%s","pane_count":%s}}}\n' "$1" "$cnt"
         ;;
-      close | rename)
+      close)
+        tab=$1
+        if [ -f "$state/agents.json" ]; then
+          tmp=$(mktemp)
+          jq --arg t "$tab" '.result.agents |= map(select(.tab_id != $t))' "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
+        fi
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      rename)
         printf '{"result":{"ok":true}}\n'
         ;;
     esac
@@ -418,6 +456,7 @@ case "${1:-}" in
     ;;
   run)
     shift
+    printf 'parent=%s scope=%s sock=%s\n' "${HC_TERMINAL_ID:-}" "${HC_SCOPE:-}" "${HC_TERMINAL_SOCKET:-}" >>"$state/run_env_log"
     name="" cwd="" labels_json="{}"
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -438,17 +477,52 @@ case "${1:-}" in
     term_state=live
     [ "$spawn_state" = silent ] && reported=false
     [ "$spawn_state" = gone ] && term_state=exited
-    addr="t99"
+    seq=$(cat "$state/hc_spawn_seq" 2>/dev/null || echo 0)
+    seq=$((seq + 1))
+    printf '%s\n' "$seq" >"$state/hc_spawn_seq"
+    addr="t$((98 + seq))"
+    pid=$((5000 + seq))
+    created_ms=$((1700000000000 + seq))
+    parent_val=${HC_TERMINAL_ID:-}
+    if [ -f "$state/force_wrong_parent" ]; then
+      parent_val=$(cat "$state/force_wrong_parent")
+    fi
     tmp=$(mktemp)
-    jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
-      --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
-      --arg parent "${HC_TERMINAL_ID:-}" \
-      '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
-      "$state/terminals.json" >"$tmp"
+    if [ -f "$state/omit_spawn_incarnation" ]; then
+      jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
+        --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
+        --arg parent "$parent_val" \
+        '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
+        "$state/terminals.json" >"$tmp"
+    else
+      jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
+        --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
+        --arg parent "$parent_val" --argjson pid "$pid" --argjson cms "$created_ms" \
+        '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, pid:$pid, created_ms:$cms, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
+        "$state/terminals.json" >"$tmp"
+    fi
     mv "$tmp" "$state/terminals.json"
     printf '{"address":"%s"}\n' "$addr"
     ;;
-  wait | kill | rm)
+  wait)
+    printf '{"ok":true}\n'
+    ;;
+  kill)
+    addr=$2
+    if [ ! -f "$state/kill_leaves_live" ] && [ -f "$state/terminals.json" ]; then
+      tmp=$(mktemp)
+      jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "exited" else . end)' "$state/terminals.json" >"$tmp"
+      mv "$tmp" "$state/terminals.json"
+    fi
+    printf '{"ok":true}\n'
+    ;;
+  rm)
+    addr=$2
+    if [ -f "$state/terminals.json" ]; then
+      tmp=$(mktemp)
+      jq --arg a "$addr" '.result.terminals |= map(select(.address != $a))' "$state/terminals.json" >"$tmp"
+      mv "$tmp" "$state/terminals.json"
+    fi
     printf '{"ok":true}\n'
     ;;
 esac

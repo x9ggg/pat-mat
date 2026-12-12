@@ -3,24 +3,24 @@
 //! Both `patmat-rs mcp` (and any transitional shim) and the contract tests derive tool schemas from
 //! this single source of truth so Bash and Rust never drift.
 
-use patmat_core::identity::{KNOWN_AGENT_NAMES, RECOGNIZABLE_AGENT_ALIASES};
+use patmat_core::spawn::{SPAWN_KIND_ALIASES, SPAWNABLE_KINDS};
 use serde_json::{Value, json};
 
 /// Regex for agent full names (`NAME_RE` in baseline `scripts/patmat`).
 pub const FULL_NAME_PATTERN: &str = "^[a-z][a-z0-9_-]{0,31}$";
 
 /// Maximum display columns for `--name` / short label.
-pub const MAX_DISPLAY_COLS: usize = 12;
+pub const MAX_DISPLAY_COLS: usize = patmat_core::spawn::MAX_DISPLAY_COLS;
 
 /// Returns the ordered list of spawnable kind strings (canonical + aliases) for the MCP `spawn`
-/// enum. Keeps `dsh` excluded per Q25.
+/// enum. Sourced directly from `patmat-core::spawn` (keeps `dsh` excluded per Q25).
 pub fn spawn_kind_enum() -> Vec<&'static str> {
     // Preserve baseline ordering: claude, claude-code, codex, gemini, grok, kimi, agy,
     // antigravity, antigravity-cli, pi, ...
-    let mut out = Vec::with_capacity(KNOWN_AGENT_NAMES.len() + RECOGNIZABLE_AGENT_ALIASES.len());
-    for &kind in KNOWN_AGENT_NAMES {
+    let mut out = Vec::with_capacity(SPAWNABLE_KINDS.len() + SPAWN_KIND_ALIASES.len());
+    for &kind in SPAWNABLE_KINDS {
         out.push(kind);
-        for &(alias, target) in RECOGNIZABLE_AGENT_ALIASES {
+        for &(alias, target) in SPAWN_KIND_ALIASES {
             if target == kind {
                 out.push(alias);
             }

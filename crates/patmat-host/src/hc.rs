@@ -2,19 +2,25 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use patmat_core::DOING_TTL_MS;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, classify_hc_terminal, is_shell_name,
 };
+use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names, is_hc_reserved_name};
 use serde_json::{Map, Value, json};
 
 use crate::process::{
-    HostExecEnv, INSPECT_TIMEOUT, SubprocessLimiter, endpoint_generation,
-    process_start_time_and_ppid, run_host_command,
+    CmdOutput, DISMISS_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT, SubprocessLimiter,
+    endpoint_generation, process_start_time_and_ppid, run_host_command,
 };
-use crate::{CallerEvidence, HostAdapter, HostAddress, HostAgent, HostResult, WorkspaceSession};
+use crate::{
+    CallerEvidence, CloseEvidence, DismissSpec, HostAdapter, HostAddress, HostAgent, HostResult,
+    HostSpawnReadiness, SpawnEvidence, SpawnSpec, VerifiedInstance, WorkspaceSession,
+};
 
 pub struct HcAdapter {
     exec_env: HostExecEnv,
@@ -71,21 +77,34 @@ impl HcAdapter {
         })
     }
 
-    fn call_get(&self, session: &WorkspaceSession, addr: &str) -> HostResult<Value> {
+    fn run_hc(
+        &self,
+        session: &WorkspaceSession,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> HostResult<CmdOutput> {
         let bin = self.bin()?;
-        let mut extra: Vec<(&str, &str)> = Vec::new();
+        let mut env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 1);
         if !session.endpoint.is_empty() && session.endpoint != "default" {
-            extra.push(("HC_TERMINAL_SOCKET", &session.endpoint));
+            env.push(("HC_TERMINAL_SOCKET", &session.endpoint));
         }
-        let out = run_host_command(
+        for &(k, v) in extra_env {
+            env.push((k, v));
+        }
+        run_host_command(
             bin,
-            &["get", addr],
+            args,
             &self.exec_env,
-            &extra,
+            &env,
             None,
-            INSPECT_TIMEOUT,
+            timeout,
             &self.limiter,
-        )?;
+        )
+    }
+
+    fn call_get(&self, session: &WorkspaceSession, addr: &str) -> HostResult<Value> {
+        let out = self.run_hc(session, &["get", addr], &[], INSPECT_TIMEOUT)?;
         if out.status != Some(0) {
             return Err(classify_hc_error(&out.stderr));
         }
@@ -281,6 +300,337 @@ impl HostAdapter for HcAdapter {
             agent: Some(agent),
         })
     }
+
+    fn spawn(&self, parent: &VerifiedInstance, spec: &SpawnSpec) -> HostResult<SpawnEvidence> {
+        let session = &parent.session;
+
+        if let Some(ref explicit) = spec.explicit_name {
+            if is_hc_reserved_name(explicit) {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "The full name {explicit} looks like a terminal address; pick another."
+                    ),
+                )
+                .with_stage("validation")
+                .with_host("hc"));
+            }
+        }
+
+        let now_ms = current_utc_ms();
+        let existing = self.roster(session, now_ms)?;
+        let existing_names: Vec<String> = existing.into_iter().filter_map(|a| a.name).collect();
+
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let cli_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
+
+        let label_short = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("patmat.short={s}"));
+        let label_role = spec
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("patmat.role={r}"));
+
+        // Inject verified caller context ONLY on the `hc run` child subprocess (rulings Q4, Q24).
+        let mut run_env: Vec<(&str, &str)> = vec![("HC_TERMINAL_ID", &parent.pane_id)];
+        if let Some(ref scope) = spec.hc_scope {
+            if !scope.is_empty() {
+                run_env.push(("HC_SCOPE", scope));
+            }
+        }
+
+        let mut started: Option<(String, String)> = None;
+        let mut last_err: Option<PatmatError> = None;
+
+        for candidate in &candidates {
+            if is_hc_reserved_name(candidate) {
+                continue;
+            }
+            if existing_names.iter().any(|n| n == candidate) {
+                last_err = Some(
+                    PatmatError::new(
+                        ErrorCode::OperationConflict,
+                        format!("another agent is named {candidate}"),
+                    )
+                    .with_stage("spawn")
+                    .with_host("hc"),
+                );
+                if spec.explicit_name.is_some() {
+                    break;
+                }
+                continue;
+            }
+
+            let label_name = format!("patmat.name={candidate}");
+            let mut argv: Vec<&str> = vec![
+                "run",
+                "--bg",
+                "--json",
+                "--name",
+                candidate.as_str(),
+                "--cwd",
+                &spec.cwd,
+                "--label",
+                &label_name,
+            ];
+            if let Some(ref s) = label_short {
+                argv.push("--label");
+                argv.push(s);
+            }
+            if let Some(ref r) = label_role {
+                argv.push("--label");
+                argv.push(r);
+            }
+            argv.push("--");
+            argv.push(&spec.kind);
+            for a in &cli_args {
+                argv.push(a.as_str());
+            }
+
+            let out = self.run_hc(session, &argv, &run_env, SPAWN_TIMEOUT)?;
+            if out.status == Some(0) {
+                let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!("hc run returned malformed JSON: {e}"),
+                    )
+                    .with_stage("spawn")
+                    .with_host("hc")
+                })?;
+                let addr = parsed
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::HostUnsupported,
+                            "hc run response missing terminal address",
+                        )
+                        .with_stage("spawn")
+                        .with_host("hc")
+                    })?
+                    .to_string();
+                started = Some((candidate.clone(), addr));
+                break;
+            }
+
+            let (kind, err) = classify_hc_error_with_kind(&out.stderr);
+            last_err = Some(err);
+            if kind.as_deref() == Some("name_taken") && spec.explicit_name.is_none() {
+                continue;
+            }
+            break;
+        }
+
+        let Some((started_name, addr)) = started else {
+            let why = last_err
+                .as_ref()
+                .map(|e| e.message.as_str())
+                .unwrap_or("unknown error");
+            let code = last_err
+                .as_ref()
+                .map(|e| e.code)
+                .unwrap_or(ErrorCode::HostUnavailable);
+            return Err(
+                PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
+                    .with_stage("spawn")
+                    .with_host("hc"),
+            );
+        };
+
+        // Preserve baseline 30-second readiness wait + 10-second transient blocked/error
+        // observation window (rulings Q24).
+        let _ = self.run_hc(
+            session,
+            &["wait", &addr, "--timeout", "30"],
+            &[],
+            Duration::from_secs(35),
+        );
+        let obs_sleep = if self.test_mode {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(1)
+        };
+        let mut final_term = Value::Null;
+        for step in 0..=10 {
+            let term = self.call_get(session, &addr).map_err(|e| {
+                PatmatError::new(
+                    e.code,
+                    format!(
+                        "Started {started_name}, but cannot read it back: {}",
+                        e.message
+                    ),
+                )
+                .with_stage("spawn")
+                .with_host("hc")
+                .with_target(&addr)
+            })?;
+            let is_transient = matches!(
+                term.get("status")
+                    .and_then(Value::as_object)
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "blocked" | "error"
+            );
+            final_term = term;
+            if !is_transient {
+                break;
+            }
+            if step < 10 {
+                thread::sleep(obs_sleep);
+            }
+        }
+
+        // Verify native `parent` matches the actual verified caller (rulings Q24).
+        let native_parent = final_term
+            .get("parent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if native_parent.as_deref() != Some(parent.pane_id.as_str()) {
+            // Clean up mis-parented terminal so no orphaned child remains.
+            let _ = self.run_hc(session, &["kill", &addr], &[], DISMISS_TIMEOUT);
+            let _ = self.run_hc(session, &["rm", &addr], &[], DISMISS_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!(
+                    "hc run created terminal {addr} with native parent {:?}, expected verified caller {}",
+                    native_parent, parent.pane_id
+                ),
+            )
+            .with_stage("spawn")
+            .with_host("hc")
+            .with_target(&addr));
+        }
+
+        let term_state = final_term
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if term_state != "live" {
+            let tail = self
+                .run_hc(session, &["read", &addr], &[], INSPECT_TIMEOUT)
+                .map(|o| {
+                    let lines: Vec<&str> = o.stdout.lines().collect();
+                    let start = lines.len().saturating_sub(5);
+                    lines[start..].join("\n")
+                })
+                .unwrap_or_default();
+            return Err(PatmatError::new(
+                ErrorCode::TargetGone,
+                format!(
+                    "{} exited right after starting. Its last output:\n{tail}",
+                    spec.kind
+                ),
+            )
+            .with_stage("spawn")
+            .with_host("hc")
+            .with_target(&addr));
+        }
+
+        let reported = final_term
+            .get("reported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status_state = final_term
+            .get("status")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let readiness = if !reported {
+            HostSpawnReadiness::Unknown
+        } else if matches!(status_state, "blocked" | "error") {
+            HostSpawnReadiness::Blocked
+        } else {
+            HostSpawnReadiness::Ready
+        };
+
+        let child_agent = normalize_hc_terminal(&final_term, current_utc_ms());
+
+        Ok(SpawnEvidence {
+            pane_id: addr,
+            tab_id: None,
+            name: started_name,
+            readiness,
+            child_agent,
+            native_parent,
+        })
+    }
+
+    fn dismiss(&self, child: &VerifiedInstance, _spec: &DismissSpec) -> HostResult<CloseEvidence> {
+        let session = &child.session;
+
+        // 1. Kill the verified child terminal (rulings Q24 step 7).
+        let kill_out = self.run_hc(session, &["kill", &child.pane_id], &[], DISMISS_TIMEOUT)?;
+        if kill_out.status != Some(0) {
+            let err = classify_hc_error(&kill_out.stderr);
+            return Err(PatmatError::new(
+                err.code,
+                format!("Failed to close {}: {}", child.pane_id, err.message),
+            )
+            .with_stage("dismiss")
+            .with_host("hc")
+            .with_target(&child.pane_id));
+        }
+
+        // 2. Verify termination before removing its attributable record.
+        let mut terminated = false;
+        for attempt in 0..10 {
+            match self.call_get(session, &child.pane_id) {
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    terminated = true;
+                    break;
+                }
+                Ok(term) => {
+                    let st = term.get("state").and_then(Value::as_str).unwrap_or("");
+                    if st != "live" {
+                        terminated = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Transient read error right after kill; retry briefly.
+                }
+            }
+            if attempt < 9 {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if !terminated {
+            return Err(PatmatError::new(
+                ErrorCode::OperationUnknown,
+                format!(
+                    "Sent kill to terminal {}, but it still reports live; record was not removed.",
+                    child.pane_id
+                ),
+            )
+            .with_stage("dismiss")
+            .with_host("hc")
+            .with_target(&child.pane_id));
+        }
+
+        // 3. Remove only this child's attributable terminal record (best-effort if already removed).
+        let _ = self.run_hc(session, &["rm", &child.pane_id], &[], DISMISS_TIMEOUT);
+
+        Ok(CloseEvidence {
+            closed_tab: false,
+            closed_tab_id: None,
+        })
+    }
+}
+
+fn current_utc_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Normalize one `hc` terminal JSON object into the baseline `who --json` agent shape plus
@@ -455,6 +805,10 @@ fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
 }
 
 fn classify_hc_error(stderr: &str) -> PatmatError {
+    classify_hc_error_with_kind(stderr).1
+}
+
+fn classify_hc_error_with_kind(stderr: &str) -> (Option<String>, PatmatError) {
     if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
         let kind = v
             .get("error")
@@ -469,24 +823,36 @@ fn classify_hc_error(stderr: &str) -> PatmatError {
         let mapped = match kind {
             "not_found" => ErrorCode::TargetNotFound,
             "blocked" => ErrorCode::Blocked,
+            "name_taken" => ErrorCode::OperationConflict,
             "unavailable" => ErrorCode::HostUnavailable,
             _ => ErrorCode::HostUnavailable,
         };
-        return PatmatError::new(mapped, msg.to_string())
-            .with_stage("host")
-            .with_host("hc");
+        let host_kind = if kind.is_empty() {
+            None
+        } else {
+            Some(kind.to_string())
+        };
+        return (
+            host_kind,
+            PatmatError::new(mapped, msg.to_string())
+                .with_stage("host")
+                .with_host("hc"),
+        );
     }
     let msg = stderr.trim();
-    PatmatError::new(
-        ErrorCode::HostUnavailable,
-        if msg.is_empty() {
-            "hc command failed".to_string()
-        } else {
-            msg.to_string()
-        },
+    (
+        None,
+        PatmatError::new(
+            ErrorCode::HostUnavailable,
+            if msg.is_empty() {
+                "hc command failed".to_string()
+            } else {
+                msg.to_string()
+            },
+        )
+        .with_stage("host")
+        .with_host("hc"),
     )
-    .with_stage("host")
-    .with_host("hc")
 }
 
 #[cfg(test)]
