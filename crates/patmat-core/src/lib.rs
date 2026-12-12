@@ -3,12 +3,13 @@
 //! This crate performs no filesystem, socket, process, database or environment access: callers pass
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
+pub mod doctor;
 pub mod error;
 pub mod identity;
 pub mod ids;
 pub mod roster;
 
-pub use error::{ErrorCode, PatmatError};
+pub use error::{DeliveryCertainty, ErrorCode, PatmatError};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

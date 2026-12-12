@@ -274,6 +274,146 @@ EOF
   assert_contains "$(cat "$MOCK_HOME/.config/herdr/config.toml")" "custom"
 }
 
+test_doctor_layered_plain_terminal_passive_and_zero_paid_calls() {
+  setup_install_env
+  # Replace dummy CLIs with guards that fail if invoked with anything other than --version (zero paid-model calls).
+  local cli
+  for cli in claude codex grok agy dsh; do
+    cat >"$MOCK_BIN/$cli" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  printf '%s 1.0.0-mock\n' "$cli"
+  exit 0
+fi
+printf 'PAID_CALL %s %s\n' "$cli" "\$*" >>"\$MOCK_STATE/paid_calls.log"
+exit 99
+EOF
+    chmod +x "$MOCK_BIN/$cli"
+  done
+
+  PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" "$PATMAT" install >/dev/null
+  : >"$MOCK_STATE/log"
+
+  # 1. Plain terminal + `--no-start --json`: MUST NOT start daemon or call host services; identity is `not_applicable`; exit 0!
+  local out_passive
+  out_passive=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" doctor --no-start --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out_passive")" "passive doctor in plain terminal should succeed (warnings only)"
+  assert_eq "false" "$(jq -r '.data.may_start_daemon' <<<"$out_passive")"
+  assert_eq "false" "$(jq -r '.data.may_start_host' <<<"$out_passive")"
+  [ ! -S "$PATMAT_SOCKET" ] || fail "doctor --no-start must not start the daemon"
+  assert_eq "warn" "$(jq -r '.data.checks[] | select(.layer=="daemon" and .component=="daemon") | .status' <<<"$out_passive")"
+  assert_eq "daemon_stopped" "$(jq -r '.data.checks[] | select(.layer=="daemon" and .component=="daemon") | .code' <<<"$out_passive")"
+  assert_eq "unknown" "$(jq -r '.data.checks[] | select(.layer=="host" and .component=="herdr") | .status' <<<"$out_passive")"
+  assert_eq "would_start_service" "$(jq -r '.data.checks[] | select(.layer=="host" and .component=="herdr") | .reason' <<<"$out_passive")"
+  assert_eq "not_applicable" "$(jq -r '.data.checks[] | select(.layer=="identity") | .status' <<<"$out_passive")"
+  assert_eq "unknown" "$(jq -r '.data.checks[] | select(.layer=="login" and .component=="codex") | .login_status' <<<"$out_passive")"
+  assert_eq "unverified" "$(jq -r '.data.checks[] | select(.layer=="version" and .component=="herdr") | .compatibility' <<<"$out_passive")"
+  assert_eq "unsupported" "$(jq -r '.data.checks[] | select(.layer=="version" and .component=="dsh") | .compatibility' <<<"$out_passive")"
+  [ ! -f "$MOCK_STATE/paid_calls.log" ] || fail "doctor --no-start must never invoke paid models"
+
+  # 2. Active `doctor --json` in plain terminal: starts daemon, checks hosts, keeps identity `not_applicable`, exit 0!
+  local out_active
+  out_active=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" doctor --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out_active")"
+  assert_eq "true" "$(jq -r '.data.may_start_daemon' <<<"$out_active")"
+  assert_eq "pass" "$(jq -r '.data.checks[] | select(.layer=="daemon" and .component=="daemon") | .status' <<<"$out_active")"
+  assert_eq "pass" "$(jq -r '.data.checks[] | select(.layer=="host" and .component=="herdr") | .status' <<<"$out_active")"
+  assert_eq "pass" "$(jq -r '.data.checks[] | select(.layer=="host" and .component=="hc") | .status' <<<"$out_active")"
+  assert_eq "not_applicable" "$(jq -r '.data.checks[] | select(.layer=="identity") | .status' <<<"$out_active")"
+  [ ! -f "$MOCK_STATE/paid_calls.log" ] || fail "active doctor must never invoke paid models"
+
+  # 3. Missing Rust binary -> shim supplies install-layer exit 4 (`binary_missing`) in both text & --json modes
+  local rc=0 out_missing
+  out_missing=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="/nonexistent/patmat-rs" "$PATMAT" doctor --json 2>/dev/null) || rc=$?
+  assert_eq 4 "$rc" "missing binary on doctor --json must exit 4"
+  assert_eq "binary_missing" "$(jq -r '.error.code' <<<"$out_missing")"
+  assert_eq "install" "$(jq -r '.error.stage' <<<"$out_missing")"
+
+  # 4. Missing Skill & duplicate patmat on PATH -> detected distinctly in install layer
+  rm -f "$MOCK_HOME/.claude/skills/pat-mat"
+  local dup_dir="$TEST_SANDBOX/dup-bin"
+  mkdir -p "$dup_dir"
+  cat >"$dup_dir/patmat" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$dup_dir/patmat"
+  rc=0
+  local out_dup
+  out_dup=$(PATH="$(mock_path):$MOCK_HOME/.local/bin:$dup_dir" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" doctor --no-start --json) || rc=$?
+  assert_eq 1 "$rc" "missing claude skill must fail doctor"
+  assert_eq "skill_missing" "$(jq -r '.data.checks[] | select(.layer=="install" and .component=="skill_claude") | .code' <<<"$out_dup")"
+  assert_eq "duplicate_install" "$(jq -r '.data.checks[] | select(.layer=="install" and .component=="path") | .code' <<<"$out_dup")"
+}
+
+test_doctor_cli_and_mcp_diagnostic_parity() {
+  setup_install_env
+  PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" "$PATMAT" install >/dev/null
+
+  # 1. Outside a host: MCP tools/list exposes 0 tools (doctor hidden); direct tools/call doctor returns Q20 not_in_host
+  local mcp_out
+  mcp_out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"doctor","arguments":{}}}' \
+    | PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID="" "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$mcp_out")"
+  assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$mcp_out")"
+  assert_eq "identity" "$(jq -r '.result.structuredContent.error.stage' <<<"$mcp_out")"
+  assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$mcp_out")"
+
+  # 2. Inside herdr: passing doctor via CLI and MCP match on ok/layers/identity
+  local cli_ok mcp_ok
+  cli_ok=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" doctor --json)
+  mcp_ok=$(printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doctor","arguments":{"no_start":false}}}' \
+    | PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.ok' <<<"$cli_ok")"
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$mcp_ok")"
+  assert_eq "true" "$(jq -r '.result.structuredContent.ok' <<<"$mcp_ok")"
+  assert_eq "w1:p1" "$(jq -r '.data.checks[] | select(.layer=="identity") | .target' <<<"$cli_ok")"
+  assert_eq "w1:p1" "$(jq -r '.result.structuredContent.data.checks[] | select(.layer=="identity") | .target' <<<"$mcp_ok")"
+
+  # 3. Inside hc: identity layer checks terminal t1
+  local hc_ok
+  hc_ok=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    HERDR_ENV=0 HC_TERMINAL_ID=t1 "$PATMAT" doctor --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$hc_ok")"
+  assert_eq "pass" "$(jq -r '.data.checks[] | select(.layer=="identity" and .component=="hc") | .status' <<<"$hc_ok")"
+  assert_eq "t1" "$(jq -r '.data.checks[] | select(.layer=="identity" and .component=="hc") | .target' <<<"$hc_ok")"
+
+  # 4. Break cards mod -> CLI and MCP report identical stage, target, code, exit_code, next_step!
+  printf '{}\n' >"$MOCK_HOME/.config/herdr-app/mods/patmat/mod.json"
+  local cli_fail mcp_fail rc=0
+  cli_fail=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" doctor --json) || rc=$?
+  assert_eq 1 "$rc" "broken cards mod must exit 1"
+  mcp_fail=$(printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doctor","arguments":{}}}' \
+    | PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$mcp_fail")"
+  assert_eq "$(jq -c '.error' <<<"$cli_fail")" "$(jq -c '.result.structuredContent.error' <<<"$mcp_fail")" "CLI and MCP doctor error objects must match"
+  assert_eq "install" "$(jq -r '.error.stage' <<<"$cli_fail")"
+  assert_eq "cards_mod" "$(jq -r '.error.target' <<<"$cli_fail")"
+  assert_contains "$(jq -r '.error.next_step' <<<"$cli_fail")" "patmat install"
+
+  # 5. Unsafe daemon runtime dir permissions -> daemon layer fails with auth_denied & chmod next_step
+  local bad_sock_dir
+  bad_sock_dir=$(mktemp -d /private/tmp/pmdocbad-XXXXXX)
+  chmod 755 "$bad_sock_dir"
+  rc=0
+  local bad_out
+  bad_out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_SOCKET="$bad_sock_dir/d.sock" "$PATMAT" doctor --no-start --json) || rc=$?
+  assert_eq 1 "$rc" "unsafe socket dir must fail doctor"
+  assert_eq "auth_denied" "$(jq -r '.data.checks[] | select(.layer=="daemon" and .component=="socket") | .code' <<<"$bad_out")"
+  assert_contains "$(jq -r '.data.checks[] | select(.layer=="daemon" and .component=="socket") | .next_step' <<<"$bad_out")" "chmod 0700"
+  rm -rf "$bad_sock_dir"
+}
+
 echo "Running install & doctor tests..."
 run_test "install_fresh_idempotent_and_doctor" test_install_fresh_idempotent_and_doctor
 run_test "install_pointer_update_preserves_h1_heading" test_install_pointer_update_preserves_h1_heading
@@ -282,6 +422,8 @@ run_test "doctor_codex_old_mcp_and_missing_pane_id" test_doctor_codex_old_mcp_an
 run_test "mods_main_js_logic" test_mods_main_js_logic
 run_test "version_and_codex_mcp_upgrade" test_version_and_codex_mcp_upgrade
 run_test "uninstall_clean_and_preserves_user_edits" test_uninstall_clean_and_preserves_user_edits
+run_test "doctor_layered_plain_terminal_passive_and_zero_paid_calls" test_doctor_layered_plain_terminal_passive_and_zero_paid_calls
+run_test "doctor_cli_and_mcp_diagnostic_parity" test_doctor_cli_and_mcp_diagnostic_parity
 
 printf 'install/doctor tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
