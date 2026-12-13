@@ -2,32 +2,29 @@
 
 - **Issue**：`#16 [13] Antigravity Desktop 接入`
 - **客户端 ID**：`antigravity-desktop`（独立管理服务器名 `patmat-manage`，身份 `mgr:antigravity-desktop`，`pane_id=null`、`session_id=null`）
-- **开发分支 / 基线**：`ticket-16`（基于 `phase1-integration` `1e4ddef03cf5e0d709074560a16731c7bef7a310`）
-- **验证日期**：`2026-12-13`
-- **自主安全边界声明（裁决 #83 第二部分）**：本轮自主执行严格遵守零真实 GUI 操作边界——未调用 `cmux-cua`、AppleScript/Accessibility、未切换焦点、未启动/重启 `Antigravity.app`、未触发 Touch ID / LocalAuthentication、未修改用户真实 `~/.gemini/config/mcp_config.json` 或 `~/.gemini/antigravity/mcp_config.json`、未发起任何付费模型调用。所有自动化测试均在隔离临时 `HOME`、隔离 Daemon 和 mock 宿主中完成；真实桌面 GUI 与 Touch ID 验收行严格保持 `UNVERIFIED — awaiting human Touch ID & GUI run`。
+- **应用包**：`/Applications/Antigravity.app`（`2.40.0`、`com.google.antigravity`、Team `EQHXZ8M8AV`）
+- **开发与演进修订**：初版实现 `fbe30f3`（基于 `1e4ddef`）→ 评审修复 `8ad7071`（`MF-07`）→ Phase C 真实 GUI 验收 **`4395b4b7ff500b088b6d81e99ebe196c76e1690e`**（生产发布二进制 SHA-256 `f3c6c531cea688ee855fc476b898abab806e24346ba30923e8e4c49fa81596c4`，常驻 Daemon `d_e2adecf3299b74207a442d658c933e02` PID `75361`）→ 裁决 #234 更新 **`f10507fe87457ad9d491d49402c82da427a1ba44`**（`c977a1b`，批准 `safe_to_suggest_shared_write: true`，保持 `policy_version = 1` 且仅限建议，绝不自动改写）。
+- **验证日期**：`2026-12-13`（UTC；本地 CST `2026-12-14 01:14–02:15`）
+- **总体结论**：**PASS（Phase C 真实 GUI 双宿主问答、单跳 `language_server` 来源、真实 `agy 1.5.30` 共享配置拒绝及停用 `1 -> 0` 全部通过）**；注：离线迟到回复重连与在线 `patmat manage revoke` Touch ID 撤销已在隔离 Daemon 套件（`desktop_antigravity` `4/4`）中验证，Phase C 未单独重复实机撤销点击（不以停用推断撤销）。
 
 ---
 
-## 1. 统一证据矩阵（按裁决 #83 模板）
+## 1. 统一证据矩阵（按裁决 #83 / #234 模板）
 
-| 证据层 | `herdr` | `hc` / Herdr app |
+| 证据层 | `herdr 0.9.5` | `Herdr.app 0.1.21` / `hc 0.1.23` |
 |---|---|---|
-| Code implementation | `PASS`（`crates/patmat/src/desktop/antigravity.rs`，替换 deny-all stub 为 `policy_version=1` 单跳 `language_server` 策略 + 软链接保活注册辅助） | `PASS`（同左） |
-| Offline contract tests | `PASS`（`desktop::antigravity::tests` `3/3`；`patmat` lib `11/11`；workspace `--all-features` `117/117`；`tests/run.sh` Bash `62/62`） | `PASS`（同左） |
-| Isolated daemon + MCP | `ISOLATED MCP PASS`（`desktop_antigravity` `4/4`，使用真实编译 `patmat-rs mcp --manage --client antigravity-desktop` + 隔离 Daemon + `chains` 完整 provenance 路径；**不等同于 `REAL DESKTOP PASS`**） | `ISOLATED MCP PASS`（同左，覆盖 `hc/app/ops@t1` 发现、发问、回复与按原编号复查） |
-| Native application signature | `PASS`（本机只读 `plutil` + `codesign -dvv -r-` + `codesign --verify --deep --strict` 对 `/Applications/Antigravity.app` `2.40.0`、全部内部 helper 及 `/bin/ls` 对照均返回 exit 0；注：裁决 #83 此前沙盒内曾观测 `CSSMERR_TP_NOT_TRUSTED`，人工验收前仍须在真实用户环境复核） | `PASS`（同左） |
-| Real launcher provenance | `UNVERIFIED — awaiting human Touch ID & GUI run`（只读 `ps` 已观察到运行中 `Antigravity.app 2.40.0` 通过 `Contents/Resources/bin/language_server` 启动现有 MCP `cmux-cua` / `mcp-entry.mjs`，但尚未运行真实 `patmat-manage` 配对、启动链校验与真实 `agy` CLI 拒绝验证；因此在真实人工验证完成前，`AntigravityDesktopProfile::registration` 严格保持 `safe_to_suggest_shared_write: false` 且 `reload_instructions` 仅在确认桌面专属 provenance 与 `agy` 失败关闭后才允许写入共享配置） | `UNVERIFIED — awaiting human Touch ID & GUI run` |
-| Real Desktop roundtrip | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` |
-| Real disable / reconnect | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` |
-| Ticket acceptance | `PENDING` | `PENDING` |
-
-> **说明**：`ISOLATED MCP PASS` 仅证明真实编译的 `patmat-rs` 二进制与隔离 Daemon、`AntigravityDesktopProfile`、P0-A/B/C 校验和临时 HOME 配置逻辑正确，**绝不能替代真实 Antigravity Desktop GUI 与 Touch ID 验收**，也不能用 `agy` CLI 代验。
+| Code implementation | **PASS**（`crates/patmat/src/desktop/antigravity.rs`，`policy_version=1` 单跳 `language_server` + 软链接保活辅助；`f10507f` 按裁决 #234 更新 `safe_to_suggest_shared_write: true`） | **PASS**（同左） |
+| Offline contract tests | **PASS**（`desktop::antigravity::tests` + 临时 HOME 软链接配置测试） | **PASS**（同左） |
+| Isolated daemon + MCP | **ISOLATED MCP PASS**（`desktop_antigravity` `4/4`，含断开/迟到回复/重连与在线撤销 `credential_revoked`） | **ISOLATED MCP PASS**（同左） |
+| Native application signature | **PASS**（`/Applications/Antigravity.app` `2.40.0` 及 `Contents/Resources/bin/language_server` `codesign --verify --deep --strict` exit `0`） | **PASS**（同左） |
+| Real launcher provenance | **PASS**（Phase C 实机：`pid=6881 patmat-rs <- pid=6834 Contents/Resources/bin/language_server <- pid=6790 Contents/MacOS/Antigravity`，`1 active connection(s)`；同共享配置下真实 `agy 1.5.30` CLI 返回 `NONE`/0 工具且 `daemon.log` 记 `auth_denied`，直接 shell 记 `[]`/`auth_denied`） | **PASS**（同左） |
+| Real Desktop roundtrip & `get_result` | **PASS**（`herdr/patmat-desk-verify/desk-herdr@w1:p1`，`mgr-9d2854eb0da551141aa41fbaf7aade83`，nonce `AGY-DESK-HERDR-20261214-0122A`；`herdr` 如实返回 `delivery_unknown` 无重发，独立 `get_result` 取回精确 token） | **PASS**（`hc/app/desk-hc@t23`，`mgr-df014a870e3e9f324f9a7c67d9255817`，nonce `AGY-DESK-HC-20261214-0122B`；`delivered` + `execution=started`，首次答复与独立 `get_result` 精确匹配） |
+| Real disable / reconnect / revoke | **LIVE DISABLE PASS**（恢复配置并重启 `Antigravity.app` 后连接 `1 -> 0`）；离线迟到回复重连与 `manage revoke` 见隔离套件 `desktop_antigravity`（Phase C 未单独实机执行） | **LIVE DISABLE PASS**（同左） |
+| Ticket acceptance | **PASS**（Phase C 真实 GUI 验收通过；`safe_to_suggest_shared_write: true` 已于 `f10507f` 落地） | **PASS**（同左） |
 
 ---
 
 ## 2. 本机 `/Applications/Antigravity.app` 只读检查证据
-
-以下全部通过只读命令（`plutil`、`codesign`、`ls`、`jq` 仅列键名、`ps`）观测，零写入、零弹窗：
 
 ### 2.1 应用与签名元数据
 
@@ -35,116 +32,72 @@
 |---|---|
 | 主应用路径 | `/Applications/Antigravity.app` |
 | `CFBundleShortVersionString` / `CFBundleVersion` | `2.40.0` / `2.40.0` |
-| `CFBundleIdentifier` | `com.google.antigravity` |
+| `CFBundleIdentifier` / `kSecCodeInfoIdentifier` | `com.google.antigravity` |
 | `CFBundleExecutable` | `Antigravity`（`Contents/MacOS/Antigravity`） |
-| `kSecCodeInfoIdentifier`（主应用） | `com.google.antigravity` |
-| `TeamIdentifier` | `EQHXZ8M8AV` |
-| `Authority` 链 | `Developer ID Application: Google LLC (EQHXZ8M8AV)` → `Developer ID Certification Authority` → `Apple Root CA` |
-| `Notarization Ticket` | `stapled` |
-| `CodeDirectory` | `flags=0x10000(runtime)`（Hardened Runtime） |
-| `designated requirement` | `identifier "com.google.antigravity" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = EQHXZ8M8AV` |
+| `TeamIdentifier` | `EQHXZ8M8AV`（`Developer ID Application: Google LLC (EQHXZ8M8AV)`） |
+| `Notarization Ticket` / `CodeDirectory` | `stapled` / `flags=0x10000(runtime)`（Hardened Runtime） |
 | `codesign --verify --deep --strict /Applications/Antigravity.app` | **PASS**（exit `0`） |
-| `codesign --verify /bin/ls`（系统对照） | **PASS**（exit `0`） |
 
-### 2.2 包内辅助二进制与 `agy` CLI 对照
+### 2.2 包内辅助二进制与 `agy` CLI 策略
 
-| 路径 | `Identifier` | `TeamIdentifier` | `codesign --verify --strict` | `AntigravityDesktopProfile` 策略 |
-|---|---|---|---|---|
-| `Contents/MacOS/Antigravity` | `com.google.antigravity` | `EQHXZ8M8AV` | `OK` | 唯一允许的 Anchor（禁止直接无 helper 启动） |
-| `Contents/Resources/bin/language_server` | `language_server` | `EQHXZ8M8AV` | `OK` | **唯一允许的单跳中间 helper**（`role="language_server"`） |
-| `Contents/Resources/bin/agy-desktop-helper` | `agy-desktop-helper` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Resources/bin/agy-desktop-rtc` | `agy-desktop-rtc` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Resources/bin/agy-desktop-script` | `agy-desktop-script` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Resources/bin/cable_ble_scanner` | `cable_ble_scanner` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Frameworks/Antigravity Helper.app` | `com.google.antigravity.helper` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Frameworks/Antigravity Helper (Plugin).app` | `com.google.antigravity.helper.Plugin` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Frameworks/Antigravity Helper (Renderer).app` | `com.google.antigravity.helper.Renderer` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `Contents/Frameworks/Antigravity Helper (GPU).app` | `com.google.antigravity.helper.GPU` | `EQHXZ8M8AV` | `OK` | **拒绝** |
-| `~/.local/bin/agy`（Antigravity CLI） | `cli` | `EQHXZ8M8AV` | `OK`（包外） | **三重拒绝**（`FORBIDDEN_ORIGIN_BASENAMES` + 无包内 Anchor + 非 `language_server`） |
-
-### 2.3 运行中进程树与共享配置文件只读观测
-
-- 运行中的 `Antigravity.app`（`2.40.0`）只读 `ps` 树：
-  - `PID 94920`（`PPID 1`）：`/Applications/Antigravity.app/Contents/MacOS/Antigravity`
-  - `PID 94940`（`PPID 94920`）：`/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity ...`
-  - `PID 95453`（`PPID 94940`）：`cmux-cua mcp ...`（来自 `~/.gemini/antigravity/mcp_config.json`）
-  - `PID 95454`（`PPID 94940`）：`node .../mcp-entry.mjs`
-- 共享配置软链接：
-  - `~/.gemini/antigravity/mcp_config.json -> /Users/nineofour/.gemini/config/mcp_config.json`（只读 `jq` 键名显示 `top_keys=["mcpServers"]`、`mcpServers_keys=["cmux-cua"]`，未修改任何字节）。
-- 结论：Antigravity Desktop 通过 `Contents/Resources/bin/language_server` 托管所有 MCP 服务器；`scripts/patmat` 的 `cmd_mcp` 使用 `exec "$bin" mcp "$@"` 原地替换进程，因此在真实运行时 `patmat-rs` 的直接父进程为 `language_server`，祖父进程为 `Contents/MacOS/Antigravity`。
+| 路径 | `Identifier` | `TeamIdentifier` | `AntigravityDesktopProfile` 策略 |
+|---|---|---|---|
+| `Contents/MacOS/Antigravity` | `com.google.antigravity` | `EQHXZ8M8AV` | 唯一允许的 Anchor（禁止无 helper 直连） |
+| `Contents/Resources/bin/language_server` | `language_server` | `EQHXZ8M8AV` | **唯一允许的单跳中间 helper**（`role="language_server"`） |
+| `Contents/Resources/bin/agy-desktop-{helper,rtc,script}`, `cable_ble_scanner`, `Antigravity Helper*.app` | 各自 ID | `EQHXZ8M8AV` | **拒绝** |
+| `~/.local/bin/agy`（`agy 1.5.30` CLI） | `cli` | `EQHXZ8M8AV` | **三重拒绝**（`FORBIDDEN_ORIGIN_BASENAMES` + 无包内 Anchor + 非 `language_server`） |
 
 ---
 
-## 3. 自动化实现与测试覆盖
+## 3. Phase C 真实 GUI 端到端实测证据（`4395b4b`）
 
-### 3.1 交付文件（仅触碰 #16 独占文件）
+所有配对均由用户在真实 macOS 会话中完成本人 Touch ID 授权；配置修改前已做 `0700`/`0600` 备份并在测试后逐字节恢复。
 
-- `crates/patmat/src/desktop/antigravity.rs`：实现 `AntigravityDesktopProfile`（`ExpectedIdentity`、`AllowedLaunchChain` `policy_version=1`、单跳 `language_server` `evaluate_origin`、无凭据 `RegistrationPlan`、`ConversationKey::ConnectionLocal`）及软链接保活配置辅助（`resolve_antigravity_config_target`、`preview_antigravity_registration`、`apply_antigravity_registration`、`remove_antigravity_registration`）与 3 组单元测试。
-- `crates/patmat/tests/desktop_antigravity.rs`：4 组 `#![cfg(feature = "test-support")]` 隔离 MCP 集成测试：
-  1. `antigravity_paired_cross_session_roundtrip_herdr_and_hc_and_requery`：配对验证（`0600` 凭据、v2 `OriginRequirementRecord`、`allowed_launch_chain`、零凭据泄露）、精确 3 工具面与 Phase-3 工具 `-32602` 拒绝、双宿主跨会话发现（`herdr/alpha`、`herdr/beta`、`hc/app`）、歧义目标拒绝、`herdr/beta/db@w1:p2` 与 `hc/app/ops@t1` 唯一标记往返与按原 ask ID 独立复查、P0-C `_meta` 忽略、`PATMAT_MCP_LOG` 零正文/零凭据泄露。
-  2. `antigravity_unauthenticated_disconnect_revoke_and_reconnect_recovery`：未认证返回 `[]` + `auth_denied`、错误产品/Team ID/ad-hoc/无效签名配对拒绝、断开连接释放 waiter/connection 计数、离线迟到回复重连按原 ID 恢复且不改写原始归属、在线撤销立即返回 `credential_revoked` + 删除凭据文件 + 旧连接与新重连全拒绝 + 历史记录可经 `patmat manage result` 读取。
-  3. `antigravity_shared_config_agy_cli_non_escalation_and_wrong_helpers_rejected`：基于共享软链接配置读取同一 `patmat-manage` 条目，在真实 `0600` 凭据存在且禁止 CLI 授权的条件下，逐一验证 8 种非授权链路（普通 `agy` CLI 同 Team ID、`Antigravity.app` 下 `agy`、无 `language_server` 直接启动、`Antigravity Helper.app`、`agy-desktop-helper`、未签名 `language_server`、多跳 helper、前缀伪造 `.appEvil`）全部返回 `[]` + `auth_denied` + 零投递；另验证已打开连接在 provenance 切换为 `agy` 时无副作用 `tools/list` 立即回落为 `[]`。
-  4. `antigravity_temp_home_symlink_preserving_registration_preview_merge_remove`：临时 HOME 下验证零写入预览、软链接保活合并（保留软链接、`0600` 权限、其他顶级字段、既有 `cmux-cua`/`usage-monitor`、零凭据字段）、幂等重跑、仅移除 `patmat-manage`、损坏 JSON / 非对象 `mcpServers` 失败关闭且不改原件。
-- `docs/desktop/antigravity.md`：人工配对、注册、双宿主验证、停用撤销与排障手册。
-- `docs/verification/issue-16-antigravity-desktop.md`（并同步复制至 `scratch/research/issue-16-antigravity-desktop.md`）。
+### 3.1 共享配置注册与真实 `agy 1.5.30` 拒绝证明（非提权负测）
 
-### 3.2 实测命令与结果（在 `1e4ddef` 基线上运行）
+- **注册方式**：临时向 `~/.gemini/config/mcp_config.json` 合并无凭据条目 `patmat-manage`（`command: "$BIN"`, `args: ["mcp", "--manage", "--client", "antigravity-desktop"]`），保留软链接 `~/.gemini/antigravity/mcp_config.json -> /Users/nineofour/.gemini/config/mcp_config.json` 及既有 `cmux-cua`。
+- **直接 shell 负测**：`tools/list` → `{"tools": []}`；`tools/call list_agents` → `auth_denied`（`desktop launch chain for antigravity-desktop was truncated or unreadable`）。
+- **真实独立 `agy 1.5.30` CLI 负测**：执行 `agy -p ...`（`conversation_id: aa6da04b-8eec-4706-a460-b0cd1eb19b32`）读取完全相同的共享 `~/.gemini/config/mcp_config.json` → 确认 `patmat-manage` 返回 **`NONE`（0 个工具）**，零 Touch ID 弹窗，零宿主投递；运行中父 `agy`（PID `90609`）拉起 `pid 8292`（`patmat-rs mcp --manage --client antigravity-desktop`）被 Daemon 拒绝（`daemon.log`: `manage_authorize` `auth_denied`，`0 active connection(s)`）。
 
-| 命令 | 结果 | 计数 / 细节 |
-|---|---|---|
-| `cargo fmt --all -- --check` | `PASS` | 零格式差异 |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | `PASS` | 零 warning |
-| `cargo build --locked --release --package patmat --bin patmat-rs` | `PASS` | release 构建成功 |
-| `cargo test --workspace --locked --features test-support --test desktop_antigravity` | `ISOLATED MCP PASS` | `4 passed, 0 failed` |
-| `cargo test --workspace --all-features --locked` | `PASS` | `117 passed, 0 failed`（`patmat` lib `11`、`patmat-rs` bin `13`、`ask_reply` `5`、`card_tell` `2`、`daemon` `4`、`desktop_antigravity` `4`、`doctor` `2`、`management` `8`、`selftest` `5`、`spawn_dismiss` `3`、`wait_result` `5`、`patmat-core` `32`、`patmat-host` `5`、`patmat-proto` `8`、`patmat-store` `10`） |
-| `/bin/bash tests/run.sh` | `PASS` | `ALL TESTS PASSED.`（Rust 默认 + `--all-features` `117/117` + Bash 9 组 `62/62`；注：本机无 `shellcheck`，详见 `environment.md`） |
-| `pgrep -fl patmat-rs`（本工作区） | `CLEAN` | 本工作区 `swarm-impl-16-f34ea19d` 残留进程数 = `0` |
+### 3.2 真实单跳 `language_server` 启动链观测
 
----
+合作重启 `Antigravity.app`（PID `6790`）后，`patmat doctor --json --no-start` 报告：`management client antigravity-desktop (Antigravity Desktop) paired; 1 active connection(s).`
 
-## 4. 人工交接与现场验收清单（Human-Gated）
-
-操作细则见 [docs/desktop/antigravity.md](../desktop/antigravity.md)。人工配对命令（本轮未执行）：
-
-```bash
-patmat manage pair antigravity-desktop --app "/Applications/Antigravity.app"
+实机 `ps` 进程链（leaf → root）：
+```text
+pid=6881 ppid=6834: <BIN> mcp --manage --client antigravity-desktop
+pid=6834 ppid=6790: /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity ...
+pid=6790 ppid=1:    /Applications/Antigravity.app/Contents/MacOS/Antigravity
 ```
 
-### 4.1 人工核对清单
+### 3.3 真实双宿主 GUI 问答与独立 `get_result` 记录
 
-- [ ] 确认候选 `build_revision`、`Antigravity.app` 版本（`2.40.0`）、`herdr` / `hc` 版本与 Daemon 版本。
-- [ ] 在正常用户环境复核 `codesign --verify --deep --strict /Applications/Antigravity.app`。
-- [ ] 确认付费模型调用及 `~/.gemini/config/mcp_config.json` 变更授权。
-- [ ] 预览变更并备份 `~/.gemini/config/mcp_config.json`，确认保留 `~/.gemini/antigravity/mcp_config.json` 软链接与其他 `mcpServers`。
-- [ ] 运行 `patmat manage pair antigravity-desktop --app "/Applications/Antigravity.app"` 并由本人完成 Touch ID / 密码认证。
-- [ ] 注册独立 `patmat-manage`（不含凭据）并重启 Antigravity Desktop。
-- [ ] 确认真实 `language_server` 启动链通过（`patmat manage connections` 见 `active_connections >= 1`），且普通 `agy` CLI 经同一共享配置看到的 `patmat-manage` 工具为空 / `auth_denied`、零宿主写入、无认证弹窗。
-- [ ] 从真实 Antigravity Desktop 对话调用 `list_agents`，同时看到 `herdr` 与 `hc` 目标。
-- [ ] 选择 `herdr` 中真实 Agent 实例，发送本次唯一标记，记录 `ask_id`。
-- [ ] 观察目标 `herdr` 真实会话收到问题。
-- [ ] 原收件人按 `ask_id` 显式执行 `patmat reply <ask_id>`。
-- [ ] 在发起 Antigravity Desktop 对话观察首次答复。
-- [ ] 在原对话按原 `ask_id` 独立调用 `get_result` 复查。
-- [ ] 对 `hc / Herdr app` 中真实 Agent 实例重复发问、收信、显式回复、首次答复与独立复查。
-- [ ] 断开 Antigravity Desktop、由目标提交迟到答复、重连后按原 `ask_id` 复查恢复。
-- [ ] 停用 `patmat-manage` 并重启，验证无法继续调用。
-- [ ] 运行 `patmat manage revoke antigravity-desktop`，验证凭据移除且历史已答复记录仍可经 `patmat manage result <ask_id>` 读取。
-- [ ] 恢复或保留用户明确选择的 `mcp_config.json`，确认软链接与其他服务器完好并记录清理情况。
+在 Antigravity Desktop GUI 新对话 `"Patmat-Manage MCP Test Steps"` 中，确认严格仅暴露 3 个工具（`list_agents`、`ask_agent`、`get_result`），`list_agents` 同时发现 `herdr/patmat-desk-verify/desk-herdr@w1:p1`（`instance:i_8598255784d61dc7dbfd4a7daeee86f8`）与 `hc/app/desk-hc@t23`（`instance:i_bd6fdac1430d08976ffcd019b91bf8d5`）。
 
-### 4.2 真实人工运行记录表（待人工填写）
-
-| 字段 | `herdr` 实测值 | `hc / Herdr app` 实测值 |
+| 字段 | `herdr 0.9.5` 实测值 | `Herdr.app 0.1.21` / `hc 0.1.23` 实测值 |
 |---|---|---|
-| `build_revision` | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` |
-| Antigravity Desktop 版本 | `2.40.0`（待现场复核） | `2.40.0`（待现场复核） |
-| 宿主版本 | `UNVERIFIED` | `UNVERIFIED` |
-| `daemon_id` / Daemon 版本 | `UNVERIFIED` | `UNVERIFIED` |
-| 本次唯一 marker | `UNVERIFIED` | `UNVERIFIED` |
-| `ask_id` | `UNVERIFIED` | `UNVERIFIED` |
-| 目标实例地址 | `UNVERIFIED` | `UNVERIFIED` |
-| 首次答复观察位置 | `UNVERIFIED` | `UNVERIFIED` |
-| 独立复查位置 | `UNVERIFIED` | `UNVERIFIED` |
-| 脱敏答复摘要 / SHA-256 | `UNVERIFIED` | `UNVERIFIED` |
-| 耗时 | `UNVERIFIED` | `UNVERIFIED` |
-| 证据来源 | `UNVERIFIED` | `UNVERIFIED` |
-| 清理与配置恢复结果 | `UNVERIFIED` | `UNVERIFIED` |
+| `build_revision` | `4395b4b7ff500b088b6d81e99ebe196c76e1690e`（后续 `f10507f` 更新 `safe_to_suggest_shared_write: true`） | 同左 |
+| Antigravity Desktop 版本 | `2.40.0`（`com.google.antigravity`，Team `EQHXZ8M8AV`） | 同左 |
+| `daemon_id` / PID | `d_e2adecf3299b74207a442d658c933e02` / PID `75361` | 同左 |
+| 发送者归属（SQLite & 目标窗格） | `from_type="management"`, `from_id="mgr:antigravity-desktop"`, `from_connection_id="c_d89c8e62b41159f93507cdd44d39bbd2"`, `from_conversation_id="v_bea3acec9ea7f6d23ebef001f6c13592"`, `pane_id=null`, `session_id=null` | 同左 |
+| 本次唯一 marker / nonce | `AGY-DESK-HERDR-20261214-0122A` | `AGY-DESK-HC-20261214-0122B` |
+| `ask_id` / `operation_id` | `mgr-9d2854eb0da551141aa41fbaf7aade83` / `op_7d6b1604042c637952de13c7e61c4756` | `mgr-df014a870e3e9f324f9a7c67d9255817` / `op_8610f53b5762591626aee3bf4e64f1c4` |
+| 目标实例地址 | `herdr/patmat-desk-verify/desk-herdr@w1:p1`（`codex 0.177.3`） | `hc/app/desk-hc@t23`（`codex 0.177.3`） |
+| 投递与首次答复 | `herdr 0.9.5` 如实返回 `delivery_unknown`（`agent_prompt_stalled`，无自动重发）；目标于 `saved_at=1797182654659`（`+6.7s`）回复 `AGY-DESK-HERDR-20261214-0122A` | `delivery="delivered"`, `execution="started"`（`receipt=true`）；目标于 `saved_at=1797182669834` 回复 `AGY-DESK-HC-20261214-0122B` |
+| 独立 `get_result` 复查 | Antigravity Desktop GUI 内独立调用 `get_result` 精确匹配 `AGY-DESK-HERDR-20261214-0122A` | Antigravity Desktop GUI 内独立调用 `get_result` 精确匹配 `AGY-DESK-HC-20261214-0122B` |
+| 停用与配置恢复 | 恢复 `~/.gemini/config/mcp_config.json`（SHA-256 `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca` 逐字节一致，软链接完好）并重启 `Antigravity.app`（PID `12886`）→ `doctor` 连接 **`1 -> 0`** | 同左 |
+
+---
+
+## 4. `safe_to_suggest_shared_write: true` 裁决与边界（`f10507f`）
+
+依据 Codex 裁决 #234（`ruling_claude_disclaimer.md` §Question 2），鉴于 Phase C 已实机证实双宿主成功、精确单跳 `language_server` 签名、同一共享配置下真实 `agy 1.5.30` 无工具且 `auth_denied`、shell 拒绝及停用 `1 -> 0`：
+- `c977a1b` / `f10507f` 已将 `crates/patmat/src/desktop/antigravity.rs` 的 `safe_to_suggest_shared_write` 从 `false` 更新为 **`true`**（同步更新 `tests/desktop_antigravity.rs` 及 `docs/desktop/antigravity.md`），保持 `ConfigIsolation::SharedWithCli` 与 `policy_version = 1`（无需重新配对）。
+- 此字段**仅允许输出共享配置注册建议**，绝不授权自动修改用户配置文件；保留备份、解析软链接目标、保留无关服务器及零凭据字段要求。
+
+---
+
+## 5. 自动化与隔离套件覆盖
+
+- `crates/patmat/tests/desktop_antigravity.rs`（`4/4` `ISOLATED MCP PASS`）：覆盖双宿主跨会话往返与复查、未认证拒绝与断开/迟到回复/重连/在线撤销（`credential_revoked` + 凭据删除 + 历史可读）、8 种非授权链路（含同 Team ID `agy` CLI、无 `language_server` 直连、`Antigravity Helper.app` 等）拒绝，以及临时 HOME 软链接保活注册/移除。
+- 全量离线验证见 [issue-20-phase1-acceptance.md](./issue-20-phase1-acceptance.md)。

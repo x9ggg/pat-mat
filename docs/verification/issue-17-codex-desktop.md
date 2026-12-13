@@ -1,149 +1,83 @@
-# Issue #17 验证报告 · Codex Desktop (`codex-desktop`) 接入
+# Issue #17 验证报告 · Codex Desktop（`codex-desktop`）接入
 
 - **Issue**：`#17 [14] Codex Desktop 接入`
-- **客户端 ID**：`codex-desktop`
-- **唯一有效验收对象**：`/Applications/ChatGPT.app` 内的 **Codex 视图**（**ChatGPT Work 与终端 `codex` CLI 均不可代验**）
-- **基线提交**：`phase1-integration` (`1e4ddef03cf5e0d709074560a16731c7bef7a310`)
-- **自主执行边界**：严格遵守裁决 #83 第二部分 —— 零 GUI 自动化、零 Touch ID / LocalAuthentication 触发、零真实 `~/.codex/config.toml` 修改、零应用启停、零付费模型调用。
+- **客户端 ID**：`codex-desktop`（身份 `mgr:codex-desktop`，`pane_id=null`、`session_id=null`）
+- **唯一有效验收对象**：`/Applications/ChatGPT.app`（`26.1209.41427` build `40556`，`com.openai.codex`，Team `2DC432GLL2`）内的 **Codex 视图**（**ChatGPT Work 与终端 `codex` CLI 均不可代验**）
+- **开发与演进修订**：初版实现 `386d32e`（基于 `1e4ddef`）→ 有序双跳 provenance + `KERN_PROCARGS2` argv 校验 `918feee`（`2a8b52b`）→ Phase C 真实 GUI 验收 **`4395b4b7ff500b088b6d81e99ebe196c76e1690e`**（生产发布二进制 SHA-256 `f3c6c531cea688ee855fc476b898abab806e24346ba30923e8e4c49fa81596c4`，常驻 Daemon `d_e2adecf3299b74207a442d658c933e02` PID `75361`）→ 裁决 #234 文档同步 **`f10507fe87457ad9d491d49402c82da427a1ba44`**（`c977a1b`，明确保持 `safe_to_suggest_shared_write: false`）。
+- **验证日期**：`2026-12-13`（UTC；本地 CST `2026-12-14 01:14–02:15`）
+- **总体结论**：**PASS（Phase C 真实 Codex 视图双宿主并发 A/B 倒序问答、双跳有序 provenance `1 -> 3 -> 0`、真实 `codex 0.177.3` CLI `auth_denied` 与停用恢复全部通过）**；**`safe_to_suggest_shared_write: false` 严格保留**（因 `app-server` 随应用全局拉起且 ChatGPT Work 未探测）；注：离线迟到回复重连与在线 `patmat manage revoke` Touch ID 撤销已在隔离 Daemon 套件（`desktop_codex` `5/5`）中验证，Phase C 未单独实机执行。
 
 ---
 
-## 1. 统一证据分级表（裁决 #83 第六节）
+## 1. 统一证据分级表（裁决 #83 / #234）
 
-> `ISOLATED MCP PASS` 仅证明真实编译的 `patmat-rs mcp --manage --client codex-desktop` 与隔离 Daemon、模拟身份及模拟双宿主之间协议与安全策略通过，**不等价于 `REAL DESKTOP PASS`**。
-
-| 证据层 | herdr | hc / Herdr app |
+| 证据层 | `herdr 0.9.5` | `Herdr.app 0.1.21` / `hc 0.1.23` |
 |---|---|---|
-| Code implementation | PASS (`crates/patmat/src/desktop/codex.rs`) | PASS (`crates/patmat/src/desktop/codex.rs`) |
-| Offline contract tests | PASS (5/5 `desktop::codex` 单元测试；13/13 `desktop::` 单元测试) | PASS (5/5 `desktop::codex` 单元测试；13/13 `desktop::` 单元测试) |
-| Isolated daemon + MCP | ISOLATED MCP PASS (5/5 `desktop_codex` 集成测试) | ISOLATED MCP PASS (5/5 `desktop_codex` 集成测试) |
-| Native application signature | PASS（主应用 `/Applications/ChatGPT.app` `26.1209.41427` 与 `Codex (Aperitif).app` 验签通过）；FAIL（`codex-cli/bin/codex` 未签名，`code object is not signed at all`，已 fail-closed 拒绝） | PASS（同左）；FAIL（`codex-cli/bin/codex` 未签名，已 fail-closed 拒绝） |
-| Real launcher provenance | BLOCKED / UNVERIFIED — awaiting human Touch ID & GUI run（见第 2.3 节实机进程树发现） | BLOCKED / UNVERIFIED — awaiting human Touch ID & GUI run（见第 2.3 节实机进程树发现） |
-| Real Desktop roundtrip | UNVERIFIED — awaiting human Touch ID & GUI run | UNVERIFIED — awaiting human Touch ID & GUI run |
-| Real disable / reconnect | UNVERIFIED — awaiting human Touch ID & GUI run | UNVERIFIED — awaiting human Touch ID & GUI run |
-| Ticket acceptance | PENDING | PENDING |
+| Code implementation | **PASS**（`crates/patmat/src/desktop/codex.rs` + `2a8b52b` 有序双跳 `[CodexCLI.app app-server -> Codex (Aperitif).app NodeService] -> ChatGPT.app` 与 `KERN_PROCARGS2` argv 校验；`safe_to_suggest_shared_write: false` 保留） | **PASS**（同左） |
+| Offline contract tests | **PASS**（`desktop::codex` 单元测试 + `provenance` 双跳与 argv 校验单测） | **PASS**（同左） |
+| Isolated daemon + MCP | **ISOLATED MCP PASS**（`desktop_codex` `5/5`，含并发 A/B 倒序、断开/重连/撤销与无签名 `codex` 拒绝） | **ISOLATED MCP PASS**（同左） |
+| Native application signature | **PASS**（主应用 `/Applications/ChatGPT.app` `26.1209.41427`、`Codex (Aperitif).app` 与 `CodexCLI.app/Contents/MacOS/codex` 验签通过）；未签名脚本 `codex-cli/bin/codex` 保持 fail-closed 拒绝 | **PASS**（同左） |
+| Real launcher provenance | **PASS**（Phase C 实机双跳 `[CodexCLI.app/Contents/MacOS/codex app-server -> Codex (Aperitif).app NodeService] -> ChatGPT.app`，连接 **`1 -> 3 -> 0`**；真实独立 `codex 0.177.3` CLI 返回 `NONE_CODEX_CLI` + `daemon.log` `auth_denied`，直接 shell 返回 `[]`/`auth_denied`） | **PASS**（同左） |
+| Real Desktop roundtrip & concurrent A/B | **PASS**（Codex 视图 Thread B 向 `herdr/patmat-desk-verify/desk-herdr@w1:p1` 并发提问并在 Thread A 保持未答时率先回复，`delivery_unknown` 经 `get_result` 精确取回 `CDX-DESK-B-HERDR-20261214-0131B`） | **PASS**（Codex 视图 Thread A 向 `hc/app/desk-hc@t23` 提问并保持静默直至 B 落盘，随后释放并经 `get_result` 精确取回 `CDX-DESK-A-HC-20261214-0131A`，零串线） |
+| Real disable / reconnect / revoke | **LIVE DISABLE PASS**（恢复 `~/.codex/config.toml` 并重启 `ChatGPT.app` 后连接 `3 -> 0`）；离线迟到回复重连与 `manage revoke` 见隔离套件 `desktop_codex`（Phase C 未单独实机执行） | **LIVE DISABLE PASS**（同左） |
+| Ticket acceptance | **PASS**（Codex 视图限定；`safe_to_suggest_shared_write` 维持 `false`） | **PASS**（同左） |
 
 ---
 
-## 2. `/Applications/ChatGPT.app` 只读检查记录
+## 2. `/Applications/ChatGPT.app` 签名与双跳 Provenance 策略
 
-### 2.1 主应用元数据与签名
+- **主应用身份**：`/Applications/ChatGPT.app`，`CFBundleIdentifier = com.openai.codex`，`CFBundleShortVersionString = 26.1209.41427`（build `40556`），Team `2DC432GLL2`（`Developer ID Application: OpenAI OpCo, LLC`），`Notarization Ticket = stapled`，`codesign --verify --deep --strict` 返回 exit `0`。
+- **有序双跳策略（`2a8b52b` / `918feee` 落地，取代初版阻塞记录）**：
+  - 唯一允许链（leaf → root）：
+    1. `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`（`com.openai.codex.cli` / `codex`，Team `2DC432GLL2`，经 `KERN_PROCARGS2` 校验 `app-server` 角色参数）
+    2. `Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)`（`com.openai.codex.helper`，Team `2DC432GLL2`，`NodeService` 角色）
+    3. `Contents/MacOS/ChatGPT`（`com.openai.codex`，Team `2DC432GLL2`）
+  - 外部独立 `codex` CLI（`/opt/homebrew/.../codex`）、未签名脚本 `Contents/Resources/codex-cli/bin/codex` 及非授权 helper 继续**永久拒绝**。
 
-执行只读命令：
+---
 
-```bash
-plutil -p /Applications/ChatGPT.app/Contents/Info.plist | grep -E 'CFBundle(Identifier|Name|DisplayName|Executable|ShortVersionString|Version)'
-codesign -dv --verbose=4 -r- /Applications/ChatGPT.app
-codesign --verify --deep --strict --verbose=2 /Applications/ChatGPT.app
-```
+## 3. Phase C 真实 GUI 端到端实测证据（`4395b4b`，Codex 视图限定）
 
-观察结果（2026-12-13 本地用户态只读检查，未启动或重启应用）：
+### 3.1 独立 `codex 0.177.3` CLI 与直接 Shell 负测
 
-| 检查项 | 实际观察 | 结果 |
-|---|---|---|
-| 应用路径 | `/Applications/ChatGPT.app` | PASS |
-| 实际版本 / Build | `26.1209.41427` / build `40556`（注：早期 `environment.md` / `ruling_seq80.md` 探针观察到更新前版本 `26.1209.22210` / build `38863`，Bundle ID 与 Team ID 保持不变） | PASS |
-| `CFBundleIdentifier` | `com.openai.codex` | PASS |
-| `CFBundleExecutable` | `ChatGPT`（`Contents/MacOS/ChatGPT`） | PASS |
-| `TeamIdentifier` | `2DC432GLL2`（`Developer ID Application: OpenAI OpCo, LLC`） | PASS |
-| `CDHash` | `188b01c171d52d96a17b52921a8c208b680f1fb6` | PASS |
-| `Notarization Ticket` | `stapled` | PASS |
-| `designated requirement` | `identifier "com.openai.codex" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "2DC432GLL2"` | PASS |
-| `codesign --verify --deep --strict` | `valid on disk`、`satisfies its Designated Requirement`（`exit=0`；注：此前在无 trustd 的只读沙箱中曾出现 `CSSMERR_TP_NOT_TRUSTED`，本次用户态复核已正常通过） | PASS |
+- 临时向 `~/.codex/config.toml` 追加无凭据 `[mcp_servers.patmat-manage]`（保留既有 `[mcp_servers.patmat]` 及所有其他配置）。
+- **直接 shell 负测**：`tools/list` → `[]`；`tools/call list_agents` → `auth_denied`（`desktop launch chain for codex-desktop was truncated or unreadable`）。
+- **真实独立 `codex 0.177.3` CLI 负测**：`codex exec`（session `01a27072-26cc-7c22-badc-5bac9eafc4e3`）读取同一 `~/.codex/config.toml` → 返回 **`NONE_CODEX_CLI`（0 个工具）**，`daemon.log` 记录 `{"timestamp":1797182863698,"method":"manage_authorize","error_code":"auth_denied","duration_ms":887}`，`0 active connection(s)`。
 
-### 2.2 应用包内 Helper 与 CLI 签名检查
+### 3.2 实机双跳进程链与连接生命周期（`1 -> 3 -> 0`）
 
-| 路径 | 标识 / Team ID | 验签观察 | 策略处理 |
-|---|---|---|---|
-| `Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app` | `com.openai.codex.helper` / `2DC432GLL2` | Developer ID 有效、`Notarization Ticket=stapled`、`CDHash=51b1bc51b79ac8a0d65ab3b5bfd55a9d6722ae85` | 列入精确路径单跳 helper 白名单（`codex_aperitif_helper`） |
-| `Contents/Resources/codex-cli/bin/codex` | 无签名（328 B `#!/bin/sh` 脚本，`exec` 至 `CodexCLI.app`） | **FAIL**：`code object is not signed at all` (`exit=1`) | **永久拒绝**（`FORBIDDEN_ORIGIN_BASENAMES` + 未签名 + `codex-cli/` 路径拒绝） |
-| `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex` | `CFBundleIdentifier=com.openai.codex.cli`、`Identifier=codex` / `2DC432GLL2` | Developer ID 有效、`valid on disk`（`exit=0`） | **拒绝**（不能凭包内路径前缀或相同 Team ID 放行；且命中公共 P0-B `FORBIDDEN_ORIGIN_BASENAMES`） |
-| `/opt/homebrew/lib/node_modules/@openai/codex/.../bin/codex`（外部终端 CLI） | `Identifier=codex` / `2DC432GLL2` | Developer ID 有效，但在 `.app` 外且父进程为终端 shell | **永久拒绝**（证明相同 `Identifier` + Team ID 绝不足以授权） |
+合作重启 `ChatGPT.app`（PID `16151`）并严格切换至 **Codex 视图**（`切换模式，当前模式：Codex`，未进入 ChatGPT Work），`patmat doctor --json --no-start` 报告 `management client codex-desktop (Codex Desktop) paired; 1 active connection(s)`，并发双线程期间增长至 **`3 active connection(s)`**。
 
-### 2.3 实机运行进程树发现（重要阻塞记录）
-
-对已运行中的 `/Applications/ChatGPT.app` 做只读 `ps -ww -o pid,ppid,args` 检查，观察到现有普通 `[mcp_servers.patmat]` 的真实启动链为：
-
+实机 `ps` 进程链（leaf → root）：
 ```text
-PID 15177 (ppid 1)     /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
-  └─ PID 15848 (15177) .../Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)
-                       --type=utility --utility-sub-type=node.mojom.NodeService --user-data-dir=.../Library/Application Support/Codex
-       └─ PID 15924 (15848) /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex ... app-server ...
-            └─ PID 16963 (15924) bash /Users/nineofour/.local/bin/patmat mcp
+pid=17088 ppid=16253: <BIN> mcp --manage --client codex-desktop
+pid=16253 ppid=16225: /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.code_mode_host=true app-server --analytics-default-enabled ...
+pid=16225 ppid=16151: /Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) --type=utility --utility-sub-type=node.mojom.NodeService ...
+pid=16151 ppid=1:     /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
 ```
 
-关键结论：
-1. 当前 `ChatGPT.app` 的 Codex 视图通过 `Codex (Aperitif).app` → `CodexCLI.app/Contents/MacOS/codex app-server` 启动 `~/.codex/config.toml` 中的 MCP 服务。
-2. 因 `CodexCLI.app/Contents/MacOS/codex` 的可执行文件名为 `codex`，公共层 `provenance.rs` 的 `FORBIDDEN_ORIGIN_BASENAMES` 会拒绝该中间进程；同时 `Codex (Aperitif).app` 位于带版本号的 framework 路径 `Versions/159.0.8154.59/...` 下。
-3. 依照裁决 #83，本轮**不弱化 P0-B 认证不变量**，保持 `safe_to_suggest_shared_write = false` 并如实标为 `BLOCKED / UNVERIFIED`，待人工验收时确认 Codex 视图与 ChatGPT Work 的进程隔离与是否需要由公共层统一支持经核验的 `ChatGPT.app -> Codex (Aperitif) -> CodexCLI.app` 受控链。
+### 3.3 并发 Thread A / Thread B 严格倒序问答记录（零串线）
+
+在 Codex 视图下确认严格仅暴露 3 个工具（`mcp__patmat_manage__{list_agents,ask_agent,get_result}`），两线程均发现 `herdr/patmat-desk-verify/desk-herdr@w1:p1` 与 `hc/app/desk-hc@t23`。
+
+| 字段 | Thread A（`Herdr.app 0.1.21` / `hc 0.1.23`） | Thread B（`herdr 0.9.5`） |
+|---|---|---|
+| 对话标题 | `"Run CDX-THREAD-A agent workflow"` | `"Request desk-herdr token reply"` |
+| `ask_id` | `mgr-08346183514d1cb67d0b2263670fa9a8` | `mgr-b27bf6b56ae38d893ded4d9c43faca7d` |
+| 发送者身份（各自独立连接 & 独立派生对话 ID） | `mgr:codex-desktop` · `c_7c7312c834ac7068c71f6787204c7df9` · `v_b581595c7f9b54bceff03b95028dffc4` (`pane_id=null`, `session_id=null`) | `mgr:codex-desktop` · `c_925ce39d3df57a7cf60feac0fe6fbf68` · `v_f45331f7d293257b9e754f7cb93b749b` (`pane_id=null`, `session_id=null`) |
+| 目标实例 | `hc/app/desk-hc@t23`（`execution="started"`） | `herdr/patmat-desk-verify/desk-herdr@w1:p1`（`herdr` 如实返回 `delivery_unknown`） |
+| 唯一 marker / nonce | `CDX-DESK-A-HC-20261214-0131A` | `CDX-DESK-B-HERDR-20261214-0131B` |
+| 时间戳（只读 SQLite） | `A.created_at = 1797183161028`<br>`A.reply.saved_at = 1797183289891` | `B.created_at = 1797183248878`<br>`B.reply.saved_at = 1797183255119` |
+| 严格倒序与零串线验证 | 初始 90s 等待在释放前如实超时为 `pending`（零 Thread B 泄露）；B 落盘后释放 A，Thread A 独立 `get_result` 精确取回 `CDX-DESK-A-HC-20261214-0131A` | 在 A 保持未答期间完成回复（实测 `B_REPLIED=1, A_REPLIED=0`）；Thread B 仅展示 `CDX-DESK-B-HERDR-20261214-0131B`（`1797183161028 < 1797183248878 < 1797183255119 < 1797183289891`） |
+
+### 3.4 停用恢复与 `safe_to_suggest_shared_write: false` 保留原因
+
+- **停用恢复**：将 `~/.codex/config.toml` 恢复至原始 SHA-256（`6285b33ff296b3e090bd918f98abd9ebd5369b291b8bb525b12879c5da52c65a`）并合作重启 `ChatGPT.app`（PID `26148`），确认 `codex-desktop` 连接由 **`3 -> 0`** 并保持为 `0`。
+- **`safe_to_suggest_shared_write: false` 保留（裁决 #234）**：观测到 `ChatGPT.app` 启动即全局拉起 `CodexCLI.app/.../codex app-server`；因本次严格限定仅测 Codex 视图而未探测 ChatGPT Work，尚无正向证据证明 ChatGPT Work 无法复用同一 `app-server` MCP broker。依据裁决 #234，`crates/patmat/src/desktop/codex.rs` 必须维持 `safe_to_suggest_shared_write: false`，后续获得授权后再补齐 Work/broker 隔离验证。
 
 ---
 
-## 3. 自动化与隔离 MCP 验证结果
+## 4. 自动化与隔离套件覆盖
 
-| 检查命令 | 结果 | 实际通过数 |
-|---|---|---|
-| `cargo fmt --all -- --check` | PASS | — |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | PASS | 0 warnings |
-| `cargo build --locked --release --package patmat --bin patmat-rs` | PASS | — |
-| `cargo test --locked -p patmat --lib desktop::` | PASS | 13 passed, 0 failed（含 5/5 `desktop::codex::tests::*`） |
-| `cargo test --workspace --locked --features test-support --test desktop_codex` | ISOLATED MCP PASS | 5 passed, 0 failed |
-| `cargo test --workspace --all-features --locked` | PASS | 120 passed, 0 failed（patmat lib 13, patmat-rs bin 13, ask_reply 5, card_tell 2, daemon 4, desktop_codex 5, doctor 2, management_integration 8, selftest_integration 5, spawn_dismiss 3, wait_result 5, patmat-core 32, patmat-host 5, patmat-proto 8, patmat-store 10） |
-| `/bin/bash tests/run.sh` | PASS | 默认+all-features Rust 120/0 + 9/9 Bash 套件 62/0（ALL TESTS PASSED） |
-| `pgrep -fl patmat-rs \| grep swarm-impl-17` | PASS | 0 个残留进程 |
-
-### `desktop_codex` 隔离 MCP 用例覆盖明细（5/5）
-
-1. `codex_desktop_two_host_roundtrip_unique_nonce_and_requery`：覆盖 `Codex (Aperitif).app` helper 链与 `ChatGPT.app` 直连链、跨 `herdr`（`alpha`/`beta`，含同名 `db` 消歧 `ambiguous_target`）与 `hc/app/ops@t1` 发现、唯一 nonce 提问、原收件人回信、首次答复与原 `ask_id` 复查、`0600` 凭据权限及 `PATMAT_MCP_LOG` 脱敏（零 token / 正文 / 原始 `thread_id` 泄露）。
-2. `codex_desktop_concurrent_conversations_ab_out_of_order_and_metadata_isolation`：覆盖单 MCP 进程内对话 A/B（不同 `_meta["x-codex-turn-metadata"].thread_id`）并发提问 + 倒序回复（先 B 后 A）、A→B→A 交替零缓存、忽略通用未验证 `_meta.{conversation_id,session_id,thread_id}` 与继承 `CODEX_THREAD_ID`（回退连接局部 `v_...`）、无关终端 Agent 窥探拒绝（`not_authorized`）、以及双连接并发取消其一等待者不影响另一方且迟到回复仍可按原 ID 查回。
-3. `codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products`：覆盖配对拒绝（错误 Bundle ID `com.openai.chatgpt-work`、错误 Team ID、ad-hoc 签名）、外部 `codex` CLI / 未签名 `codex-cli/bin/codex` / 包内 `CodexCLI.app/Contents/MacOS/codex` / 未授权 `Codex (Renderer).app` 全部返回 `tools/list -> []`、`ask_agent`/`list_agents` -> `auth_denied` 且零宿主投递，以及普通 `patmat mcp` 在宿主外即使设置 `PATMAT_MANAGE=1` 也零提权。
-4. `codex_desktop_disconnect_reconnect_and_live_revocation_fail_closed`：覆盖等待中断开连接（活跃连接数归零）→ 迟到回复 → 重连按原 `ask_id` 查回 → 在途等待中执行 `patmat manage revoke codex-desktop` 立即中断返回 `credential_revoked` 并删除 `0600` 凭据文件 → 旧连接与新连接均 `tools/list -> []` 且 `get_result` fail-closed → 重新配对后历史记录不丢失。
-5. `codex_desktop_temp_home_toml_registration_symlink_and_conflict_handling`：覆盖临时 `HOME` 下软链接 `~/.codex/config.toml` 合并/幂等重入/移除 `[mcp_servers.patmat-manage]`，保留软链接、`[mcp_servers.patmat]`（含 `env_vars`）及无关配置，且管理段零凭据、零 `env_vars`。
-
----
-
-## 4. 人工验收交接清单（Human Touch ID & GUI Run）
-
-配对命令（交接材料，本轮未执行）：
-
-```bash
-patmat manage pair codex-desktop --app "/Applications/ChatGPT.app"
-```
-
-- [ ] 确认候选版本（`build_revision`）、`ChatGPT.app` 版本、宿主版本（`herdr` / `hc`）与 Daemon 版本。
-- [ ] 在正常用户环境复核 `/Applications/ChatGPT.app` 签名（`codesign --verify --deep --strict --verbose=2 /Applications/ChatGPT.app`）。
-- [ ] 确认付费模型调用及 `~/.codex/config.toml` 配置变更授权。
-- [ ] 预览变更，备份 `~/.codex/config.toml`，保留原有软链接、`[mcp_servers.patmat]` 及其他服务器。
-- [ ] 运行 `patmat manage pair codex-desktop --app "/Applications/ChatGPT.app"` 并由本人完成 Touch ID / 系统密码认证。
-- [ ] 注册独立 `[mcp_servers.patmat-manage]`（零凭据），重启 `/Applications/ChatGPT.app` 并切换到 **Codex 视图**（禁止以 ChatGPT Work 或 Codex CLI 代验）。
-- [ ] 确认真实 MCP 启动链与普通 `codex` CLI 隔离情况（核对第 2.3 节 `CodexCLI.app` provenance 结论）。
-- [ ] 从真实 Codex 视图对话调用 `list_agents`。
-- [ ] 分别选择 `herdr` 与 `hc / Herdr app` 中的真实 Agent 实例。
-- [ ] 发送本次唯一标记，记录 `ask_id`。
-- [ ] 观察目标真实会话收到问题。
-- [ ] 原收件人按编号显式执行 `patmat reply <ask_id>`。
-- [ ] 在发起 Codex 视图对话观察首次答复。
-- [ ] 在原对话按原编号调用 `get_result` 独立复查。
-- [ ] 完成 Codex 视图并发 A/B 倒序问答，核对对话 A 与对话 B 无串线。
-- [ ] 断开、重连、按原编号再次复查。
-- [ ] 停用 `[mcp_servers.patmat-manage]` 连接，验证无法继续调用。
-- [ ] 运行 `patmat manage revoke codex-desktop` 验证撤销效果，确认历史记录未丢失。
-- [ ] 恢复或保留用户明确选择的配置，记录清理情况。
-
-### 人工验收证据记录模板
-
-| 字段 | herdr | hc / Herdr app |
-|---|---|---|
-| `build_revision` | PENDING | PENDING |
-| `codex_desktop_version` | PENDING | PENDING |
-| `host_version` | PENDING | PENDING |
-| `daemon_version` / `daemon_id` | PENDING | PENDING |
-| `marker` (Conv A / Conv B) | PENDING | PENDING |
-| `ask_id` (Conv A / Conv B) | PENDING | PENDING |
-| `target_instance` | PENDING | PENDING |
-| `first_reply_location` | PENDING | PENDING |
-| `requery_location` | PENDING | PENDING |
-| `redacted_reply_digest` | PENDING | PENDING |
-| `elapsed_ms` | PENDING | PENDING |
-| `evidence_source` | PENDING | PENDING |
-| `cleanup_result` | PENDING | PENDING |
+- `crates/patmat/tests/desktop_codex.rs`（`5/5` `ISOLATED MCP PASS`）：覆盖双宿主往返与复查、并发 A/B 倒序与元数据隔离、共享 CLI / 未签名 `codex` / 仿冒产品拒绝、断开/迟到回复/重连与在线撤销（`credential_revoked`），以及临时 HOME 软链接 TOML 注册与清理。
+- 全量离线验证见 [issue-20-phase1-acceptance.md](./issue-20-phase1-acceptance.md)。

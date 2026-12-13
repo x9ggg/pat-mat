@@ -1,195 +1,134 @@
-# Issue #20 · Phase 1 Unified Cross-Verification & Acceptance Report (`[17] 第一期总验收`)
+# Issue #20 · Phase 1 Unified Cross-Verification & Acceptance Ledger (`[17] 第一期总验收`)
 
-> **Candidate Revision**: `d4bbfc1cca73e2aeab5e39b7774023f3a4c9a225` (`phase1-integration` tip) + `ticket-20` (`crates/patmat/tests/phase1_acceptance.rs` & this report)
-> **Patmat / Daemon Version**: `0.1.0` (`proto=1`, `schema=1`, live refresh `daemon_id=d_339934563c72b1571916569d82ac55e8`)
-> **Hosts Verified**: `herdr 0.9.5` (isolated headless session) & `hc 0.1.23` (isolated `herdr-core` backend; **`Herdr.app` GUI not running — GUI surface `UNVERIFIED`**)
-> **Verification Date**: `2026-12-13`
-> **Safety & Honesty Boundaries**:
-> - Zero GUI automation (`cmux-cua`, AppleScript/Accessibility), zero Desktop app launches/restarts, zero Touch ID / LocalAuthentication triggers, zero modifications to user dotfiles or `~/.local/bin/patmat`, zero touches to live user `herdr` `default` session or default `herdr-core` (PID `23039`).
-> - Zero paid model calls in conventional CI (`/bin/bash tests/run.sh`, `cargo test`).
-> - `ISOLATED MCP PASS` and `OFFLINE PASS` **never** substitute for real client or real Desktop GUI / Touch ID acceptance; one client's pass **never** substitutes for another client or host.
+> **Baseline (`main`)**: `a0e60b68e48eeb960939c55398138b4322517d1d` (untouched)
+> **Final Phase 1 Candidate Tip**: `phase1-integration@f10507fe87457ad9d491d49402c82da427a1ba44` (incorporating `8ad7071` 23/23 code-review closure, `a6cce2f` `Herdr.app` GUI surface pass, `4395b4b` strict S3/S4 & recursive `agy` guard pass, and `c977a1b`/`f10507f` Claude Desktop v2 `disclaimer` policy + Ruling `#234` updates)
+> **Patmat / Daemon Version**: `0.1.0` (`proto=1`, `schema=1`, `test_mode=false`)
+> **Verified Hosts**: `herdr 0.9.5` (isolated headless sessions), `hc 0.1.23` (`herdr-core` backend), and **`Herdr.app 0.1.21` GUI** (isolated unfocused spaces)
+> **Verification Date**: 2026-12-13 (UTC) / 2026-12-14 (CST)
+> **Honesty & Non-Substitution Invariant**: `ISOLATED MCP PASS` and `OFFLINE PASS` never substitute for real client or Desktop GUI / Touch ID acceptance; one client's pass never substitutes for another client or host; every deferral, fail-closed block, and residual risk is recorded explicitly below.
 
 ---
 
-## Overall Verdict: `PENDING HUMAN ACCEPTANCE`
+## Overall Verdict: `PHASE 1 ACCEPTED WITH EXPLICIT DEFERRALS & RESIDUAL RISKS`
 
-**Phase 1 is NOT yet fully accepted (`PENDING HUMAN ACCEPTANCE`).**
+All implemented Phase 1 deliverables (`#4`–`#20`), offline CI checks (`249/249` Rust + `63/63` Bash), 4-slice blind code review (`23/23` MUST-FIX), `Herdr.app 0.1.21` GUI verification (`8/8`), authorized non-blocked live CLIs (`codex` & `dsh` × 2 hosts = `4/4` combos / `16/16` strict S1–S4 scenarios), and **all 4/4 Desktop clients × 2 hosts (`8/8` live GUI cells)** have **PASSED** live verification on `phase1-integration` (`a6cce2f` / `4395b4b` / `f10507f`). Remaining non-passing items are strictly bounded, explicit, and documented in Section 7 (`agy` fail-closed host-config block, user-deferred `claude`/`grok` CLIs, isolated-only live `revoke` Touch ID coverage, local `shellcheck` absence, permanently disabled `spawn dsh`, Codex `safe_to_suggest_shared_write=false`, and Claude Artifact `full-access` `disclaimer` residual risk).
 
-| Acceptance Axis | Exact Status on `d4bbfc1` | Breakdown |
+| Acceptance Axis | Final Status | Exact Summary |
 |---|---|---|
-| **Offline Deterministic Verification (CI)** | **PASS** | Rust default `127/127`, Rust `--all-features` `201/201` (incl. new unified `phase1_acceptance` `3/3`), Bash contract suites `63/63` (`9/9`), `cargo fmt --check` PASS, `cargo clippy` default & `--all-features` `-D warnings` PASS, `--release` build PASS, 0 paid model calls |
-| **Live 5 CLIs × 2 Hosts (10 combos)** | **3 PASS / 1 FAIL / 6 UNVERIFIED-or-BLOCKED** | **PASS (3)**: `codex × herdr`, `codex × hc` (backend), `agy × herdr` (`patmat_cli`, post-MF-21 `request-review`).<br>**FAIL (1)**: `agy × hc` (backend) — S1/S2/S4 PASS, zero cross-wire, but S3 reproducibly replied `["selftest-a", "selftest-b"]` (post-MF-22 strict `reply_order_not_reversed`).<br>**UNVERIFIED / BLOCKED (6)**: `dsh × {herdr, hc}` (`authentication_unavailable`, ACP+MCP+binding probe PASS, `spawn dsh` stays disabled); `claude × {herdr, hc}` (subscription payment past due, carried from `#14`); `grok × {herdr, hc}` (SuperGrok free-tier quota block + TUI 3-line collapse + Event 2 unobserved, carried from `#14`) |
-| **Live 4 Desktops × 2 Hosts (8 combos)** | **0 REAL PASS / 8 UNVERIFIED (all 8 `ISOLATED MCP PASS`)** | All 4 desktop profiles (`antigravity-desktop`, `codex-desktop`, `deepseek-desktop`, `claude-desktop`) pass offline unit + isolated compiled MCP suites (`18/18` across `desktop_*.rs`); live Touch ID pairing, real launcher provenance (`codex-desktop` `CodexCLI.app` provenance flagged `BLOCKED / UNVERIFIED` in `#17`), real GUI roundtrip, and disable/revoke remain **`UNVERIFIED — awaiting human Touch ID & GUI run`** |
-| **Herdr.app GUI Surface** | **UNVERIFIED** | `herdr-app status` -> `no Herdr window at ~/.config/herdr-app/herdr-app.sock: Connection refused (os error 61)`; all `hc` passes cover `hc 0.1.23` (`herdr-core` backend) only |
-| **Code Review Convergence Note** | **21/23 MUST-FIX closed on `d4bbfc1`** | Per parallel re-review (board `#167`/`#168`), 2 remaining partial review items (`MF-10` `who.rs`/`dsh/lifecycle.rs` reconcile lock & `MF-21` `agy` inherited-config widening + wrapper ID scope) are being closed on `fix-last-2` before final merge |
+| **Offline Deterministic Verification (CI on `f10507f`)** | **PASS** | Rust default **`156/156`**, Rust `--all-features` **`249/249`** (incl. `phase1_acceptance` `3/3`, `desktop_*` `20/20`, `dsh_acp` `15/15`, `selftest` `14/14`), Bash contract suites **`63/63`** (`9/9`, Bash `3.2.57`), `0` paid model calls. *(Note: `shellcheck` is not installed locally.)* |
+| **4-Slice Independent Blind Code Review** | **PASS (`23/23` resolved)** | `23/23` MUST-FIX items + `#113` CI timing flake resolved and signed off on `8ad7071` (`0` remaining, `0` new), followed by Codex Rulings `#184`, `#205`, `#220`/`#221`, and `#234` landed through `f10507f`. |
+| **Live `Herdr.app 0.1.21` GUI Surface (`a6cce2f`)** | **PASS (`8/8` checks)** | Hot-swapped `mods/patmat/main.js`, native `Agents` sidebar + `pat&mat` floating overlay, Chinese cards & `--doing ""`, live `codex` `ask`/`reply`/`result` + status dots, parent-child `spawn`/`dismiss`, `pane.focus`/`terminal.peek`, `dsh` `KNOWN_AGENT_RE` exclusion, `/exit` plain-shell exclusion, clean reverse teardown. |
+| **Live 5 CLIs × 2 Hosts (10 combos, `4395b4b`)** | **4 PASS / 2 BLOCKED (fail-closed) / 4 DEFERRED BY USER** | **PASS (4)**: `codex × {herdr, hc}` (`4/4 + 4/4` strict S1–S4), `dsh × {herdr, hc}` (`4/4 + 4/4` strict S1–S4, read-only Cordis FD-3, `pane_input_writes=0`, ACP Flash; zero-cred probe exit `13`; `spawn dsh` stays disabled exit `12`).<br>**`BLOCKED / UNVERIFIED` (2, expected fail-closed)**: `agy × {herdr, hc}` (`exit 13`, `created=0`, 0 paid calls, citing all 4 unsafe `userSettings.*` keys in `~/.gemini/config/config.json`; earlier `st_c97cae58` 4/4+4/4 retained strictly as historical functional evidence only, NOT a live pass).<br>**`DEFERRED BY USER` (4)**: `claude` (`2.1.346`) & `grok` (`1.0.112`) × `{herdr, hc}` (0 runs, 0 spend in final Phase B/C). |
+| **Live 4 Desktops × 2 Hosts (`8/8` GUI cells, `4395b4b` & `f10507f`)** | **8 / 8 LIVE GUI PASS** | **#16 Antigravity Desktop `2.40.0`** (`4395b4b`, `safe_to_suggest_shared_write: true` in `f10507f`), **#17 Codex Desktop `26.1209.41427`** Codex view ONLY (`4395b4b`, concurrent A/B reverse-order, `safe_to_suggest_shared_write: false` kept), **#18 DeepSeek Harness Desktop `0.3.0-rc.1`** (`4395b4b`, pure Connectors UI, zero manual `cordis.patch.yml` edits, UI hints updated in `f10507f`), **#19 Claude Desktop `18.19841.1`** policy v2 (`f10507f`, `0->1->0->1->0`, `+7.5s` offline late-reply + new-chat `get_result` recovery, both negative probes denied; `Claude Code` concurrency `DEFERRED BY USER`; Artifact `full-access` residual risk documented). |
 
 ---
 
-## 1. Offline Deterministic Verification (Exact Revision `d4bbfc1` + `ticket-20`)
+## 1. Master Issue Ledger (`#4` – `#20`)
 
-### 1.1 Commands & Exact Counts (Zero Paid Model Calls)
+| Issue | Scope | Integration Commit(s) | Automated / Code Status | Live Verification Status | Verification Report |
+|---|---|---|---|---|---|
+| **#4** | Host adapter isolation & CLI/MCP routing parity | `fb8e2de` (`9866c41`) | **PASS** (`test_routing_contract` `9/9`, `test_contracts` `6/6`) | Covered by all live CLI/GUI runs | — |
+| **#5** | DeepSeek CLI (`dsh`) feasibility on `herdr` & `hc` | `fd5207f` (`b56ff27`) | **PASS** (prohibits pane-input, establishes ACP path) | Superseded & proven live in `#15` | [issue-5-dsh-feasibility.md](./issue-5-dsh-feasibility.md) |
+| **#6** | Resident Rust daemon & shared session-scoped roster | `b7248a1` (`b47756b`..`4acd412`), `8ad7071` (`MF-04`/`MF-05`/`MF-10`/`MF-14`/`MF-16`) | **PASS** (`daemon_integration` `4/4`, `test_daemon` `6/6`) | **PASS** (resident production daemons across all Phase B/C runs) | — |
+| **#7** | Cards & directed notices via resident daemon | `cd004a8` (`752e5b2`..`88c6eba`) | **PASS** (`card_tell_integration` `3/3`, `test_herdr` `8/8`, `test_hc` `6/6`) | **PASS** (Chinese cards & `--doing ""` verified live in `Herdr.app 0.1.21`) | — |
+| **#8** | Persistent ask/reply & atomic verification | `84b2419` (`0817afc`), `f090006` (`MF-08`/`MF-09`/`MF-11`/`MF-12`/`MF-13`/`MF-15`) | **PASS** (`ask_reply_integration` `8/8`, `patmat-store` `14/14`) | **PASS** (verified across all live CLI & 8/8 Desktop runs) | — |
+| **#9** | Bounded wait, historical result query & Rust MCP stdio server | `db2050d` (`3f49872`), `f090006` (`#113` flake fix), `4395b4b` | **PASS** (`wait_result_integration` `6/6`, `test_mcp` `7/7`) | **PASS** (strict S4 `0->1->0` & Claude Desktop reconnect `get_result`) | — |
+| **#10** | Sub-agent `spawn` & `dismiss` via resident daemon | `fd5f920` (`82076fd`), `f090006` (`MF-04`/`MF-06`/`MF-15`/`MF-19`) | **PASS** (`spawn_dismiss_integration` `5/5`, `test_spawn_dismiss` `9/9`) | **PASS** (verified live in `Herdr.app 0.1.21` GUI `t21` spawn/peek/dismiss) | — |
+| **#11** | Management entry Q&A, Touch ID pairing & Desktop MCP base | `71e1224`, `4e98d5e`, `1e4ddef`, `ba1ffaa` (`MF-02`/`MF-03`/`MF-18`) | **PASS** (`management_integration` `12/12`) | **PASS** (all 4 Desktops paired via live human Touch ID; live `revoke` Touch ID covered via isolated daemon tests) | — |
+| **#12** | Layered `doctor` diagnostics & CLI/MCP parity | `aa16bd7` (`1351ef8`), `d4bbfc1` (`MF-19`/`MF-20`/`MF-23`) | **PASS** (`doctor_integration` `3/3`, `test_install` `9/9`, `test_install_sh` `3/3`) | **PASS** (`doctor --json --no-start` & live `cards_mod` flip verified) | — |
+| **#13** | Codex CLI (`codex 0.177.3`) real selftest & `Herdr.app` GUI | `ffd9ddd`, `9a97f0c`, `b9d320c`, `4395b4b` | **PASS** (`selftest_integration` `14/14`) | **PASS** (`4/4 + 4/4` strict S1–S4 on `4395b4b` + `Herdr.app 0.1.21` GUI PASS) | [issue-13-codex-selftest.md](./issue-13-codex-selftest.md) |
+| **#14** | Other CLIs (`agy 1.5.30`, `claude 2.1.346`, `grok 1.0.112`) | `4b816a3`, `8ad7071` (`MF-21`/`MF-22`), `4395b4b` | **PASS** (offline selftest & guard tests) | **`agy` BLOCKED/UNVERIFIED** (expected fail-closed exit `13` on `4395b4b`); **`claude` & `grok` DEFERRED BY USER** | [issue-14-other-clis.md](./issue-14-other-clis.md) |
+| **#15** | DeepSeek CLI (`dsh 0.2.2-rc.5`) Daemon-held ACP stdio adapter | `054394a`, `d4bbfc1` (`MF-01`/`MF-17`), `9a97f0c`, `cfff25c`, `4395b4b` | **PASS** (`dsh_acp_integration` `15/15`) | **PASS** (`4/4 + 4/4` strict S1–S4 on `4395b4b`, `pane_input_writes=0`, zero-cred exit `13`, `Herdr.app` exclusion; `spawn dsh` disabled exit `12`) | [issue-15-dsh-cli.md](./issue-15-dsh-cli.md) |
+| **#16** | Antigravity Desktop (`antigravity-desktop`, `2.40.0`) | `fbe30f3`, `ba1ffaa`, `f10507f` (`c977a1b`) | **PASS** (`desktop_antigravity` `4/4`) | **PASS** (`4395b4b` live 2-host GUI + `language_server` provenance + real `agy` denial + `1->0`; `safe_to_suggest_shared_write: true` in `f10507f`) | [issue-16-antigravity-desktop.md](./issue-16-antigravity-desktop.md) |
+| **#17** | Codex Desktop (`codex-desktop`, `26.1209.41427`, Codex view ONLY) | `386d32e`, `918feee` (`2a8b52b`), `f10507f` | **PASS** (`desktop_codex` `6/6`) | **PASS** (`4395b4b` live 2-host GUI, 2-hop provenance `1->3->0`, concurrent A/B reverse-order, real `codex` CLI `auth_denied`; `safe_to_suggest_shared_write: false` kept) | [issue-17-codex-desktop.md](./issue-17-codex-desktop.md) |
+| **#18** | DeepSeek Harness Desktop (`deepseek-desktop`, `0.3.0-rc.1`) | `ad782c3`, `f10507f` (`c977a1b`) | **PASS** (`desktop_deepseek` `4/4`) | **PASS** (`4395b4b` live 2-host non-`dsh` GUI, pure Connectors UI, zero manual `cordis.patch.yml` edits, toggle `1->0` + UI delete SHA-256 restore) | [issue-18-deepseek-desktop.md](./issue-18-deepseek-desktop.md) |
+| **#19** | Claude Desktop (`claude-desktop`, `18.19841.1`, policy v2) | `c40f5aa`, `f10507f` (`c977a1b`) | **PASS** (`desktop_claude` `6/6`) | **PASS** (`f10507f` live 2-host GUI, 1-hop `disclaimer` provenance, `0->1->0->1->0`, `+7.5s` offline late-reply + reconnect `get_result`, both negative probes denied; `Claude Code` `DEFERRED BY USER`; Artifact `full-access` residual risk documented) | [issue-19-claude-desktop.md](./issue-19-claude-desktop.md) |
+| **#20** | Phase 1 unified acceptance suite & master verification ledger | `f1477f2` (`56933c3`), `docs-live-evidence` | **PASS** (`phase1_acceptance` `3/3`, `/bin/bash tests/run.sh` PASS) | **ACCEPTED WITH EXPLICIT DEFERRALS & RESIDUAL RISKS** (this ledger) | [issue-20-phase1-acceptance.md](./issue-20-phase1-acceptance.md) |
 
-| Check Command | Result | Exact Counts / Notes |
-|---|---|---|
-| `cargo fmt --all -- --check` | **PASS** | Zero formatting diffs |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | **PASS** | 0 warnings |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | **PASS** | 0 warnings |
-| `cargo build --locked --release --package patmat --bin patmat-rs` | **PASS** | Release binary built cleanly from `d4bbfc1` |
-| `cargo test --workspace --locked` | **PASS** | **127 passed, 0 failed** (`patmat` lib `24`, `patmat-rs` bin `37`, `patmat-core` `33`, `patmat-host` `10`, `patmat-proto` `10`, `patmat-store` `13`) |
-| `cargo test --workspace --all-features --locked` | **PASS** | **201 passed, 0 failed** (details below, incl. `phase1_acceptance` `3/3`) |
-| `/bin/bash tests/run.sh` | **PASS** | `ALL TESTS PASSED.` — Bash `3.2.57`, Rust default `127/127`, Rust `--all-features` `201/201`, and **63/63** Bash contract tests across **9/9** suites (`test_contracts` `6`, `test_daemon` `6`, `test_hc` `6`, `test_herdr` `8`, `test_install` `9`, `test_install_sh` `3`, `test_mcp` `7`, `test_routing_contract` `9`, `test_spawn_dismiss` `9`) |
+---
 
-### 1.2 Per-Target Rust `--all-features` Breakdown (`201 passed, 0 failed`)
+## 2. Offline Deterministic Verification (`f10507f`, Zero Paid Model Calls)
 
-| Crate / Integration Target | Passed | Failed | Scope Covered |
+Executed `/bin/bash tests/run.sh` directly on `phase1-integration@f10507fe87457ad9d491d49402c82da427a1ba44` (Bash `3.2.57(1)-release`, `ALL TESTS PASSED.`):
+
+| Suite / Target | Passed | Failed | Notes |
 |---|---:|---:|---|
-| `patmat` (`src/lib.rs`) | 24 | 0 | Desktop profiles (`antigravity`, `codex`, `deepseek`, `claude`), provenance, registration, P0-C conversation keys |
-| `patmat-rs` (`src/main.rs`) | 37 | 0 | CLI, daemon state/drain, `dsh` ACP/binding/lifecycle, `doctor`, `manage`, `selftest` (incl. MF-21/MF-22), `paths`, `sys` |
-| `patmat-core` | 33 | 0 | Identity/shell classification, addressing, envelope escaping/80-scalar summary, evidence, error taxonomy |
-| `patmat-host` | 10 | 0 | `herdr` & `hc` adapters, Codex `agent_session` conflict checks, subprocess isolation |
-| `patmat-proto` | 10 | 0 | JSON-RPC 2.0 framing, bounds, method/tool registry |
-| `patmat-store` | 13 | 0 | SQLite WAL migrations, backup, transactional asks/replies/notifications/spawns/expiry tombstones |
-| `tests/ask_reply_integration.rs` | 8 | 0 | `#8` ask persistence, reply validation, concurrency, refusal, store/notification failures |
-| `tests/card_tell_integration.rs` | 3 | 0 | `#7` Chinese cards, rename continuity, `tell` isolation, `delivery_unknown` |
-| `tests/daemon_integration.rs` | 4 | 0 | `#6` 32-client concurrent cold-start, single daemon, client exit durability |
-| `tests/desktop_antigravity.rs` | 4 | 0 | `#16` isolated Antigravity Desktop MCP, `language_server` provenance, `agy` non-escalation |
-| `tests/desktop_claude.rs` | 5 | 0 | `#19` isolated Claude Desktop MCP, disconnect/reconnect, Claude Code separation, revocation |
-| `tests/desktop_codex.rs` | 5 | 0 | `#17` isolated Codex Desktop MCP, concurrent A/B reverse-order, unsigned bundled CLI rejection |
-| `tests/desktop_deepseek.rs` | 4 | 0 | `#18` isolated DeepSeek Desktop MCP, Settings UI registration, CLI/node rejection, rotation |
-| `tests/doctor_integration.rs` | 3 | 0 | `#12` passive `--no-start`, layered checks, `delivery_unknown`, CLI/MCP parity |
-| `tests/dsh_acp_integration.rs` | 5 | 0 | `#15` `dsh --profile acp` nested MCP non-deadlock, `herdr`/`hc` binding, `SIGKILL`, permission/EOF, zero pane writes |
-| `tests/management_integration.rs` | 12 | 0 | `#11` explicit `patmat manage` CLI, desktop pairing/revocation, auth denial, anti-escalation |
-| `tests/phase1_acceptance.rs` | **3** | **0** | **`#20` unified same-version cross-verification suite** (details in §1.3) |
-| `tests/selftest_integration.rs` | 7 | 0 | `#13`/`#14`/`#15` offline selftest contract, Event 1/Event 2, wrapper scoping, auth flags |
-| `tests/spawn_dismiss_integration.rs` | 5 | 0 | `#10` creator-instance ownership, parent isolation, working-child protection |
-| `tests/wait_result_integration.rs` | 6 | 0 | `#9` early/late/post-timeout replies, wait cancel, daemon restart, non-blocking Rust MCP |
-
-### 1.3 Unified Same-Version Acceptance Suite (`crates/patmat/tests/phase1_acceptance.rs`)
-
-Three end-to-end tests compiled against `d4bbfc1` (real `patmat-rs` binary, isolated SQLite daemon, mock `herdr`/`hc` hosts, real `dsh-bridge` + Node fake ACP peer):
-
-1. `phase1_concurrent_multi_client_daemon_sharing_ordering_and_validation`:
-   - Ordinary CLI + ordinary MCP (`herdr/alpha/web@w1:p1`, `db@w1:p2`, `qa@w1:p3`; `hc/app/ops@t1`), explicit `patmat manage` CLI, paired `claude-desktop` MCP (full `VerifiedChain`), and a host-bound `dsh --profile acp` peer (`dsh-acp@w1:p4`, `pane_input_writes == 0`) all share ONE `daemon_id`.
-   - Ordinary peer asks `dsh-acp` via ACP -> real mounted ordinary `patmat-rs mcp` child replies -> `result --wait` retrieves token with zero pane-input writes.
-   - Parallel asks from ordinary MCP, `patmat manage` CLI, and paired Desktop MCP across `herdr` and `hc`; recipient renamed `db` -> `db-primary` mid-flight (preserving incarnation); reverse/out-of-order replies delivered with zero cross-wire and auto-summary (`subject_source="summary"`).
-   - Rejections verified: `unknown_id` (exit `5`), `legacy_unlinked` 6-hex ID (exit `5`, 0 deliveries), `not_recipient` impersonation (exit `9`, zero body leak), `target_mismatch` (exit `9`), 4-thread barrier duplicate reply race (strictly 1 winner exit `0` + 3 `already_answered` exit `11`), `--refuse` as final non-accepted answer (`kind="refusal"`, `answer="answered"`, `acceptance="unverified"`, subsequent reply -> exit `11`), and same-name incarnation replacement -> `stale_instance` (exit `9`).
-2. `phase1_timeout_disconnect_notification_failure_unknown_restart_and_partial_outage`:
-   - `ask --wait 1` times out (exit `8`, `wait_timeout`) without cancelling ask (`active_waiters -> 0`), late reply readable.
-   - Paired Desktop MCP killed mid-`get_result{wait_seconds: 30}` (`active_waiters: 1 -> 0`), late reply committed while offline, reconnected Desktop MCP recovers by both original `ask_id` and `operation_id`.
-   - Requester pane blocked during reply -> reply commits exit `0` with `notification="failed"` + warning, answer readable.
-   - `stalled_advance` -> `delivery_unknown` (exit `7`), strictly 1 delivery attempt (zero auto-redispatch), late reply preserves `delivery="unknown"`, `answer="answered"`, `acceptance="unverified"`.
-   - Full daemon stop + restart -> new `daemon_id`, all 4 saved answers readable intact, **0 duplicate notifications or auto-redispatches**.
-   - Partial host outage (`hc` down while `herdr` up) -> `patmat manage who` keeps `herdr` agents visible, reports `hc` in `unavailable_sessions`, and `herdr` asks continue succeeding.
-3. `phase1_layered_doctor_and_original_cli_mcp_compatibility`:
-   - Plain terminal `doctor --json --no-start` (zero daemon start, `daemon_stopped`, `identity=not_applicable`, `dsh=unsupported`, `login=unknown`, zero paid model calls) vs inside-host `--no-start` (`identity=unknown/would_start_service`) vs active CLI/MCP `doctor` parity (`identity=pass`, matching target).
-   - Outside-host MCP (`PATMAT_MANAGE=1` spoof -> `[]`, `not_in_host`), nested host missing `HERDR_PANE_ID` (`[]`, no fallback to `hc`), `hc` `who --json` shell exclusion (`ghost-shell@t9` excluded), Chinese `card` update & `--doing ""` clear, one-way `tell` (zero ask created), and CLI->MCP envelope/ID consistency (`[pat&mat ask <id>]` / `[pat&mat reply <id>]`).
+| **Rust default workspace (`cargo test --workspace --locked`)** | **156** | **0** | `patmat` lib `28`, `patmat-rs` bin `61`, `patmat-core` `33`, `patmat-host` `10`, `patmat-proto` `10`, `patmat-store` `14` |
+| **Rust `--all-features` (`cargo test --workspace --all-features --locked`)** | **249** | **0** | Unit `156` + integration `93`: `ask_reply` `8`, `card_tell` `3`, `daemon` `4`, `desktop_antigravity` `4`, `desktop_claude` `6`, `desktop_codex` `6`, `desktop_deepseek` `4`, `doctor` `3`, `dsh_acp` `15`, `management` `12`, `phase1_acceptance` `3`, `selftest` `14`, `spawn_dismiss` `5`, `wait_result` `6` |
+| **Bash contract suites (`9/9`)** | **63** | **0** | `test_contracts` `6`, `test_daemon` `6`, `test_hc` `6`, `test_herdr` `8`, `test_install` `9`, `test_install_sh` `3` (incl. real checkout release build path), `test_mcp` `7`, `test_routing_contract` `9`, `test_spawn_dismiss` `9` |
+| **Static lints** | **PASS** | **0** | `bash -n`, Bash 3.2/`set -u`, CLI/MCP sync, `hc`/`main.js` parity, markdown links. *(Caveat: `shellcheck` is not installed locally.)* |
 
 ---
 
-## 2. Live 5 CLIs × 2 Hosts Verification Matrix (10 Combinations)
+## 3. 4-Slice Blind Code Review & Codex Adjudication Convergence
 
-> **Same-version `d4bbfc1` live refreshes executed in `#20`**: `codex × {herdr, hc}`, `agy × {herdr, hc}`, and zero-credential `dsh × {herdr, hc}` were all re-run on the exact `d4bbfc1` `--release` build (post-MF-01/MF-17/MF-21/MF-22).
-> **Known billing/quota-blocked CLIs (`claude`, `grok`)**: Per `#20` scope, zero paid calls were re-spent; exact observed `#14` evidence and blockers are carried forward transparently below.
-
-| # | Client (Version) | Host & Verified Surface | Build Rev | Transport / MCP | Run ID & Nonce | Ask ID(s) | First-Reply Location (Event 1) | Independent Re-query Location (Event 2 / Cross-check) | Duration | Status (Exit) | Cleanup |
-|---|---|---|---|---|---|---|---|---|---:|---|---|
-| 1 | `codex` (`codex-cli 0.177.3`) | `herdr 0.9.5` (isolated headless session) | **`d4bbfc1`** | `patmat_mcp` (`isolated_mcp_configured`) | `st_ca2cdf1f…`<br>`0faca0e3e59ceb79` | S1: `selftest-a-ba99d94e…`<br>S2: `selftest-r-58aa4519…`<br>S3: `selftest-a-17682946…`, `selftest-b-d311d5fc…`<br>S4: `selftest-a-9ee23d7c…` | S1: `…/w1:p1`<br>S2: `…/w1:p3`<br>S3: `…/w1:p1`, `…/w1:p2` (`["selftest-b","selftest-a"]`)<br>S4: `…/w1:p1` | S1: `herdr/patmat-selftest-ca2cdf1f/w1:p1` (client Event 2)<br>S2: `herdr/patmat-selftest-ca2cdf1f/w1:p3` (client Event 2)<br>S3/S4: `daemon_ipc_crosscheck` | `103,596 ms` | **PASS** (`4/4`, exit `0`; `delivery_state=unknown` per Q17/#82) | `4/4` removed, `0` retained, `0` errors |
-| 2 | `codex` (`codex-cli 0.177.3`) | `hc 0.1.23` (`herdr-core` backend; **Herdr.app GUI UNVERIFIED**) | **`d4bbfc1`** | `patmat_mcp` (`isolated_mcp_configured`) | `st_ca2cdf1f…`<br>`7d3134047d7ef044` | S1: `selftest-a-1c28421b…`<br>S2: `selftest-r-a9337db9…`<br>S3: `selftest-a-585f915f…`, `selftest-b-302c505a…`<br>S4: `selftest-a-5dc69996…` | S1: `…/t1`<br>S2: `…/t3`<br>S3: `…/t1`, `…/t2` (`["selftest-b","selftest-a"]`)<br>S4: `…/t1` | S1: `hc/patmat-selftest-ca2cdf1f/t1` (client Event 2)<br>S2: `hc/patmat-selftest-ca2cdf1f/t3` (client Event 2)<br>S3/S4: `daemon_ipc_crosscheck` | `115,744 ms` | **PASS (`hc` backend, `4/4`, exit `0`; GUI UNVERIFIED)** | `4/4` removed, `0` retained, `0` errors |
-| 3 | `agy` (`1.5.30`) | `herdr 0.9.5` (isolated headless session) | **`d4bbfc1`** | `patmat_cli` (`request-review`; native MCP `unverified_dotfile_freeze`) | `st_1547f99a…`<br>`fb31850e88f6c7b4` | S1: `selftest-a-1b979db9…`<br>S2: `selftest-r-9c72c2b1…`<br>S3: `selftest-a-e4416cde…`, `selftest-b-2d8a463f…`<br>S4: `selftest-a-c30bda90…` | S1: `…/w1:p1`<br>S2: `…/w1:p3`<br>S3: `…/w1:p1`, `…/w1:p2` (`["selftest-b","selftest-a"]`)<br>S4: `…/w1:p1` | S1: `herdr/patmat-selftest-1547f99a/w1:p1` (client Event 2)<br>S2: `herdr/patmat-selftest-1547f99a/w1:p3` (client Event 2)<br>S3/S4: `daemon_ipc_crosscheck` | `99,133 ms` | **PASS** (`4/4`, exit `0`; Ruling `#106` Q1) | `4/4` removed, `0` retained, `0` errors |
-| 4 | `agy` (`1.5.30`) | `hc 0.1.23` (`herdr-core` backend; **Herdr.app GUI UNVERIFIED**) | **`d4bbfc1`** | `patmat_cli` (`request-review`; native MCP `unverified_dotfile_freeze`) | `st_1547f99a…` (`f3ae333a6185d46c`) & confirm `st_d1a08638…` (`311b0a25c37c28cd`) | Run 1 S1/S2/S3/S4: `909739bf…`, `bb85fe0c…`, `5da8d14e…`/`2b8f6735…`, `640d7154…`<br>Run 2 S1/S2/S3/S4: `f999a4d1…`, `0e4c88f1…`, `0b777660…`/`d11013c6…`, `59346593…` | S1: `…/t1` PASS<br>S2: `…/t3` PASS<br>S3: `…/t1`, `…/t2` (`["selftest-a","selftest-b"]`, zero cross-wire)<br>S4: `…/t1` PASS | S1: `hc/…/t1` (client Event 2)<br>S2: `hc/…/t3` (client Event 2)<br>S3/S4: `daemon_ipc_crosscheck` | `91,663 ms` / `88,220 ms` | **FAIL (`3/4`, exit `13`)** — S3 `reply_order_not_reversed` under post-MF-22 strict reverse-order check (reproducible on both runs; S1/S2/S4 PASS) | `4/4` removed each run, `0` errors |
-| 5 | `dsh` (`0.2.2-rc.5`) | `herdr 0.9.5` (isolated headless session) | **`d4bbfc1`** | `acp_stdio_mcp` (`temporary_home`, zero-cred probe) | `st_3bf57127…`<br>`97bac1fb1ce27ba4` | N/A (ACP probe `acp_session_id=c1204cd5-166a-489b-add5-b0ddf6f33c4f`, `w1:p1`, `pane_input_writes=0`) | N/A (`round_trip_initiate`/`receive` unverified without `DEEPSEEK_API_KEY`) | N/A (`daemon_dsh_acp_probe` PASS) | `3,268 ms` (probe `2,778 ms`) | **UNVERIFIED** (`authentication_unavailable`, exit `13`; ACP+MCP+binding+teardown PASS; `spawn dsh` disabled exit `12`) | `2/2` removed, `0` retained, `0` errors |
-| 6 | `dsh` (`0.2.2-rc.5`) | `hc 0.1.23` (`herdr-core` backend; **Herdr.app GUI UNVERIFIED**) | **`d4bbfc1`** | `acp_stdio_mcp` (`temporary_home`, zero-cred probe) | `st_3bf57127…`<br>`cc9e8429ad6a8df7` | N/A (ACP probe `acp_session_id=6e41e81d-9da3-4e44-8a01-cfc20adb9506`, `t1`, `pane_input_writes=0`) | N/A (`round_trip_initiate`/`receive` unverified without `DEEPSEEK_API_KEY`) | N/A (`daemon_dsh_acp_probe` PASS) | `2,058 ms` (probe `1,736 ms`) | **UNVERIFIED** (`authentication_unavailable`, exit `13`; ACP+MCP+binding+teardown PASS; `spawn dsh` disabled exit `12`; GUI UNVERIFIED) | `2/2` removed, `0` retained, `0` errors |
-| 7 | `claude` (`2.1.346 (Claude Code)`) | `herdr 0.9.5` (isolated headless session) | `#14` (`ffd9ddd` carried) | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | `st_a8cac51e…` | None (startup/identity/delivery OK; model blocked on turn 1) | N/A (blocked) | N/A (blocked) | `18,083 ms` | **UNVERIFIED (`blocked`, exit `13`)** — subscription payment past due (`claude.ai/settings/billing`) | `4/4` removed, `0` retained, `0` errors |
-| 8 | `claude` (`2.1.346 (Claude Code)`) | `hc 0.1.23` (`herdr-core` backend; **Herdr.app GUI UNVERIFIED**) | `#14` (`ffd9ddd` carried) | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | `st_a8cac51e…` | None (startup/identity/delivery OK; model blocked on turn 1) | N/A (blocked) | N/A (blocked) | `12,503 ms` | **UNVERIFIED (`blocked`, exit `13`; GUI UNVERIFIED)** — subscription payment past due | `4/4` removed, `0` retained, `0` errors |
-| 9 | `grok` (`1.0.112 (87734434fd21)`) | `herdr 0.9.5` (isolated headless session) | `#14` (`4677549` carried) | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | `st_3edb0c53…` & `st_ffd9f140…` | `st_3edb0c53`: S1 `77984ed5…`, S2 `ad46f748…`, S3 `f1e400b7…`/`fa843b35…`, S4 `b9165394…` | S1 `…/w1:p1`, S2 `…/w1:p3`, S4 `…/w1:p1` PASS; S3-B `missing_window_reply` (3-line TUI collapse) | S1/S2 Event 2 `unverified` (`client_requery_unobserved`); S4 `daemon_ipc_crosscheck` | `187,595 ms` / `159,329 ms` | **FAIL / UNVERIFIED** (exit `13`) — Event 2 unobserved + Grok TUI 3-line collapse + SuperGrok upgrade block | `4/4` removed each run, `0` errors |
-| 10 | `grok` (`1.0.112 (87734434fd21)`) | `hc 0.1.23` (`herdr-core` backend; **Herdr.app GUI UNVERIFIED**) | `#14` (`4677549` carried) | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | `st_57725937…` (earlier `pmst-747524f8`) | Earlier probe S1 `e3bb5db9…`, S2 `9770a6aa…`; `st_57725937` blocked before S1 | N/A (blocked) | N/A (blocked) | `13,552 ms` | **UNVERIFIED (`blocked`, exit `13`; GUI UNVERIFIED)** — `Upgrade to SuperGrok` / `resource-exhausted` free-tier quota block | `4/4` removed, `0` retained, `0` errors |
-
-### Key Live Refresh Findings on `d4bbfc1`
-
-1. **`codex-cli 0.177.3` (8/8 PASS)**: Cleanly passed ALL hardened post-MF-21/MF-22 checks on BOTH `herdr 0.9.5` and `hc 0.1.23` backend — including explicit `--allow-existing-auth`, distinct Event-1 & Event-2 independent client re-queries, and strict S3 reverse order `["selftest-b", "selftest-a"]`. Persisted report: `~/.local/state/patmat/selftest/st_ca2cdf1f154061cc20b1aae54ea125be/report.json` (`0600`).
-2. **`agy 1.5.30` under post-MF-21 `"toolPermission": "request-review"`**: Confirmed `request-review` does NOT hang or prompt interactively when `<workspace>/bin/patmat` is in `permissions.allow`! `herdr 0.9.5 × agy 1.5.30` passed **4/4** (`st_1547f99a`, strict reverse order `["selftest-b", "selftest-a"]`). However, `hc 0.1.23 × agy 1.5.30` reproducibly answered S3 in arrival order `["selftest-a", "selftest-b"]` on both `st_1547f99a` and `st_d1a08638` (with S1, S2, S4 passing and zero cross-wire in S3), causing post-MF-22's strict reverse-order check to report `FAIL (reply_order_not_reversed)`. Follow-up needed if S3 on `hc × agy` should queue/delay A or wait for both prompts before `agy` begins answering on `hc`.
-3. **`dsh 0.2.2-rc.5` zero-credential live probe (post-MF-01/MF-17/MF-21)**: Cleanly exempted from `--allow-existing-auth` (uses `isolation: "temporary_home"`, never reads `~/.dsh/.credentials.yaml`), passed real ACP `initialize` + `session/new` + ordinary `patmat-rs mcp` mount + host binding + post-exit exclusion + `pane_input_writes == 0` on both `herdr` and `hc`, and honestly exited `13` (`unverified / authentication_unavailable`). Persisted report: `~/.local/state/patmat/selftest/st_3bf57127bb6f79d088c12ec916a90420/report.json` (`0600`).
+- **Blind Code Review (`4b816a35` → `d4bbfc1c` → `8ad70711`)**: Independent 4-slice read-only review (`rev-host-id`, `rev-store-tx`, `rev-mgmt-desk`, `rev-dsh-diag` + `reviewer`) identified `23` Spec-Axis MUST-FIX items (`MF-01`–`MF-23`, `0` Standards-Axis hard violations) plus CI flake `#113` (`wait_result_integration.rs:599`). All **`23 / 23` MUST-FIX items + `#113` CI flake** were fixed and independently verified **RESOLVED (`0` remaining, `0` new)** on `8ad70711ddf106e74e618005881155775ec49b40`.
+- **Post-Review Live-Acceptance Hardening (`8ad7071` → `f10507f`)**:
+  - `918feee` (`2a8b52b`): Ordered 2-hop Codex Desktop launcher provenance & `KERN_PROCARGS2` argv verification (`#17`).
+  - `9a97f0c` (`6fe7a71`): Read-only in-memory Cordis FD-3 `dsh` existing-auth, ACP Flash model selection, and 2-stage S3 HOLD/RELEASE (Codex Ruling `#184`).
+  - `a6cce2f` (`9a3c5a9`): macOS `FD_CLOEXEC` parallel fork race fix in EOF probe test.
+  - `b9d320c` / `cfff25c`: Async `dsh` ACP queue (B1–B4), wrap-resilient `codex × herdr` S3-A receipt matcher, and `agy` shared-config guard (Codex Ruling `#205`).
+  - `4395b4b` (`6237435`): Strict 2-stage S4 waiter cancellation (`0 -> 1 -> 0` for `codex` & `dsh`, zero fallback) and recursive `agy` `userSettings.*` shared-config guard (Codex Ruling `#221`).
+  - `f10507f` (`c977a1b`): Claude Desktop policy v2 (`Contents/Helpers/disclaimer --pgroup`, exact 8-arg + peer binding, bare Mach-O CDHash check, `allow_direct_launch=false`), Antigravity `safe_to_suggest_shared_write: true`, Codex `safe_to_suggest_shared_write: false` + doc alignment, and DeepSeek `0.3.0-rc.1` Connectors UI guidance (Codex Ruling `#234`).
 
 ---
 
-## 3. 4 Desktops × 2 Hosts Verification Matrix (8 Combinations)
+## 4. Live 5 CLIs × 2 Hosts Matrix (`4395b4b`, Daemon `d_e2adecf3…`)
 
-> **Evidence Boundary**: `ISOLATED MCP PASS` proves the compiled `patmat-rs mcp --manage --client <id>` binary, isolated Rust daemon, full `evaluate_origin_with_invariants` + `<Product>DesktopProfile::evaluate_origin` pipeline, P0-A/B/C checks, and temp-HOME config helpers on `d4bbfc1`. It is **NOT** `REAL DESKTOP PASS`. All 8 live GUI/Touch ID combinations remain **`UNVERIFIED — awaiting human Touch ID & GUI run`**.
-
-| # | Desktop Client & Observed App Bundle | Host | Code & Offline Unit | Isolated Daemon + MCP (`d4bbfc1`) | Native App Signature (Read-Only User Session) | Real Launcher Provenance | Real Desktop Roundtrip & Re-query | Real Disable / Revoke / Reconnect | Ticket Status |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 | `antigravity-desktop`<br>`/Applications/Antigravity.app` `2.40.0` (`com.google.antigravity`, Team `EQHXZ8M8AV`) | `herdr 0.9.5` | **PASS** (`3/3`) | **ISOLATED MCP PASS** (`desktop_antigravity` `4/4`) | **PASS** (`codesign --verify --deep --strict` OK; single-hop `language_server` observed in read-only `ps`) | `UNVERIFIED — awaiting human Touch ID & GUI run` (`safe_to_suggest_shared_write=false`) | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 2 | `antigravity-desktop` (`2.40.0`) | `hc 0.1.23` / `Herdr.app` | **PASS** (`3/3`) | **ISOLATED MCP PASS** (`desktop_antigravity` `4/4`) | **PASS** | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 3 | `codex-desktop` (**Codex view ONLY**)<br>`/Applications/ChatGPT.app` `26.1209.41427` (`com.openai.codex`, Team `2DC432GLL2`) | `herdr 0.9.5` | **PASS** (`5/5`) | **ISOLATED MCP PASS** (`desktop_codex` `5/5`, incl. concurrent A/B reverse-order) | **PASS** (main app + `Codex (Aperitif).app`); **FAIL** (fail-closed) on unsigned `codex-cli/bin/codex` | **BLOCKED / UNVERIFIED** (`#17` §2.3: live `ChatGPT.app` currently spawns MCP via `Codex (Aperitif) -> CodexCLI.app/Contents/MacOS/codex`, rejected by P0-B `FORBIDDEN_ORIGIN_BASENAMES`; requires human check & policy decision) | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 4 | `codex-desktop` (`26.1209.41427`, Codex view ONLY) | `hc 0.1.23` / `Herdr.app` | **PASS** (`5/5`) | **ISOLATED MCP PASS** (`desktop_codex` `5/5`) | **PASS** (main + Aperitif); **FAIL** (fail-closed) unsigned bundled `codex` | **BLOCKED / UNVERIFIED** (same `#17` §2.3 finding) | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 5 | `deepseek-desktop` (independent of `dsh` CLI)<br>`/Applications/DeepSeek Harness.app` `0.3.0-rc.1` (`com.deepseek.dsh`, Team `NAN929V4UM`) | `herdr 0.9.5` | **PASS** (`3/3`) | **ISOLATED MCP PASS** (`desktop_deepseek` `4/4`, Settings UI registration, zero `cordis.patch.yml` writes) | **PASS** (`codesign --verify --strict` OK; unsigned bundled `node`/`dsh` & `link-entry` rejected) | `UNVERIFIED — awaiting human Touch ID & GUI run` (verify direct `dsh-desktop-host` vs `DeepSeek Harness Helper`) | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 6 | `deepseek-desktop` (`0.3.0-rc.1`) | `hc 0.1.23` / `Herdr.app` | **PASS** (`3/3`) | **ISOLATED MCP PASS** (`desktop_deepseek` `4/4`) | **PASS** | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 7 | `claude-desktop` (independent of Claude Code)<br>`/Applications/Claude.app` `18.19841.1` (`com.anthropic.claudefordesktop`, Team `Q6L2SF6YDW`) | `herdr 0.9.5` | **PASS** (`5/5`) | **ISOLATED MCP PASS** (`desktop_claude` `5/5`, incl. concurrent Claude Code separation & disconnect recovery) | **PASS** (`codesign --verify --deep --strict` OK; `claude` CLI & `Claude Code URL Handler.app` rejected) | `UNVERIFIED — awaiting human Touch ID & GUI run` (verify direct `Contents/MacOS/Claude` launch chain) | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
-| 8 | `claude-desktop` (`18.19841.1`) | `hc 0.1.23` / `Herdr.app` | **PASS** (`5/5`) | **ISOLATED MCP PASS** (`desktop_claude` `5/5`) | **PASS** | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | `UNVERIFIED — awaiting human Touch ID & GUI run` | **PENDING HUMAN** |
+| # | Client (Version) | Host (Surface) | Rev | Run ID / Nonce | Verdict (Exit) | Key Evidence | Cleanup |
+|---|---|---|---|---|---|---|---|
+| 1 | `codex` (`0.177.3`) | `herdr 0.9.5` (isolated headless) | `4395b4b` | `st_9b764444…` / `107ac57c35db02b8` | **PASS (`4/4`, exit `0`)** | `patmat_mcp`, `delivery_unknown` wrap-resilient receipt, strict S3 reverse order, strict S4 `ObservePendingWait` `0->1->0` (zero fallback) | `4/4` clean |
+| 2 | `codex` (`0.177.3`) | `hc 0.1.23` (isolated `herdr-core`) | `4395b4b` | `st_9b764444…` / `5244db8eb5e1eafe` | **PASS (`4/4`, exit `0`)** | `patmat_mcp`, `delivered`, strict S3 reverse order, strict S4 `ordinary_get_result` `0->1->0` (zero fallback) | `4/4` clean |
+| 3 | `dsh` (`0.2.2-rc.5`) | `herdr 0.9.5` (isolated headless) | `4395b4b` | `st_c3fe72a2…` / `2d9235842c8efb9e` | **PASS (`4/4`, exit `0`)** | Read-only Cordis FD-3, `deepseek-flash` ×3, `acp_deliveries=10`, `pane_input_writes=0`, strict S3 reverse order, strict S4 `dsh_get_result` `0->1->0`; zero-cred probe `st_de840e71` exit `13` PASS; `spawn dsh` disabled exit `12` | `4/4` clean |
+| 4 | `dsh` (`0.2.2-rc.5`) | `hc 0.1.23` (isolated `herdr-core`) | `4395b4b` | `st_c3fe72a2…` / `5ffaac3b2dfdca4f` | **PASS (`4/4`, exit `0`)** | Read-only Cordis FD-3, `deepseek-flash` ×3, `acp_deliveries=10` (`20` cum.), `pane_input_writes=0`, strict S3 reverse order, strict S4 `dsh_get_result` `0->1->0`; zero-cred probe `st_de840e71` exit `13` PASS; `spawn dsh` disabled exit `12` | `4/4` clean |
+| 5 | `agy` (`1.5.30`) | `herdr 0.9.5` | `4395b4b` | `st_b6ceeb46…` / `2a12b9059afd81f0` | **`BLOCKED / UNVERIFIED` (expected fail-closed, exit `13`)** | Blocked in `107 ms` (`created=0`, 0 paid calls) citing all 4 unsafe `userSettings.*` keys (`permissionPreset=TURBO`, `nonWorkspaceFileAccessPolicy=ALLOW`, `autoExecutionPolicy=EAGER`, `enableTerminalSandbox=false`) in `~/.gemini/config/config.json`. *(Earlier `st_c97cae58` 4/4 retained strictly as historical functional evidence only, NOT a live pass.)* | `0/0` clean |
+| 6 | `agy` (`1.5.30`) | `hc 0.1.23` | `4395b4b` | `st_b6ceeb46…` / `6370dbc30d067185` | **`BLOCKED / UNVERIFIED` (expected fail-closed, exit `13`)** | Identical fail-closed preflight block in `126 ms` (`created=0`, 0 paid calls). *(Earlier `st_c97cae58` 4/4 retained strictly as historical functional evidence only, NOT a live pass.)* | `0/0` clean |
+| 7–8 | `claude` (`2.1.346`) | `herdr 0.9.5` & `hc 0.1.23` | Deferred | N/A *(historical `#14`: `st_a8cac51e`)* | **`DEFERRED BY USER`** | Explicitly skipped in final Phase B/C acceptance (0 runs, 0 spend; prior `#14` probe hit billing past-due block) | N/A |
+| 9–10 | `grok` (`1.0.112`) | `herdr 0.9.5` & `hc 0.1.23` | Deferred | N/A *(historical `#14`: `st_3edb0c53`/`st_57725937`)* | **`DEFERRED BY USER`** | Explicitly skipped in final Phase B/C acceptance (0 runs, 0 spend; prior `#14` probes hit SuperGrok quota block + TUI 3-line collapse) | N/A |
 
 ---
 
-## 4. Doctor, Failure-Recovery & Cleanup Summary (`d4bbfc1`)
+## 5. Live `Herdr.app 0.1.21` GUI Verification (`a6cce2f`)
 
-### 4.1 Live `doctor --json --no-start` Evidence on `d4bbfc1`
-
-Executed directly with `./scripts/patmat doctor --json --no-start` (zero service starts, zero paid calls, zero dotfile writes):
-
-| Layer | Plain Terminal (Daemon Stopped) | Inside `herdr` (`HERDR_ENV=1 HERDR_PANE_ID=w1:p1`, Daemon Running) |
-|---|---|---|
-| `install` | `patmat_binary`, `path`, `jq`, `herdr_sidebar`, skills/pointers/MCP PASS; `herdr_integrations` = `unknown` (`would_start_service`); `cards_mod` = `fail` (`cards_mod_outdated` — pre-existing user install on `main`, untouched per safety rules; exits `1` honestly) | Same |
-| `version` | `patmat=0.1.0` (`verified`), `herdr 0.9.5` (`unverified`), `hc 0.1.23` (`unverified`), `claude 2.1.346` (`unverified`), `codex-cli 0.177.3` (`unverified`), `grok 1.0.112` (`unverified`), `agy 1.5.30` (`unverified`), `dsh 0.2.2-rc.5` (`unsupported` — pane input permanently forbidden, ACP selftest available, ordinary spawn disabled) | Same + `daemon=0.1.0` (`verified`) |
-| `daemon` | `warn` / `daemon_stopped` (`wakes_service=false`, socket not created) | `pass` (`id=d_339934563c72b1571916569d82ac55e8`, `proto=1`, `schema=1`) + `delivery_state` = `warn` / `delivery_unknown` (surfaced live `herdr/codex` stalled deliveries with inspect guidance) |
-| `host` | `herdr` & `hc` = `unknown` (`would_start_service`, `wakes_service=false`) | Same (`would_start_service`, `wakes_service=false`) |
-| `identity` | `not_applicable` | `unknown` (`target="w1:p1"`, `reason="would_start_service"`, `wakes_service=false`) |
-| `login` | All 5 CLIs (`claude`, `codex`, `grok`, `agy`, `dsh`) = `unknown` (`no_reliable_local_signal`, `wakes_service=false`, 0 paid calls) | Same |
-| `management` | `unknown` (`daemon_stopped`) | `not_applicable` (`no paired desktop management clients registered`) |
-
-### 4.2 Zero-Dotfile-Mutation & Cleanup Proof (Pre-Run vs Post-Run)
-
-| Resource / Dotfile | Pre-Run Observation | Post-Run Observation | Verdict |
-|---|---|---|---|
-| `~/.codex/config.toml` | `6285b33ff296b3e090bd918f98abd9ebd5369b291b8bb525b12879c5da52c65a` | `6285b33ff296b3e090bd918f98abd9ebd5369b291b8bb525b12879c5da52c65a` | **IDENTICAL** |
-| `~/.gemini/config/mcp_config.json` | `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca` | `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca` | **IDENTICAL** |
-| `~/.gemini/antigravity-cli/settings.json` | `87c9c3ade2f1354b4c079e0375a2e88758afaa369d0413f611a4b889c7908dec` | `87c9c3ade2f1354b4c079e0375a2e88758afaa369d0413f611a4b889c7908dec` | **IDENTICAL** |
-| `~/.grok/config.toml` | `4aa15a410a922db8ca994401e66c8be43b39aa11348cd6535e3aa56da10bf875` | `4aa15a410a922db8ca994401e66c8be43b39aa11348cd6535e3aa56da10bf875` | **IDENTICAL** |
-| `~/.grok/trusted_folders.toml` | `bcadc66e5844492ec370dbc6d3330a1b443ce5fdfb634ae8d9045094d4bad6ff` | `bcadc66e5844492ec370dbc6d3330a1b443ce5fdfb634ae8d9045094d4bad6ff` | **IDENTICAL** |
-| `~/.dsh/.credentials.yaml` | `7f3ce8837fe6a2053f15b64c33ac1de5ec82a59467e434b3e1b4208a3ba637f7` | `7f3ce8837fe6a2053f15b64c33ac1de5ec82a59467e434b3e1b4208a3ba637f7` | **IDENTICAL** |
-| `~/Library/Application Support/Claude/claude_desktop_config.json` | `a17877b12cd8dc2070a78a7e8e7234f028237c516f5423de7bf78bd337af94c2` | `a17877b12cd8dc2070a78a7e8e7234f028237c516f5423de7bf78bd337af94c2` | **IDENTICAL** |
-| `~/.local/bin/patmat` | `/Users/nineofour/pat-mat/scripts/patmat` | `/Users/nineofour/pat-mat/scripts/patmat` | **IDENTICAL** |
-| `herdr session list --json` | Only `default` (`running: true`) | Only `default` (`running: true`) | **CLEAN** |
-| `hc server status --json` | PID `23039` (`id=7fc56237…`, `live: 0`) | PID `23039` (`id=7fc56237…`, `live: 0`, untouched) | **CLEAN** |
-| `pgrep -fl patmat-rs` & `dsh --profile` | Clean | `0` stray `patmat-rs`, `0` stray `dsh --profile` | **CLEAN** |
-| `/private/tmp/{patmat-selftest,pmst,pmdsh}-*` | Clean | `0` leftover temp directories | **CLEAN** |
+Verified live against running `Herdr.app 0.1.21` (PID `82087`) and default `herdr-core` (`hc 0.1.23`, PID `23039`) inside isolated unfocused space `pm-gui-verify` (`sp63d67b94fd5083675b2a918143d7336d`) — **8 / 8 checks PASS**:
+1. Hot-swapped candidate `mods/patmat/main.js` without restarting `Herdr.app`: `herdr-app check` PASS, `doctor --no-start` `cards_mod` flipped to `pass`, floating `pat&mat` overlay rendered with `"errors": []`.
+2. Parity across `herdr-app ls`, `hc ls`, `patmat who`, native `Agents` sidebar, and `pat&mat` floating overlay for live `codex 0.177.3` terminals `t1z` & `t20`.
+3. Chinese cards (`中文测试`/`测试乙`) & `--doing ""` clear reflected accurately in metadata and live frames.
+4. Live `ask`/`reply`/`result` (`gui-alpha-00d5c353…`, `GUI-REPLY-TOK-2240`) with live status transitions (`Idle -> Working -> Done`) in sidebar and overlay dots.
+5. Parent-child `spawn`/`dismiss` (`t21` `gui-child` / `子代理`) nested in both sidebar and overlay and cleanly dismissed.
+6. `pane.focus` & `terminal.peek` verified for pane-less sub-agent `t21`.
+7. Background `dsh acp` (`t22`, `foreground=node`, `reported=false`) cleanly excluded by `patmat who`, native sidebar, and `mods/patmat/main.js` (`KNOWN_AGENT_RE`).
+8. Plain-shell `/exit` (`t20` -> `zsh`) cleanly excluded despite sticky `reported=true`; stale `ask` rejected with exit `5`; reverse-order teardown restored `mods/patmat/{main.js,mod.json}` to exact original SHA-256.
 
 ---
 
-## 5. Human Acceptance Checklist (Remaining User-Only Items to Close Phase 1)
+## 6. Live 4 Desktops × 2 Hosts Matrix (`8 / 8` Live GUI Cells PASS)
 
-Complete these steps on the final merged Phase 1 candidate revision (after `fix-last-2` + `ticket-20` land on `phase1-integration`):
+All 4 Desktop clients were paired via real human Touch ID and verified live against isolated targets on BOTH `herdr 0.9.5` and `Herdr.app 0.1.21` / `hc 0.1.23`, with strictly 3 exposed tools (`list_agents`, `ask_agent`, `get_result`), `pane_id=null`/`session_id=null`, honest `herdr` `delivery_unknown` handling (zero silent resends), and exact pre/post config SHA-256 restoration:
 
-### Step 1 · Install Candidate & Verify Clean `doctor`
-- [ ] Review diff and run `./scripts/patmat install` (updates `~/.config/herdr-app/mods/patmat` & release binary), then run `patmat doctor --json --no-start` and `patmat doctor` (inside `herdr` and `Herdr.app`) to confirm zero `fail` items.
+| Issue | Desktop Client (Version) | Live Rev | Live Launcher Provenance | `herdr 0.9.5` Live GUI | `Herdr.app 0.1.21` / `hc` Live GUI | Negative Boundary Proof | Disable / Lifecycle & Policy Note |
+|---|---|---|---|---|---|---|---|
+| **#16** | **Antigravity Desktop** `2.40.0` (`antigravity-desktop`) | `4395b4b` (+ `f10507f`) | **PASS** — 1-hop `language_server -> Antigravity` (`1 active`) | **PASS** (`mgr-9d2854eb…`, `get_result` OK) | **PASS** (`mgr-df014a87…`, `get_result` OK) | **PASS** — real `agy 1.5.30` shared-config (`NONE`/0 tools, `auth_denied`) & shell (`[]`/`auth_denied`) | Disable `1 -> 0` PASS; `safe_to_suggest_shared_write: true` in `f10507f` (suggestion only) |
+| **#17** | **Codex Desktop** `26.1209.41427` (**Codex view ONLY**, `codex-desktop`) | `4395b4b` | **PASS** — 2-hop `[CodexCLI app-server -> Aperitif NodeService] -> ChatGPT` (`1->3->0`) | **PASS** (Thread B `mgr-b27bf6b5…`, concurrent reverse-order) | **PASS** (Thread A `mgr-08346183…`, held while B replied, then `get_result`) | **PASS** — real `codex 0.177.3` CLI (`NONE_CODEX_CLI` + `auth_denied`) & shell (`[]`/`auth_denied`) | Disable `3 -> 0` PASS; **`safe_to_suggest_shared_write: false` KEPT** (ChatGPT Work unprobed) |
+| **#18** | **DeepSeek Harness Desktop** `0.3.0-rc.1` (`deepseek-desktop`) | `4395b4b` (+ `f10507f`) | **PASS** — `dsh-desktop-host -> DeepSeek Harness` (`1 active`) | **PASS** (non-`dsh` `mgr-94e3219b…`, `get_result` OK) | **PASS** (non-`dsh` `mgr-fde52d74…`, `get_result` OK) | **PASS** — direct shell (`[]`/`auth_denied`) | Pure Connectors UI, zero manual `cordis.patch.yml` edits; toggle OFF `1 -> 0` live + UI delete exact SHA-256 restore |
+| **#19** | **Claude Desktop** `18.19841.1` (policy v2, `claude-desktop`) | `f10507f` | **PASS** — 1-hop `disclaimer --pgroup -- <patmat-rs> ... -> Claude` (`0->1->0->1->0`) | **PASS** (`mgr-e675c01e…`, `get_result` OK) | **PASS** (`mgr-cdc70d4f…` + offline `+7.5s` late reply `mgr-3cca6e98…` recovered in Chat 2 preserving original `from` conn) | **PASS** — BOTH `direct shell` AND `shell via disclaimer` denied (`[]`/`auth_denied`, exit `9`) | `0->1->0->1->0` PASS; `Claude Code` concurrency **`DEFERRED BY USER`**; Artifact `full-access` `disclaimer` residual risk documented |
 
-### Step 2 · Remaining Live CLI × Host Verifications (User Credentials & Herdr.app GUI)
-- [ ] **Open `Herdr.app` GUI** (`herdr-app status` returns live window) so `hc` runs verify both `herdr-core` and GUI sidebar/cards integration.
-- [ ] **`agy × hc` S3 reverse-order follow-up**: Re-run `./scripts/patmat selftest --host hc --client agy --yes --allow-existing-auth --timeout 180 --json` (and decide whether S3 prompt pacing on `hc` needs adjustment if `agy` continues answering `["selftest-a", "selftest-b"]`).
-- [ ] **`claude` CLI × `{herdr, hc}`**: After restoring Claude billing or supplying `ANTHROPIC_API_KEY`, run:
-  `./scripts/patmat selftest --host all --client claude --workspace-root "$(pwd)/target" --yes --allow-existing-auth --timeout 180 --json`
-- [ ] **`grok` CLI × `{herdr, hc}`**: After replenishing/upgrading Grok quota, run:
-  `./scripts/patmat selftest --host all --client grok --workspace-root "$(pwd)/target" --yes --allow-existing-auth --timeout 180 --json`
-  (Verify Event 2 independent re-query and check Grok TUI 3-line collapse handling.)
-- [ ] **`dsh` CLI × `{herdr, hc}`**: With an authorized `DEEPSEEK_API_KEY`, run:
-  `DEEPSEEK_API_KEY="<key>" ./scripts/patmat selftest --host all --client dsh --yes --timeout 180 --json`
-  (Only promote `spawn dsh` in a follow-up after both hosts pass bidirectional Q&A with `pane_input_writes == 0`.)
-- [ ] **Optional `codex` & `agy` × `Herdr.app` GUI**: Re-run `codex` and `agy` on `--host hc` with `Herdr.app` open to upgrade `Herdr.app GUI` from `UNVERIFIED` to `PASS`.
+---
 
-### Step 3 · 4 Desktop Management Clients (Touch ID + Real GUI)
-Follow each client's dedicated runbook (`docs/desktop/{antigravity,codex,deepseek,claude}.md`):
-- [ ] **Antigravity Desktop (`#16`)**: `patmat manage pair antigravity-desktop --app "/Applications/Antigravity.app"` (Touch ID) -> register `patmat-manage` (backup `~/.gemini/config/mcp_config.json`, preserve symlink) -> verify real `language_server` chain AND confirm `agy` CLI gets `[]`/`auth_denied` -> live roundtrip + independent `get_result` on both `herdr` and `hc` -> disconnect/late-reply/reconnect -> disable & `patmat manage revoke antigravity-desktop`.
-- [ ] **Codex Desktop (`#17`, Codex view ONLY)**: `patmat manage pair codex-desktop --app "/Applications/ChatGPT.app"` (Touch ID) -> inspect real MCP launch chain (`#17` §2.3 `CodexCLI.app` provenance finding — adjudicate before relaxing P0-B!) -> verify concurrent conversations A/B reverse-order with zero cross-wire on both `herdr` and `hc` -> disconnect/reconnect -> disable & revoke.
-- [ ] **DeepSeek Harness Desktop (`#18`)**: `patmat manage pair deepseek-desktop --app "/Applications/DeepSeek Harness.app"` (Touch ID) -> register `patmat-manage` via Desktop Settings UI (`dsh-mcp-manager`, zero manual edits to `cordis.patch.yml`) -> inspect real parent PID chain -> live roundtrip + `get_result` against real non-`dsh` targets on both `herdr` and `hc` -> disconnect/reconnect -> disable & revoke.
-- [ ] **Claude Desktop (`#19`)**: `patmat manage pair claude-desktop --app "/Applications/Claude.app"` (Touch ID) -> register `patmat-manage` in `~/Library/Application Support/Claude/claude_desktop_config.json` (confirm `~/.claude.json` untouched) -> verify real `Contents/MacOS/Claude` launch chain -> live roundtrip + `get_result` on `herdr` and `hc` while Claude Code runs concurrently (confirm sender separation) -> disconnect/late-reply/reconnect -> disable & revoke.
+## 7. Explicit Caveats, Deferrals & Residual Risks
 
-### Step 4 · Record Final Evidence & Close Phase 1
-- [ ] Fill the per-client live evidence tables (`build_revision`, client/host/daemon versions, unique marker, `ask_id`, target instance, first-reply location, independent re-query location, redacted digest, duration, cleanup) and update verdict from `PENDING HUMAN ACCEPTANCE` to `ACCEPTED` only when all 18 required `client × host` cells pass.
+1. **`agy 1.5.30` CLI fail-closed block (`BLOCKED / UNVERIFIED`, exit `13`)**: User's `~/.gemini/config/config.json` sets 4 unsafe `userSettings.*` overrides (`TURBO`, `ALLOW`, `EAGER`, `enableTerminalSandbox=false`) not proven neutralized by `--settings`. `patmat selftest --client agy` properly fails closed with `created=0` and zero paid calls; earlier `st_c97cae58` (`4/4 + 4/4`) is historical functional evidence only, NOT a live pass.
+2. **`claude` (`2.1.346`) & `grok` (`1.0.112`) CLIs (`DEFERRED BY USER`)**: Deferred per explicit user instruction (including concurrent `Claude Code` CLI sender separation under `#19`); zero runs and zero spend during final Phase B/C acceptance.
+3. **Live `patmat manage revoke` Touch ID tap & `#16`–`#18` live disconnect/late-reply sub-checks**: Online revocation (`credential_revoked`, immediate open-session invalidation, credential deletion, and history preservation) is thoroughly verified via isolated daemon tests across all 4 desktop suites (`desktop_*` `20/20` + `management_integration` `12/12`), rather than re-triggering live Touch ID revoke taps in Phase C. Full live disconnect -> offline `+7.5s` late reply -> reconnect new-chat `get_result` recovery was verified live on `#19` Claude Desktop and via isolated daemon tests for `#16`–`#18`.
+4. **Local `shellcheck` absence**: `shellcheck` is not installed in the local macOS environment; `/bin/bash tests/run.sh` ran `bash -n`, Bash 3.2/`set -u` static lints, and all `63/63` Bash contract tests cleanly.
+5. **`patmat spawn dsh` permanently disabled in Phase 1 (`client_unsupported`, exit `12`)**: Although `dsh 0.2.2-rc.5` passed live ACP selftest (`4/4 + 4/4`, `pane_input_writes=0`), production `spawn dsh` and ordinary MCP `spawn.kind.enum` remain disabled (exit `12`) and plain pane-input delivery remains permanently forbidden.
+6. **Codex Desktop `safe_to_suggest_shared_write: false` retained**: `ChatGPT.app` launches `codex app-server` app-wide; because ChatGPT Work was intentionally not probed, `codex.rs` keeps `safe_to_suggest_shared_write: false` per Codex Ruling `#234`.
+7. **Claude Desktop Artifact `full-access` `disclaimer` residual risk (Codex Ruling `#234`)**: Static inspection of `Claude.app/Contents/Resources/app.asar` confirmed Artifact App `childProcess.spawn` under user-granted `full-access` also invokes `Contents/Helpers/disclaimer --pgroup`, making it indistinguishable by process chain + argv alone from the MCP launcher. Mitigation relies on not granting untrusted Artifacts `full-access`, strict 8-arg + peer executable binding, `allow_direct_launch=false`, and the read-only/Q&A-only 3-tool management surface until upstream provides an MCP-exclusive origin boundary.
+
+---
+
+## 8. Final Workspace Hygiene & Dotfile Integrity Summary
+
+- All monitored user dotfiles across Phase B/C (`~/.codex/config.toml`, `~/.gemini/config/{config,mcp_config}.json`, `~/.gemini/antigravity-cli/settings.json`, `~/.dsh/.credentials.yaml`, `~/.dsh/profiles/{desktop,web}/*`, `~/Library/Application Support/Claude/claude_desktop_config.json`, `~/.config/herdr-app/mods/patmat/{main.js,mod.json}`, and `~/.local/bin/patmat`) were verified SHA-256 identical before and after testing (with `~/.claude.json` never edited by our runs and confirmed free of `patmat-manage`).
+- Live `herdr` `default` session, `Herdr.app` PID `82087`, and default `herdr-core` PID `23039` remained untouched after every teardown; zero stray selftest/desktop processes or temp directories leaked.
+- `main` (`a0e60b6`) remains untouched; `GLOSSARY.md`, `docs/adr/`, and `docs/specs/` are not committed on `phase1-integration`.

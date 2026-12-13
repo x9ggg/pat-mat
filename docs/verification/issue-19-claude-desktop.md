@@ -1,109 +1,102 @@
 # Issue #19 · Claude Desktop（`claude-desktop`）接入验证报告
 
-> 范围：Issue #19 `[16] Claude Desktop 接入`（`crates/patmat/src/desktop/claude.rs`、`crates/patmat/tests/desktop_claude.rs`、`docs/desktop/claude.md`）。
-> 边界声明：本轮为自主 swarm 实现与离线/隔离验证，**严格遵守裁决 #83 第二部分**——零 GUI 自动化、零焦点切换、零启动/重启 `Claude.app`、零 Touch ID / LocalAuthentication 触发、零真实用户配置（`claude_desktop_config.json` / `~/.claude.json`）写入、零付费模型调用。
-> **重要区分**：`ISOLATED MCP PASS` 不等于 `REAL DESKTOP PASS`；Claude Code CLI（`claude`）结果绝不替代 Claude Desktop 验收。当前状态为实现完成并进入**人工验收队列**，Issue #19 AC 尚未关闭。
+- **Issue**：`#19 [16] Claude Desktop 接入`（`crates/patmat/src/desktop/claude.rs`、`crates/patmat/tests/desktop_claude.rs`、`docs/desktop/claude.md`）
+- **客户端 ID**：`claude-desktop`（独立管理服务器名 `patmat-manage`，身份 `mgr:claude-desktop`，`pane_id=null`、`session_id=null`）
+- **应用包**：`/Applications/Claude.app`（`18.19841.1`、`com.anthropic.claudefordesktop`、Team `Q6L2SF6YDW`）
+- **开发与演进修订**：初版策略 v1 `c40f5aa`（`direct_only`，在 Phase C `4395b4b` 如实 fail-closed 拦截真实 `Contents/Helpers/disclaimer` 单跳启动链）→ 裁决 #234 策略 v2 实现 **`f10507fe87457ad9d491d49402c82da427a1ba44`**（`c977a1b`，生产发布二进制 SHA-256 `c25a2176c04fa67a076d1a8a12d34582bb45a458ccd265733950dd5a8e54840b`，常驻 Daemon `d_aa8bf37114020950026953adad1b84ad` PID `92770`，用户本人 Touch ID 重新配对 `paired_at=1797187858623`, `policy_version=2`）。
+- **验证日期**：`2026-12-13`（UTC；本地 CST `2026-12-14 02:52–03:11`）
+- **总体结论**：**PASS（策略 v2 真实 GUI 双宿主问答、实机单跳 `Contents/Helpers/disclaimer --pgroup` 8 参数 + peer 绑定 provenance、完整 `0 -> 1 -> 0 -> 1 -> 0` 连接生命周期、离线 `+7.5s` 迟到回复与重连新对话 `get_result` 恢复、双负测边界拒绝与配置清理全部通过）**。
+- **诚实范围边界与残余风险**：
+  1. **并发 `Claude Code`（`claude` CLI）发送者分离**：**`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件 `desktop_claude` 已验证）。
+  2. **在线 `patmat manage revoke claude-desktop` Touch ID 撤销**：已在隔离 Daemon 套件 `desktop_claude` 验证，未在 Phase C 实机单独执行 Touch ID 撤销点击。
+  3. **Artifact `full-access` 共用 `disclaimer` 残余风险（裁决 #234）**：详见第 4 节。
 
-## 1. 统一证据表（裁决 #83 第六部分）
+---
 
-| 证据层 | herdr (`0.9.5`) | hc / Herdr app (`hc 0.1.23`) |
+## 1. 统一证据表（裁决 #83 / #234）
+
+| 证据层 | `herdr 0.9.5` | `Herdr.app 0.1.21` / `hc 0.1.23` |
 | --- | --- | --- |
-| Code implementation | PASS (`crates/patmat/src/desktop/claude.rs`, `policy_version = 1`) | PASS (`crates/patmat/src/desktop/claude.rs`, `policy_version = 1`) |
-| Offline contract tests | PASS (`5/5` `desktop::claude` unit tests + temp-HOME config/symlink tests) | PASS (`5/5` `desktop::claude` unit tests + temp-HOME config/symlink tests) |
-| Isolated daemon + MCP | ISOLATED MCP PASS (`5/5` `desktop_claude` tests; real compiled `patmat-rs mcp --manage --client claude-desktop` + isolated daemon + mock `herdr`) | ISOLATED MCP PASS (`5/5` `desktop_claude` tests; real compiled `patmat-rs mcp --manage --client claude-desktop` + isolated daemon + mock `hc`) |
-| Native application signature | PASS (`plutil` + `codesign -dv -r-` + `codesign --verify --deep --strict` valid on disk in user session; note earlier Codex sandbox probe saw `CSSMERR_TP_NOT_TRUSTED` trust-env error) | PASS (same `/Applications/Claude.app` bundle) |
-| Real launcher provenance | UNVERIFIED — awaiting human Touch ID & GUI run | UNVERIFIED — awaiting human Touch ID & GUI run |
-| Real Desktop roundtrip | UNVERIFIED — awaiting human Touch ID & GUI run | UNVERIFIED — awaiting human Touch ID & GUI run |
-| Real disable / reconnect | UNVERIFIED — awaiting human Touch ID & GUI run | UNVERIFIED — awaiting human Touch ID & GUI run |
-| Ticket acceptance | PENDING | PENDING |
+| Code implementation | **PASS**（`crates/patmat/src/desktop/claude.rs` `policy_version = 2`、`allow_direct_launch = false`、唯一允许单跳 `Contents/Helpers/disclaimer` + 精确 8 参数 `KERN_PROCARGS2` 与 IPC peer 绑定） | **PASS**（同左） |
+| Offline contract tests | **PASS**（`desktop::claude`、`provenance`、`manage` 裸 Mach-O 验签与 8 参数 argv 单元测试） | **PASS**（同左） |
+| Isolated daemon + MCP | **ISOLATED MCP PASS**（`desktop_claude` 集成套件，含单跳 v2、旧 v1 配对拒绝、断开/迟到回复/重连、Claude Code 并发分离与在线撤销） | **ISOLATED MCP PASS**（同左） |
+| Native application signature | **PASS**（`/Applications/Claude.app` `18.19841.1` 与裸 Mach-O `Contents/Helpers/disclaimer` `codesign --verify --strict` valid on disk，Team `Q6L2SF6YDW`） | **PASS**（同左） |
+| Real launcher provenance | **PASS**（`f10507f` 实机：`pid=402 patmat-rs <- pid=388 Contents/Helpers/disclaimer --pgroup -- <patmat-rs> mcp --manage --client claude-desktop <- pid=273 Contents/MacOS/Claude`；双负测 `direct shell` 与 `shell via disclaimer` 均返回 `[]` / `auth_denied` exit `9`） | **PASS**（同左） |
+| Real Desktop roundtrip & `get_result` | **PASS**（`herdr/patmat-claude-verify/herdr-c19@w1:p1`，`mgr-e675c01e5f3b99da1abe2a60096425a4`，nonce `CLAUDE-V2-HERDR-20261214-0255A`，`herdr` `delivery_unknown` 后 `get_result` 精确取回） | **PASS**（`hc/app/hc-c19@t24`，`mgr-cdc70d4fdce2e801dd1f75357b835ea7`，nonce `CLAUDE-V2-HC-20261214-0255B`，`delivered` + `execution=started`） |
+| Real disconnect / late reply / reconnect / disable | **PASS**（精确连接生命周期 **`0 -> 1 -> 0 -> 1 -> 0`**；退出后 `+7.5s` 离线迟到回复 `mgr-3cca6e985ff2328c7ca5217a168ae7b2` 在重连新对话 Chat 2 经 `get_result` 精确恢复且保留原 `from: mgr:claude-desktop#c_850cae6ffa0817014482f70badee9f78`；恢复配置退出后归零；实机 `manage revoke` 由隔离套件覆盖） | **PASS**（同左） |
+| Concurrent `Claude Code` CLI separation | **`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件已验证） | **`DEFERRED BY USER`**（同左） |
+| Ticket acceptance | **PASS（附裁决 #234 Artifact `full-access` 残余风险与 `Claude Code` 延期说明）** | **PASS（同左）** |
 
-## 2. 本机 `/Applications/Claude.app` 只读检查证据
+---
 
-执行命令均为只读检查（未启动应用、未修改配置、未打印任何凭据内容）：
+## 2. 策略演进记录（v1 实机 Fail-Closed → 裁决 #234 → v2 实机 PASS）
 
-| 检查项 | 观察结果 | 状态 |
-| --- | --- | --- |
-| `Info.plist` 元数据 | `CFBundleName="Claude"`, `CFBundleExecutable="Claude"`, `CFBundleIdentifier="com.anthropic.claudefordesktop"`, `CFBundleShortVersionString="18.19841.1"`, `CFBundleVersion="18.19841.1"`, `LSMinimumSystemVersion="13.0"` | PASS |
-| `codesign -d -r- -vv /Applications/Claude.app` | `Identifier=com.anthropic.claudefordesktop`, `TeamIdentifier=Q6L2SF6YDW`, `Authority=Developer ID Application: Anthropic PBC (Q6L2SF6YDW)`, `Notarization Ticket=stapled`, `designated => identifier "com.anthropic.claudefordesktop" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = Q6L2SF6YDW` | PASS |
-| `codesign --verify --deep --strict --verbose=2 /Applications/Claude.app` | `/Applications/Claude.app: valid on disk` & `/Applications/Claude.app: satisfies its Designated Requirement`（注：早期受限沙盒探针曾出现 `CSSMERR_TP_NOT_TRUSTED`；本次真实用户环境复验通过，且生产鉴权要求未做任何放宽） | PASS |
-| 候选 helper（静态观察，**未加入白名单**） | `Contents/Frameworks/Claude Helper.app` (`com.anthropic.claudefordesktop.helper`, `Q6L2SF6YDW`, valid on disk)、`Claude Helper (GPU/Plugin/Renderer).app`、`Contents/Helpers/{alt-tool-runner,app-cu-helper,artifact-app-installer,artifact-app-notifier,chrome-native-host,claude-ssh-askpass,disclaimer,permission-fixer,post-update-check,Claude iOS Sim.app}`。依据裁决 #83，在真实 GUI 实测确认前一律默认拒绝。 | PASS（仅记录，未放行） |
-| 同 Team ID 非桌面程序（明确拒绝） | `~/.local/share/claude/versions/2.1.339` (`claude 2.1.339`, `Identifier=com.anthropic.claude-code`, `TeamIdentifier=Q6L2SF6YDW`) 与 `~/Applications/Claude Code URL Handler.app` (`CFBundleIdentifier=com.anthropic.claude-code-url-handler`, `Identifier=com.anthropic.claude-code`, `TeamIdentifier=Q6L2SF6YDW`) | PASS（已在配对与来源校验双层拒绝） |
-| 配置文件隔离状态（只读 `ls -la`） | `~/Library/Application Support/Claude/claude_desktop_config.json` (`0600`) 与 `~/.claude.json` (`0600`) 为完全独立的两个文件 | PASS（零修改） |
+1. **Phase C 策略 v1 实机拦截（`4395b4b`）**：
+   - 依据裁决 #83，初版 `claude.rs`（`policy_version = 1`）严格执行 `direct_only`，在实机证实前拒绝一切 `Contents/Helpers/*`。
+   - 实机启动 `Claude Desktop 18.19841.1` 时，观测到其通过签名辅助程序 `Contents/Helpers/disclaimer --pgroup -- <BIN> mcp --manage --client claude-desktop` 启动 MCP；策略 v1 如实 fail-closed 拒绝（`daemon.log` 记 `auth_denied`，`0 active connection(s)`，`tools/list -> []`），未做任何绕过。
+2. **Codex 裁决 #234（`ruling_claude_disclaimer.md`）与 `f10507f`（`c977a1b`）实现**：
+   - 将 `claude.rs` 的 `LAUNCH_CHAIN_POLICY_VERSION` 升至 **`2`**（使所有 v1 旧配对自动 fail-closed 失效，强制用户重新 Touch ID 配对），保持 **`allow_direct_launch: false`**。
+   - 仅允许唯一有序单跳链：`[Contents/Helpers/disclaimer (id=disclaimer, bundle_id=None, Team=Q6L2SF6YDW, AppleGenericDeveloperId, 裸 Mach-O 验签 + 运行态与磁盘 CDHash 一致性校验, ProcessArgvRole::ClaudeDisclaimerMcp)] -> Contents/MacOS/Claude (com.anthropic.claudefordesktop, Team=Q6L2SF6YDW)`。
+   - `ProcessArgvRole::ClaudeDisclaimerMcp` 强制 `KERN_PROCARGS2` 精确 8 参数匹配：`[verified_disclaimer_abs_path, "--pgroup", "--", canonical_verified_patmat_rs_peer_path, "mcp", "--manage", "--client", "claude-desktop"]`，拒绝 `--exec`/`--ports-only`/`--responsible`、多/少/乱序参数、shell 包装及错误客户端。
 
-## 3. 已实现内容与隔离验证结果
+---
 
-### 3.1 生产实现（`crates/patmat/src/desktop/claude.rs`）
+## 3. 策略 v2 真实 GUI 端到端实测证据（`f10507f`）
 
-- 替换原有 deny-by-default stub（`policy_version = 0`）为 `ClaudeDesktopProfile`（`policy_version = 1`）：
-  - `expected_identity`: `bundle_id = "com.anthropic.claudefordesktop"`, `signing_id = "com.anthropic.claudefordesktop"`, `team_id = "Q6L2SF6YDW"`, `SigningPolicy::AppleGenericDeveloperId`。
-  - `allowed_launch_chain`: `AllowedLaunchChain::direct_only(1)`，仅允许已配对主应用二进制 `Contents/MacOS/Claude` 直连拉起 `patmat-rs`，拒绝所有未经实测验证的中间 helper、unsigned/ad-hoc 二进制、shell/终端宿主、`claude` CLI 与 `Claude Code URL Handler.app`。
-  - `evaluate_origin`: 强制核验非截断链、匹配配对 bundle/Team ID、有效 `AppleGenericDeveloperId` 签名、精确主程序路径 `Contents/MacOS/Claude`，并显式拒绝 `com.anthropic.claude-code` 及所有黑名单/非白名单中间进程。
-  - `registration`: 生成不含任何凭据的 `patmat-manage` JSON 片段，目标为独立配置 `~/Library/Application Support/Claude/claude_desktop_config.json`（保留无关条目与软链接，不触碰 `~/.claude.json`）。
-  - `conversation_key`: 始终返回 `ConversationKey::ConnectionLocal`（遵循 P0-C，忽略未验证的通用 `_meta.{conversation_id,session_id,thread_id}` 及 Codex 专属元数据）。
+### 3.1 实机单跳进程链与 `0 -> 1 -> 0 -> 1 -> 0` 连接生命周期
 
-### 3.2 自动化测试与构建命令结果
+- **无凭据配置合并**：仅将 `mcpServers["patmat-manage"] = {"command": "$BIN", "args": ["mcp", "--manage", "--client", "claude-desktop"]}` 写入 `~/Library/Application Support/Claude/claude_desktop_config.json`（`0600`，零 `env`、零凭据）。
+- **实机 `ps -axo pid,ppid,comm,args`（leaf → root）**：
+  ```text
+  pid=402 ppid=388: <BIN> mcp --manage --client claude-desktop
+  pid=388 ppid=273: /Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- <BIN> mcp --manage --client claude-desktop
+  pid=273 ppid=1:   /Applications/Claude.app/Contents/MacOS/Claude
+  ```
+- **连接计数与 SQLite 状态演进（`doctor --json --no-start` + 只读 SQLite 核验）**：
+  1. 启动前：`0 active connection(s)`，`paired_at=1797187858623`，`last_used_at=null`。
+  2. **Session 1（PID `273` / `patmat-rs` PID `402`）**：**`1 active connection(s)`**，`connection_id="c_850cae6ffa0817014482f70badee9f78"`，`conversation_id="v_6c9ec20e509c1d5231ec11daa588b5f2"`，`connected_at=1797188076520`。
+  3. **退出离线（PID `273` 退出）**：**`0 active connection(s)`**，`disconnected_at=1797188626798`。
+  4. **Session 2 重连（PID `8734`）**：**`1 active connection(s)`**，新连接 `c_7656b5091119600c506b1d2714f47dd3`，新对话 `v_d0d10593f3005eb1eb206957b086eb96`，`connected_at=1797188673404`。
+  5. **停用恢复并退出（PID `8734` 退出）**：**`0 active connection(s)`**，`disconnected_at=1797189022401`。
 
-基于 `phase1-integration`（`1e4ddef03cf5e0d709074560a16731c7bef7a310`）之上的 `ticket-19` 分支实际执行结果：
+### 3.2 跨宿主问答、离线 `+7.5s` 迟到回复与重连新对话 `get_result` 恢复
 
-| 命令 | 结果 | 用例数 |
-| --- | --- | --- |
-| `cargo fmt --all -- --check` | PASS | — |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | PASS | — |
-| `cargo build --locked --release --package patmat --bin patmat-rs` | PASS | — |
-| `cargo test --locked -p patmat --lib desktop::claude` | PASS | 5 passed, 0 failed |
-| `cargo test --workspace --locked --features test-support --test desktop_claude` | ISOLATED MCP PASS | 5 passed, 0 failed |
-| `cargo test --workspace --all-features --locked` | PASS | 120 passed, 0 failed (`patmat` lib 13, `patmat-rs` bin 13, `ask_reply` 5, `card_tell` 2, `daemon` 4, `desktop_claude` 5, `doctor` 2, `management` 8, `selftest` 5, `spawn_dismiss` 3, `wait_result` 5, `patmat-core` 32, `patmat-host` 5, `patmat-proto` 8, `patmat-store` 10) |
-| `/bin/bash tests/run.sh` | PASS (`ALL TESTS PASSED.`) | default+all-features Rust (120/0) + 9/9 Bash suites (62/0) |
-| `pgrep -fl patmat-rs`（本工作树 `swarm-impl-19-7a1fa51b`） | PASS | 0 stray processes |
+在 Chat 1（`"Patmat-manage MCP agent test"`，连接 `c_850cae6ffa0817014482f70badee9f78`）中确认严格仅暴露 3 个工具（`mcp__claude-device__lcl-patmat-manage-{list_agents,ask_agent,get_result}`），`list_agents` 同时发现 `herdr/patmat-claude-verify/herdr-c19@w1:p1`（`i_7ee6e1ec1e7782f9bffc4d5a8d04004e`）与 `hc/app/hc-c19@t24`（`i_f98af056a86224db6fcb6d9f46304160`）。
 
-### 3.3 `tests/desktop_claude.rs` 覆盖矩阵（`ISOLATED MCP PASS`）
+| # | 宿主 / 目标 | `ask_id` | Nonce | `created_at` → `saved_at` | 发送者归属 | 实测结果 |
+|---|---|---|---|---|---|---|
+| 1 | `herdr 0.9.5` · `herdr/patmat-claude-verify/herdr-c19@w1:p1` | `mgr-e675c01e5f3b99da1abe2a60096425a4` | `CLAUDE-V2-HERDR-20261214-0255A` | `1797188345340` → `1797188353083` (`+7.7s`) | `mgr:claude-desktop#c_850cae6ffa0817014482f70badee9f78` (`v_6c9ec20e...`, `pane_id=null`, `session_id=null`) | `herdr` 返回 `delivery_unknown`（`agent_prompt_stalled`），目标回复后 Chat 1 `get_result` 精确取回 |
+| 2 | `Herdr.app 0.1.21` / `hc 0.1.23` · `hc/app/hc-c19@t24` | `mgr-cdc70d4fdce2e801dd1f75357b835ea7` | `CLAUDE-V2-HC-20261214-0255B` | `1797188465687` → `1797188470292` (`+4.6s`) | 同上 | `delivery="delivered"`, `execution="started"`，Chat 1 GUI 精确展示 |
+| 3 | `Herdr.app 0.1.21` / `hc 0.1.23` · `hc/app/hc-c19@t24` *(离线 HOLD)* | `mgr-3cca6e985ff2328c7ca5217a168ae7b2` | `CLAUDE-V2-LATE-20261214-0255C` | `1797188525852` → `1797188634309` (**退出后 `+7.5s` 离线落盘**) | 同上 | 投递并保持静默；Claude Desktop 于 `1797188626798` 退出（`0 active`）；目标于 `1797188634309` 离线提交迟到回复 |
 
-1. **未配对拒绝 + 跨会话双宿主问答 + 断开重连恢复**（`claude_desktop_cross_session_ask_disconnect_late_reply_and_reconnect_recovery`）：
-   - 配对前 `tools/list -> []`、`ask_agent -> auth_denied`，零投递。
-   - 配对后 `tools/list` 精确返回 3 个管理工具（`list_agents`, `ask_agent`, `get_result`），`list_agents` 发现 `herdr/alpha`、`herdr/beta`（含同名 `db@w1:p2` 消歧）与 `hc/app/ops@t1`。
-   - 分别向 `herdr/beta/qa@w1:p3` 和 `hc/app/ops@t1` 发送唯一 nonce，`get_result{wait_seconds:30}` 等待中强杀 Claude Desktop MCP（确认 `active_waiters -> 0`、`active_connections -> 0`）。
-   - 断开期间双宿主目标提交迟到答复；新 Claude Desktop MCP 重连后按原 ask ID 取回两份答复，原 `from.id = "mgr:claude-desktop"`、`pane_id = null`、原 `connection_id` 与原 `conversation_id` 保持不变。
-   - 验证 `PATMAT_MCP_LOG` 脱敏：无凭据 token、无正文泄露。
-2. **并发 Claude Code 身份不混淆 + 同 Team ID 不提权**（`concurrent_claude_code_never_confuses_sender_identity_or_escalates_with_desktop_creds`）：
-   - 同一 Daemon 同时运行管理端 Claude Desktop 与宿主内普通 Claude Code（`herdr/alpha/web@w1:p1`），并发向同一收件人 `herdr/alpha/db@w1:p2` 提问并反序回复：Desktop 保持 `from.type=management`, `from.id=mgr:claude-desktop`, `pane_id=null`，Claude Code 保持 `pane_id=w1:p1`，零串线。
-   - 即使 `0600` Desktop 凭据留在磁盘，来自 `claude` CLI（版本路径与 `claude` basename）、`Claude Code URL Handler.app`（同 Team `Q6L2SF6YDW`）、未验证 `Claude Helper.app`、未签名 helper 的管理调用均返回 `tools/list -> []` 和 `auth_denied`，零投递。
-   - 使用 `Claude Code URL Handler.app`、错误 Team ID、ad-hoc 签名尝试配对均返回 exit 9 / `auth_denied` 且保留原有效凭据。
-3. **停用连接 vs 撤销授权 + 历史保留**（`claude_desktop_disable_vs_revoke_disables_immediately_and_preserves_history`）：
-   - 仅断开/停用连接时 `active_connections -> 0`，凭据保留，重连可用。
-   - 执行 `patmat manage revoke claude-desktop` 后，凭据文件立即删除，在途等待立即以 `credential_revoked` 终止，已打开与新打开的 MCP 均立刻 `tools/list -> []`、`ask_agent`/`get_result -> auth_denied/credential_revoked`；既有历史答复仍可通过显式管理 CLI `patmat manage result <ask_id>` 读回。
-4. **临时 HOME 注册/移除与 `~/.claude.json` 隔离**（`claude_desktop_temp_home_config_registration_preserves_entries_and_claude_code_config`）：
-   - 合并与移除 `patmat-manage` 完整保留无关顶层键与其他 MCP server，配置文件零凭据，软链接保留，损坏 JSON 安全报错，且 `~/.claude.json` 逐字节未改动。
-5. **P0-C 对话元数据防伪造**（`claude_desktop_ignores_spoofed_conversation_metadata_under_real_verified_chain`）：
-   - 在真实 `VerifiedChain` 下验证通用 `_meta.{conversation_id,session_id,thread_id}` 与 Codex `_meta["x-codex-turn-metadata"]` 均被忽略，统一落回连接局部 `v_...`。
+- **Chat 2 重连新对话恢复（`"Patmat-manage ask ID retrieval"`，新连接 `c_7656b5091119600c506b1d2714f47dd3`）**：
+  重启 `Claude.app`（PID `8734`）后新建对话，分别对全部 3 个原 `ask_id` 独立调用 `get_result`，GUI 逐字返回全部 3 个 token（含离线迟到回复 `CLAUDE-V2-LATE-20261214-0255C`），且**原始发起连接 ID `mgr:claude-desktop#c_850cae6ffa0817014482f70badee9f78` 完整保留，未被新连接 `c_7656b509...` 改写**。
 
-## 4. 人工交接与真实验收清单（HUMAN-GATED）
+### 3.3 双负测边界验证（全部拒绝，exit `9`）
 
-详细操作手册见 [`docs/desktop/claude.md`](../desktop/claude.md)。
+1. **直接 shell 启动（`$BIN mcp --manage --client claude-desktop`）**：`tools/list` → `{"tools": []}`；`tools/call list_agents` → `auth_denied`（exit `9`）。
+2. **Shell 经 `disclaimer` 包装启动（`/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- $BIN mcp --manage --client claude-desktop`）**：`tools/list` → `{"tools": []}`；`tools/call list_agents` → `auth_denied`（exit `9`）。证明策略 v2 严格绑定父进程 `/Applications/Claude.app/Contents/MacOS/Claude`，无法从 `Claude.app` 外部滥用 `disclaimer`。
+- `~/.local/state/patmat/logs/daemon.log` 仅记录上述双负测产生的 4 条 `auth_denied`（`1797188053522–1797188054294`），随后 Claude Desktop 两次正常连接全程零错误。
 
-人工配对命令（本轮未执行）：
+---
 
-```bash
-patmat manage pair claude-desktop --app "/Applications/Claude.app"
-```
+## 4. Artifact `full-access` `disclaimer` 残余风险（裁决 #234）
 
-### 人工检查项
+> [!WARNING]
+> **显式残余风险记录（来源：Codex 裁决 #234 / `ruling_claude_disclaimer.md` §1.1）**：
+> 对 `Claude.app/Contents/Resources/app.asar` 的静态检查发现，**MCP launcher**（`index.chunk-7rAXeZx9.js`）与 **Artifact App 的 `childProcess.spawn`**（`index.chunk-CGx0ApBy.js` → `exports.bon=ff`，受 Artifact `full-access` 权限约束）均调用 `disclaimer --pgroup`（`processGroup: true`），且应用内存在共享 `LocalMcpServerManager`。
+> 因此，即便策略 v2 已严格校验 `Claude.app -> Contents/Helpers/disclaimer` 单跳签名、裸 Mach-O CDHash 与精确 8 参数 `KERN_PROCARGS2` + peer 路径绑定，**若用户主动授予某个不可信 Artifact App `full-access` 权限，该通用 subprocess 路径在进程链与 argv 形态上仍可能与 MCP launcher 同形**。
+> - **当前缓解**：默认不授予不可信 Artifact `full-access` 权限；严格禁用 `direct_launch`、`--exec`、`--ports-only`、`--responsible` 及包外调用；所有工具面仅限只读发现与显式问答（无文件写入/命令执行/派生/关闭工具）。
+> - **后续加固方向**：等待上游 Claude Desktop 提供可验证的 MCP 专属入口或连接级认证原语后进一步收紧来源隔离。
 
-- [ ] 确认候选版本（`build_revision`）、Claude Desktop 版本（`18.19841.1`）、宿主版本（`herdr 0.9.5`、`hc 0.1.23`）和 Daemon 版本。
-- [ ] 在正常用户环境复核 `/Applications/Claude.app` 签名（`codesign --verify --deep --strict --verbose=2 /Applications/Claude.app`）。
-- [ ] 确认付费调用及修改 `~/Library/Application Support/Claude/claude_desktop_config.json` 的明确授权。
-- [ ] 预览变更并备份 `claude_desktop_config.json`，确认原有软链接、其他服务器及 `~/.claude.json` 不受影响。
-- [ ] 运行 `patmat manage pair claude-desktop --app "/Applications/Claude.app"` 并由本人完成 Touch ID / 密码认证。
-- [ ] 注册独立、无凭据的 `patmat-manage` 到 `claude_desktop_config.json`，完全退出并重启 Claude Desktop。
-- [ ] 核实真实 MCP 启动链（`ps -o pid,ppid,command` 检查 `patmat-rs` 父进程是否为 `Contents/MacOS/Claude`）及与普通 Claude Code 的隔离情况。
-- [ ] 从真实 Claude Desktop 对话调用 `list_agents`。
-- [ ] 选择 `herdr` 和 `hc` 中各自的真实 Agent 实例。
-- [ ] 发送本次唯一标记（marker），记录 `ask_id`。
-- [ ] 观察目标真实会话收到问题且显示 `from=mgr:claude-desktop#... (management)`。
-- [ ] 原收件人按编号显式回复（`patmat reply <ask_id>`）。
-- [ ] 在发起 Claude Desktop 对话观察首次答复。
-- [ ] 在原对话按原编号独立复查（`get_result`）。
-- [ ] 完成并发 Claude Code 发送者区分测试（同时运行 Claude Code，确认不借用 CLI pane、不串线）。
-- [ ] 断开（退出 Claude Desktop）→ 目标迟到答复 → 重连后按原编号再次复查，确认原发起者/连接/对话记录保持不变。
-- [ ] 停用连接（从 `claude_desktop_config.json` 移除并重启），验证无法继续调用。
-- [ ] 验证撤销效果（`patmat manage revoke claude-desktop`），确认凭据删除且历史记录可通过 `patmat manage result <ask_id>` 读回。
-- [ ] 恢复或保留用户明确选择的配置，记录清理情况与各真实组合的 `build_revision`、版本、`daemon_id`、marker、`ask_id`、目标实例、首次答复位置、复查位置、脱敏答复摘要/哈希、耗时及清理结果。
+---
+
+## 5. 配置恢复与清理证明（`f10507f`）
+
+| 文件路径 | 测试前 SHA-256 | 清理后 SHA-256 | 状态 |
+|---|---|---|---|
+| `~/Library/Application Support/Claude/claude_desktop_config.json` | `a17877b12cd8dc2070a78a7e8e7234f028237c516f5423de7bf78bd337af94c2` | `a17877b12cd8dc2070a78a7e8e7234f028237c516f5423de7bf78bd337af94c2` | **OK**（`0600` 逐字节恢复） |
+| `~/.local/bin/patmat` | `bb2a088c6557de7ba02c77784fe58755cbed00938a2f78155c3900286fa7903b` | `bb2a088c6557de7ba02c77784fe58755cbed00938a2f78155c3900286fa7903b` | **OK**（未触碰） |
+| `~/.claude.json` | `edc5055a2cd9051902205e8014000e346346d73071c290a4b785c4d5b13be3df` | `5663514b39a6ba63db83c1bfc5c4cee5fd59aa73d8bfe6018c05b22de80b911c` | **从未被测试编辑**（Claude Desktop 启动及用户后台会话自行更新 `mtime`；已核验 `0` 处 `patmat-manage`，`mcpServers: ["grok-go"]` 完好） |
+
+- `Claude.app` 安全退出，零残留进程；`herdr` 仅剩 `default (running)`，`patmat-claude-verify` 已删除；`Herdr.app`（PID `82087`）与默认 `herdr-core`（PID `23039`）未受影响，`pm-claude-verify` 与 `t24` 已清理；常驻 Daemon `d_aa8bf37114020950026953adad1b84ad`（PID `92770`）健康且 `claude-desktop` 为 **`0 active connection(s)`**。

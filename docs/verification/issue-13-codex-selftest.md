@@ -1,104 +1,125 @@
 # Issue #13 · Codex CLI (`codex 0.177.3`) Real Selftest Verification Report
 
-> **Scope**: Implement `patmat selftest` (rulings Q20, Q25, Q27; ruling #82) and execute real Codex CLI (`codex-cli 0.177.3`) bidirectional, concurrent, and reconnect verification on both `herdr 0.9.5` and `hc 0.1.23` (`herdr-core` backend) using isolated sessions and zero user-dotfile mutations.
-> **Date**: 2026-12-13 (local time ~15:17–15:20)
-> **Build revision**: `db2050d` + `ticket-13` changes (`patmat 0.1.0`, daemon `d_949f7b191cda68902c0be4f13f78800d`)
-> **Secrets / raw screens**: Redacted; only structured Q27 metadata, markers, ask IDs, locations, durations, SHA-256 digests, and cleanup counts are recorded.
+> **Scope**: Implement `patmat selftest` (rulings Q20, Q25, Q27; rulings `#82`, `#147`, `#184`, `#205`, `#221`) and execute real Codex CLI (`codex-cli 0.177.3`) bidirectional, concurrent, and waiter-cancellation/reconnect verification on both `herdr 0.9.5` and `hc 0.1.23` (`herdr-core` backend), plus live `Herdr.app 0.1.21` GUI surface verification using isolated spaces/sessions and zero user-dotfile mutations.
+> **Latest Live CLI Revision**: `phase1-integration@4395b4b7ff500b088b6d81e99ebe196c76e1690e` (`patmat 0.1.0`, `build_revision="4395b4b"`, release binary SHA-256 `f3c6c531cea688ee855fc476b898abab806e24346ba30923e8e4c49fa81596c4`, resident daemon `d_e2adecf3299b74207a442d658c933e02`, PID `75361`, `test_mode=false`)
+> **Latest Live `Herdr.app` GUI Revision**: `phase1-integration@a6cce2f9fa52b82a70d3ca0c1bddb0bcd7606f0a` (`Herdr.app 0.1.21`, `hc 0.1.23`, candidate binary SHA-256 `df8947b019f77b4b246f35a22845288e1c7bb3b7a6d8dc1bfb4c5b2d334facd3`)
+> **Date**: 2026-12-13 (final Phase B v3 live CLI run & live `Herdr.app` GUI verification)
+> **Secrets / raw screens**: Redacted; only structured Q27 metadata, markers, ask IDs, locations, SQLite timestamps, durations, SHA-256 digests, and cleanup counts are recorded.
 
 ---
 
 ## 1. Executive Summary
 
-| Host | Host Surface | Client | Overall Status | Scenarios Passed | Total Duration | Cleanup |
+| Host / Surface | Client | Candidate Revision | Overall Status | Scenarios Passed | Total Duration | Cleanup |
 | --- | --- | --- | --- | --- | --- | --- |
-| `herdr` | `herdr 0.9.5` (isolated headless session `patmat-selftest-6b55a65f`) | `codex-cli 0.177.3` | **PASS** | **4 / 4** | `83,449 ms` | `created=4, removed=4, retained=0, errors=0` |
-| `hc` | `hc 0.1.23` (isolated `herdr-core` backend; **Herdr.app GUI not running — GUI surface UNVERIFIED**) | `codex-cli 0.177.3` | **PASS** (`hc` backend) | **4 / 4** | `74,542 ms` | `created=4, removed=4, retained=0, errors=0` |
-| Combined run (`--host all --client codex`) | Both hosts above | `codex-cli 0.177.3` | **PASS** (exit `0`) | **8 / 8** | `158,014 ms` | `created=8, removed=8, retained=0, errors=0` |
+| `herdr 0.9.5` (isolated headless session) | `codex-cli 0.177.3` | `4395b4b` | **PASS** (exit `0`) | **4 / 4** (strict S1–S4, zero fallback) | `115,091 ms` | `created=4, removed=4, retained=0, errors=0` |
+| `hc 0.1.23` (isolated `herdr-core` backend) | `codex-cli 0.177.3` | `4395b4b` | **PASS** (exit `0`) | **4 / 4** (strict S1–S4, zero fallback) | `121,710 ms` | `created=4, removed=4, retained=0, errors=0` |
+| Combined live selftest (`--host all --client codex`) | `codex-cli 0.177.3` | `4395b4b` | **PASS** (exit `0`) | **8 / 8** | `236,830 ms` | `created=8, removed=8, retained=0, errors=0` |
+| **`Herdr.app 0.1.21` Live GUI** (isolated unfocused space `pm-gui-verify`) | `codex-cli 0.177.3` | `a6cce2f` | **PASS** | **8 / 8 GUI checks** (`who`/sidebar/overlay parity, Chinese cards, `--doing ""`, live `ask`/`reply`/`result`, `spawn`/`dismiss`, `pane.focus`/`terminal.peek`, `dsh` exclusion, `/exit` shell exclusion) | Live GUI session | Reverse-order teardown clean; `mods/patmat` restored (exact SHA-256) |
 
 > [!NOTE]
-> **Herdr.app GUI honesty note**: `herdr-app status` reported `no Herdr window at ~/.config/herdr-app/herdr-app.sock: Connection refused (os error 61)`. Therefore the `hc` pass verifies the `herdr-core` (`hc 0.1.23`) backend path using an isolated `HC_SESSION` + scratch XDG directory; Herdr.app GUI window integration remains **UNVERIFIED** while no GUI window is open.
+> **Historical progression**: The initial `#13` ticket pass (`st_6b55a65f09931f6192ae4e03a352f4d9` on `db2050d` + `ticket-13`, `8/8` in `158,014 ms`), post-review refresh (`st_ca2cdf1f154061cc20b1aae54ea125be` on `d4bbfc1`, `8/8`), and Phase B v2 run (`st_84bd5a89b11939d71f9442cedb520873` on `cfff25c`, `8/8`, which proved the wrap-resilient S3-A receipt fix) are superseded by the final hardened Phase B v3 run (`st_9b7644444930bd3f1fc12f2123e6a2b7` on `4395b4b`) recorded below, which additionally enforces strict 2-stage HOLD/RELEASE in S3 and strict 2-stage waiter cancellation (`0 -> 1 -> 0`) with zero fallback in S4.
 
 ---
 
-## 2. Live Execution Command & Isolation Guardrails
+## 2. Latest Live Execution Command & Isolation Guardrails (`4395b4b`)
 
 - **Command**:
   ```bash
-  ./scripts/patmat selftest --host all --client codex --yes --timeout 180 --json
+  ./scripts/patmat selftest --host all --client codex --yes --allow-existing-auth --timeout 180 --json
   ```
-- **Run ID**: `st_6b55a65f09931f6192ae4e03a352f4d9`
-- **Persisted redacted report**: `~/.local/state/patmat/selftest/st_6b55a65f09931f6192ae4e03a352f4d9/report.json` (mode `0600`)
-- **Cost notice & confirmation**: Printed upfront cost notice (`host: all`, `client: codex`, `combinations: 2`, `isolated test sessions: 6`, cleanup policy); authorized explicitly via `--yes` (`cost_confirmed: true`).
-- **Isolation (`isolated_workdir_with_existing_auth`, per Q27)**:
-  - Each combination created a private temp workspace (`/private/tmp/patmat-selftest-6b55a65f-<host>-codex/`, mode `0700`) with its own `work/`, `bin/patmat` wrapper pointing directly to the worktree's release `patmat-rs`, and `resources.json` manifest.
+- **Run ID**: `st_9b7644444930bd3f1fc12f2123e6a2b7`
+- **Persisted redacted report**: `~/.local/state/patmat/selftest/st_9b7644444930bd3f1fc12f2123e6a2b7/report.json` (mode `0600`)
+- **Authorization & Auth-Reuse Gate (Rulings `#100` & `#147`)**: Upfront cost notice printed; paid calls explicitly confirmed via `--yes`, and existing `$HOME` auth reuse explicitly confirmed via separate `--allow-existing-auth` flag (non-TTY runs without both flags fail closed with exit `2`).
+- **Isolation (`isolated_workdir_with_existing_auth`, `transport=patmat_mcp`, `mcp_status=isolated_mcp_configured`, `workspace_strategy=system_temp`)**:
+  - Each combination created an exclusive `0700` temp workspace with its own `work/`, restricted `bin/patmat` wrapper pointing directly to the candidate release `patmat-rs`, and `resources.json` manifest.
   - Each Codex process ran with `--no-daemon -s read-only -a never -C <work_dir> -c check_for_update_on_startup=false -c model_reasoning_effort="low"`, in-memory `-c mcp_servers.patmat.command="<workspace>/bin/patmat"`, and explicit per-tool MCP approval overrides (`mcp_servers.patmat.tools.{who,card,ask,reply,tell,get_result,doctor}.approval_mode="approve"`).
-  - Existing user Codex login (`Logged in using ChatGPT`) was reused read-only; `~/.codex/config.toml` and `~/.local/bin/patmat` were **NEVER modified**.
+  - Existing user Codex login was reused read-only; `~/.codex/config.toml` (SHA-256 `6285b33ff296b3e090bd918f98abd9ebd5369b291b8bb525b12879c5da52c65a`) and `~/.local/bin/patmat` were **NEVER modified**.
   - User's live `herdr` `default` session and default `herdr-core` (PID `23039`) were **NEVER touched**.
 
 ---
 
-## 3. Live Scenario Evidence
+## 3. Latest Live Scenario Evidence (`st_9b7644444930bd3f1fc12f2123e6a2b7`, `4395b4b`)
 
-### 3.1 `herdr 0.9.5` + `codex-cli 0.177.3`
+### 3.1 `herdr 0.9.5` × `codex-cli 0.177.3` — **PASS (4 / 4)**
 
-- **Isolated session**: `herdr/patmat-selftest-6b55a65f` (warmed up 3 fresh Codex panes until all 3 reported host-verified `herdr:codex` `agent_session.value` UUIDs, per ruling #82 §②).
-- **Nonce**: `8aab26fbbe1fbd45`
-- **Observation**: `herdr 0.9.5` (manifest `codex.toml 2026.10.11.1`) did not report `working` within 5s for `codex-cli 0.177.3`, so `herdr agent prompt --wait` returned `agent_prompt_stalled` even though Codex received and executed every prompt. Per Q17 and ruling #82 §③, `patmat` honestly recorded `delivery_state: "unknown"` (exit `7`, zero automatic retries), extracted the durable `request_id`, verified the real Codex explicit `reply`, verified visible first-reply appearance in the originating pane, and confirmed independent `patmat result <id>` re-query returned exit `0` (`delivery: "unknown"`, `answer: "answered"`, `acceptance: "unverified"`).
+- **Isolated session**: `herdr/patmat-selftest-9b764444` (3 fresh Codex panes warmed up until all 3 reported host-verified `herdr:codex` `agent_session.value` UUIDs per Ruling `#82`).
+- **Nonce**: `107ac57c35db02b8` · **Duration**: `115,091 ms` · **Cleanup**: `created=4, removed=4, retained=0, errors=0`
+- **`herdr 0.9.5` `agent_prompt_stalled` -> `delivery_unknown` & Wrap-Resilient Receipt**: `herdr 0.9.5` (`codex.toml 2026.10.11.1`) does not observe a `working` transition within 5s for `codex-cli 0.177.3`, returning `agent_prompt_stalled` even though Codex receives and executes every prompt. Per Q17 and Ruling `#82`, `patmat` truthfully records `delivery_state: "unknown"` (exit `7`, zero automatic resends), returns the durable `request_id`, uses the wrap-resilient S3-A receipt matcher (`32c5fb8` / `b9d320c`) so wrapped TUI lines never lose the `[pat&mat ask ...]` receipt, and verifies both visible Event-1 reply delivery and independent Event-2 `get_result` re-query.
 
-| Scenario | Status | Ask ID(s) | Marker(s) | Expected -> Observed Target | Delivery State | First Reply Location | Re-query Location | Reply SHA-256 (prefix) | Order / Notes | Duration |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `round_trip_initiate` | **pass** | `selftest-a-9e9a9e17d3bcf204e2976122d9f7f8d3` | `PM1-st_6b55a65f09931f6192ae4e03a352f4d9-s1-a2r-8aab26fbbe1fbd45` | `selftest-r@w1:p3` -> `selftest-r@w1:p3` | `unknown` | `herdr/patmat-selftest-6b55a65f/w1:p1` | `herdr/patmat-selftest-6b55a65f/w1:p1` | `2decd7dff9fc1c56…` | Real Codex `selftest-a` initiated via MCP `ask`; `selftest-r` replied via MCP `reply` | `15,750 ms` |
-| `round_trip_receive` | **pass** | `selftest-r-31e6bdd4fb83655926691803dc700f66` | `PM1-st_6b55a65f09931f6192ae4e03a352f4d9-s2-r2a-8aab26fbbe1fbd45` | `selftest-a@w1:p1` -> `selftest-a@w1:p1` | `unknown` | `herdr/patmat-selftest-6b55a65f/w1:p3` | `herdr/patmat-selftest-6b55a65f/w1:p3` | `cd288471c46fa210…` | Opposite direction; real Codex `selftest-a` received & replied by ID | `13,209 ms` |
-| `concurrent_reverse_order` | **pass** | A: `selftest-a-86faea55181742ef8420ed3228e008fa`<br>B: `selftest-b-f02d9a3fb4ed3487e6f9b2cdd999094a` | `…-s3a-a2r-8aab26fbbe1fbd45`, `…-s3b-b2r-8aab26fbbe1fbd45` | `selftest-r@w1:p3` -> `selftest-r@w1:p3` | `unknown` | A: `…/w1:p1`<br>B: `…/w1:p2` | A: `…/w1:p1`<br>B: `…/w1:p2` | A: `ab27d0e850131a0a…`<br>B: `44cd57dbcc5ea333…` | Reverse order `["selftest-b", "selftest-a"]`; zero cross-wire; peer `get_result` blocked (`not_authorized`) | `18,401 ms` |
-| `stop_waiter_reconnect` | **pass** | `selftest-a-39f9de388599ec24e0b3a3b946794260` | `PM1-st_6b55a65f09931f6192ae4e03a352f4d9-s4-a2r-8aab26fbbe1fbd45` | `selftest-r@w1:p3` -> `selftest-r@w1:p3` | `unknown` | `herdr/patmat-selftest-6b55a65f/w1:p1` | `herdr/patmat-selftest-6b55a65f/w1:p1` | `63c35495ccd8f0e0…` | Fresh reconnected IPC client retrieved saved reply | `8,195 ms` |
+| Scenario | Status | Ask ID(s) | Target | Delivery State (SQLite) | First Reply / Re-query Locations | Reply SHA-256 | Duration |
+| --- | --- | --- | --- | --- | --- | --- | ---: |
+| S1 `round_trip_initiate` | **PASS** | `selftest-a-214d15f700c0fb58ac6fbd72e0a39c32` | `selftest-r@w1:p3` | `unknown` (`agent_prompt_stalled`), `created=1797181163180`, `saved=1797181169675` | `herdr/patmat-selftest-9b764444/w1:p1` (Event 1 + client Event 2) | `9c9c0b442f5cf264f78f01558ccc0fa5af3d9d3ed4b294f58dec268e13a87061` | `26,028 ms` |
+| S2 `round_trip_receive` | **PASS** | `selftest-r-9d3b119242b795a0342bf1f3b249eb2c` | `selftest-a@w1:p1` | `unknown` (`agent_prompt_stalled`), `created=1797181192058`, `saved=1797181197512` | `herdr/patmat-selftest-9b764444/w1:p3` (Event 1 + client Event 2) | `edec8683535a14c31fae891bf0cb5571ce67772b618b163e8302fc209bfc8a15` | `29,343 ms` |
+| S3 `concurrent_reverse_order` | **PASS** | A: `selftest-a-162da35690ca135f0fd7c17ee2da8d28`<br>B: `selftest-b-4be35f0627934b594ccbd2a9aa4d29bd` | `selftest-r@w1:p3` | Both `unknown`; strict 2-stage HOLD/RELEASE reverse order `["selftest-b","selftest-a"]` | A: `…/w1:p1`, B: `…/w1:p2` + daemon IPC cross-check (zero cross-wire) | A: `7b772935fa0f46b394d9fba7ef2690e8347390b9d19cb8e3cb0b3f54b676f357`<br>B: `1d074df8bd54ddcd0bd8649b29313dc2294c0309eecd6427f0e1a303b9820f9b` | `20,624 ms` |
+| S4 `stop_waiter_reconnect` | **PASS** | `selftest-a-7bd30917425e693eb83fe5acb156f60a` | `selftest-r@w1:p3` | `unknown` (`agent_prompt_stalled`), `created=1797181231294`, `saved=1797181241284` | `herdr/patmat-selftest-9b764444/w1:p1` + daemon IPC cross-check | `9e433140300c18dde926145fcf1b8c7818c2ecfbf13c1299f07ed9c37f8f9766` | `11,205 ms` |
 
-### 3.2 `hc 0.1.23` (`herdr-core` backend) + `codex-cli 0.177.3`
+### 3.2 `hc 0.1.23` (`herdr-core` backend) × `codex-cli 0.177.3` — **PASS (4 / 4)**
 
-- **Isolated core**: `HC_SESSION=patmat-selftest-6b55a65f`, short scratch XDG dir `/private/tmp/pmst-6b55a65f/` (`notes = false`, `draft_wait = 0`).
-- **Nonce**: `9dbe7bb060aaf661`
-- **Observation**: `hc 0.1.23` reported `reported: true`, clean OSC 7501 `idle -> working -> done` transitions, `delivery_state: "delivered"` on all 4 scenarios, and stable `foreground.pid` incarnations.
+- **Isolated core**: `HC_SESSION=patmat-selftest-9b764444` (isolated XDG dir, `notes = false`, `draft_wait = 0`; clean OSC 7501 `idle -> working -> done` transitions and `delivery_state: "delivered"` on all 4 scenarios).
+- **Nonce**: `5244db8eb5e1eafe` · **Duration**: `121,710 ms` · **Cleanup**: `created=4, removed=4, retained=0, errors=0`
 
-| Scenario | Status | Ask ID(s) | Marker(s) | Expected -> Observed Target | Delivery State | First Reply Location | Re-query Location | Reply SHA-256 (prefix) | Order / Notes | Duration |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `round_trip_initiate` | **pass** | `selftest-a-afc2c6a1f98228025f5f2752bf333bb5` | `PM1-st_6b55a65f09931f6192ae4e03a352f4d9-s1-a2r-9dbe7bb060aaf661` | `selftest-r@t3` -> `selftest-r@t3` | `delivered` | `hc/patmat-selftest-6b55a65f/t1` | `hc/patmat-selftest-6b55a65f/t1` | `832acc9fd4a8c74c…` | Real Codex `selftest-a` initiated via MCP `ask`; `selftest-r` replied via MCP `reply` | `39,237 ms` |
-| `round_trip_receive` | **pass** | `selftest-r-5f35b3577f016e68aa6fded19ea08c1c` | `PM1-st_6b55a65f09931f6192ae4e03a352f4d9-s2-r2a-9dbe7bb060aaf661` | `selftest-a@t1` -> `selftest-a@t1` | `delivered` | `hc/patmat-selftest-6b55a65f/t3` | `hc/patmat-selftest-6b55a65f/t3` | `174b59101982be4d…` | Opposite direction; real Codex `selftest-a` received & replied by ID | `11,874 ms` |
-| `concurrent_reverse_order` | **pass** | A: `selftest-a-589fbc6e96277cf652bf1f8c63edae95`<br>B: `selftest-b-bd1aa740f7021f24b6fae5030a73aa2e` | `…-s3a-a2r-9dbe7bb060aaf661`, `…-s3b-b2r-9dbe7bb060aaf661` | `selftest-r@t3` -> `selftest-r@t3` | `delivered` | A: `…/t1`<br>B: `…/t2` | A: `…/t1`<br>B: `…/t2` | A: `25274db40c2056a3…`<br>B: `aae346753aec432f…` | Reverse order `["selftest-b", "selftest-a"]`; zero cross-wire; peer `get_result` blocked (`not_authorized`) | `10,181 ms` |
-| `stop_waiter_reconnect` | **pass** | `selftest-a-ee58526e0e0fce88ca481ae46724b6d0` | `PM1-st_6b55a65f09931f6192ae4e03a352f4d9-s4-a2r-9dbe7bb060aaf661` | `selftest-r@t3` -> `selftest-r@t3` | `delivered` | `hc/patmat-selftest-6b55a65f/t1` | `hc/patmat-selftest-6b55a65f/t1` | `2c655b218624cea2…` | Stopped active waiter before reply; fresh reconnected client retrieved saved reply | `6,534 ms` |
+| Scenario | Status | Ask ID(s) | Target | Delivery State (SQLite) | First Reply / Re-query Locations | Reply SHA-256 | Duration |
+| --- | --- | --- | --- | --- | --- | --- | ---: |
+| S1 `round_trip_initiate` | **PASS** | `selftest-a-ba9b64d90d9b05d2a093cdf3e3c44b13` | `selftest-r@t3` | `delivered`, `created=1797181275106`, `saved=1797181282449`, `notif=delivered` | `hc/patmat-selftest-9b764444/t1` (Event 1 + client Event 2) | `288a574fac679dd271b92c87b91907c3100c4abcbc4f366ea374fb0fd0c99cbe` | `50,215 ms` |
+| S2 `round_trip_receive` | **PASS** | `selftest-r-572b5403c7dd1d4ce0b3316f7a739b45` | `selftest-a@t1` | `delivered`, `created=1797181310603`, `saved=1797181314767`, `notif=delivered` | `hc/patmat-selftest-9b764444/t3` (Event 1 + client Event 2) | `e9be8e319655fb537251aff3c5c590ab4e6e8ff9709e421845b329aee4efb75a` | `29,333 ms` |
+| S3 `concurrent_reverse_order` | **PASS** | A: `selftest-a-8e2f90fd475004d5eb70e9e46d392beb`<br>B: `selftest-b-0730b4fbeeae71c5a71ca8aa27d2bf62` | `selftest-r@t3` | Both `delivered` + `notif=delivered`; strict 2-stage HOLD/RELEASE reverse order `["selftest-b","selftest-a"]` | A: `…/t1`, B: `…/t2` + daemon IPC cross-check (zero cross-wire) | A: `2bbe308e445191774ee493609f9033751382ed4fcfcbf6f419e3451bdf26285f`<br>B: `d80f15448cc13d6c1a771be9e800f09b1a026b90b826bd534256706a83a96124` | `25,334 ms` |
+| S4 `stop_waiter_reconnect` | **PASS** | `selftest-a-e1b43770142ff07c2214687ea6610865` | `selftest-r@t3` | `delivered`, `created=1797181356569`, `saved=1797181363515`, `notif=delivered` | `hc/patmat-selftest-9b764444/t1` + daemon IPC cross-check | `c2eae19f8e230caed113f1272bec5a2ace39da1d9176516b67372d9335efb1c8` | `9,990 ms` |
+
+### 3.3 Strict 2-Stage S3 Reverse-Order & S4 Waiter-Cancellation Proof (Read-Only SQLite + `s4_evidence`)
+
+- **S3 strict HOLD/RELEASE reverse-order timestamps**:
+  - `codex × herdr`: `A.created_at (1797181210616) < B.created_at (1797181216146, +5,530 ms) < B.reply.saved_at (1797181221432, +5,286 ms) < A.reply.saved_at (1797181230538, +9,106 ms)` — **STRICTLY SATISFIED**, zero cross-wire (`w1:p1` vs `w1:p2`).
+  - `codex × hc`: `A.created_at (1797181333607) < B.created_at (1797181333966, +359 ms) < B.reply.saved_at (1797181340588, +6,622 ms) < A.reply.saved_at (1797181345900, +5,312 ms)` — **STRICTLY SATISFIED**, zero cross-wire (`t1` vs `t2`).
+- **S4 strict 2-stage HOLD -> Arm (`0 -> 1`) -> Cancel (`1 -> 0`) -> RELEASE (`s4_evidence`, zero fallback)**:
+
+| Field | `codex × herdr` (`selftest-a-7bd30917…`) | `codex × hc` (`selftest-a-e1b43770…`) |
+| --- | --- | --- |
+| `hold_receipt_observed` / `hold_pending_verified` | `true` / `true` | `true` / `true` |
+| `waiter_observation_mode` | `selftest_unknown_wait` (`ObservePendingWait`, since `herdr` reported `delivery_state=unknown`) | `ordinary_get_result` (`delivery_state=delivered`) |
+| `ask_waiter_count` (`before -> armed -> after_cancel`) | `0 -> 1 -> 0` | `0 -> 1 -> 0` |
+| `global_waiters` (`before -> armed -> after_cancel`) | `0 -> 1 -> 0` | `0 -> 1 -> 0` |
+| `waiter_armed_at_ms` / `cancel_requested_at_ms` | `1797181236766` / `1797181236766` | `1797181356962` / `1797181356962` |
+| `waiter_cancelled_at_ms` | `1797181236844` (`+78 ms`) | `1797181356984` (`+22 ms`) |
+| `release_sent_at_ms` | `1797181236879` (`+35 ms` after cancel) | `1797181357007` (`+23 ms` after cancel) |
+| `reply_saved_at_ms` | `1797181241284` (`+4,405 ms` after release) | `1797181363515` (`+6,508 ms` after release) |
+| Strict ordering (`cancelled < release < saved`) | **`1797181236844 < 1797181236879 < 1797181241284` (PASS)** | **`1797181356984 < 1797181357007 < 1797181363515` (PASS)** |
+| `client_cancelled` / `daemon_released` / `pending_after_cancel` / `release_submitted` | `true` / `true` / `true` / `true` | `true` / `true` / `true` / `true` |
+| `reconnect_sha256_match` / `cross_check_sha256_match` | `true` / `true` | `true` / `true` |
+| `daemon_id_before == daemon_id_after` | `d_e2adecf3299b74207a442d658c933e02` (match) | `d_e2adecf3299b74207a442d658c933e02` (match) |
 
 ---
 
-## 4. Real Interoperability Bugs Found & Fixed During Live Verification
+## 4. Live `Herdr.app 0.1.21` GUI Verification (`a6cce2f`)
 
-1. **`hc 0.1.23` isolated-core socket routing (`crates/patmat-host/src/hc.rs`)**:
-   - Observed: `hc 0.1.23` CLI ignores `HC_TERMINAL_SOCKET` alone and falls back to the default core unless `HC_SOCKET` is also set.
-   - Fix: `HcAdapter` now sets both `HC_TERMINAL_SOCKET` and `HC_SOCKET` to `session.endpoint` whenever an explicit core socket is present.
-2. **`herdr 0.9.5` + `codex 0.177.3` `herdr:codex` `agent_session` caller resolution & incarnation hardening (Ruling #82; `crates/patmat-host/src/herdr.rs`, `crates/patmat-store/src/lib.rs`, `crates/patmat/src/daemon/handlers/{ask,reply}.rs`)**:
-   - Observed: `herdr 0.9.5` (`codex.toml 2026.10.11.1`) keeps `agent_status: "idle"` during a `codex 0.177.3` turn, but `herdr:codex` v10 reports the exact Codex thread UUID in `agent_session`. Additionally, freshly started Codex panes initially carry only `terminal_id` without `agent_session` until turn 1.
-   - Fix per Ruling #82:
-     - `resolve_codex_caller` now resolves unique, strictly validated `herdr:codex` `agent_session` bindings even when `idle`, after scanning ALL candidates and rejecting same-pane, cross-pane, duplicate, or malformed conflicts (`IdentityAmbiguous`).
-     - Bare `terminal_id` without verified `agent_session` on `herdr` Codex panes yields `identity_verified = false` (read-only discovery; rejects `ask`/`reply` with `IdentityUnverified`), never promoting `host_terminal` -> `host_session` in-place.
-     - Verified Codex incarnations bind `v1:<terminal_id>:<session_uuid>` so both `/new` and terminal replacement fail closed with `StaleInstance`.
-     - Fixed stale-snapshot reconciliation race in `ask.rs`/`reply.rs`, added Transaction A live-instance verification in `patmat-store`, and tightened `herdr.rs` exit-0 receipt parsing.
-3. **Full-screen TUI status-bar anchoring in `selftest::screen_delta`**:
-   - Observed: Anchoring on the last non-empty line of a pre-scenario TUI capture matched Codex's static bottom footer (`← for agents · ? for shortcuts`) and sliced off newly rendered replies above it.
-   - Fix: `screen_delta` returns the appended suffix for append-only buffers and otherwise inspects the full refreshed screen for freshly generated 128-bit `ask_id` + 64-bit random `reply_token` values.
+Executed against the running `Herdr.app 0.1.21` GUI (PID `82087`) and default `herdr-core` (`hc 0.1.23`, PID `23039`, `core.id = 7fc56237800ad9be2241337f9e185e84`) in an isolated unfocused space `pm-gui-verify` (`sp63d67b94fd5083675b2a918143d7336d`) using per-invocation `-c mcp_servers.patmat.*` overrides (zero edits to `~/.codex/config.toml` or `~/.local/bin/patmat`):
+
+| GUI Check | Result | Concrete Observed Evidence |
+| --- | --- | --- |
+| **Mod hot-swap & `herdr-app check`** | **PASS** | Backed up `~/.config/herdr-app/mods/patmat/{main.js,mod.json}`, hot-swapped candidate `main.js` (SHA-256 `903b4801...`) with zero `Herdr.app` restart; `herdr-app check` passed, `patmat doctor --no-start --json` flipped `install/cards_mod` to `pass`, `herdr-app do mod.open --name patmat` rendered floating `pat&mat` overlay with `"errors": []`. |
+| **GUI / core / `patmat who` parity** | **PASS** | Live `codex 0.177.3` terminals `t1z` (`gui-alpha`) and `t20` (`gui-beta`) appeared identically in `herdr-app ls`, `hc ls --all --json`, `patmat who --json` (`listed: true`, `agent: "codex"`), native `Agents` sidebar (`Agents 2 / Idle 2`), and `pat&mat` floating overlay. |
+| **Chinese cards & `--doing ""` clear** | **PASS** | Posted `中文测试` / `gui-alpha` / `GUI验收` / `核对浮窗` (`t1z`) and `测试乙` / `gui-beta` / `并发核对` / `等待问答` (`t20`); `patmat card --doing ""` removed `patmat.doing`/`doing_at` from `hc get`, `patmat who`, and live `herdr-app shot` frame while keeping name/role intact. |
+| **Live `ask` -> `reply` -> `result` + GUI status dots** | **PASS** | `gui-alpha@t1z` (`i_0f93435b5f07a9b46756a2d44a7253c7`) asked `gui-beta@t20` (`i_203530cbb3902663ce6374869060057d`): `ask_id=gui-alpha-00d5c3532458abfef9385675dbb63c65`, `op_f6c88f86ac967d3ac507710cbc4cab28`. `t20` transitioned `idle -> working`, called MCP `reply` (`GUI-REPLY-TOK-2240`, ~8.6s), delivered reply into `t1z`, `result --wait 90 --json` returned `answer="answered"`, `notification="delivered"`, and screenshots confirmed native sidebar (`Idle -> Working -> Done`) + overlay dot transitions (grey -> amber -> blue). |
+| **Parent-child `spawn` & `dismiss`** | **PASS** | `patmat spawn codex --name "子代理" --full-name "gui-child" --role "父子层级验证"` from `t1z` created pane-less child `t21` (`parent: "t1z"`, nested in both `pat&mat` overlay and native sidebar); `patmat dismiss gui-child` closed `t21` cleanly and removed it from all views. |
+| **`pane.focus` & `terminal.peek`** | **PASS** | `herdr-app do pane.focus` switched between `t20` and `t1z`; `herdr-app do terminal.peek --terminal t21` opened the peek sheet (`overlays: ["patmat", "layout"]`, `gui-child idle from t1z`) and `overlay.close` dismissed only the peek sheet. |
+| **Plain-shell exit exclusion & stale ask rejection** | **PASS** | After `/exit` on `t20` (`foreground: "zsh"`, sticky `reported: true` + stale `patmat.*` labels), candidate `mods/patmat/main.js` (`isShell(p)` guard ahead of `reported`), `patmat who`, and native sidebar all excluded `t20`; `patmat ask gui-beta` rejected with `target_not_found` (exit `5`). |
+| **Reverse-order teardown & restore** | **PASS** | Closed overlay, tabs, space, and owned terminals (`hc ls --all --json` -> `terminals: []`, `herdr-app ls` -> `spaces: []`); restored `~/.config/herdr-app/mods/patmat/{main.js,mod.json}` to exact original SHA-256 (`f9e51223...` / `9230c13c...`); `Herdr.app` PID `82087` and default `herdr-core` PID `23039` untouched. |
 
 ---
 
-## 5. Post-Run Cleanup Proof
+## 5. Real Interoperability Bugs Found & Fixed During Phase 1
 
-Verified immediately after completing `st_6b55a65f09931f6192ae4e03a352f4d9` and stopping our test daemon (`./scripts/patmat daemon stop`):
+1. **`hc 0.1.23` isolated-core socket routing (`crates/patmat-host/src/hc.rs`)**: `HcAdapter` sets both `HC_TERMINAL_SOCKET` and `HC_SOCKET` to `session.endpoint` whenever an explicit core socket is present.
+2. **`herdr 0.9.5` + `codex 0.177.3` `herdr:codex` `agent_session` caller resolution & incarnation hardening (Ruling `#82` & `MF-05`)**: Strict production `herdr:codex` schema validation, `v1:<terminal_id>:<session_uuid>` incarnations, read-only discovery before verified `agent_session`, and serialized per-session reconciliation (`MF-10`).
+3. **Full-screen TUI status-bar anchoring & wrap-resilient S3-A receipt (`32c5fb8` / `b9d320c`)**: `screen_delta` avoids false anchoring on Codex's static bottom footer, and S3-A receipt verification tolerates narrow terminal line wrapping on `herdr 0.9.5`.
+4. **Strict 2-stage S3 HOLD/RELEASE & S4 waiter cancellation (`6fe7a71`, `6237435` / `4395b4b`)**: Eliminated timing races in S3 and S4 so both `herdr` (`ObservePendingWait` under `delivery_unknown`) and `hc` (`ordinary_get_result`) prove `ask_waiter_count 0 -> 1 -> 0` and `waiter_cancelled_at < release_sent_at < reply_saved_at` with zero fallback.
 
+---
+
+## 6. Post-Run Cleanup & Dotfile Immutability Proof (`4395b4b`)
+
+Verified after `st_9b7644444930bd3f1fc12f2123e6a2b7`:
+- `~/.codex/config.toml` SHA-256: `6285b33ff296b3e090bd918f98abd9ebd5369b291b8bb525b12879c5da52c65a` (identical before & after; all 13/13 monitored dotfiles identical).
 - `herdr session list --json`: ONLY pre-existing `default` session (`running: true`); zero `patmat-selftest-*` sessions remain.
-- `hc server status --json`: default `herdr-core` untouched at PID `23039` (`id: 7fc56237800ad9be2241337f9e185e84`, `live: 0`, `uptime_ms: 52484012`); isolated core `patmat-selftest-6b55a65f` stopped and removed.
-- `/private/tmp/pmst-*` and `/private/tmp/patmat-selftest-*`: zero lingering directories.
-- `pgrep -fl patmat-rs`: clean (`0 patmat-rs processes`).
-- `readlink ~/.local/bin/patmat`: unchanged (`/Users/nineofour/pat-mat/scripts/patmat`); `~/.codex/config.toml` untouched.
-
----
-
-## 6. Reuse Notes for Downstream Issues (#14, #15, #20)
-
-- **#14 (`agy`, `claude`, `grok` CLI)**: Run `patmat selftest --host <herdr|hc|all> --client <agy|claude|grok> --yes --json`. The harness automatically creates isolated temp workspaces, `bin/patmat` wrappers, isolated `herdr` sessions / `hc` cores, unique markers/tokens, verifies all 4 Q27 scenarios, and cleans up only its own resources. Extend `build_selftest_client_args` if any client needs non-mutating MCP/approval flags similar to Codex's `-c mcp_servers.patmat.*`.
-- **#15 (`dsh` CLI)**: `patmat selftest --host <herdr|hc> --client dsh --yes --json` currently reports `status: "skip"`, `reason_code: "blocked"` (exit `13`) with zero host mutations per Q25 until #15 lands the daemon-held ACP stdio adapter.
-- **#20 (Phase 1 Acceptance)**: This report + persisted `~/.local/state/patmat/selftest/st_6b55a65f09931f6192ae4e03a352f4d9/report.json` provides complete same-version evidence for `codex 0.177.3` on `herdr 0.9.5` and `hc 0.1.23` (`herdr-core` backend; Herdr.app GUI explicitly noted as unverified).
+- `hc server status --json`: default `herdr-core` PID `23039` untouched (`live: 0`, `finished: 0`); zero isolated cores lingering.
+- Resident daemon `d_e2adecf3299b74207a442d658c933e02` (`4395b4b`, PID `75361`): `active_waiters=0`, zero stray `selftest` processes, `0` new `/private/tmp/pm*` directories left behind.
