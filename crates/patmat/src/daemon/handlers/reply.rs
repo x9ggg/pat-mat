@@ -337,6 +337,9 @@ pub fn handle_reply(
     // Release caller lock before attempting best-effort notification to the requester.
     drop(_caller_guard);
 
+    // Wake any waiters blocked on this ask immediately now that the final reply is durably committed!
+    state.waiters.notify_ask(&persisted.id);
+
     // 6. Best-effort post-commit notification (Q18 & board #61).
     //    The reply is ALREADY durably saved; notification failure MUST NEVER fail `reply`!
     let mut to_brief: Option<String> = None;

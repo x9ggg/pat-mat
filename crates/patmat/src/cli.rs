@@ -10,24 +10,26 @@
 //!   (writes a Q10 redacted entry to `$PATMAT_MCP_LOG`)
 //! - `version`
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::select_entry;
-use patmat_core::ids::{IdKind, format_id, validate_opaque_id};
+use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
 use patmat_core::roster::render_who_lines;
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    OrdinaryParams, ReplyArgs, ReplyResult, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs,
-    WhoResult, ordinary_mcp_tools,
+    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, ReplyArgs, ReplyResult,
+    SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, ordinary_mcp_tools,
 };
 use serde_json::{Value, json};
 
-use crate::client::{DaemonClient, wait_for_daemon_lock_release};
+use crate::client::{CancelToken, CancellableCall, DaemonClient, wait_for_daemon_lock_release};
 use crate::daemon;
 use crate::doctor::{DoctorOptions, run_doctor};
+use crate::mcp::{McpMode, run_stdio as run_mcp_stdio};
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, random_16};
 
@@ -37,12 +39,36 @@ const REPLY_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const RESULT_IPC_HEADROOM_SECS: u64 = 5;
+
+static CLI_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_cli_sigint(_sig: libc::c_int) {
+    CLI_INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Install a `SIGINT` handler WITHOUT `SA_RESTART` so blocking IPC reads wake immediately on
+/// Ctrl-C and exit with code 130 (rulings Q16, Q20).
+fn install_cli_wait_sigint() {
+    CLI_INTERRUPTED.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_cli_sigint as *const () as usize;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = 0; // Explicitly omit SA_RESTART so read() returns EINTR immediately.
+        libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+    }
+}
+
+fn cli_interrupted() -> bool {
+    CLI_INTERRUPTED.load(Ordering::SeqCst)
+}
 
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, card, ask, reply, tell, spawn, dismiss, daemon, doctor, version)",
+            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, daemon, doctor, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -54,11 +80,13 @@ pub fn run(args: &[String]) -> i32 {
         "card" => run_card(&args[1..]),
         "ask" => run_ask(&args[1..]),
         "reply" => run_reply(&args[1..]),
+        "result" => run_result(&args[1..]),
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
         "doctor" => run_doctor_cli(&args[1..]),
+        "mcp" => run_mcp(&args[1..]),
         "mcp-tools" => {
             println!(
                 "{}",
@@ -91,7 +119,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-fn collect_caller_claims(
+pub(crate) fn collect_caller_claims(
     thread_override: Option<String>,
 ) -> Result<patmat_core::identity::CallerClaims, PatmatError> {
     let mut claims = select_entry(|k| std::env::var(k).ok(), thread_override)?;
@@ -102,7 +130,7 @@ fn collect_caller_claims(
     Ok(claims)
 }
 
-fn fetch_who(
+pub(crate) fn fetch_who(
     client_kind: ClientKind,
     thread_override: Option<String>,
 ) -> Result<WhoResult, PatmatError> {
@@ -117,7 +145,7 @@ fn fetch_who(
     client.call("who", &params)
 }
 
-fn format_who_output(res: &WhoResult, as_json: bool) -> String {
+pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
     if as_json {
         serde_json::to_string_pretty(&res.agents).unwrap_or_else(|_| "[]".into())
     } else {
@@ -323,7 +351,7 @@ fn emit_mcp_error(err: &PatmatError) {
     println!("{}", serde_json::to_string(&out).unwrap_or_default());
 }
 
-fn call_spawn(
+pub(crate) fn call_spawn(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: SpawnArgs,
@@ -359,7 +387,7 @@ fn call_spawn(
         })
 }
 
-fn call_dismiss(
+pub(crate) fn call_dismiss(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: DismissArgs,
@@ -841,7 +869,7 @@ fn run_mcp_dismiss(args: &[String]) -> i32 {
     }
 }
 
-fn call_card(
+pub(crate) fn call_card(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: CardArgs,
@@ -860,7 +888,7 @@ fn call_card(
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
 }
 
-fn call_ask(
+pub(crate) fn call_ask(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: AskArgs,
@@ -879,7 +907,7 @@ fn call_ask(
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
 }
 
-fn call_reply(
+pub(crate) fn call_reply(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: ReplyArgs,
@@ -896,6 +924,63 @@ fn call_reply(
     client
         .call_with_timeout("reply", &params, REPLY_IPC_TIMEOUT)
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+pub(crate) fn call_get_result(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: GetResultArgs,
+    cancel: Option<&CancelToken>,
+    is_interrupted: impl Fn() -> bool,
+) -> CancellableCall<GetResultResult> {
+    let claims = match collect_caller_claims(thread_override) {
+        Ok(c) => c,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, client_kind) {
+        Ok(c) => c,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    // Q5 L406: Wait request timeout = wait_seconds + 5 seconds.
+    let timeout = Duration::from_secs(args.wait_seconds.saturating_add(RESULT_IPC_HEADROOM_SECS));
+    let params = OrdinaryParams {
+        operation_id: None,
+        caller: claims,
+        args,
+    };
+    client.call_cancellable("get_result", &params, timeout, cancel, is_interrupted)
+}
+
+/// Validate a CLI `--wait` / `--timeout` decimal integer in `0..=3600` (rulings Q16).
+pub(crate) fn parse_wait_seconds_str(flag: &str, raw: &str) -> Result<u64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} requires a decimal integer between 0 and {MAX_WAIT_SECONDS}"),
+        )
+        .with_stage("input"));
+    }
+    let val: u64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} value {raw} is out of range (0..={MAX_WAIT_SECONDS})"),
+        )
+        .with_stage("input")
+    })?;
+    if val > MAX_WAIT_SECONDS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{flag} value {val} exceeds maximum allowed wait of {MAX_WAIT_SECONDS} seconds"
+            ),
+        )
+        .with_stage("input"));
+    }
+    Ok(val)
 }
 
 fn read_cli_stdin_body(cmd: &str) -> Result<String, PatmatError> {
@@ -919,6 +1004,7 @@ fn run_ask(args: &[String]) -> i32 {
     let mut as_json = false;
     let mut target: Option<String> = None;
     let mut subject: Option<String> = None;
+    let mut wait_seconds: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -941,6 +1027,30 @@ fn run_ask(args: &[String]) -> i32 {
                 subject = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--wait" | "--timeout" => {
+                let flag = args[i].as_str();
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                if wait_seconds.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "ask: duplicate --wait/--timeout option",
+                    );
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                match parse_wait_seconds_str(flag, &args[i + 1]) {
+                    Ok(secs) => wait_seconds = Some(secs),
+                    Err(err) => {
+                        print_daemon_err(&err, as_json);
+                        return err.exit_code;
+                    }
+                }
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 let err =
                     PatmatError::new(ErrorCode::Usage, format!("ask: unknown argument {other}"));
@@ -951,7 +1061,7 @@ fn run_ask(args: &[String]) -> i32 {
                 if target.is_some() {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "usage: patmat ask <target> [-s SUBJECT] [--json] <<'EOF' ...",
+                        "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
                     );
                     print_daemon_err(&err, as_json);
                     return err.exit_code;
@@ -964,7 +1074,7 @@ fn run_ask(args: &[String]) -> i32 {
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat ask <target> [-s SUBJECT] [--json] <<'EOF' ...",
+            "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
         );
         print_daemon_err(&err, as_json);
         return err.exit_code;
@@ -978,21 +1088,229 @@ fn run_ask(args: &[String]) -> i32 {
         }
     };
 
-    match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
-        Ok(res) => {
+    let wait_secs = wait_seconds.unwrap_or(0);
+    let ask_res = match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
+        Ok(res) => res,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    if wait_secs == 0 {
+        if as_json {
+            let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        } else {
+            println!("{}", ask_res.cli_line());
+        }
+        return 0;
+    }
+
+    // Q16 L1523: In text mode, print the admitted ask ID before blocking; in JSON mode, emit one
+    // final JSON document at the end. On Ctrl-C, print the known ask ID to stderr and exit 130.
+    let ask_id = ask_res.record.id.clone();
+    if !as_json {
+        println!("{}", ask_res.cli_line());
+        let _ = std::io::stdout().flush();
+    }
+    install_cli_wait_sigint();
+    match call_get_result(
+        ClientKind::Cli,
+        None,
+        GetResultArgs {
+            id: Some(ask_id.clone()),
+            operation_id: None,
+            wait_seconds: wait_secs,
+        },
+        None,
+        cli_interrupted,
+    ) {
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, as_json),
+        CancellableCall::Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat result {ask_id}` later to check."
+            );
+            130
+        }
+    }
+}
+
+fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, bool), PatmatError> {
+    let mut as_json = false;
+    let mut id: Option<String> = None;
+    let mut operation_id: Option<String> = None;
+    let mut wait_seconds: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--operation" => {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "--operation needs a value",
+                    ));
+                }
+                if operation_id.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "result: duplicate --operation option",
+                    ));
+                }
+                operation_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--wait" | "--timeout" => {
+                let flag = args[i].as_str();
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("{flag} needs a value"),
+                    ));
+                }
+                if wait_seconds.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "result: duplicate --wait/--timeout option",
+                    ));
+                }
+                wait_seconds = Some(parse_wait_seconds_str(flag, &args[i + 1])?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("result: unknown argument {other}"),
+                ));
+            }
+            pos => {
+                if id.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("result: unexpected argument {pos}"),
+                    ));
+                }
+                id = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    match (id.as_deref(), operation_id.as_deref()) {
+        (Some(req_id), None) => {
+            validate_opaque_id(req_id)?;
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid operation_id: {op_id}"),
+                )
+                .with_stage("input"));
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                "result: specify either <id> or --operation <operation_id>, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat result <id> [--wait SECONDS] [--json] (or: patmat result --operation <operation_id> [--wait SECONDS] [--json])",
+            ));
+        }
+    }
+
+    Ok((
+        GetResultArgs {
+            id,
+            operation_id,
+            wait_seconds: wait_seconds.unwrap_or(0),
+        },
+        as_json,
+    ))
+}
+
+fn run_result(args: &[String]) -> i32 {
+    let want_json_hint = args.iter().any(|a| a == "--json");
+    let (req, as_json) = match parse_cli_result(args) {
+        Ok(v) => v,
+        Err(err) => {
+            print_daemon_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+    };
+
+    let label = req
+        .id
+        .clone()
+        .or_else(|| req.operation_id.clone())
+        .unwrap_or_default();
+    if req.wait_seconds > 0 {
+        install_cli_wait_sigint();
+    }
+    match call_get_result(ClientKind::Cli, None, req, None, cli_interrupted) {
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, as_json),
+        CancellableCall::Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for {label}; the ask remains open. Run `patmat result {label}` later to check."
+            );
+            130
+        }
+    }
+}
+
+fn emit_cli_get_result(res: &GetResultResult, as_json: bool) -> i32 {
+    match &res.error {
+        None => {
             if as_json {
                 let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
-                println!("{}", res.cli_line());
+                println!("{}", res.record.render_text());
             }
             0
         }
-        Err(err) => {
-            print_daemon_err(&err, as_json);
+        Some(err) => {
+            let err = err.clone().normalized();
+            if as_json {
+                // Q20 L1862: Failed waits and uncertain deliveries include `data` when a durable record exists.
+                let doc = json!({ "ok": false, "data": res.record, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.record.render_text());
+            }
+            eprintln!("{}", err.cli_text());
             err.exit_code
         }
     }
+}
+
+fn run_mcp(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("mcp: unknown argument {}", args[0]),
+        )
+        .normalized();
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+    run_mcp_stdio(McpMode::Ordinary)
 }
 
 /// Parse all three Q15 CLI reply forms:
@@ -1357,7 +1675,7 @@ fn run_mcp_reply(args: &[String]) -> i32 {
     }
 }
 
-fn call_tell(
+pub(crate) fn call_tell(
     client_kind: ClientKind,
     thread_override: Option<String>,
     args: TellArgs,

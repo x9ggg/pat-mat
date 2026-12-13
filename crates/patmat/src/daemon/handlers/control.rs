@@ -25,6 +25,7 @@ pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
         state_dir: state.paths.state_dir.to_string_lossy().into_owned(),
         test_mode: state.paths.test_mode,
         active_connections: state.active_connections.load(Ordering::SeqCst),
+        active_waiters: state.active_waiters.load(Ordering::SeqCst),
     };
     serde_json::to_value(res)
         .map_err(|e| RpcError::new(patmat_proto::rpc_code::INTERNAL_ERROR, e.to_string()))

@@ -3,18 +3,21 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufReader, BufWriter};
+use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_proto::{
-    ClientKind, DaemonStatusResult, HelloParams, HelloResult, MAX_FRAME_BYTES, PROTO_VERSION,
-    RpcRequest, RpcResponse, read_frame, rpc_code, write_frame,
+    ClientKind, DaemonStatusResult, FrameError, HelloParams, HelloResult, MAX_FRAME_BYTES,
+    PROTO_VERSION, RpcRequest, RpcResponse, read_frame_cancellable, rpc_code, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,6 +35,60 @@ const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
 ];
+
+/// Cancellation token allowing a caller (e.g. MCP `notifications/cancelled` or client disconnect)
+/// to abort a blocked IPC wait cleanly and shut down the socket so the daemon releases its waiter.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    stream: Arc<Mutex<Option<UnixStream>>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(s) = self
+            .stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn bind_stream(&self, s: Option<UnixStream>) {
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = s;
+        if self.is_cancelled() {
+            if let Some(ref stream) = *guard {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+struct StreamBindGuard<'a>(&'a CancelToken);
+impl Drop for StreamBindGuard<'_> {
+    fn drop(&mut self) {
+        self.0.bind_stream(None);
+    }
+}
+
+/// Outcome of a cancellable IPC call, distinguishing user/client interruption from normal errors.
+pub enum CancellableCall<R> {
+    Ok(R),
+    Err(PatmatError),
+    Cancelled,
+}
 
 /// An authenticated IPC connection to the local per-user daemon.
 pub struct DaemonClient {
@@ -180,73 +237,158 @@ impl DaemonClient {
         params: &P,
         timeout: Duration,
     ) -> Result<R, PatmatError> {
+        match self.call_cancellable(method, params, timeout, None, || false) {
+            CancellableCall::Ok(r) => Ok(r),
+            CancellableCall::Err(e) => Err(e),
+            CancellableCall::Cancelled => Err(PatmatError::new(
+                ErrorCode::IpcError,
+                "IPC request interrupted",
+            )
+            .with_stage("ipc")),
+        }
+    }
+
+    pub fn call_cancellable<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+        is_interrupted: impl Fn() -> bool,
+    ) -> CancellableCall<R> {
         let _ = self.reader.get_ref().set_read_timeout(Some(timeout));
         let _ = self.writer.get_ref().set_write_timeout(Some(timeout));
 
         let id = self.next_id;
         self.next_id += 1;
 
+        let params_val = match serde_json::to_value(params) {
+            Ok(v) => v,
+            Err(e) => {
+                return CancellableCall::Err(PatmatError::new(
+                    ErrorCode::InternalError,
+                    format!("serialize params: {e}"),
+                ));
+            }
+        };
         let req = RpcRequest {
             jsonrpc: "2.0".into(),
             id: Value::from(id),
             method: method.to_string(),
-            params: serde_json::to_value(params).map_err(|e| {
-                PatmatError::new(ErrorCode::InternalError, format!("serialize params: {e}"))
-            })?,
+            params: params_val,
         };
-        let encoded = serde_json::to_vec(&req).map_err(|e| {
-            PatmatError::new(ErrorCode::InternalError, format!("encode request: {e}"))
-        })?;
+        let encoded = match serde_json::to_vec(&req) {
+            Ok(b) => b,
+            Err(e) => {
+                return CancellableCall::Err(PatmatError::new(
+                    ErrorCode::InternalError,
+                    format!("encode request: {e}"),
+                ));
+            }
+        };
         if encoded.len() > MAX_FRAME_BYTES {
-            return Err(PatmatError::new(
-                ErrorCode::MessageTooLarge,
-                format!("IPC request exceeds {MAX_FRAME_BYTES} bytes"),
-            )
-            .with_stage("ipc"));
-        }
-        write_frame(&mut self.writer, &encoded).map_err(|e| {
-            PatmatError::new(ErrorCode::IpcError, format!("IPC write failed: {e}"))
-                .with_stage("ipc")
-        })?;
-
-        let frame = read_frame(&mut self.reader, MAX_FRAME_BYTES)
-            .map_err(|e| {
-                PatmatError::new(ErrorCode::IpcError, format!("IPC read failed: {e}"))
-                    .with_stage("ipc")
-            })?
-            .ok_or_else(|| {
+            return CancellableCall::Err(
                 PatmatError::new(
-                    ErrorCode::IpcError,
-                    "daemon closed the IPC connection before answering",
+                    ErrorCode::MessageTooLarge,
+                    format!("IPC request exceeds {MAX_FRAME_BYTES} bytes"),
                 )
-                .with_stage("ipc")
-            })?;
+                .with_stage("ipc"),
+            );
+        }
 
-        let resp: RpcResponse = serde_json::from_slice(&frame).map_err(|e| {
-            PatmatError::new(
-                ErrorCode::IpcError,
-                format!("invalid IPC response JSON: {e}"),
-            )
-            .with_stage("ipc")
-        })?;
+        let _bind_guard = cancel.map(|c| {
+            c.bind_stream(self.reader.get_ref().try_clone().ok());
+            StreamBindGuard(c)
+        });
+        if cancel.is_some_and(CancelToken::is_cancelled) || is_interrupted() {
+            return CancellableCall::Cancelled;
+        }
+
+        if let Err(e) = write_frame(&mut self.writer, &encoded) {
+            if cancel.is_some_and(CancelToken::is_cancelled) || is_interrupted() {
+                return CancellableCall::Cancelled;
+            }
+            return CancellableCall::Err(
+                PatmatError::new(ErrorCode::IpcError, format!("IPC write failed: {e}"))
+                    .with_stage("ipc"),
+            );
+        }
+
+        let frame = match read_frame_cancellable(&mut self.reader, MAX_FRAME_BYTES, || {
+            cancel.is_some_and(CancelToken::is_cancelled) || is_interrupted()
+        }) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) || is_interrupted() {
+                    return CancellableCall::Cancelled;
+                }
+                return CancellableCall::Err(
+                    PatmatError::new(
+                        ErrorCode::IpcError,
+                        "daemon closed the IPC connection before answering",
+                    )
+                    .with_stage("ipc"),
+                );
+            }
+            Err(FrameError::Io(e))
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    || cancel.is_some_and(CancelToken::is_cancelled)
+                    || is_interrupted() =>
+            {
+                if cancel.is_some_and(CancelToken::is_cancelled) || is_interrupted() {
+                    return CancellableCall::Cancelled;
+                }
+                return CancellableCall::Err(
+                    PatmatError::new(ErrorCode::IpcError, format!("IPC read failed: {e}"))
+                        .with_stage("ipc"),
+                );
+            }
+            Err(e) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) || is_interrupted() {
+                    return CancellableCall::Cancelled;
+                }
+                return CancellableCall::Err(
+                    PatmatError::new(ErrorCode::IpcError, format!("IPC read failed: {e}"))
+                        .with_stage("ipc"),
+                );
+            }
+        };
+
+        let resp: RpcResponse = match serde_json::from_slice(&frame) {
+            Ok(r) => r,
+            Err(e) => {
+                return CancellableCall::Err(
+                    PatmatError::new(
+                        ErrorCode::IpcError,
+                        format!("invalid IPC response JSON: {e}"),
+                    )
+                    .with_stage("ipc"),
+                );
+            }
+        };
 
         if let Some(err) = resp.error {
             if err.code == rpc_code::PROTOCOL_MISMATCH {
-                return Err(PatmatError::new(ErrorCode::ProtocolMismatch, err.message)
-                    .with_stage("ipc")
-                    .with_next_step("Restart the daemon with the matching installation."));
+                return CancellableCall::Err(
+                    PatmatError::new(ErrorCode::ProtocolMismatch, err.message)
+                        .with_stage("ipc")
+                        .with_next_step("Restart the daemon with the matching installation."),
+                );
             }
-            return Err(err.into_patmat_error());
+            return CancellableCall::Err(err.into_patmat_error());
         }
 
         let val = resp.result.unwrap_or(Value::Null);
-        serde_json::from_value(val).map_err(|e| {
-            PatmatError::new(
-                ErrorCode::IpcError,
-                format!("unexpected IPC result shape: {e}"),
-            )
-            .with_stage("ipc")
-        })
+        match serde_json::from_value(val) {
+            Ok(r) => CancellableCall::Ok(r),
+            Err(e) => CancellableCall::Err(
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("unexpected IPC result shape: {e}"),
+                )
+                .with_stage("ipc"),
+            ),
+        }
     }
 
     pub fn daemon_status(&mut self) -> Result<DaemonStatusResult, PatmatError> {

@@ -507,6 +507,65 @@ impl ReplyResult {
     }
 }
 
+/// Maximum bounded wait duration in seconds (rulings Q16).
+pub const MAX_WAIT_SECONDS: u64 = 3_600;
+
+/// Arguments for the `get_result` IPC method (Issue #9; rulings Q5, Q16, Q17, Q20).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetResultArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub wait_seconds: u64,
+}
+
+/// Result returned by the `get_result` IPC method (Issue #9; rulings Q16, Q17, Q20).
+///
+/// Always carries the durable [`RequestRecord`]. When the outcome is a non-zero exit category
+/// (`delivery_failed`/`blocked` exit 6, `delivery_unknown` exit 7, `wait_timeout` exit 8),
+/// `error` carries the canonical Q20 structured error alongside the preserved record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetResultResult {
+    #[serde(flatten)]
+    pub record: RequestRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl RequestRecord {
+    /// Human-readable multi-line summary showing independent delivery, execution, answer,
+    /// acceptance, and notification states plus the final reply body when saved (rulings Q16, Q17).
+    pub fn render_text(&self) -> String {
+        let notif = self.notification.as_deref().unwrap_or("none");
+        let subject_src = match self.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let mut lines = vec![
+            format!("ask: {}", self.id),
+            format!(
+                "from: {}  to: {} ({})",
+                self.from.address,
+                self.to.address,
+                self.to.host.as_str()
+            ),
+            format!("subject: {} ({subject_src})", self.subject),
+            format!(
+                "delivery: {}  execution: {}  answer: {}  acceptance: {}  notification: {}",
+                self.delivery, self.execution, self.answer, self.acceptance, notif
+            ),
+        ];
+        if let Some(reply) = &self.reply {
+            lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));
+            lines.push(reply.body.clone());
+        }
+        lines.join("\n")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatusResult {
     pub daemon_id: String,
@@ -519,6 +578,8 @@ pub struct DaemonStatusResult {
     pub state_dir: String,
     pub test_mode: bool,
     pub active_connections: usize,
+    #[serde(default)]
+    pub active_waiters: usize,
 }
 
 /// Arguments for the `spawn` RPC method (rulings Q24, Q25).

@@ -676,6 +676,9 @@ pub fn handle_ask(state: &DaemonState, peer: PeerCreds, params: Value) -> Result
         }
     }
 
+    // Wake any waiters observing this ask (e.g. queried by operation_id while delivery finished).
+    state.waiters.notify_ask(&ask_id);
+
     match response_result {
         Ok(res) => serde_json::to_value(res)
             .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string())),

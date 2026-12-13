@@ -80,12 +80,13 @@ EOF
   assert_contains "$out" "binary_missing"
   assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "missing binary must never fall back to direct herdr calls"
 
-  # 2. Invalid PATMAT_BIN via MCP -> structured binary_missing error, ZERO calls to mock herdr
+  # 2. Invalid PATMAT_BIN via MCP -> exits 4 (binary_missing), ZERO calls to mock herdr (full Rust MCP exec, board #25 Q2)
+  rc=0
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{}}}' \
     | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
-      PATMAT_BIN="/nonexistent/patmat-rs" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
-  assert_eq "true" "$(jq -r '.result.isError' <<<"$out")"
-  assert_eq "binary_missing" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
+      PATMAT_BIN="/nonexistent/patmat-rs" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp 2>&1) || rc=$?
+  assert_eq 4 "$rc" "invalid PATMAT_BIN via MCP must exit 4"
+  assert_contains "$out" "binary_missing"
   assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "MCP missing binary must never fall back to direct herdr calls"
 
   # 3. Unreachable daemon (unsafe 0755 runtime dir blocks daemon startup/connect) -> CLI & MCP fail explicitly, ZERO host calls (who, card, tell)

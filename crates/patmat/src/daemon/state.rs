@@ -1,9 +1,11 @@
 //! Shared runtime state owned by the resident daemon: serialized SQLite store writer, host
-//! adapters, per-instance operation locks, connection capacity tracking, and shutdown flag.
+//! adapters, per-instance operation locks, race-free waiter registry, connection/waiter capacity
+//! tracking, and shutdown flag.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
@@ -19,24 +21,158 @@ use crate::paths::RuntimePaths;
 pub const MAX_IPC_CONNECTIONS: usize = 64;
 /// Capacity reserved for short control requests (`hello`, `ping`, `daemon_status`, `daemon_stop`)
 /// independently of long waits (rulings Q1).
-#[allow(dead_code)] // Enforced when long-running `get_result --wait` arrives in #9.
 pub const RESERVED_CONTROL_SLOTS: usize = 4;
+/// Maximum simultaneous long-running waits (leaves `RESERVED_CONTROL_SLOTS` free for control ops).
+pub const MAX_ACTIVE_WAITERS: usize = MAX_IPC_CONNECTIONS - RESERVED_CONTROL_SLOTS;
 
 /// Per-instance coordination locks so mutations targeting or originating from the same instance
 /// serialize without holding a SQLite transaction across host subprocesses (rulings Q8, Q15).
-#[allow(dead_code)] // Used by #7 (card/tell), #8 (ask/reply), and #10 (spawn/dismiss).
 #[derive(Default)]
 pub struct InstanceLockTable {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
-#[allow(dead_code)]
 impl InstanceLockTable {
     pub fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+}
+
+struct WaitSignal {
+    epoch: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl WaitSignal {
+    fn new() -> Self {
+        WaitSignal {
+            epoch: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn bump(&self) {
+        let mut g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn current_epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_for_change(&self, seen_epoch: u64, timeout: Duration) -> u64 {
+        let g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != seen_epoch {
+            return *g;
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *g
+    }
+}
+
+type WaiterList = Vec<(u64, Arc<WaitSignal>)>;
+
+/// Race-free per-ask waiter registry (rulings Q16, Q18).
+///
+/// Waiters subscribe BEFORE their post-subscribe DB read so a reply committed concurrently with
+/// registration is never missed, and drop automatically unregisters the waiter on completion,
+/// timeout, client disconnect, or daemon shutdown.
+#[derive(Default)]
+pub struct WaiterRegistry {
+    by_ask: Mutex<HashMap<String, WaiterList>>,
+    next_id: AtomicU64,
+}
+
+impl WaiterRegistry {
+    pub fn subscribe(&self, ask_id: &str) -> WaitSubscription<'_> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let signal = Arc::new(WaitSignal::new());
+        let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(ask_id.to_string())
+            .or_default()
+            .push((id, Arc::clone(&signal)));
+        WaitSubscription {
+            registry: self,
+            ask_id: ask_id.to_string(),
+            id,
+            signal,
+        }
+    }
+
+    pub fn notify_ask(&self, ask_id: &str) {
+        let targets: Vec<Arc<WaitSignal>> = {
+            let map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(ask_id)
+                .map(|v| v.iter().map(|(_, s)| Arc::clone(s)).collect())
+                .unwrap_or_default()
+        };
+        for sig in targets {
+            sig.bump();
+        }
+    }
+
+    pub fn notify_all(&self) {
+        let targets: Vec<Arc<WaitSignal>> = {
+            let map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .flat_map(|v| v.iter().map(|(_, s)| Arc::clone(s)))
+                .collect()
+        };
+        for sig in targets {
+            sig.bump();
+        }
+    }
+
+    fn unregister(&self, ask_id: &str, id: u64) {
+        let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(ask_id) {
+            list.retain(|(wid, _)| *wid != id);
+            if list.is_empty() {
+                map.remove(ask_id);
+            }
+        }
+    }
+}
+
+/// RAII subscription to wakeups for one ask ID.
+pub struct WaitSubscription<'a> {
+    registry: &'a WaiterRegistry,
+    ask_id: String,
+    id: u64,
+    signal: Arc<WaitSignal>,
+}
+
+impl WaitSubscription<'_> {
+    pub fn epoch(&self) -> u64 {
+        self.signal.current_epoch()
+    }
+
+    pub fn wait_timeout(&self, seen_epoch: u64, timeout: Duration) -> u64 {
+        self.signal.wait_for_change(seen_epoch, timeout)
+    }
+}
+
+impl Drop for WaitSubscription<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.ask_id, self.id);
+    }
+}
+
+/// RAII waiter capacity guard enforcing `MAX_ACTIVE_WAITERS` (`RESERVED_CONTROL_SLOTS` remain free).
+pub struct WaiterSlotGuard<'a> {
+    state: &'a DaemonState,
+}
+
+impl Drop for WaiterSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.state.active_waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -52,9 +188,10 @@ pub struct DaemonState {
     pub exec_env: HostExecEnv,
     pub herdr: HerdrAdapter,
     pub hc: HcAdapter,
-    #[allow(dead_code)] // Consumed by mutating handlers in #7–#10.
     pub instance_locks: InstanceLockTable,
+    pub waiters: WaiterRegistry,
     pub active_connections: AtomicUsize,
+    pub active_waiters: AtomicUsize,
     pub active_mutations: AtomicUsize,
     pub stopping: AtomicBool,
 }
@@ -79,7 +216,9 @@ impl DaemonState {
             hc: HcAdapter::new(exec_env.clone(), limiter, test_mode),
             exec_env,
             instance_locks: InstanceLockTable::default(),
+            waiters: WaiterRegistry::default(),
             active_connections: AtomicUsize::new(0),
+            active_waiters: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
         }
@@ -102,9 +241,31 @@ impl DaemonState {
 
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.waiters.notify_all();
     }
 
-    #[allow(dead_code)] // Called by mutating handlers in #7–#10 before reserving operation_id.
+    pub fn try_acquire_waiter_slot(&self) -> Result<WaiterSlotGuard<'_>, PatmatError> {
+        let mut cur = self.active_waiters.load(Ordering::SeqCst);
+        loop {
+            if cur >= MAX_ACTIVE_WAITERS {
+                return Err(PatmatError::new(
+                    ErrorCode::Busy,
+                    "daemon wait capacity exhausted; retry shortly",
+                )
+                .with_stage("wait"));
+            }
+            match self.active_waiters.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(WaiterSlotGuard { state: self }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn check_accepting_mutations(&self) -> Result<(), PatmatError> {
         if self.is_stopping() {
             return Err(PatmatError::new(

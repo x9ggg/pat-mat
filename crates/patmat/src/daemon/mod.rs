@@ -7,6 +7,7 @@ pub mod state;
 use std::fs;
 use std::io::{BufReader, BufWriter};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -259,11 +260,16 @@ pub fn run_foreground() -> Result<(), PatmatError> {
         }
     }
 
-    // 7. Graceful shutdown: mark stopping, drain active work within 60s, remove only our socket.
+    // 7. Graceful shutdown: mark stopping (wakes all waiters immediately), drain active mutations
+    //    within 60s and let woken waiters emit `daemon_stopping` (up to 2s), remove only our socket.
     state.request_stop();
     let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     while state.active_mutations.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(20));
+    }
+    let waiter_deadline = Instant::now() + Duration::from_secs(2);
+    while state.active_waiters.load(Ordering::SeqCst) > 0 && Instant::now() < waiter_deadline {
+        thread::sleep(Duration::from_millis(10));
     }
     drop(listener);
     if paths.verify_socket_path_safe().is_ok() {
@@ -451,7 +457,8 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
             }
         };
         let method_name = req.method.clone();
-        let resp = handlers::dispatch(&state, peer, req);
+        let peer_fd = reader.get_ref().as_raw_fd();
+        let resp = handlers::dispatch(&state, peer, peer_fd, req);
         let err_code = resp
             .error
             .as_ref()

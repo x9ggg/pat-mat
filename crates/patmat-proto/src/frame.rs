@@ -19,11 +19,33 @@ pub enum FrameError {
 /// longer than `limit` fails with [`FrameError::TooLarge`] without buffering the excess; the caller
 /// must close the connection afterwards.
 pub fn read_frame(reader: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>, FrameError> {
+    read_frame_cancellable(reader, limit, || false)
+}
+
+/// Like [`read_frame`], but stops immediately with [`io::ErrorKind::Interrupted`] if `is_cancelled`
+/// returns `true` when `fill_buf` is interrupted (e.g. SIGINT without `SA_RESTART`) or before
+/// each read iteration.
+pub fn read_frame_cancellable(
+    reader: &mut impl BufRead,
+    limit: usize,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>, FrameError> {
     let mut frame = Vec::new();
     loop {
+        if is_cancelled() {
+            return Err(FrameError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled",
+            )));
+        }
         let available = match reader.fill_buf() {
             Ok(buf) => buf,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if is_cancelled() {
+                    return Err(FrameError::Io(e));
+                }
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
         if available.is_empty() {

@@ -69,12 +69,14 @@ test_mcp_tools_list_env_gating() {
   assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
 
-  # Inside herdr with HERDR_PANE_ID: 8 tools (7 + doctor), who has json property, doctor has no_start
+  # Inside herdr with HERDR_PANE_ID: 9 tools (baseline 7 + doctor + get_result), who has json, doctor has no_start, get_result has id/operation_id/wait_seconds
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 8 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 9 "$(jq '.result.tools | length' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="doctor") | .inputSchema.properties.no_start.type' <<<"$out")"
+  assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="ask") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
+  assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="get_result") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
 }
 
 test_mcp_who_json_and_sigpipe_safety() {
@@ -184,6 +186,34 @@ test_mcp_log_file_and_version() {
   assert_not_contains "$log_content" '"jsonrpc":"2.0"' "redacted MCP log must not dump raw JSON-RPC frames"
 }
 
+test_mcp_and_cli_result_query_and_wait() {
+  seed_mcp_herdr
+  local ask_out ask_id rep_out res_mcp res_cli
+  ask_out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Check idx","body":"Verify index"}}}' \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$ask_out")"
+  ask_id=$(jq -r '.result.structuredContent.data.id' <<<"$ask_out")
+  [ -n "$ask_id" ] && [ "$ask_id" != "null" ] || fail "expected ask id from MCP ask"
+
+  rep_out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p2 \
+    "$PATMAT" reply "$ask_id" <<<'Index verified.')
+  assert_contains "$rep_out" "Delivered reply $ask_id"
+
+  res_mcp=$(printf '%s\n' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_result\",\"arguments\":{\"id\":\"$ask_id\",\"wait_seconds\":5}}}" \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$res_mcp")"
+  assert_eq "answered" "$(jq -r '.result.structuredContent.data.answer' <<<"$res_mcp")"
+  assert_eq "unverified" "$(jq -r '.result.structuredContent.data.acceptance' <<<"$res_mcp")"
+  assert_eq "Index verified." "$(jq -r '.result.structuredContent.data.reply.body' <<<"$res_mcp")"
+
+  res_cli=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" result "$ask_id" --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$res_cli")"
+  assert_eq "Index verified." "$(jq -r '.data.reply.body' <<<"$res_cli")"
+}
+
 echo "Running MCP server tests..."
 run_test "mcp_resilience_and_protocol" test_mcp_resilience_and_protocol
 run_test "mcp_tools_list_env_gating" test_mcp_tools_list_env_gating
@@ -191,6 +221,7 @@ run_test "mcp_who_json_and_sigpipe_safety" test_mcp_who_json_and_sigpipe_safety
 run_test "mcp_argument_validation_and_injection_safety" test_mcp_argument_validation_and_injection_safety
 run_test "mcp_codex_thread_id_and_hc_spawn_block" test_mcp_codex_thread_id_and_hc_spawn_block
 run_test "mcp_log_file_and_version" test_mcp_log_file_and_version
+run_test "mcp_and_cli_result_query_and_wait" test_mcp_and_cli_result_query_and_wait
 
 printf 'MCP tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
