@@ -2322,7 +2322,8 @@ fn b1_b2_bidirectional_simultaneous_ask_reply_and_wait_complete_real_status() {
         }),
     );
     assert!(p_a.get("error").is_none(), "bidir A failed: {p_a}");
-    // Wait until `dsh-r` finishes answering A, then fire R -> A while A is still busy / finishing!
+    // Wait until `dsh-a` received the `[pat&mat reply ... TOK_BIDIR_A]` notification AND BOTH
+    // `dsh-a` and `dsh-r` returned to `idle` with zero pending notifications before firing R -> A!
     let dl = Instant::now() + Duration::from_secs(10);
     let mut saw_a_notified = false;
     while Instant::now() < dl {
@@ -2331,14 +2332,23 @@ fn b1_b2_bidirectional_simultaneous_ask_reply_and_wait_complete_real_status() {
             "selftest",
             json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
         );
+        let ev_r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
+        );
         if ev_a["result"]["delivered_prompts"]
             .as_array()
             .is_some_and(|arr| {
-                arr.iter()
-                    .any(|p| p.as_str().unwrap_or("").contains("TOK_BIDIR_A"))
+                arr.iter().any(|p| {
+                    let s = p.as_str().unwrap_or("");
+                    s.starts_with("[pat&mat reply ") && s.contains("TOK_BIDIR_A")
+                })
             })
             && ev_a["result"]["status"] == "idle"
             && ev_a["result"]["pending_notifications"] == 0
+            && ev_r["result"]["status"] == "idle"
+            && ev_r["result"]["pending_notifications"] == 0
         {
             saw_a_notified = true;
             break;
@@ -2379,11 +2389,15 @@ fn b1_b2_bidirectional_simultaneous_ask_reply_and_wait_complete_real_status() {
         if ev_r["result"]["delivered_prompts"]
             .as_array()
             .is_some_and(|arr| {
-                arr.iter()
-                    .any(|p| p.as_str().unwrap_or("").contains("TOK_BIDIR_R"))
+                arr.iter().any(|p| {
+                    let s = p.as_str().unwrap_or("");
+                    s.starts_with("[pat&mat reply ") && s.contains("TOK_BIDIR_R")
+                })
             })
             && ev_r["result"]["status"] == "idle"
             && ev_r["result"]["pending_notifications"] == 0
+            && ev_a["result"]["status"] == "idle"
+            && ev_a["result"]["pending_notifications"] == 0
         {
             // Verify ZERO cross-wire and ZERO duplicate notifications!
             let a_deliveries = ev_a["result"]["delivered_prompts"].as_array().unwrap();
