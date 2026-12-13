@@ -553,3 +553,242 @@ fn hc_dismiss_refuses_rm_when_kill_does_not_terminate_child() {
         "hc rm must NOT run when termination was not confirmed"
     );
 }
+
+#[test]
+fn mf04_hc_dismiss_refuses_to_kill_child_that_reverted_to_shell() {
+    let sb = SpawnSandbox::new();
+    // Custom mock `hc` that reports t91 live as claude during `connect` (roster) but reverted to
+    // `zsh` (keeping same pid/created_ms + status.app!) during pre-closure `hc get t91`!
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/hc.log"
+case "${1:-}" in
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+  get)
+    addr=$2
+    if [ "$addr" = "t91" ] && [ -f "$state/flip_child_to_shell" ]; then
+      printf '{"address":"t91","name":"child-sh","state":"live","reported":true,"turn":1,"pid":7001,"created_ms":1700000001000,"parent":"t1","cwd":"/tmp","foreground":{"name":"zsh","cwd":"/tmp"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"child-sh"}}\n'
+      exit 0
+    fi
+    out=$(jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0] // empty' "$state/terminals.json")
+    if [ -z "$out" ]; then
+      printf '{"error":{"kind":"not_found","message":"no terminal %s"}}\n' "$addr" >&2
+      exit 1
+    fi
+    printf '%s\n' "$out"
+    ;;
+  run)
+    shift
+    name="" cwd=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name=$2; shift 2 ;;
+        --cwd) cwd=$2; shift 2 ;;
+        --label) shift 2 ;;
+        --) shift; break ;;
+        *) shift ;;
+      esac
+    done
+    kind=${1:-claude}
+    tmp=$(mktemp)
+    jq --arg a "t91" --arg n "$name" --arg c "$cwd" --arg k "$kind" --arg p "${HC_TERMINAL_ID:-}" \
+      '.result.terminals += [{address:$a,name:$n,state:"live",reported:true,turn:1,pid:7001,created_ms:1700000001000,parent:$p,cwd:$c,foreground:{name:$k,cwd:$c},status:{app:$k,state:"idle"},labels:{"patmat.name":$n}}]' \
+      "$state/terminals.json" >"$tmp"
+    mv "$tmp" "$state/terminals.json"
+    printf '{"address":"t91"}\n'
+    ;;
+  wait|kill|rm)
+    printf '{"ok":true}\n'
+    ;;
+esac
+"#;
+    let p = sb.bin_dir.join("hc");
+    fs::write(&p, script).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        r#"{"result":{"terminals":[
+            {"address":"t1","name":"app","state":"live","reported":true,"turn":1,"pid":3001,"created_ms":1700000000001,"cwd":"/tmp","foreground":{"name":"claude","cwd":"/tmp"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"app"}}
+        ]}}"#,
+    )
+    .unwrap();
+
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "child-sh",
+            "--json",
+        ])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(sp.status.success());
+
+    // Flip `hc get t91` to return foreground=zsh with identical pid/created_ms + status.app!
+    fs::write(sb.mock_state.join("flip_child_to_shell"), "1").unwrap();
+    fs::write(sb.mock_state.join("hc.log"), "").unwrap();
+
+    let dis = sb
+        .cmd(&["dismiss", "child-sh", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dis.status.code(),
+        Some(9),
+        "reverted-to-shell child must be rejected with stale_instance (exit 9); stdout={}",
+        String::from_utf8_lossy(&dis.stdout)
+    );
+    let dis_doc: Value = serde_json::from_slice(&dis.stdout).unwrap();
+    assert_eq!(dis_doc["error"]["code"], "stale_instance");
+    let log = fs::read_to_string(sb.mock_state.join("hc.log")).unwrap();
+    assert!(
+        !log.contains("kill t91"),
+        "MUST NOT run hc kill on a plain shell: {log}"
+    );
+}
+
+#[test]
+fn mf15_and_mf19b_spawn_dismiss_operation_validation_failed_replay_relative_cwd_and_tabs() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_herdr();
+    let workdir = sb._root.path().join("agent-workdir");
+    fs::create_dir_all(&workdir).unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                        "agent_status": "working", "cwd": workdir.to_string_lossy(),
+                        "tab_id": "t1",
+                        "agent_session": {"value": "sess-web", "source": "herdr:agent_session"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "peer", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp",
+                        "tab_id": "t2",
+                        "agent_session": {"value": "sess-peer", "source": "herdr:agent_session"},
+                        "tokens": {"name": "peer"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Start daemon.
+    let who = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(who.status.success());
+
+    let call = |method: &str, params: Value| -> Value {
+        sb.rpc_call(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params
+        }))
+    };
+
+    // 1. MF-15: Invalid operation_id rejected on both spawn and dismiss (exit 2).
+    let bad_sp = call(
+        "spawn",
+        json!({
+            "operation_id": "not-a-valid-op-id",
+            "caller": {"host": "herdr", "pane_id": "w1:p1", "cwd": workdir.to_string_lossy()},
+            "args": {"kind": "claude"}
+        }),
+    );
+    assert_eq!(bad_sp["error"]["data"]["code"], "invalid_argument");
+
+    let bad_dis = call(
+        "dismiss",
+        json!({
+            "operation_id": "not-a-valid-op-id",
+            "caller": {"host": "herdr", "pane_id": "w1:p1"},
+            "args": {"full_name": "peer", "force": false}
+        }),
+    );
+    assert_eq!(bad_dis["error"]["data"]["code"], "invalid_argument");
+
+    // 2. MF-15 (relative caller.cwd) + MF-19b (tabs in --name / --role):
+    //    caller.cwd is relative ("tmp"), so `--cwd "."` MUST fall back to absolute `agent_cwd`
+    //    (workdir), NOT daemon's `/`; `--name "\t "` collapses to empty (no tab label) and
+    //    `--role "a\t\tb "` normalizes to `"a b"`.
+    let sp_op = "op_55555555555555555555555555555555";
+    let sp_res = call(
+        "spawn",
+        json!({
+            "operation_id": sp_op,
+            "caller": {"host": "herdr", "pane_id": "w1:p1", "cwd": "tmp"},
+            "args": {
+                "kind": "claude",
+                "full_name": "tab-child",
+                "name": "\t ",
+                "role": "  a\t\tb  ",
+                "cwd": "."
+            }
+        }),
+    );
+    assert!(sp_res.get("result").is_some(), "spawn failed: {sp_res}");
+    let canon_workdir = fs::canonicalize(&workdir).unwrap();
+    assert_eq!(
+        sp_res["result"]["cwd"].as_str().unwrap(),
+        canon_workdir.to_string_lossy(),
+        "relative caller.cwd must be ignored in favor of absolute agent_cwd"
+    );
+    assert_eq!(sp_res["result"]["display_name"], "tab-child");
+    let log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
+    assert!(
+        log.contains("role=a b"),
+        "tabs in role must collapse to single space: {log}"
+    );
+    assert!(!log.contains('\t'), "must not emit raw tabs to host: {log}");
+
+    // 3. MF-15: Replaying a FAILED dismiss operation returns the persisted `not_parent` error
+    //    (NOT `operation_unknown`)!
+    let fail_dis_op = "op_66666666666666666666666666666666";
+    let fail_dis_params = json!({
+        "operation_id": fail_dis_op,
+        "caller": {"host": "herdr", "pane_id": "w1:p1"},
+        "args": {"full_name": "peer", "force": false}
+    });
+    let d1 = call("dismiss", fail_dis_params.clone());
+    assert_eq!(d1["error"]["data"]["code"], "not_parent");
+    let d2 = call("dismiss", fail_dis_params);
+    assert_eq!(
+        d2["error"]["data"]["code"], "not_parent",
+        "replaying failed dismiss must return recorded error, not operation_unknown: {d2}"
+    );
+
+    // 4. MF-15: Replaying a COMPLETED dismiss after the child is already closed returns the
+    //    recorded DismissResult (NOT `target_not_found`)!
+    let ok_dis_op = "op_77777777777777777777777777777777";
+    let ok_dis_params = json!({
+        "operation_id": ok_dis_op,
+        "caller": {"host": "herdr", "pane_id": "w1:p1"},
+        "args": {"full_name": "tab-child", "force": false}
+    });
+    let dc1 = call("dismiss", ok_dis_params.clone());
+    assert!(dc1.get("result").is_some(), "dismiss failed: {dc1}");
+    let dc2 = call("dismiss", ok_dis_params);
+    assert_eq!(dc2["result"], dc1["result"]);
+}

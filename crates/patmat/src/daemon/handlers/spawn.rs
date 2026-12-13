@@ -6,10 +6,10 @@
 //! `dsh` exclusion (Q25).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
+use patmat_core::ids::{IdKind, is_id};
 use patmat_core::spawn::{
     check_display_name_width, derive_spawn_base, is_hc_reserved_name, is_valid_full_name,
     normalize_spawn_kind, sanitize_one_line, tilde_path,
@@ -21,29 +21,6 @@ use serde_json::{Value, json};
 
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
-
-struct MutationGuard<'a>(&'a DaemonState);
-impl<'a> MutationGuard<'a> {
-    fn enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
-        state.check_accepting_mutations()?;
-        state.active_mutations.fetch_add(1, Ordering::SeqCst);
-        // Re-check after increment to avoid racing with shutdown drain.
-        if state.is_stopping() {
-            state.active_mutations.fetch_sub(1, Ordering::SeqCst);
-            return Err(PatmatError::new(
-                ErrorCode::DaemonStopping,
-                "patmat daemon is shutting down; retry after restart",
-            )
-            .with_stage("daemon"));
-        }
-        Ok(MutationGuard(state))
-    }
-}
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 pub fn handle_spawn(
     state: &DaemonState,
@@ -57,7 +34,9 @@ pub fn handle_spawn(
         )
     })?;
 
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     let Some(host_kind) = parsed.caller.host else {
         return Err(RpcError::application(
@@ -83,6 +62,15 @@ pub fn handle_spawn(
             )
         })?
         .to_string();
+    if !is_id(IdKind::Operation, &operation_id) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid operation_id: {operation_id}"),
+            )
+            .with_stage("admission"),
+        ));
+    }
 
     // 1. Validate kind, names, display width, and single-line fields BEFORE any host call.
     let canonical_kind = normalize_spawn_kind(&parsed.args.kind)
@@ -121,18 +109,23 @@ pub fn handle_spawn(
         Some(raw) => {
             let clean = sanitize_one_line(raw)
                 .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            check_display_name_width(&clean)
-                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            Some(clean)
+            if clean.is_empty() {
+                None
+            } else {
+                check_display_name_width(&clean)
+                    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+                Some(clean)
+            }
         }
         None => None,
     };
 
     let role = match parsed.args.role.as_deref().filter(|s| !s.is_empty()) {
-        Some(raw) => Some(
-            sanitize_one_line(raw)
-                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?,
-        ),
+        Some(raw) => {
+            let clean = sanitize_one_line(raw)
+                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+            if clean.is_empty() { None } else { Some(clean) }
+        }
         None => None,
     };
 
@@ -168,7 +161,11 @@ pub fn handle_spawn(
         ));
     };
 
-    let Some(caller_incarnation) = caller_agent.incarnation.clone() else {
+    let Some(caller_incarnation) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -195,6 +192,8 @@ pub fn handle_spawn(
     // 4. Reconcile workspace session & parent instance, then serialize per-parent mutations and
     //    reserve `operation_id` before any external host creation (rulings Q5, Q8, Q24).
     let (sess_rec, parent_rec) = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = state.store();
         let sess_rec = store
             .upsert_workspace_session(
@@ -257,9 +256,16 @@ pub fn handle_spawn(
     } = reservation
     {
         if op_state == "completed" {
-            if let Some(raw) = outcome_json {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(ref raw) = outcome_json {
+                if let Ok(val) = serde_json::from_str::<Value>(raw) {
                     return Ok(val);
+                }
+            }
+        }
+        if op_state == "failed" {
+            if let Some(ref raw) = outcome_json {
+                if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
+                    return Err(RpcError::application(&err));
                 }
             }
         }
@@ -271,7 +277,8 @@ pub fn handle_spawn(
                 ),
             )
             .with_stage("admission")
-            .with_host(host_kind.as_str()),
+            .with_host(host_kind.as_str())
+            .with_operation_id(&operation_id),
         ));
     }
 
@@ -317,10 +324,11 @@ pub fn handle_spawn(
         }
     };
 
-    // 6. Require verified child incarnation to bind authoritative ownership (Q11 & Q24).
+    // 6. Require listed + verified child incarnation to bind authoritative ownership (Q11, Q24, MF-04).
     let Some(child_incarnation) = evidence
         .child_agent
         .as_ref()
+        .filter(|a| a.listed && a.identity_verified)
         .and_then(|a| a.incarnation.clone())
     else {
         let reconcile = json!({
@@ -375,10 +383,14 @@ pub fn handle_spawn(
         &tilde_path(&resolved_cwd, &home),
     );
 
-    // 7. Atomically commit child instance + authoritative `spawn_relations` row + completed op.
+    // 7. Atomically commit child instance + authoritative `spawn_relations` row + completed op
+    //    under the session reconciliation lock (MF-10) so no concurrent stale roster snapshot can
+    //    mark the newly-spawned child ended.
     let commit_now = now_utc_ms();
     let mut final_result: Option<SpawnResult> = None;
     let commit_res = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = state.store();
         store.commit_spawn_child(
             &parent_rec.instance_id,
@@ -472,13 +484,20 @@ fn resolve_spawn_cwd(
         let candidate: PathBuf = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
-            let base = client_cwd.or(agent_cwd).ok_or_else(|| {
-                PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("Cannot resolve relative --cwd {raw} without caller working directory"),
-                )
-                .with_stage("validation")
-            })?;
+            // MF-15 (rulings Q24): only resolve relative `--cwd` against an absolute client/agent
+            // working directory; never fall through to the daemon's `/` cwd.
+            let base = client_cwd
+                .filter(|p| Path::new(p).is_absolute())
+                .or_else(|| agent_cwd.filter(|p| Path::new(p).is_absolute()))
+                .ok_or_else(|| {
+                    PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Cannot resolve relative --cwd {raw} without an absolute caller working directory"
+                        ),
+                    )
+                    .with_stage("validation")
+                })?;
             Path::new(base).join(raw)
         };
         if !candidate.is_dir() {

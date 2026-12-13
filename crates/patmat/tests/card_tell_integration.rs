@@ -626,3 +626,59 @@ fn hc_transient_shell_ancestry_and_started_false_unknown_in_sqlite() {
     assert_eq!(ev_val["started"], false);
     assert_eq!(ev_val["turn_advanced"], true);
 }
+
+#[test]
+fn mf10_tell_rejects_caller_incarnation_change_without_double_reconciling() {
+    let sb = Sandbox::new();
+    // Mock `herdr` where first `agent list` (identify_caller) reports `sess-web-1` and second
+    // `agent list` (roster reconciliation in `tell`) reports `sess-web-REPLACED`!
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  agent)
+    case "${2:-}" in
+      list)
+        n=$(cat "$state/list_count" 2>/dev/null || echo 0)
+        n=$((n + 1))
+        printf '%s\n' "$n" >"$state/list_count"
+        if [ "$n" -eq 1 ]; then
+          sess="sess-web-1"
+        else
+          sess="sess-web-REPLACED"
+        fi
+        printf '{"result":{"agents":[{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","agent_session":{"value":"%s"},"tokens":{"name":"web"}},{"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","agent_session":{"value":"sess-db-1"},"tokens":{"name":"db"}}]}}\n' "$sess"
+        ;;
+      prompt)
+        printf 'PROMPT_CALLED\n' >>"$state/prompt_called"
+        printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        ;;
+      get)
+        printf '{"result":{"agent":{"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","agent_session":{"value":"sess-db-1"},"tokens":{"name":"db"}}}}\n'
+        ;;
+    esac
+    ;;
+esac
+"#;
+    let p = sb.bin_dir.join("herdr");
+    fs::write(&p, script).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = sb.run_with_stdin(
+        &["tell", "db", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "must fail closed on caller replacement",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(9),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "stale_instance");
+    assert!(
+        !sb.mock_state.join("prompt_called").exists(),
+        "must not deliver when caller incarnation changed mid-tell"
+    );
+}

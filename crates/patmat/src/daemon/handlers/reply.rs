@@ -6,7 +6,6 @@
 //! when notification fails, and strictly preserves delivery/execution/answer/acceptance separation.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 use patmat_core::address::{RosterCandidate, auto_name_candidates, parse_target};
 use patmat_core::envelope::{format_sender_desc, normalize_body, render_reply_envelope};
@@ -23,15 +22,9 @@ use patmat_store::{CommitReplyParams, InstanceRecord, PersistedAskRecord, ReplyC
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::ask::classify_deliver_err_certainty;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
-
-struct MutationGuard<'a>(&'a DaemonState);
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 pub fn handle_reply(
     state: &DaemonState,
@@ -46,11 +39,9 @@ pub fn handle_reply(
         )
     })?;
 
-    state
-        .check_accepting_mutations()
+    let _mut_guard = state
+        .try_enter_mutation()
         .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
 
     let Some(op_id) = parsed.operation_id.as_deref() else {
         return Err(RpcError::application(
@@ -121,7 +112,11 @@ pub fn handle_reply(
             .with_host(host_kind.as_str()),
         ));
     };
-    let Some(caller_inc) = caller_agent.incarnation.clone() else {
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -197,41 +192,47 @@ pub fn handle_reply(
     let caller_lock = state.instance_locks.lock_for(&caller_lock_key);
     let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Fetch fresh same-session roster for reconciling caller & validating optional legacy target.
-    // Ruling #82 §②: verify caller consistency against fresh roster and reconcile caller ONCE.
-    let host_roster = adapter
-        .roster(&caller.session, now)
-        .map_err(|e| RpcError::application(&e))?;
-    let roster = dsh::augment_roster(state, &caller.session, host_roster);
-    if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
-        if fresh_caller.kind != caller_agent.kind
-            || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
-        {
+    // Fetch fresh same-session roster and reconcile under per-session lock (MF-10 / ruling #82 §②).
+    let (roster, caller_inst, inst_by_pane): (
+        Vec<patmat_host::HostAgent>,
+        InstanceRecord,
+        HashMap<String, InstanceRecord>,
+    ) = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let host_roster = adapter
+            .roster(&caller.session, now)
+            .map_err(|e| RpcError::application(&e))?;
+        let roster = dsh::augment_roster(state, &caller.session, host_roster);
+        if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
+            if fresh_caller.kind != caller_agent.kind
+                || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
+            {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "caller in {caller_pane} changed incarnation before reply commit; reply refused"
+                        ),
+                    )
+                    .with_stage("identity")
+                    .with_host(host_kind.as_str()),
+                ));
+            }
+        } else if caller_inc.source != "hc:agent_ancestry_pid" {
             return Err(RpcError::application(
                 &PatmatError::new(
                     ErrorCode::StaleInstance,
                     format!(
-                        "caller in {caller_pane} changed incarnation before reply commit; reply refused"
+                        "caller in {caller_pane} disappeared from the live roster before reply commit"
                     ),
                 )
                 .with_stage("identity")
                 .with_host(host_kind.as_str()),
             ));
         }
-    } else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "caller in {caller_pane} disappeared from the live roster before reply commit"
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host_kind.as_str()),
-        ));
-    }
 
-    let (caller_inst, inst_by_pane): (InstanceRecord, HashMap<String, InstanceRecord>) = {
         let mut store = state.store();
         let sess_rec = store
             .upsert_workspace_session(
@@ -243,7 +244,10 @@ pub fn handle_reply(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        let live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        if !live_panes.contains(&caller_pane.as_str()) {
+            live_panes.push(caller_pane.as_str());
+        }
         let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
 
         let c_inst = store
@@ -278,7 +282,7 @@ pub fn handle_reply(
                 }
             }
         }
-        (c_inst, map)
+        (roster, c_inst, map)
     };
 
     let candidates: Vec<RosterCandidate> = roster
@@ -533,6 +537,17 @@ fn attempt_agent_notification(
         }
     };
 
+    // MF-11 (rulings Q11, Q18): reappearance after confirmed disappearance invalidates the old
+    // instance; skip notification immediately whenever `orig_inst.ended_at` is set.
+    if orig_inst.ended_at.is_some() {
+        let mut store = state.store();
+        let _ = store.skip_notification(&ask.id, "stale_instance", now_utc_ms());
+        return NotifyOutcome::NotDelivered {
+            state: NotificationState::Skipped,
+            detail: Some("Original requester instance already ended; notification skipped.".into()),
+        };
+    }
+
     let Some(req_pane) = ask.from_pane_id.as_deref() else {
         let mut store = state.store();
         let _ = store.skip_notification(&ask.id, "no_pane", now_utc_ms());
@@ -689,11 +704,15 @@ fn attempt_agent_notification(
                     ),
                 }
             }
-            Err(e) => (
-                NotificationState::Failed,
-                Some(e.code.as_str().to_string()),
-                Some(e.message),
-            ),
+            Err(e) => {
+                // MF-09: preserve `NotificationState::Unknown` unless the error proves pre-dispatch refusal.
+                let nstate = if classify_deliver_err_certainty(&e) == DeliveryState::Failed {
+                    NotificationState::Failed
+                } else {
+                    NotificationState::Unknown
+                };
+                (nstate, Some(e.code.as_str().to_string()), Some(e.message))
+            }
         };
 
     {

@@ -6,7 +6,6 @@
 //! execution, answer (`pending`), and acceptance (`unverified`).
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 use patmat_core::address::{
     RosterCandidate, TargetQuery, auto_name_candidates, parse_target, resolve_target,
@@ -23,18 +22,40 @@ use patmat_proto::{
     AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, RequestRecord,
     RpcError, rpc_code,
 };
-use patmat_store::{AskAdmission, InstanceRecord, NewAskParams};
+use patmat_store::{AskAdmission, InstanceRecord, NewAskParams, OperationReservation};
 use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
-struct MutationGuard<'a>(&'a DaemonState);
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
+/// Determine whether an `Err(PatmatError)` returned by `dsh::deliver_or_host` is a definitive
+/// pre-dispatch refusal (`DeliveryState::Failed`) vs uncertain (`DeliveryState::Unknown`).
+pub(crate) fn classify_deliver_err_certainty(err: &PatmatError) -> DeliveryState {
+    if err.delivery == Some(DeliveryState::Unknown)
+        || matches!(
+            err.code,
+            ErrorCode::DeliveryUnknown | ErrorCode::OperationUnknown
+        )
+    {
+        return DeliveryState::Unknown;
     }
+    if err.delivery == Some(DeliveryState::Failed)
+        || matches!(
+            err.code,
+            ErrorCode::MessageTooLarge
+                | ErrorCode::Busy
+                | ErrorCode::Blocked
+                | ErrorCode::CapabilityUnverified
+                | ErrorCode::StaleInstance
+                | ErrorCode::TargetNotFound
+                | ErrorCode::TargetGone
+                | ErrorCode::DeliveryFailed
+        )
+    {
+        return DeliveryState::Failed;
+    }
+    DeliveryState::Unknown
 }
 
 pub fn handle_ask(
@@ -50,11 +71,9 @@ pub fn handle_ask(
         )
     })?;
 
-    state
-        .check_accepting_mutations()
+    let _mut_guard = state
+        .try_enter_mutation()
         .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
 
     let Some(op_id) = parsed.operation_id.as_deref() else {
         return Err(RpcError::application(
@@ -123,7 +142,11 @@ pub fn handle_ask(
             .with_host(host_kind.as_str()),
         ));
     };
-    let Some(caller_inc) = caller_agent.incarnation.clone() else {
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -190,46 +213,51 @@ pub fn handle_ask(
         }
     }
 
-    // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite.
-    // Ruling #82 §②: verify the caller against the fresh roster snapshot BEFORE reconciling, so a
-    // stale earlier snapshot can never overwrite or double-reconcile the caller's pane.
-    let host_roster = adapter
-        .roster(&caller.session, now)
-        .map_err(|e| RpcError::application(&e))?;
-    let roster = dsh::augment_roster(state, &caller.session, host_roster);
-    if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
-        if fresh_caller.kind != caller_agent.kind
-            || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
-        {
+    // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
+    //    per-session reconciliation lock (MF-10 / rulings Q11) so stale roster snapshots cannot
+    //    mark newly-spawned or restarted instances ended.
+    //    Ruling #82 §②: verify caller against the fresh roster snapshot BEFORE reconciling.
+    let (roster, session_id, caller_inst, inst_by_pane): (
+        Vec<patmat_host::HostAgent>,
+        String,
+        InstanceRecord,
+        HashMap<String, InstanceRecord>,
+    ) = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let host_roster = adapter
+            .roster(&caller.session, now)
+            .map_err(|e| RpcError::application(&e))?;
+        let roster = dsh::augment_roster(state, &caller.session, host_roster);
+        if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
+            if fresh_caller.kind != caller_agent.kind
+                || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
+            {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "caller in {caller_pane} changed incarnation during ask admission; retry with fresh identity"
+                        ),
+                    )
+                    .with_stage("identity")
+                    .with_host(host_kind.as_str()),
+                ));
+            }
+        } else if caller_inc.source != "hc:agent_ancestry_pid" {
             return Err(RpcError::application(
                 &PatmatError::new(
                     ErrorCode::StaleInstance,
                     format!(
-                        "caller in {caller_pane} changed incarnation during ask admission; retry with fresh identity"
+                        "caller in {caller_pane} disappeared from the live roster before ask admission"
                     ),
                 )
                 .with_stage("identity")
                 .with_host(host_kind.as_str()),
             ));
         }
-    } else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "caller in {caller_pane} disappeared from the live roster before ask admission"
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host_kind.as_str()),
-        ));
-    }
 
-    let (session_id, caller_inst, inst_by_pane): (
-        String,
-        InstanceRecord,
-        HashMap<String, InstanceRecord>,
-    ) = {
         let mut store = state.store();
         let sess_rec = store
             .upsert_workspace_session(
@@ -241,7 +269,10 @@ pub fn handle_ask(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        let live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        if !live_panes.contains(&caller_pane.as_str()) {
+            live_panes.push(caller_pane.as_str());
+        }
         let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
 
         let c_inst = store
@@ -276,8 +307,34 @@ pub fn handle_ask(
                 }
             }
         }
-        (sess_rec.session_id, c_inst, map)
+        (roster, sess_rec.session_id, c_inst, map)
     };
+
+    // 4b. MF-15 (rulings Q5): check idempotent `operation_id` replay/conflict BEFORE target
+    //     resolution, inspection, or `blocked` checks so replaying an already-admitted operation
+    //     always returns its recorded outcome even if the target later disappeared or blocked.
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    {
+        let store = state.store();
+        if let Some(OperationReservation::Replay {
+            state: op_state,
+            request_id,
+            outcome_json,
+        }) = store
+            .check_operation_replay(op_id, &caller_inst.instance_id, "ask", &canonical_args)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            return replay_ask_outcome(
+                op_id,
+                &op_state,
+                request_id.as_deref(),
+                outcome_json.as_deref(),
+                host_kind,
+                &parsed.args.to,
+            );
+        }
+    }
 
     // 5. Resolve target within the verified workspace session (rulings Q13).
     let caller_addr = caller_agent
@@ -492,8 +549,6 @@ pub fn handle_ask(
     };
 
     // 10. Transaction A: durably admit operation + ask + queued delivery before host dispatch.
-    let canonical_args = serde_json::to_vec(&parsed.args)
-        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
     let admit_now = now_utc_ms();
     let admission = {
         let mut store = state.store();
@@ -599,29 +654,57 @@ pub fn handle_ask(
     {
         Ok(ev) => ev,
         Err(err) => {
+            // MF-09: preserve `DeliveryState::Unknown` on uncertain errors; never swallow Tx C
+            // `store_failure` (exit 10); always notify waiters.
+            let deliv_state = classify_deliver_err_certainty(&err);
+            let op_state = if deliv_state == DeliveryState::Failed {
+                "failed"
+            } else {
+                "unknown"
+            };
             let err = err
                 .with_request_id(&ask_id)
                 .with_operation_id(op_id)
-                .with_delivery(DeliveryState::Failed);
+                .with_delivery(deliv_state);
             let err_json = serde_json::to_string(&err).ok();
             let ev_json = serde_json::json!({
                 "host": host_kind.as_str(),
                 "receipt": false,
-                "pre_dispatch_error": err.code.as_str(),
+                "error_code": err.code.as_str(),
+                "delivery": deliv_state.as_str(),
             })
             .to_string();
-            let mut store = state.store();
-            let _ = store.record_ask_delivery_outcome(
-                &ask_id,
-                op_id,
-                DeliveryState::Failed,
-                ExecutionState::Unknown,
-                Some(err.code.as_str()),
-                &ev_json,
-                "failed",
-                err_json.as_deref(),
-                now_utc_ms(),
-            );
+            {
+                let mut store = state.store();
+                if let Err(e) = store.record_ask_delivery_outcome(
+                    &ask_id,
+                    op_id,
+                    deliv_state,
+                    ExecutionState::Unknown,
+                    Some(err.code.as_str()),
+                    &ev_json,
+                    op_state,
+                    err_json.as_deref(),
+                    now_utc_ms(),
+                ) {
+                    let store_err = PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        format!(
+                            "failed to persist delivery outcome for ask {ask_id}: {}; host delivery may already have occurred",
+                            e.message
+                        ),
+                    )
+                    .with_stage("store")
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_qualified)
+                    .with_request_id(&ask_id)
+                    .with_operation_id(op_id)
+                    .with_delivery(deliv_state)
+                    .with_next_step("Check the original target and request ID before deciding whether to resend.");
+                    return Err(RpcError::application(&store_err));
+                }
+            }
+            state.waiters.notify_ask(&ask_id);
             return Err(RpcError::application(&err));
         }
     };

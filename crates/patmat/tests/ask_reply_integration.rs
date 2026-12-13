@@ -19,13 +19,15 @@
 #![cfg(feature = "test-support")]
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use patmat_proto::{MAX_FRAME_BYTES, PROTO_VERSION, read_frame, write_frame};
 use patmat_store::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -884,4 +886,326 @@ fn hc_delivery_unknown_then_reply_preserves_independent_dimensions() {
         mcp_val["structuredContent"]["data"]["notification"],
         "delivered"
     );
+}
+
+fn ipc_call_raw(socket: &Path, method: &str, params: Value) -> Value {
+    let stream = UnixStream::connect(socket).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = BufWriter::new(stream);
+    let hello = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": {"proto": PROTO_VERSION, "client_version": "0.1.0", "client_kind": "cli"}
+    });
+    write_frame(&mut writer, &serde_json::to_vec(&hello).unwrap()).unwrap();
+    let _hello_resp = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params
+    });
+    write_frame(&mut writer, &serde_json::to_vec(&req).unwrap()).unwrap();
+    let resp_bytes = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+    serde_json::from_slice(&resp_bytes).unwrap()
+}
+
+#[test]
+fn mf09_tx_a_and_tx_c_store_failures_return_store_failure_with_request_id() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    // Warm up daemon so sessions/instances exist.
+    let warm = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+
+    // 1. Tx A fault injection (`BEFORE INSERT ON asks`) -> exit 10 `store_failure`, 0 deliveries!
+    sb.stop_daemon();
+    {
+        let store = Store::open(&sb.state_dir, 5_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_tx_a_ask BEFORE INSERT ON asks
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected Tx A disk full');
+                 END;",
+            )
+            .unwrap();
+    }
+    let deliv_before = sb.deliveries().len();
+    let tx_a = sb.run_with_stdin(
+        &["ask", "db", "-s", "TxA fail", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "tx a body",
+    );
+    assert_eq!(tx_a.status.code(), Some(10));
+    let tx_a_json: Value = serde_json::from_slice(&tx_a.stdout).unwrap();
+    assert_eq!(tx_a_json["error"]["code"], "store_failure");
+    assert_eq!(sb.deliveries().len(), deliv_before);
+
+    // 2. Tx C fault injection on `deliver_or_host` Ok path (`BEFORE UPDATE ON deliveries` when
+    //    transitioning from 'sending' to 'delivered') -> exit 10 `store_failure` WITH request_id!
+    sb.stop_daemon();
+    {
+        let store = Store::open(&sb.state_dir, 6_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "DROP TRIGGER fail_tx_a_ask;
+                 CREATE TRIGGER fail_tx_c_deliv BEFORE UPDATE ON deliveries
+                 WHEN OLD.state = 'sending' AND NEW.state != 'sending'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected Tx C disk full');
+                 END;",
+            )
+            .unwrap();
+    }
+    let tx_c_ok = sb.run_with_stdin(
+        &["ask", "db", "-s", "TxC ok fail", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "tx c ok body",
+    );
+    assert_eq!(tx_c_ok.status.code(), Some(10));
+    let tx_c_ok_json: Value = serde_json::from_slice(&tx_c_ok.stdout).unwrap();
+    assert_eq!(tx_c_ok_json["error"]["code"], "store_failure");
+    assert!(tx_c_ok_json["error"]["request_id"].as_str().is_some());
+
+    // 3. Verify Tx C on `deliver_or_host` Err path using a fresh `hc` sandbox where `hc` drops
+    //    `reported` to false right before `hc send` (`CapabilityUnverified` Err) while Tx C trigger fires!
+    sb.stop_daemon();
+    let sb_hc = Sandbox::new();
+    let flip_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+  get)
+    addr=$2
+    if [ "$addr" = "t2" ]; then
+      n=$(cat "$state/t2_get_count" 2>/dev/null || echo 0)
+      n=$((n + 1))
+      printf '%s\n' "$n" >"$state/t2_get_count"
+      if [ "$n" -ge 2 ]; then
+        printf '{"address":"t2","name":"t2","state":"live","reported":false,"turn":2,"pid":5102,"created_ms":1700000102000,"cwd":"/tmp/api","foreground":{"name":"kimi","cwd":"/tmp/api"},"status":null,"labels":{"patmat.name":"api"}}\n'
+        exit 0
+      fi
+    fi
+    jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0]' "$state/terminals.json"
+    ;;
+esac
+"#;
+    let hc_bin = sb_hc.bin_dir.join("hc");
+    fs::write(&hc_bin, flip_script).unwrap();
+    fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        sb_hc.mock_state.join("terminals.json"),
+        json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1", "name": "t1", "state": "live", "reported": true, "turn": 1,
+                        "pid": 5101, "created_ms": 1700000101000i64, "cwd": "/tmp/app",
+                        "foreground": {"name": "claude", "cwd": "/tmp/app"},
+                        "status": {"app": "claude", "state": "working"},
+                        "labels": {"patmat.name": "app"}
+                    },
+                    {
+                        "address": "t2", "name": "t2", "state": "live", "reported": true, "turn": 2,
+                        "pid": 5102, "created_ms": 1700000102000i64, "cwd": "/tmp/api",
+                        "foreground": {"name": "codex", "cwd": "/tmp/api"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "api"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let warm_hc = sb_hc
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(warm_hc.status.success());
+    sb_hc.stop_daemon();
+    {
+        let store = Store::open(&sb_hc.state_dir, 8_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_tx_c_err BEFORE UPDATE ON deliveries
+                 WHEN OLD.state = 'sending' AND NEW.state != 'sending'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected Tx C disk full on Err branch');
+                 END;",
+            )
+            .unwrap();
+    }
+    let tx_c_err = sb_hc.run_with_stdin(
+        &["ask", "api", "-s", "TxC err fail", "--json"],
+        &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")],
+        "tx c err body",
+    );
+    assert_eq!(
+        tx_c_err.status.code(),
+        Some(10),
+        "Tx C failure on deliver Err branch must return exit 10 store_failure, not swallow; stdout={}",
+        String::from_utf8_lossy(&tx_c_err.stdout)
+    );
+    let tx_c_err_json: Value = serde_json::from_slice(&tx_c_err.stdout).unwrap();
+    assert_eq!(tx_c_err_json["error"]["code"], "store_failure");
+    assert!(tx_c_err_json["error"]["request_id"].as_str().is_some());
+}
+
+#[test]
+fn mf11_reply_notification_skips_when_original_requester_instance_ended_and_reappeared() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    // 1. web asks db.
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Disappear test", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "Check reappearance safety",
+    );
+    assert!(ask_out.status.success());
+    let ask_json: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask_id = ask_json["data"]["id"].as_str().unwrap().to_string();
+
+    // 2. web disappears from roster (roster refresh marks web's original instance `ended_at`!),
+    //    then reappears on the SAME pane with the SAME incarnation string!
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/db", "state_change_seq": 5,
+                        "agent_session": {"value": "sess-db-1"},
+                        "tokens": {"name": "db"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "other", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp/other", "state_change_seq": 1,
+                        "agent_session": {"value": "sess-other-1"},
+                        "tokens": {"name": "other"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Trigger roster reconciliation via `other` asking `db` so `w1:p1` is marked ended in SQLite.
+    let _ = sb.run_with_stdin(
+        &["tell", "db", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")],
+        "trigger reconcile",
+    );
+
+    // Reappear w1:p1 with the exact same incarnation string `sess-web-1`!
+    seed_three_herdr_agents(&sb);
+
+    let deliv_before = sb.deliveries().len();
+    let rep_out = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "answer saved, must not notify invalidated requester",
+    );
+    assert_eq!(rep_out.status.code(), Some(0));
+    let rep_json: Value = serde_json::from_slice(&rep_out.stdout).unwrap();
+    assert_eq!(rep_json["data"]["answer"], "answered");
+    assert_eq!(
+        rep_json["data"]["notification"], "skipped",
+        "ended requester instance must be skipped even after reappearance"
+    );
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before,
+        "zero host notification deliveries allowed for invalidated requester instance"
+    );
+}
+
+#[test]
+fn mf15_ask_operation_id_replay_works_after_target_blocks_or_disappears() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    // Ensure daemon is running.
+    let warm = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+
+    let op_id = "op_44444444444444444444444444444444";
+    let params = json!({
+        "operation_id": op_id,
+        "caller": {"host": "herdr", "pane_id": "w1:p1", "cwd": "/tmp/web"},
+        "args": {"to": "db", "subject": "Idempotent ask", "body": "Run migration"}
+    });
+
+    // 1. Initial ask succeeds.
+    let r1 = ipc_call_raw(&sb.socket_path, "ask", params.clone());
+    assert!(r1.get("result").is_some(), "r1={r1}");
+    let ask_id = r1["result"]["id"].as_str().unwrap().to_string();
+    let deliv_after_1 = sb.deliveries().len();
+
+    // 2. Now `db` disappears from the roster completely!
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                        "agent_status": "working", "cwd": "/tmp/web", "state_change_seq": 3,
+                        "agent_session": {"value": "sess-web-1"},
+                        "tokens": {"name": "web", "short": "前端"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3. Replaying the exact same operation_id MUST return the recorded AskResult (NOT TargetNotFound!)
+    //    with zero additional host deliveries!
+    let r2 = ipc_call_raw(&sb.socket_path, "ask", params);
+    assert!(
+        r2.get("result").is_some(),
+        "replay failed after target disappeared: {r2}"
+    );
+    assert_eq!(r2["result"]["id"], ask_id);
+    assert_eq!(sb.deliveries().len(), deliv_after_1);
+
+    // 4. Reusing the same operation_id with altered args MUST return `operation_conflict` (exit 11)
+    //    even though the target is missing!
+    let conflict_params = json!({
+        "operation_id": op_id,
+        "caller": {"host": "herdr", "pane_id": "w1:p1", "cwd": "/tmp/web"},
+        "args": {"to": "nonexistent", "subject": "Altered", "body": "Different body"}
+    });
+    let r3 = ipc_call_raw(&sb.socket_path, "ask", conflict_params);
+    assert_eq!(r3["error"]["data"]["code"], "operation_conflict");
 }

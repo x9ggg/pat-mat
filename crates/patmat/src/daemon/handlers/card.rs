@@ -5,8 +5,6 @@
 //!   -> Revalidate live instance -> Execute HostAdapter::update_card (no SQLite lock held)
 //!   -> Verify host projection -> Persist current_name & completed op atomically -> Return CardResult.
 
-use std::sync::atomic::Ordering;
-
 use patmat_core::address::{
     auto_name_candidates, validate_display_name, validate_full_name_for_host,
 };
@@ -25,13 +23,6 @@ use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
-struct MutationGuard<'a>(&'a DaemonState);
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 pub fn handle_card(
     state: &DaemonState,
     client_kind: ClientKind,
@@ -45,11 +36,9 @@ pub fn handle_card(
         )
     })?;
 
-    state
-        .check_accepting_mutations()
+    let _mut_guard = state
+        .try_enter_mutation()
         .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
 
     let Some(op_id) = parsed.operation_id.as_deref() else {
         return Err(RpcError::application(
@@ -137,7 +126,11 @@ pub fn handle_card(
             .with_host(host_kind.as_str()),
         ));
     };
-    let Some(caller_inc) = caller_agent.incarnation.clone() else {
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -219,7 +212,9 @@ pub fn handle_card(
         };
     let same_live = fresh.pane_id.as_deref() == Some(caller_pane.as_str())
         && fresh.agent.as_ref().is_some_and(|a| {
-            a.kind == caller_agent.kind && a.incarnation.as_ref() == Some(&caller_inc)
+            a.identity_verified
+                && a.kind == caller_agent.kind
+                && a.incarnation.as_ref() == Some(&caller_inc)
         });
     if !same_live {
         let err = PatmatError::new(

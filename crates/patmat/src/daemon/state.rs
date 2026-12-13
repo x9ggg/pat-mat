@@ -178,14 +178,33 @@ impl Drop for WaiterSlotGuard<'_> {
     }
 }
 
+/// RAII guard for in-flight mutating operations during graceful shutdown drain (rulings Q7, MF-16).
+/// Increments `active_mutations` with `SeqCst` BEFORE checking `is_stopping()` so shutdown cannot
+/// observe `active_mutations == 0` while a mutation is entering.
+pub struct MutationGuard<'a> {
+    state: &'a DaemonState,
+}
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        self.state.active_mutations.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Daemon runtime state shared across IPC worker threads.
 pub struct DaemonState {
     pub daemon_id: String,
     pub pid: u32,
     pub started_at_ms: i64,
+    /// Immutable SQLite schema version cached at startup so `daemon_status` is lock-free.
+    pub schema_version: i64,
     pub paths: RuntimePaths,
     /// Serialized database writer (rulings Q1). Never held across external host commands!
     store: Mutex<Store>,
+    /// Shared host subprocess concurrency limiter (Q1: max 16 simultaneous host subprocesses).
+    #[allow(dead_code)]
+    // Consumed by DshManager once fix-dsh-cli wires shared subprocess limiter.
+    pub subprocess_limiter: Arc<SubprocessLimiter>,
     /// Resolved host executable paths owned by the daemon (rulings Q4).
     pub exec_env: HostExecEnv,
     pub herdr: HerdrAdapter,
@@ -211,12 +230,15 @@ impl DaemonState {
     ) -> Self {
         let limiter = Arc::new(SubprocessLimiter::new(MAX_HOST_SUBPROCESSES));
         let test_mode = paths.test_mode;
+        let schema_version = store.schema_version();
         DaemonState {
             daemon_id,
             pid: std::process::id(),
             started_at_ms,
+            schema_version,
             paths,
             store: Mutex::new(store),
+            subprocess_limiter: Arc::clone(&limiter),
             herdr: HerdrAdapter::new(exec_env.clone(), Arc::clone(&limiter), test_mode),
             hc: HcAdapter::new(exec_env.clone(), limiter, test_mode),
             exec_env,
@@ -274,6 +296,37 @@ impl DaemonState {
         }
     }
 
+    /// Race-free mutation admission guard (MF-16 / rulings Q7): increments `active_mutations`
+    /// with `SeqCst` BEFORE checking `is_stopping()`, decrementing immediately on shutdown.
+    pub fn try_enter_mutation(&self) -> Result<MutationGuard<'_>, PatmatError> {
+        self.active_mutations.fetch_add(1, Ordering::SeqCst);
+        if self.is_stopping() {
+            self.active_mutations.fetch_sub(1, Ordering::SeqCst);
+            return Err(PatmatError::new(
+                ErrorCode::DaemonStopping,
+                "patmat daemon is shutting down; retry after restart",
+            )
+            .with_stage("daemon"));
+        }
+        Ok(MutationGuard { state: self })
+    }
+
+    /// Per-session roster refresh & reconciliation lock shared across ordinary and management
+    /// handlers (MF-10 / rulings Q11) so stale roster snapshots cannot kill newly-spawned or
+    /// restarted instances.
+    pub fn session_reconcile_lock(
+        &self,
+        session: &patmat_host::WorkspaceSession,
+    ) -> Arc<Mutex<()>> {
+        let key = format!(
+            "session_reconcile:{}:{}:{}",
+            session.host.as_str(),
+            session.endpoint,
+            session.host_generation
+        );
+        self.instance_locks.lock_for(&key)
+    }
+
     pub fn check_accepting_mutations(&self) -> Result<(), PatmatError> {
         if self.is_stopping() {
             return Err(PatmatError::new(
@@ -283,5 +336,49 @@ impl DaemonState {
             .with_stage("daemon"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mf16_try_enter_mutation_tracks_active_count_and_rejects_when_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1_700_000_000_000).unwrap();
+        let expected_schema = store.schema_version();
+        let paths = RuntimePaths {
+            state_dir: dir.path().to_path_buf(),
+            runtime_dir: dir.path().to_path_buf(),
+            socket_path: dir.path().join("d.sock"),
+            daemon_lock: dir.path().join("daemon.lock"),
+            spawn_lock: dir.path().join("spawn.lock"),
+            log_dir: dir.path().join("logs"),
+            backups_dir: dir.path().join("backups"),
+            credentials_dir: dir.path().join("credentials"),
+            uid: unsafe { libc::geteuid() },
+            test_mode: true,
+        };
+        let exec_env = HostExecEnv::resolve("/usr/bin:/bin", None, None, false);
+        let state = DaemonState::new("d_test".into(), 1_700_000_000_000, paths, store, exec_env);
+        assert_eq!(state.schema_version, expected_schema);
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+
+        {
+            let _g1 = state.try_enter_mutation().unwrap();
+            assert_eq!(state.active_mutations.load(Ordering::SeqCst), 1);
+            let _g2 = state.try_enter_mutation().unwrap();
+            assert_eq!(state.active_mutations.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+
+        state.request_stop();
+        let err = state
+            .try_enter_mutation()
+            .err()
+            .expect("must reject when stopping");
+        assert_eq!(err.code, ErrorCode::DaemonStopping);
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
     }
 }

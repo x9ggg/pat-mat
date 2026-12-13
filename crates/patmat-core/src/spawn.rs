@@ -77,25 +77,10 @@ pub fn normalize_spawn_kind(raw: &str) -> Result<&'static str, PatmatError> {
     .with_stage("validation"))
 }
 
-/// Flatten newlines and control characters into a single safe line (matches baseline `one_line`
-/// and rulings Q19 single-line sanitization).
+/// Flatten newlines, tabs, and control characters into a single trimmed safe line (delegates to
+/// `envelope::sanitize_single_line` per rulings Q19).
 pub fn sanitize_one_line(raw: &str) -> Result<String, PatmatError> {
-    if raw.contains('\0') {
-        return Err(PatmatError::new(
-            ErrorCode::InvalidArgument,
-            "argument must not contain NUL bytes",
-        )
-        .with_stage("validation"));
-    }
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') || (ch.is_control() && ch != '\t') {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    Ok(out)
+    crate::envelope::sanitize_single_line(raw)
 }
 
 /// Derive the spawn base name: explicit `--full-name` when given, else `slug("{parent}-{kind}")`,
@@ -232,5 +217,17 @@ mod tests {
         assert_eq!(derive_spawn_base(Some("custom"), "web", "agy"), "custom");
         assert_eq!(candidate_spawn_names("web-agy", true), vec!["web-agy"]);
         assert_eq!(candidate_spawn_names("web-agy", false).len(), 9);
+    }
+
+    #[test]
+    fn sanitize_one_line_strips_tabs_collapses_whitespace_and_trims() {
+        assert_eq!(sanitize_one_line("\t ").unwrap(), "");
+        assert_eq!(
+            sanitize_one_line("  a\t\tb\r\nc\u{2028}d  ").unwrap(),
+            "a b c d"
+        );
+        assert_eq!(sanitize_one_line("\x07hi\tthere\x1b").unwrap(), "hi there");
+        let err = sanitize_one_line("bad\0arg").unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 }

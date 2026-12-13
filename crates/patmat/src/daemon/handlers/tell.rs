@@ -6,7 +6,6 @@
 //! and distinguishes confirmed delivery, explicit failure (blocked/rejected), and delivery_unknown.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 use patmat_core::address::{
     RosterCandidate, TargetQuery, auto_name_candidates, parse_target, resolve_target,
@@ -20,19 +19,13 @@ use patmat_host::{CardPatch, Envelope, HostAddress, VerifiedInstance};
 use patmat_proto::{
     ClientKind, OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code,
 };
-use patmat_store::{InstanceRecord, NoticeAdmission};
+use patmat_store::{InstanceRecord, NoticeAdmission, OperationReservation};
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::ask::classify_deliver_err_certainty;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
-
-struct MutationGuard<'a>(&'a DaemonState);
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 pub fn handle_tell(
     state: &DaemonState,
@@ -47,11 +40,9 @@ pub fn handle_tell(
         )
     })?;
 
-    state
-        .check_accepting_mutations()
+    let _mut_guard = state
+        .try_enter_mutation()
         .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
 
     let Some(op_id) = parsed.operation_id.as_deref() else {
         return Err(RpcError::application(
@@ -117,7 +108,11 @@ pub fn handle_tell(
             .with_host(host_kind.as_str()),
         ));
     };
-    let Some(caller_inc) = caller_agent.incarnation.clone() else {
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -184,13 +179,49 @@ pub fn handle_tell(
         }
     }
 
-    // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite.
-    let host_roster = adapter
-        .roster(&caller.session, now)
-        .map_err(|e| RpcError::application(&e))?;
-    let roster = dsh::augment_roster(state, &caller.session, host_roster);
+    // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
+    //    per-session reconciliation lock (MF-10 / rulings Q11). Verify the caller against the
+    //    fresh roster snapshot and reconcile `caller_pane` ONCE (no double reconciliation).
+    let (roster, caller_inst, inst_by_pane): (
+        Vec<patmat_host::HostAgent>,
+        InstanceRecord,
+        HashMap<String, InstanceRecord>,
+    ) = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let (caller_inst, inst_by_pane): (InstanceRecord, HashMap<String, InstanceRecord>) = {
+        let host_roster = adapter
+            .roster(&caller.session, now)
+            .map_err(|e| RpcError::application(&e))?;
+        let roster = dsh::augment_roster(state, &caller.session, host_roster);
+        if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
+            if fresh_caller.kind != caller_agent.kind
+                || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
+            {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "caller in {caller_pane} changed incarnation during tell admission; retry with fresh identity"
+                        ),
+                    )
+                    .with_stage("identity")
+                    .with_host(host_kind.as_str()),
+                ));
+            }
+        } else if caller_inc.source != "hc:agent_ancestry_pid" {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "caller in {caller_pane} disappeared from the live roster before tell admission"
+                    ),
+                )
+                .with_stage("identity")
+                .with_host(host_kind.as_str()),
+            ));
+        }
+
         let mut store = state.store();
         let sess_rec = store
             .upsert_workspace_session(
@@ -202,7 +233,10 @@ pub fn handle_tell(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        let live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        if !live_panes.contains(&caller_pane.as_str()) {
+            live_panes.push(caller_pane.as_str());
+        }
         let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
 
         let c_inst = store
@@ -218,7 +252,11 @@ pub fn handle_tell(
             .map_err(|e| RpcError::application(&e))?;
 
         let mut map = HashMap::new();
+        map.insert(caller_pane.clone(), c_inst.clone());
         for a in &roster {
+            if a.pane_id == caller_pane {
+                continue;
+            }
             if let Some(inc) = &a.incarnation {
                 if let Ok(rec) = store.reconcile_instance(
                     &sess_rec.session_id,
@@ -233,8 +271,32 @@ pub fn handle_tell(
                 }
             }
         }
-        (c_inst, map)
+        (roster, c_inst, map)
     };
+
+    // 4b. Check idempotent `operation_id` replay/conflict BEFORE target resolution/inspection.
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    {
+        let store = state.store();
+        if let Some(OperationReservation::Replay {
+            state: op_state,
+            request_id,
+            outcome_json,
+        }) = store
+            .check_operation_replay(op_id, &caller_inst.instance_id, "tell", &canonical_args)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            return replay_tell_outcome(
+                op_id,
+                &op_state,
+                request_id.as_deref(),
+                outcome_json.as_deref(),
+                host_kind,
+                &parsed.args.to,
+            );
+        }
+    }
 
     // 5. Resolve target within the verified workspace session (rulings Q13).
     let caller_addr = caller_agent
@@ -426,8 +488,6 @@ pub fn handle_tell(
         .map_err(|e| RpcError::application(&e))?;
 
     // 10. Transaction A: admit notice + queued delivery (ZERO ask rows created).
-    let canonical_args = serde_json::to_vec(&parsed.args)
-        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
     let admission = {
         let mut store = state.store();
         store
@@ -520,28 +580,51 @@ pub fn handle_tell(
     {
         Ok(ev) => ev,
         Err(err) => {
+            let deliv_state = classify_deliver_err_certainty(&err);
+            let op_state = if deliv_state == DeliveryState::Failed {
+                "failed"
+            } else {
+                "unknown"
+            };
             let err = err
                 .with_request_id(&message_id)
                 .with_operation_id(op_id)
-                .with_delivery(DeliveryState::Failed);
+                .with_delivery(deliv_state);
             let err_json = serde_json::to_string(&err).ok();
             let ev_json = serde_json::json!({
                 "host": host_kind.as_str(),
                 "receipt": false,
-                "pre_dispatch_error": err.code.as_str(),
+                "error_code": err.code.as_str(),
+                "delivery": deliv_state.as_str(),
             })
             .to_string();
             let mut store = state.store();
-            let _ = store.record_delivery_outcome(
+            if let Err(e) = store.record_delivery_outcome(
                 &message_id,
                 op_id,
-                DeliveryState::Failed,
+                deliv_state,
                 Some(err.code.as_str()),
                 &ev_json,
-                "failed",
+                op_state,
                 err_json.as_deref(),
                 now_utc_ms(),
-            );
+            ) {
+                let store_err = PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "failed to persist delivery outcome for notice {message_id}: {}; host delivery may already have occurred",
+                        e.message
+                    ),
+                )
+                .with_stage("store")
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_request_id(&message_id)
+                .with_operation_id(op_id)
+                .with_delivery(deliv_state)
+                .with_next_step("Check the original target and notice ID before deciding whether to resend.");
+                return Err(RpcError::application(&store_err));
+            }
             return Err(RpcError::application(&err));
         }
     };
