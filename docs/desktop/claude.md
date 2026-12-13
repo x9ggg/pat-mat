@@ -9,21 +9,29 @@
 | --- | --- |
 | Management client ID | `claude-desktop` |
 | Display name | `Claude Desktop` |
-| Application bundle | `/Applications/Claude.app` (observed version `18.19841.1`) |
+| Application bundle | `/Applications/Claude.app` (observed `18.19841.1` / `19.9903.1`) |
 | `CFBundleIdentifier` | `com.anthropic.claudefordesktop` |
 | Code-signing identifier | `com.anthropic.claudefordesktop` |
 | Apple Developer Team ID | `Q6L2SF6YDW` (`Developer ID Application: Anthropic PBC (Q6L2SF6YDW)`) |
-| Main executable | `Contents/MacOS/Claude` |
+| Main executable (anchor) | `Contents/MacOS/Claude` (`bundle_id = com.anthropic.claudefordesktop`, `signing_id = com.anthropic.claudefordesktop`, Team `Q6L2SF6YDW`) |
+| Allowed 1-hop helper | `Contents/Helpers/disclaimer` (bare Mach-O, `signing_id = disclaimer`, `bundle_id = None`, Team `Q6L2SF6YDW`, `AppleGenericDeveloperId`, on-disk vs running CDHash consistency verified) |
 | Signing policy | `apple_generic_developer_id` (`Security.framework` designated requirement verified at pair & connect) |
-| Active launch-chain policy | `policy_version = 1`: **direct launch only** (`Contents/MacOS/Claude -> patmat-rs`) |
+| Active launch-chain policy | `policy_version = 2` (`allow_direct_launch = false`): **strict 1-hop ordered chain** `verified patmat-rs IPC peer <- Contents/Helpers/disclaimer (--pgroup exact 8-arg peer-bound argv) <- Contents/MacOS/Claude` |
 | Conversation attribution | `ConnectionLocal` (`v_<32hex>` per MCP connection; generic `_meta.{conversation_id,session_id,thread_id}` ignored) |
 | Dedicated MCP config | `~/Library/Application Support/Claude/claude_desktop_config.json` (`0600`) |
 | Claude Code config (untouched) | `~/.claude.json` (`0600`) |
 
-### Strict Separation from Claude Code & Candidate Helpers
+### Strict Separation, Policy v2 Re-Pair Requirement, & Known Residual Risk
 
-- **Same Team ID never grants access.** Both Claude Code CLI (`~/.local/share/claude/versions/*`, signing ID `com.anthropic.claude-code`) and `~/Applications/Claude Code URL Handler.app` (bundle ID `com.anthropic.claude-code-url-handler`, signing ID `com.anthropic.claude-code`) are signed by Anthropic Team `Q6L2SF6YDW`, yet both are **unconditionally rejected** at pairing (`auth_denied`) and at runtime provenance (`tools/list -> []`, `ask_agent`/`get_result -> auth_denied`).
-- **Statically observed helpers are denied until proven in live GUI runs.** `Claude Helper.app` (`com.anthropic.claudefordesktop.helper`), `Claude Helper (Renderer/GPU/Plugin).app`, and `Contents/Helpers/*` are NOT allowlisted in `policy_version = 1` per ruling #83. During human live verification, check the actual parent process of `patmat-rs` (see §5 below); if Claude Desktop spawns MCP servers via a specific signed helper instead of `Contents/MacOS/Claude`, record the observed chain and update the profile only with exact verified helper identity.
+- **Re-pairing from v1 is mandatory.** Bumping Claude Desktop's `LAUNCH_CHAIN_POLICY_VERSION` from `1` (`direct_only`) to `2` (`1-hop Contents/Helpers/disclaimer`, `allow_direct_launch = false`) intentionally invalidates all v1 pairing records (global `ORIGIN_RECORD_VERSION` remains `2`). Existing v1 pairings fail closed with `auth_denied` until you run a fresh human Touch ID `patmat manage pair claude-desktop --app "/Applications/Claude.app"` on the updated daemon.
+- **Exact 8-argument `KERN_PROCARGS2` + IPC peer binding (`ProcessArgvRole::ClaudeDisclaimerMcp`).** `Contents/Helpers/disclaimer` is authorized ONLY when:
+  1. Its direct child is the verified `patmat-rs` IPC peer (bound to the daemon's own canonical `patmat-rs` binary identity — shell shims and script wrappers are rejected).
+  2. Its `KERN_PROCARGS2` argv has exact `argc == 8`:
+     `[<verified_disclaimer_abs_path>, "--pgroup", "--", <abs_patmat_rs_path_canonicalizing_to_peer>, "mcp", "--manage", "--client", "claude-desktop"]`.
+  3. Non-MCP modes (`--exec`, `--ports-only`, `--responsible`), direct launch (0 hops), duplicate helpers, shell-launched `disclaimer`, extra/missing/reordered arguments, wrong client IDs, or non-matching peer paths are all rejected (`tools/list -> []`, `auth_denied`).
+  4. Bare Mach-O signing is verified via `Security.framework` (Developer ID, non-ad-hoc, `signing_id = disclaimer`, Team `Q6L2SF6YDW`, on-disk vs running CDHash consistency without requiring `CFBundleIdentifier` or hardcoding CDHashes across versions).
+- **Same Team ID never grants access.** Both Claude Code CLI (`~/.local/share/claude/versions/*`, signing ID `com.anthropic.claude-code`) and `~/Applications/Claude Code URL Handler.app` (bundle ID `com.anthropic.claude-code-url-handler`, signing ID `com.anthropic.claude-code`) are signed by Anthropic Team `Q6L2SF6YDW`, yet both are **unconditionally rejected** at pairing (`auth_denied`) and at runtime provenance (`tools/list -> []`, `ask_agent`/`get_result -> auth_denied`). `Claude Helper*.app` and other `Contents/Helpers/*` binaries also remain denied.
+- **Residual Risk (Codex Adjudication #234 — Hard Origin-Isolation Gate):** Static inspection of `Claude.app/Contents/Resources/app.asar` (`19.9903.1`) confirmed that BOTH the MCP launcher (`index.chunk-7rAXeZx9.js`) AND Artifact App `childProcess.spawn` under `full-access` (`index.chunk-CGx0ApBy.js` → `exports.bon = ff`) invoke `Contents/Helpers/disclaimer --pgroup -- ...` with caller-controlled command/args/pipes (alongside a shared `LocalMcpServerManager`). Therefore, process chain + signing + exact 8-arg argv alone CANNOT distinguish a `full-access` Artifact subprocess from the MCP launcher inside `Claude.app`. Until origin isolation is proven or enforced so non-MCP subprocess callers cannot drive management stdio or reuse the authorized MCP broker, treat Issue `#19` as **not approved for unrestricted production release** and keep untrusted Artifact `full-access` disabled when `claude-desktop` management is paired.
 - **No credentials in config files.** Pairing stores a 32-byte random token only in `~/.local/state/patmat/credentials/claude-desktop.token` (`0600`). Never copy tokens or secrets into `claude_desktop_config.json`.
 
 ## 2. Prerequisites (Human-Gated)
@@ -73,12 +81,12 @@ patmat manage connections
    cp -p "$HOME/Library/Application Support/Claude/claude_desktop_config.json" \
          "$HOME/Library/Application Support/Claude/claude_desktop_config.json.bak.$(date +%Y%m%d-%H%M%S)"
    ```
-2. **Merge** the `patmat-manage` server into `mcpServers` inside `~/Library/Application Support/Claude/claude_desktop_config.json`, preserving all unrelated top-level keys and unrelated MCP servers. Replace `/Users/nineofour/.local/bin/patmat` with the actual absolute path printed by `which patmat` (or `patmat manage pair`):
+2. **Merge** the `patmat-manage` server into `mcpServers` inside `~/Library/Application Support/Claude/claude_desktop_config.json`, preserving all unrelated top-level keys and unrelated MCP servers. Under policy v2, `"command"` MUST point directly to the verified absolute **`patmat-rs`** binary path (not a shell wrapper script) so `Contents/Helpers/disclaimer --pgroup -- <patmat-rs> mcp --manage --client claude-desktop` binds directly to the verified IPC peer:
    ```json
    {
      "mcpServers": {
        "patmat-manage": {
-         "command": "/Users/nineofour/.local/bin/patmat",
+         "command": "/path/to/verified/patmat-rs",
          "args": ["mcp", "--manage", "--client", "claude-desktop"]
        }
      }
@@ -94,12 +102,14 @@ Run these checks against both `herdr` and `hc` / Herdr app targets:
 
 1. **Observe real MCP launch chain**:
    ```bash
-   pgrep -fl "patmat.*--manage.*claude-desktop"
+   pgrep -fl "patmat-rs.*--manage.*claude-desktop"
    # Replace <PID> with the patmat-rs PID above:
    ps -o pid,ppid,lstart,command -p <PID>
-   ps -o pid,ppid,lstart,command -p $(ps -o ppid= -p <PID>)
+   PARENT=$(ps -o ppid= -p <PID> | tr -d ' ')
+   ps -o pid,ppid,lstart,command -p "$PARENT"
+   ps -o pid,ppid,lstart,command -p "$(ps -o ppid= -p "$PARENT" | tr -d ' ')"
    ```
-   Confirm the parent is `/Applications/Claude.app/Contents/MacOS/Claude` (or record the exact signed helper if different).
+   Confirm the exact 1-hop chain: `patmat-rs mcp --manage --client claude-desktop` ← `/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- <patmat-rs> mcp --manage --client claude-desktop` ← `/Applications/Claude.app/Contents/MacOS/Claude`.
 2. **Verify active connection**:
    ```bash
    patmat manage connections

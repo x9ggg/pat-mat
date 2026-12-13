@@ -987,19 +987,24 @@ fn antigravity_temp_home_symlink_preserving_registration_preview_merge_remove() 
     let exe = Path::new("/Users/example/.local/bin/patmat");
     let plan = PROFILE.registration(exe);
     validate_registration_plan(&plan).unwrap();
-    // MF-07: Shared `~/.gemini/config/mcp_config.json` must NOT be suggested for direct write
-    // until live `Antigravity.app` + `agy` CLI provenance rejection is observed and recorded.
+    // Ruling #234: Phase C live 2-host verification + `agy 1.5.30` shared-config denial approved
+    // `safe_to_suggest_shared_write: true` (suggestion only — never auto-writes shared config;
+    // keeps `policy_version = 1` so no re-pair is required).
     assert_eq!(
         plan.isolation,
         ConfigIsolation::SharedWithCli {
             shared_config_path: "~/.gemini/config/mcp_config.json".to_string(),
             shared_cli_name: "agy".to_string(),
-            safe_to_suggest_shared_write: false,
+            safe_to_suggest_shared_write: true,
         }
     );
     assert!(
         plan.reload_instructions
-            .contains("after confirming desktop-only `language_server` launch provenance")
+            .contains("suggestion only — `patmat` never auto-writes shared config")
+    );
+    assert!(
+        plan.reload_instructions
+            .contains("single-hop `language_server` policy")
     );
 
     // 1. Preview performs zero writes and reports symlink + preserved servers.

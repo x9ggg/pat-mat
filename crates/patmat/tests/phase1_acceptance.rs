@@ -34,12 +34,36 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desktop_common::mock_direct_launch_chain;
-use patmat::desktop::SigningPolicy;
+use desktop_common::{mock_helper_launch_chain, mock_process_node_with_role, mock_signed_sig};
 use patmat::desktop::claude::{
-    CLIENT_ID as CLAUDE_DESKTOP_ID, EXPECTED_BUNDLE_ID as CLAUDE_BUNDLE_ID,
-    EXPECTED_TEAM_ID as CLAUDE_TEAM_ID,
+    CLIENT_ID as CLAUDE_DESKTOP_ID, DISCLAIMER_HELPER_RELATIVE_PATH, DISCLAIMER_HELPER_SIGNING_ID,
+    EXPECTED_BUNDLE_ID as CLAUDE_BUNDLE_ID, EXPECTED_TEAM_ID as CLAUDE_TEAM_ID,
 };
+use patmat::desktop::{ProcessArgvRole, SigningPolicy, VerifiedChain};
+
+fn claude_disclaimer_chain(claude_app: &Path, patmat_bin: &Path) -> VerifiedChain {
+    let helper = mock_process_node_with_role(
+        0,
+        0,
+        0,
+        claude_app.join(DISCLAIMER_HELPER_RELATIVE_PATH),
+        true,
+        mock_signed_sig(
+            DISCLAIMER_HELPER_SIGNING_ID,
+            CLAUDE_TEAM_ID,
+            SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        Some(ProcessArgvRole::ClaudeDisclaimerMcp),
+    );
+    mock_helper_launch_chain(
+        claude_app,
+        CLAUDE_BUNDLE_ID,
+        CLAUDE_TEAM_ID,
+        vec![helper],
+        patmat_bin,
+    )
+}
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -859,14 +883,9 @@ fn phase1_concurrent_multi_client_daemon_sharing_ordering_and_validation() {
     ];
     let ops_env = [("HC_TERMINAL_ID", "t1")];
 
-    // Pair Claude Desktop with a full VerifiedChain fixture before concurrent startup.
+    // Pair Claude Desktop with a full v2 `Contents/Helpers/disclaimer` VerifiedChain fixture.
     let claude_app = sb.create_mock_app("Claude", CLAUDE_BUNDLE_ID, CLAUDE_TEAM_ID);
-    let claude_chain = mock_direct_launch_chain(
-        &claude_app,
-        CLAUDE_BUNDLE_ID,
-        CLAUDE_TEAM_ID,
-        &sb.patmat_bin(),
-    );
+    let claude_chain = claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
     sb.set_mock_chain(CLAUDE_DESKTOP_ID, &claude_chain);
 
     // 1. Concurrent cold-start across ordinary CLI, manage CLI, and pairing — MUST share ONE daemon.
@@ -1373,14 +1392,9 @@ fn phase1_timeout_disconnect_notification_failure_unknown_restart_and_partial_ou
     ];
     let ops_env = [("HC_TERMINAL_ID", "t1")];
 
-    // Pair Claude Desktop for disconnect/reconnect and partial-outage checks.
+    // Pair Claude Desktop (v2 1-hop `Contents/Helpers/disclaimer`) for disconnect/reconnect checks.
     let claude_app = sb.create_mock_app("Claude", CLAUDE_BUNDLE_ID, CLAUDE_TEAM_ID);
-    let claude_chain = mock_direct_launch_chain(
-        &claude_app,
-        CLAUDE_BUNDLE_ID,
-        CLAUDE_TEAM_ID,
-        &sb.patmat_bin(),
-    );
+    let claude_chain = claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
     sb.set_mock_chain(CLAUDE_DESKTOP_ID, &claude_chain);
     assert!(
         sb.run_cmd(

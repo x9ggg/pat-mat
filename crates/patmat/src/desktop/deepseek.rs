@@ -11,8 +11,9 @@
 //!
 //! Security boundaries (ruling #83 Parts 1 & 2):
 //! - Standalone from `dsh` CLI (`0.2.2-rc.5`): NEVER edits `~/.dsh/profiles/desktop/cordis.patch.yml`
-//!   and NEVER invents undocumented config file paths. Registration uses Desktop Settings UI
-//!   (`dsh-mcp-manager`) with zero credentials in config.
+//!   and NEVER invents undocumented config file paths. Registration uses the in-app Connectors UI
+//!   (`插件 -> 实验性插件 -> 启用连接器 (@deepseek-ai/dsh-client-ui-connectors) -> 插件 -> 连接器 -> 添加 MCP 服务器`)
+//!   with zero credentials in config.
 //! - Explicitly rejects `dsh` CLI, raw `node` (external or bundled `runtime/bin/node`), bundled
 //!   `runtime/cli/link-entry` (despite sharing Team ID `NAN929V4UM`), and non-utility Electron
 //!   helpers (Renderer, GPU, Plugin).
@@ -120,11 +121,11 @@ impl DesktopProfile for DeepSeekDesktopProfile {
             args: management_args(self.client_id()),
             format: RegistrationFormat::SettingsUi,
             isolation: ConfigIsolation::InAppSettingsOnly {
-                manager_hint: "DeepSeek Harness Desktop Settings (dsh-mcp-manager)".to_string(),
+                manager_hint: "DeepSeek Harness Desktop Connectors UI (插件 → 实验性插件 → 启用连接器 (@deepseek-ai/dsh-client-ui-connectors) → 插件 → 连接器 → 添加 MCP 服务器)".to_string(),
             },
             snippet: render_settings_ui_snippet(executable, self.client_id()),
-            reload_instructions: "Open DeepSeek Harness Desktop Settings -> MCP (dsh-mcp-manager) and add server `patmat-manage` with the exact Command and Args above (do NOT edit `~/.dsh/profiles/desktop/cordis.patch.yml`, CLI profiles, or invent config file paths), then reload MCP servers or restart DeepSeek Harness Desktop.".to_string(),
-            disable_instructions: "Disable or remove `patmat-manage` in DeepSeek Harness Desktop Settings -> MCP (dsh-mcp-manager), restart DeepSeek Harness Desktop to drop the stdio process, and run `patmat manage revoke deepseek-desktop`.".to_string(),
+            reload_instructions: "Open DeepSeek Harness Desktop: 插件 → 实验性插件 → 启用连接器 (@deepseek-ai/dsh-client-ui-connectors) → 插件 → 连接器 → 添加 MCP 服务器; choose transport `本地命令`, name `patmat-manage`, Command = verified absolute `patmat-rs` path, Args = `[\"mcp\",\"--manage\",\"--client\",\"deepseek-desktop\"]`, leave env/credentials empty, and confirm the \"运行本地命令？\" prompt to connect (do NOT manually edit `~/.dsh/profiles/desktop/cordis.patch.yml`, CLI profiles, or invent config file paths).".to_string(),
+            disable_instructions: "Toggle `patmat-manage` OFF in DeepSeek Harness Desktop (插件 → 连接器) to drop the active stdio connection live (`1 -> 0` without restarting), or delete it via `编辑 patmat-manage → 删除` (do NOT edit `~/.dsh/profiles/desktop/cordis.patch.yml`), and run `patmat manage revoke deepseek-desktop`.".to_string(),
         }
     }
 
@@ -307,15 +308,26 @@ mod tests {
         assert_eq!(plan.format, RegistrationFormat::SettingsUi);
         assert!(matches!(
             plan.isolation,
-            ConfigIsolation::InAppSettingsOnly { .. }
+            ConfigIsolation::InAppSettingsOnly { ref manager_hint }
+            if manager_hint.contains("@deepseek-ai/dsh-client-ui-connectors")
+                && manager_hint.contains("插件 → 实验性插件")
+                && manager_hint.contains("添加 MCP 服务器")
         ));
         assert!(plan.snippet.contains("Server name: patmat-manage"));
         assert!(
             plan.snippet
                 .contains("Args: mcp --manage --client deepseek-desktop")
         );
-        assert!(plan.reload_instructions.contains("dsh-mcp-manager"));
-        assert!(plan.reload_instructions.contains("do NOT edit"));
+        assert!(
+            plan.reload_instructions
+                .contains("@deepseek-ai/dsh-client-ui-connectors")
+        );
+        assert!(plan.reload_instructions.contains("本地命令"));
+        assert!(plan.reload_instructions.contains("do NOT manually edit"));
+        assert!(
+            plan.disable_instructions
+                .contains("编辑 patmat-manage → 删除")
+        );
         assert!(
             plan.disable_instructions
                 .contains("patmat manage revoke deepseek-desktop")

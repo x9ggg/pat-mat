@@ -17,10 +17,10 @@ use std::thread;
 use std::time::Duration;
 
 use patmat::desktop::{
-    ExpectedIdentity, InspectedBundle, OriginRequirementRecord, ProcessArgvRole, SigningPolicy,
-    VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode, classify_process_argv,
-    evaluate_origin_with_invariants, path_within_bundle, profile_for_client,
-    verify_stored_origin_record,
+    ExpectedIdentity, InspectedBundle, OriginRequirementRecord, PeerArgvContext, ProcessArgvRole,
+    SigningPolicy, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode,
+    classify_process_argv_with_context, evaluate_origin_with_invariants, path_within_bundle,
+    profile_for_client, verify_stored_origin_record,
 };
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
@@ -129,6 +129,22 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     fn patmat_sec_verify_static_bundle(
         bundle_path_utf8: *const libc::c_char,
+        bundle_id_out: *mut libc::c_char,
+        bundle_cap: usize,
+        signing_id_out: *mut libc::c_char,
+        signing_cap: usize,
+        team_id_out: *mut libc::c_char,
+        team_cap: usize,
+        cdhash_out: *mut libc::c_char,
+        cdhash_cap: usize,
+        flags_out: *mut u32,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    #[allow(clippy::too_many_arguments)]
+    fn patmat_sec_verify_static_executable(
+        exe_path_utf8: *const libc::c_char,
         bundle_id_out: *mut libc::c_char,
         bundle_cap: usize,
         signing_id_out: *mut libc::c_char,
@@ -1085,10 +1101,113 @@ fn verify_enclosing_bundle_matches_running(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn bare_executable_static_matches_running(
+    disk_bid: &str,
+    disk_sid: &str,
+    disk_team: &str,
+    disk_cdhash: &str,
+    disk_flags: u32,
+    running_bid: &str,
+    running_sid: &str,
+    running_team: &str,
+    running_cdhash: &str,
+) -> bool {
+    if (disk_flags & SEC_CODE_SIGNATURE_ADHOC) != 0 {
+        return false;
+    }
+    if running_sid.is_empty()
+        || running_team.is_empty()
+        || running_cdhash.is_empty()
+        || disk_cdhash.is_empty()
+    {
+        return false;
+    }
+    if disk_sid != running_sid || disk_team != running_team || disk_cdhash != running_cdhash {
+        return false;
+    }
+    // Bare Mach-O helpers (e.g. `Contents/Helpers/disclaimer`, `Contents/Resources/bin/language_server`)
+    // do not have a bound Info.plist (`disk_bid == ""`). Never require a non-empty `CFBundleIdentifier`
+    // and never alias `signing_id` as `bundle_id`; only reject if both are present and disagree.
+    if !running_bid.is_empty() && !disk_bid.is_empty() && running_bid != disk_bid {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn verify_bare_executable_matches_running(
+    canonical_exe: &Path,
+    running_bid: &str,
+    running_sid: &str,
+    running_team: &str,
+    running_cdhash: &str,
+) -> bool {
+    if running_sid.is_empty() || running_team.is_empty() || running_cdhash.is_empty() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(canonical_exe.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    let mut bid_buf = [0 as libc::c_char; 512];
+    let mut sid_buf = [0 as libc::c_char; 512];
+    let mut team_buf = [0 as libc::c_char; 128];
+    let mut cdhash_buf = [0 as libc::c_char; 128];
+    let mut flags: u32 = 0;
+    let mut err_buf = [0 as libc::c_char; 256];
+
+    let rc = unsafe {
+        patmat_sec_verify_static_executable(
+            c_path.as_ptr(),
+            bid_buf.as_mut_ptr(),
+            bid_buf.len(),
+            sid_buf.as_mut_ptr(),
+            sid_buf.len(),
+            team_buf.as_mut_ptr(),
+            team_buf.len(),
+            cdhash_buf.as_mut_ptr(),
+            cdhash_buf.len(),
+            &raw mut flags,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+
+    let disk_bid = unsafe { CStr::from_ptr(bid_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let disk_sid = unsafe { CStr::from_ptr(sid_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let disk_team = unsafe { CStr::from_ptr(team_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let disk_cdhash = unsafe { CStr::from_ptr(cdhash_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+
+    bare_executable_static_matches_running(
+        &disk_bid,
+        &disk_sid,
+        &disk_team,
+        &disk_cdhash,
+        flags,
+        running_bid,
+        running_sid,
+        running_team,
+        running_cdhash,
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn inspect_native_process_node(
     pid: i32,
     paired_bundle: &Path,
     c_req: &CString,
+    peer_argv_ctx: Option<&PeerArgvContext<'_>>,
 ) -> Option<VerifiedProcessNode> {
     let (start_before, ppid_before) = patmat_host::process::process_start_time_and_ppid(pid)?;
     if start_before == 0 {
@@ -1134,7 +1253,7 @@ fn inspect_native_process_node(
     let argv_role: Option<ProcessArgvRole> = if in_paired_bundle {
         read_native_process_argv(pid).and_then(|argv| {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            classify_process_argv(&canonical_executable, &refs)
+            classify_process_argv_with_context(&canonical_executable, &refs, peer_argv_ctx)
         })
     } else {
         None
@@ -1188,6 +1307,9 @@ fn inspect_native_process_node(
     // For processes executing from `<Bundle>.app/Contents/MacOS/<Exe>` inside the paired bundle
     // (main app, Aperitif helper, CodexCLI.app), verify the static on-disk `.app` bundle and
     // confirm its signing_id, team_id, cdhash, and sealed CFBundleIdentifier match the running PID.
+    // For bare Mach-O helpers outside `Contents/MacOS/` (e.g. `Contents/Helpers/disclaimer`,
+    // `Contents/Resources/bin/language_server`), verify on-disk static Developer ID validity and
+    // CDHash/signing_id/team_id consistency without requiring `CFBundleIdentifier` or aliasing it.
     if in_paired_bundle && signature.valid {
         if let Some(enclosing_bundle) = enclosing_app_bundle_for_executable(&canonical_executable) {
             let verified_bid = verify_enclosing_bundle_matches_running(
@@ -1207,13 +1329,28 @@ fn inspect_native_process_node(
                     signature.matches_paired_requirement = false;
                 }
             }
+        } else if !verify_bare_executable_matches_running(
+            &canonical_executable,
+            signature.bundle_id.as_deref().unwrap_or(""),
+            signature.signing_id.as_deref().unwrap_or(""),
+            signature.team_id.as_deref().unwrap_or(""),
+            signature.cdhash.as_deref().unwrap_or(""),
+        ) {
+            signature.valid = false;
+            signature.signing_policy = SigningPolicy::Unknown;
+            signature.matches_paired_requirement = false;
         }
     }
 
-    // Re-check kernel start time & ppid AFTER all signature, static bundle, and KERN_PROCARGS2
-    // checks to detect PID reuse / process replacement races.
+    // Re-check kernel start time, ppid, AND executable path AFTER all signature, static
+    // bundle/executable, and KERN_PROCARGS2 checks to detect PID reuse or `execve` races.
     let (start_after, ppid_after) = patmat_host::process::process_start_time_and_ppid(pid)?;
     if start_after != start_before || ppid_after != ppid_before {
+        return None;
+    }
+    let raw_exe_after = process_executable_path(pid)?;
+    let canonical_after = fs::canonicalize(Path::new(&raw_exe_after)).ok()?;
+    if canonical_after != canonical_executable {
         return None;
     }
 
@@ -1234,6 +1371,24 @@ fn collect_native_verified_chain(
     client_id: &str,
     req_rec: &OriginRequirementRecord,
 ) -> Result<VerifiedChain, PatmatError> {
+    let trusted_patmat_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok());
+    collect_native_verified_chain_with_trusted_exe(
+        peer_pid,
+        client_id,
+        req_rec,
+        trusted_patmat_exe.as_deref(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn collect_native_verified_chain_with_trusted_exe(
+    peer_pid: i32,
+    client_id: &str,
+    req_rec: &OriginRequirementRecord,
+    trusted_patmat_exe: Option<&Path>,
+) -> Result<VerifiedChain, PatmatError> {
     let c_req = CString::new(req_rec.designated_requirement.as_str()).map_err(|_| {
         PatmatError::new(
             ErrorCode::AuthDenied,
@@ -1243,7 +1398,7 @@ fn collect_native_verified_chain(
     })?;
     let paired_bundle = PathBuf::from(&req_rec.app_path);
 
-    let Some(peer) = inspect_native_process_node(peer_pid, &paired_bundle, &c_req) else {
+    let Some(peer) = inspect_native_process_node(peer_pid, &paired_bundle, &c_req, None) else {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!("cannot verify desktop IPC peer process {peer_pid} for {client_id}"),
@@ -1265,7 +1420,19 @@ fn collect_native_verified_chain(
             truncated = true;
             break;
         }
-        let Some(parent) = inspect_native_process_node(cur_ppid, &paired_bundle, &c_req) else {
+        // Only the direct parent of the kernel IPC peer receives `PeerArgvContext` (binding
+        // wrapper helpers like `Contents/Helpers/disclaimer` directly to the verified peer).
+        let direct_peer_ctx = if intermediates.is_empty() {
+            trusted_patmat_exe.map(|trusted| PeerArgvContext {
+                canonical_peer_executable: &peer.canonical_executable,
+                trusted_patmat_executable: trusted,
+            })
+        } else {
+            None
+        };
+        let Some(parent) =
+            inspect_native_process_node(cur_ppid, &paired_bundle, &c_req, direct_peer_ctx.as_ref())
+        else {
             truncated = true;
             break;
         };
@@ -1293,6 +1460,39 @@ fn collect_native_verified_chain(
 
     if anchor.is_none() {
         truncated = true;
+    }
+
+    // Re-verify peer process identity (start_time, ppid, canonical executable) after completing
+    // the ancestor walk so a peer `execve` / replacement mid-walk fails closed.
+    let Some((peer_start_after, peer_ppid_after)) =
+        patmat_host::process::process_start_time_and_ppid(peer_pid)
+    else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("desktop IPC peer process {peer_pid} exited during origin verification"),
+        )
+        .with_stage("auth"));
+    };
+    let Some(peer_exe_after) =
+        process_executable_path(peer_pid).and_then(|p| fs::canonicalize(Path::new(&p)).ok())
+    else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot re-verify desktop IPC peer executable for pid {peer_pid}"),
+        )
+        .with_stage("auth"));
+    };
+    if peer_start_after != peer.start_time_us
+        || peer_ppid_after != peer.ppid
+        || peer_exe_after != peer.canonical_executable
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop IPC peer process {peer_pid} changed identity during origin verification"
+            ),
+        )
+        .with_stage("auth"));
     }
 
     Ok(VerifiedChain {
@@ -2534,6 +2734,175 @@ mod tests {
             )),
             None
         );
+        assert_eq!(
+            enclosing_app_bundle_for_executable(Path::new(
+                "/Applications/Claude.app/Contents/Helpers/disclaimer"
+            )),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bare_macho_static_cdhash_consistency_allows_no_bundle_id_and_rejects_replacement() {
+        // Positive: bare Mach-O helper (`Info.plist=not bound` -> empty bundle_id) with matching
+        // signing_id, team_id, non-empty CDHash, and non-ad-hoc flags.
+        assert!(bare_executable_static_matches_running(
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+            0x0001_0000,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
+
+        // Negative: on-disk binary replaced (CDHash mismatch even with same signing_id & team_id).
+        assert!(!bare_executable_static_matches_running(
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "ffffffffffffffffffffffffffffffffffffffff",
+            0x0001_0000,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
+
+        // Negative: ad-hoc signature, empty CDHash, mismatched signing_id, or mismatched team_id.
+        assert!(!bare_executable_static_matches_running(
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+            SEC_CODE_SIGNATURE_ADHOC,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
+        assert!(!bare_executable_static_matches_running(
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "",
+            0x0001_0000,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "",
+        ));
+        assert!(!bare_executable_static_matches_running(
+            "",
+            "other-helper",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+            0x0001_0000,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
+        assert!(!bare_executable_static_matches_running(
+            "",
+            "disclaimer",
+            "2DC432GLL2",
+            "085a876578654cbd94659996471956894ba23eab",
+            0x0001_0000,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_inspect_verifies_live_claude_app_and_bare_disclaimer_when_installed() {
+        let app = Path::new("/Applications/Claude.app");
+        let disclaimer = app.join("Contents/Helpers/disclaimer");
+        if !app.is_dir() || !disclaimer.is_file() {
+            return;
+        }
+        let profile = profile_for_client("claude-desktop").expect("claude-desktop profile");
+        let expected = profile.expected_identity();
+        let canonical = fs::canonicalize(app).expect("canonical Claude.app");
+        let inspected =
+            inspect_native_app_bundle(&canonical, &canonical.to_string_lossy(), &expected)
+                .expect("Claude.app must pass native Developer ID bundle inspection");
+        assert_eq!(
+            inspected.bundle_id.as_deref(),
+            Some("com.anthropic.claudefordesktop")
+        );
+        assert_eq!(
+            inspected.signing_id.as_deref(),
+            Some("com.anthropic.claudefordesktop")
+        );
+        assert_eq!(inspected.team_id.as_deref(), Some("Q6L2SF6YDW"));
+
+        // Verify bare Mach-O `Contents/Helpers/disclaimer` via `patmat_sec_verify_static_executable`.
+        let canon_disclaimer = fs::canonicalize(&disclaimer).expect("canonical disclaimer");
+        assert_eq!(enclosing_app_bundle_for_executable(&canon_disclaimer), None);
+        let c_exe = CString::new(canon_disclaimer.to_string_lossy().as_bytes()).unwrap();
+        let mut bid = [0 as libc::c_char; 512];
+        let mut sid = [0 as libc::c_char; 512];
+        let mut team = [0 as libc::c_char; 128];
+        let mut cdhash = [0 as libc::c_char; 128];
+        let mut flags: u32 = 0;
+        let mut err = [0 as libc::c_char; 256];
+        let rc = unsafe {
+            patmat_sec_verify_static_executable(
+                c_exe.as_ptr(),
+                bid.as_mut_ptr(),
+                bid.len(),
+                sid.as_mut_ptr(),
+                sid.len(),
+                team.as_mut_ptr(),
+                team.len(),
+                cdhash.as_mut_ptr(),
+                cdhash.len(),
+                &raw mut flags,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "Contents/Helpers/disclaimer static executable verification failed: {}",
+            unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy()
+        );
+        let bid_s = unsafe { CStr::from_ptr(bid.as_ptr()) }.to_string_lossy();
+        let sid_s = unsafe { CStr::from_ptr(sid.as_ptr()) }.to_string_lossy();
+        let team_s = unsafe { CStr::from_ptr(team.as_ptr()) }.to_string_lossy();
+        let cdhash_s = unsafe { CStr::from_ptr(cdhash.as_ptr()) }.to_string_lossy();
+        assert_eq!(
+            bid_s, "",
+            "bare Mach-O disclaimer must NOT alias signing_id as bundle_id"
+        );
+        assert_eq!(sid_s, "disclaimer");
+        assert_eq!(team_s, "Q6L2SF6YDW");
+        assert!(!cdhash_s.is_empty());
+        assert_eq!(flags & SEC_CODE_SIGNATURE_ADHOC, 0);
+
+        // Positive & negative on-disk vs running CDHash consistency check.
+        assert!(verify_bare_executable_matches_running(
+            &canon_disclaimer,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            &cdhash_s,
+        ));
+        assert!(!verify_bare_executable_matches_running(
+            &canon_disclaimer,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "0000000000000000000000000000000000000000",
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -2593,6 +2962,130 @@ mod tests {
                 .all(|a| !a.contains("PATMAT_PROCARGS_SECRET_ENV")
                     && !a.contains("TOP_SECRET_ENV_DO_NOT_LEAK")),
             "environment block must never bleed into parsed argv"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_argv_classification_binds_wrapped_peer_and_rejects_unsigned_bare_exe() {
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fake_peer = tmp.path().join("patmat-rs");
+        fs::write(&fake_peer, b"not-a-signed-macho").expect("write fake peer");
+        let canon_peer = fs::canonicalize(&fake_peer).expect("canonical fake peer");
+        let other_peer = tmp.path().join("other-bin");
+        fs::write(&other_peer, b"other").expect("write other bin");
+        let canon_other = fs::canonicalize(&other_peer).expect("canonical other bin");
+
+        // Unsigned file MUST fail `verify_bare_executable_matches_running`.
+        assert!(!verify_bare_executable_matches_running(
+            &canon_peer,
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
+
+        // Spawn a real process whose KERN_PROCARGS2 carries the exact 8-arg disclaimer argv
+        // (verified via `read_native_process_argv`), and check `classify_process_argv_with_context`
+        // for matching peer, mismatched peer, untrusted peer, and substituted `argv[3]`.
+        let disclaimer_path = Path::new("/Applications/Claude.app/Contents/Helpers/disclaimer");
+        let peer_str = canon_peer.to_string_lossy().into_owned();
+        let other_str = canon_other.to_string_lossy().into_owned();
+        let mut sh = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 10",
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ])
+            .env("PATMAT_SECRET_ENV", "MUST_NOT_LEAK_ARGV")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let pid = sh.id() as i32;
+        let mut observed = None;
+        for _ in 0..40 {
+            if let Some(argv) = read_native_process_argv(pid) {
+                if argv.len() == 11 && argv[0] == "/bin/sh" {
+                    observed = Some(argv);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let _ = sh.kill();
+        let _ = sh.wait();
+
+        let observed = observed.expect("read native argv from /bin/sh");
+        assert!(
+            observed
+                .iter()
+                .all(|a| !a.contains("PATMAT_SECRET_ENV") && !a.contains("MUST_NOT_LEAK_ARGV"))
+        );
+        let disclaimer_slice: Vec<&str> = observed[3..].iter().map(String::as_str).collect();
+        assert_eq!(disclaimer_slice.len(), 8);
+
+        let matching_ctx = PeerArgvContext {
+            canonical_peer_executable: &canon_peer,
+            trusted_patmat_executable: &canon_peer,
+        };
+        assert_eq!(
+            classify_process_argv_with_context(
+                disclaimer_path,
+                &disclaimer_slice,
+                Some(&matching_ctx),
+            ),
+            Some(ProcessArgvRole::ClaudeDisclaimerMcp)
+        );
+
+        // Mismatched wrapped peer executable MUST return None.
+        let wrong_peer_ctx = PeerArgvContext {
+            canonical_peer_executable: &canon_other,
+            trusted_patmat_executable: &canon_other,
+        };
+        assert_eq!(
+            classify_process_argv_with_context(
+                disclaimer_path,
+                &disclaimer_slice,
+                Some(&wrong_peer_ctx),
+            ),
+            None
+        );
+
+        // Untrusted peer (matches argv[3] but differs from trusted daemon binary) MUST return None.
+        let untrusted_ctx = PeerArgvContext {
+            canonical_peer_executable: &canon_peer,
+            trusted_patmat_executable: &canon_other,
+        };
+        assert_eq!(
+            classify_process_argv_with_context(
+                disclaimer_path,
+                &disclaimer_slice,
+                Some(&untrusted_ctx),
+            ),
+            None
+        );
+
+        // Wrong argv[3] pointing to another real file on disk MUST return None.
+        let mut wrong_wrapped = disclaimer_slice.clone();
+        wrong_wrapped[3] = &other_str;
+        assert_eq!(
+            classify_process_argv_with_context(
+                disclaimer_path,
+                &wrong_wrapped,
+                Some(&matching_ctx),
+            ),
+            None
         );
     }
 

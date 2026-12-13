@@ -1835,7 +1835,11 @@ fn p0_a_product_bound_pairing_preserves_existing_cred_on_failure_and_rejects_leg
             stored_origin["signing_policy"],
             "apple_generic_developer_id"
         );
-        assert!(stored_origin["allowed_launch_chain"].is_object());
+        assert_eq!(stored_origin["allowed_launch_chain"]["policy_version"], 2);
+        assert_eq!(
+            stored_origin["allowed_launch_chain"]["allow_direct_launch"],
+            false
+        );
 
         let v1_json = serde_json::to_string(&json!({
             "version": 1,

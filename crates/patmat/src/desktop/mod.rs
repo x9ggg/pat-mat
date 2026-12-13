@@ -23,11 +23,13 @@ pub use profile::{
 };
 pub use provenance::{
     FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, ORIGIN_RECORD_VERSION, OriginRequirementRecord,
-    VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode, classify_process_argv,
+    PeerArgvContext, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode,
+    classify_process_argv, classify_process_argv_with_context, classify_process_argv_with_peer,
     evaluate_against_allowed_chain, evaluate_origin_with_invariants,
-    is_codex_aperitif_node_service_argv, is_codex_cli_app_server_argv,
-    is_forbidden_origin_basename, is_single_numeric_version_component, parse_codex_cli_subcommand,
-    path_within_bundle, relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
+    is_claude_disclaimer_mcp_argv_with_resolver, is_codex_aperitif_node_service_argv,
+    is_codex_cli_app_server_argv, is_forbidden_origin_basename,
+    is_single_numeric_version_component, parse_codex_cli_subcommand, path_within_bundle,
+    relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
     verify_stored_origin_record,
 };
 pub use registration::{

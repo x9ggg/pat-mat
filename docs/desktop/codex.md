@@ -20,23 +20,23 @@
 | 管理身份 | `mgr:codex-desktop`（`pane_id = null`、`session_id = null`） |
 | 管理 MCP 工具集 | 仅 `list_agents`、`ask_agent`、`get_result` |
 
-### 允许与拒绝的启动链
+### 允许与拒绝的启动链（`policy_version = 2`，严格有序双跳）
 
-- **允许**：
-  - 经 `Security.framework` 核验的 `/Applications/ChatGPT.app/Contents/MacOS/ChatGPT` 直接启动；
-  - 经 OpenAI Developer ID 签名的 `Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)`（`com.openai.codex.helper`，Team `2DC432GLL2`）单跳受控 helper。
+- **唯一允许（按 leaf → root 精确顺序，`allow_direct_launch = false`）**：
+  `patmat-rs` ← `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`（`CFBundleIdentifier = com.openai.codex.cli`，`kSecCodeInfoIdentifier = codex`，Team `2DC432GLL2`，经 `KERN_PROCARGS2` 验证真正顶层子命令为 `app-server`）← `Contents/Frameworks/Codex Framework.framework/Versions/<numeric-ver>/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)`（`CFBundleIdentifier = com.openai.codex.helper`，`kSecCodeInfoIdentifier = com.openai.codex.helper`，Team `2DC432GLL2`，单段纯数字版本号目录，经 `KERN_PROCARGS2` 验证同时具备 `--type=utility` 与 `--utility-sub-type=node.mojom.NodeService`）← `/Applications/ChatGPT.app/Contents/MacOS/ChatGPT`（`com.openai.codex`，Team `2DC432GLL2`）。
+  - 所有三个 Apple Developer ID 签名节点均执行动态 + 静态 `.app` bundle 一致性校验（`signing_id`、`team_id`、`cdhash` 与封印 `CFBundleIdentifier` 必须与运行进程一致）。
+  - 仅在该严格有序双跳链整体匹配且 `argv` 角色校验通过时，于 `hops[0]` 精确豁免 `codex` basename；`codex` 仍保留在全局 `FORBIDDEN_ORIGIN_BASENAMES` 中。
 - **强制拒绝（Fail-Closed）**：
+  - `ChatGPT.app` 直接启动（0 跳）、单跳（仅 `Aperitif` 或仅 `CodexCLI.app`）及逆序链（`[Aperitif, CodexCLI]`）；
   - 任何交互式 shell、终端宿主（`herdr` / `hc` / `tmux` / `zsh` 等）；
-  - 外部 `codex` CLI（例如 Homebrew 安装的 `/opt/homebrew/.../bin/codex`，即使拥有相同 OpenAI Team ID `2DC432GLL2`）；
-  - 应用包内未签名的 `Contents/Resources/codex-cli/bin/codex`（328 B `#!/bin/sh` 包装脚本，`code object is not signed at all`）；
-  - 应用包内 `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex` 及 `codex-code-mode-host`（不能仅凭位于 `.app` 路径前缀内或相同 Team ID 授予管理权限）；
-  - 未列入白名单的任意其他 helper（如 Renderer / GPU helper）或多跳嵌套链；
-  - 任何错误 Bundle ID（如 ChatGPT Work）或错误 Team ID 的配对请求。
+  - 外部 `codex` CLI（例如 Homebrew 安装的 `/opt/homebrew/.../bin/codex`，包括默认与 `--no-daemon`，即使拥有相同 OpenAI Team ID `2DC432GLL2`）；
+  - 应用包内未签名的 `Contents/Resources/codex-cli/bin/codex`（`#!/bin/sh` 包装脚本，`code object is not signed at all`）；
+  - `CodexCLI.app` 的非 `app-server` 模式（例如 `exec-server`、`exec`、`app-server proxy/daemon`、伪造 `-c x=app-server exec`）或 `Aperitif` 的非 `NodeService` 角色（如 `gpu-process`、`NetworkService`、`StorageService`）；
+  - 非纯数字版本目录或路径遍历（如 `Current`、`..`、`159.0-beta`）；
+  - 任何错误 Bundle ID、错误 Team ID、ad-hoc 或未签名进程。
 
-> **关于实机启动链的重要观察（人工验收前必读）：**
-> 对当前运行中的 `/Applications/ChatGPT.app`（`26.1209.41427`，build `40556`）的只读进程树检查显示，普通 `[mcp_servers.patmat]` 当前由以下启动链拉起：
-> `ChatGPT` → `Codex (Aperitif).app`（`--user-data-dir=.../Library/Application Support/Codex`）→ `CodexCLI.app/Contents/MacOS/codex app-server` → `patmat mcp`。
-> 由于 `CodexCLI.app/Contents/MacOS/codex` 的可执行文件名为 `codex`，公共层 P0-B 通用不变量（`FORBIDDEN_ORIGIN_BASENAMES`）与 `CodexDesktopProfile` 均会默认拒绝该 broker，直到人工实机验收确认 Codex 视图与 ChatGPT Work 之间存在可验证的隔离边界或专用启动链为止。**不得为绕过该限制而弱化签名校验或放开未签名脚本。**
+> **为什么 `safe_to_suggest_shared_write` 仍必须保持 `false`（裁决 #234）：**
+> Phase C 已在 `/Applications/ChatGPT.app`（`26.1209.41427`，build `40556`）实机验证了严格双跳链、Codex 视图并发 A/B 倒序问答与独立 `codex` CLI 拒绝；但实机观察到 `ChatGPT.app` 启动即拉起全局 `CodexCLI.app/.../codex app-server`，而 **ChatGPT Work 或其他共享 broker 无法冒用该通道的负例尚未实机验证（`UNVERIFIED`）**。因此代码继续保持 `safe_to_suggest_shared_write = false`，后续获授权补齐 Work/broker 隔离及默认 CLI / `--no-daemon` 负测前不得放开共享写入建议；若证实无法区分来源，运行时也必须拒绝该共享 broker。
 
 ## 2. 共享配置安全与注册片段（`~/.codex/config.toml`）
 
