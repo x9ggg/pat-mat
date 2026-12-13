@@ -42,6 +42,7 @@ use patmat_store::{
 };
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
 use crate::manage::{
@@ -986,7 +987,7 @@ fn collect_session_agents(
     out_agents: &mut Vec<DiscoveredAgent>,
     out_unavailable: &mut Vec<UnavailableSessionInfo>,
 ) {
-    let roster = match adapter.roster(&session, now_ms) {
+    let host_roster = match adapter.roster(&session, now_ms) {
         Ok(r) => r,
         Err(err) => {
             out_unavailable.push(UnavailableSessionInfo {
@@ -999,6 +1000,7 @@ fn collect_session_agents(
             return;
         }
     };
+    let roster = dsh::augment_roster(state, &session, host_roster);
 
     let (session_id, inst_by_pane) = {
         let mut store = state.store();
@@ -1278,31 +1280,31 @@ pub fn handle_ask_agent(
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let fresh_target = adapter
-        .inspect(
-            &HostAddress {
-                session: target_disc.session.clone(),
-                pane_id: target_disc.host_agent.pane_id.clone(),
-            },
-            now_utc_ms(),
-        )
-        .map_err(|e| {
-            let mapped = if e.code == ErrorCode::TargetNotFound {
-                PatmatError::new(
-                    ErrorCode::StaleInstance,
-                    format!(
-                        "{} is no longer live; the message was not delivered.",
-                        target_disc.entry.address
-                    ),
-                )
-                .with_stage("delivery")
-                .with_host(host_kind.as_str())
-                .with_target(&target_disc.entry.address)
-            } else {
-                e
-            };
-            RpcError::application(&mapped)
-        })?;
+    let target_addr = HostAddress {
+        session: target_disc.session.clone(),
+        pane_id: target_disc.host_agent.pane_id.clone(),
+    };
+    let fresh_target = match dsh::inspect_if_dsh(state, &target_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&target_addr, now_utc_ms()),
+    }
+    .map_err(|e| {
+        let mapped = if e.code == ErrorCode::TargetNotFound {
+            PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{} is no longer live; the message was not delivered.",
+                    target_disc.entry.address
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_disc.entry.address)
+        } else {
+            e
+        };
+        RpcError::application(&mapped)
+    })?;
 
     if !fresh_target.delivery_eligible {
         return Err(RpcError::application(
@@ -1504,7 +1506,8 @@ pub fn handle_ask_agent(
         target_label: target_display.clone(),
     };
 
-    let delivery_evidence = match adapter.deliver(&verified_target, &envelope) {
+    let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
+    {
         Ok(ev) => ev,
         Err(err) => {
             let err = err

@@ -6,13 +6,21 @@
 //! baseline host-normalized agent objects.
 
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_proto::{OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoResult, rpc_code};
+use patmat_proto::{
+    ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoResult, rpc_code,
+};
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
-pub fn handle_who(state: &DaemonState, peer: PeerCreds, params: Value) -> Result<Value, RpcError> {
+pub fn handle_who(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    peer: PeerCreds,
+    params: Value,
+) -> Result<Value, RpcError> {
     let parsed: OrdinaryParams<WhoArgs> = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
@@ -34,14 +42,17 @@ pub fn handle_who(state: &DaemonState, peer: PeerCreds, params: Value) -> Result
     let adapter = state.adapter(host_kind);
 
     // 1. Verify caller claims against live host evidence (no SQLite lock held).
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
     // 2. Fetch the roster strictly for the verified workspace session (no SQLite lock held).
-    let agents = adapter
+    let host_agents = adapter
         .roster(&caller.session, now)
         .map_err(|e| RpcError::application(&e))?;
+    let agents = dsh::augment_roster(state, &caller.session, host_agents);
 
     // 3. Reconcile workspace session and verified live instances in SQLite (short serialized write).
     {

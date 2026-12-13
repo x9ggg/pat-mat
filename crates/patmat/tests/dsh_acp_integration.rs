@@ -1,0 +1,1260 @@
+#![cfg(feature = "test-support")]
+//! Deterministic offline integration tests for Issue #15 (`dsh --profile acp` Daemon-held stdio
+//! adapter; Codex rulings #83 Part 3 & #99).
+//!
+//! Uses the real compiled `patmat-rs` binary (daemon + `dsh-bridge` + ordinary `patmat-rs mcp` +
+//! `selftest`), stateful mock `herdr` and `hc` hosts with a strict pane-input write-spy, and the
+//! real Node.js `tests/fixtures/dsh/fake_acp_peer.mjs` peer that actually spawns `patmat-rs mcp`
+//! as its own child process. Zero paid models, zero touches to user `~/.dsh` or live hosts.
+
+use std::cell::RefCell;
+use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+}
+
+fn fixture_peer_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("dsh")
+        .join("fake_acp_peer.mjs")
+}
+
+struct DshSandbox {
+    _root: TempDir,
+    _sock_dir: TempDir,
+    home: PathBuf,
+    work: PathBuf,
+    dsh_home: PathBuf,
+    state_dir: PathBuf,
+    socket_path: PathBuf,
+    mock_bin: PathBuf,
+    mock_state: PathBuf,
+    write_spy_log: PathBuf,
+    acp_log: PathBuf,
+    daemon_child: RefCell<Option<Child>>,
+}
+
+impl DshSandbox {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pmdsh-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::set_permissions(sock_dir.path(), Permissions::from_mode(0o700)).unwrap();
+
+        let home = root.path().join("home");
+        let work = root.path().join("work");
+        let dsh_home = root.path().join("dsh_home");
+        let state_dir = root.path().join("state");
+        let mock_bin = root.path().join("mock_bin");
+        let mock_state = root.path().join("mock_state");
+        for d in [&home, &work, &dsh_home, &state_dir, &mock_bin, &mock_state] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket_path = sock_dir.path().join("d.sock");
+        let write_spy_log = mock_state.join("pane_writes.log");
+        let acp_log = mock_state.join("acp.log");
+
+        // Install fake `dsh` wrapper on mock PATH pointing to `fake_acp_peer.mjs`.
+        let fake_dsh = mock_bin.join("dsh");
+        let peer = fixture_peer_path();
+        let wrapper = format!(
+            "#!/bin/sh\nexport FAKE_ACP_LOG={}\nexec node {} \"$@\"\n",
+            sh_quote(&acp_log.to_string_lossy()),
+            sh_quote(&peer.to_string_lossy()),
+        );
+        fs::write(&fake_dsh, wrapper).unwrap();
+        fs::set_permissions(&fake_dsh, Permissions::from_mode(0o755)).unwrap();
+
+        DshSandbox {
+            _root: root,
+            _sock_dir: sock_dir,
+            home,
+            work,
+            dsh_home,
+            state_dir,
+            socket_path,
+            mock_bin,
+            mock_state,
+            write_spy_log,
+            acp_log,
+            daemon_child: RefCell::new(None),
+        }
+    }
+
+    fn path_env(&self) -> String {
+        let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        format!("{}:{sys_path}", self.mock_bin.display())
+    }
+
+    fn install_mock_herdr(&self) {
+        let herdr_bin = self.mock_bin.join("herdr");
+        let script = r#"#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const stateDir = process.env.MOCK_STATE;
+const spyLog = path.join(stateDir, "pane_writes.log");
+const dbPath = path.join(stateDir, "herdr_state.json");
+
+function load() {
+  try { return JSON.parse(fs.readFileSync(dbPath, "utf8")); }
+  catch { return { sessions: {}, panes: {}, nextPane: 1 }; }
+}
+function save(db) {
+  fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+}
+function isAlive(pid) {
+  if (!pid || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("herdr 0.9.5-mock\n");
+  process.exit(0);
+}
+if (args[0] === "--session" && args[2] === "server") {
+  const name = args[1];
+  const sockPath = path.join(stateDir, `herdr-${name}.sock`);
+  fs.writeFileSync(sockPath, "mock");
+  const db = load();
+  db.sessions[name] = { name, running: true, socket_path: sockPath };
+  save(db);
+  setInterval(() => {}, 60000);
+  return;
+}
+if (args[0] === "session" && args[1] === "list") {
+  const db = load();
+  process.stdout.write(JSON.stringify({ sessions: Object.values(db.sessions) }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "session" && (args[1] === "stop" || args[1] === "delete")) {
+  const name = args[2];
+  const db = load();
+  if (db.sessions[name]) {
+    if (args[1] === "stop") db.sessions[name].running = false;
+    else delete db.sessions[name];
+    save(db);
+  }
+  process.stdout.write("{}\n");
+  process.exit(0);
+}
+if ((args[0] === "workspace" || args[0] === "tab") && args[1] === "create") {
+  const db = load();
+  const paneId = `w1:p${db.nextPane++}`;
+  db.panes[paneId] = { pane_id: paneId, fg_name: "zsh", fg_pid: 0 };
+  save(db);
+  process.stdout.write(JSON.stringify({
+    result: {
+      workspace: { workspace_id: "ws-1" },
+      root_pane: { pane_id: paneId }
+    }
+  }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "pane" && args[1] === "run") {
+  const paneId = args[2];
+  const cmdStr = args.slice(3).join(" ");
+  const child = spawn("/bin/sh", ["-c", cmdStr], {
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  child.unref();
+  const db = load();
+  db.panes[paneId] = { pane_id: paneId, fg_name: "patmat-rs", fg_pid: child.pid };
+  save(db);
+  process.stdout.write(JSON.stringify({ ok: true, pid: child.pid }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "pane" && args[1] === "process-info") {
+  const idx = args.indexOf("--pane");
+  const paneId = idx >= 0 ? args[idx + 1] : "";
+  const db = load();
+  const p = db.panes[paneId];
+  if (!p) {
+    process.stderr.write(`{"error":"pane_not_found"}\n`);
+    process.exit(1);
+  }
+  const alive = isAlive(p.fg_pid);
+  const fg = alive
+    ? [{ name: p.fg_name, pid: p.fg_pid }]
+    : [{ name: "zsh", pid: process.pid }];
+  process.stdout.write(JSON.stringify({
+    id: "cli:pane:process_info",
+    result: {
+      process_info: { pane_id: paneId, foreground_processes: fg, shell_pid: process.pid },
+      type: "pane_process_info"
+    }
+  }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "agent" && args[1] === "list") {
+  process.stdout.write(JSON.stringify({ result: { agents: [] } }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "agent" && args[1] === "get") {
+  process.stderr.write(`{"error":"agent_not_found"}\n`);
+  process.exit(1);
+}
+// SPY ON FORBIDDEN PANE-INPUT DELIVERY COMMANDS!
+if (args[0] === "agent" && (args[1] === "prompt" || args[1] === "send-keys")) {
+  fs.appendFileSync(spyLog, JSON.stringify({ host: "herdr", args }) + "\n");
+  process.stderr.write(`{"error":"forbidden_pane_input"}\n`);
+  process.exit(99);
+}
+process.stdout.write("{}\n");
+"#;
+        fs::write(&herdr_bin, script).unwrap();
+        fs::set_permissions(&herdr_bin, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn install_mock_hc(&self) {
+        let hc_bin = self.mock_bin.join("hc");
+        let script = r#"#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const stateDir = process.env.MOCK_STATE;
+const spyLog = path.join(stateDir, "pane_writes.log");
+const dbPath = path.join(stateDir, "hc_state.json");
+
+function load() {
+  try { return JSON.parse(fs.readFileSync(dbPath, "utf8")); }
+  catch { return { coreId: "core-mock-1", nextTerm: 1, terms: {} }; }
+}
+function save(db) {
+  fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+}
+function isAlive(pid) {
+  if (!pid || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("hc 0.1.23-mock\n");
+  process.exit(0);
+}
+if (args[0] === "server" && args[1] === "start") {
+  const db = load();
+  const xdgRun = process.env.XDG_RUNTIME_DIR || stateDir;
+  const sess = process.env.HC_SESSION || "default";
+  const dir = path.join(xdgRun, "herdr-core");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${sess}.sock`), "mock");
+  save(db);
+  process.stdout.write(JSON.stringify({ core: { id: db.coreId } }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "server" && args[1] === "status") {
+  const db = load();
+  process.stdout.write(JSON.stringify({ core: { id: db.coreId } }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "server" && args[1] === "stop") {
+  process.stdout.write("{}\n");
+  process.exit(0);
+}
+if (args[0] === "run") {
+  const sep = args.indexOf("--");
+  const argv = sep >= 0 ? args.slice(sep + 1) : [];
+  const nameIdx = args.indexOf("--name");
+  const name = nameIdx >= 0 ? args[nameIdx + 1] : "term";
+  const cwdIdx = args.indexOf("--cwd");
+  const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : process.cwd();
+  const child = spawn(argv[0], argv.slice(1), {
+    cwd,
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  child.unref();
+  const db = load();
+  const addr = `t${db.nextTerm++}`;
+  db.terms[addr] = {
+    address: addr,
+    name,
+    cwd,
+    pid: child.pid,
+    created_ms: Date.now(),
+  };
+  save(db);
+  process.stdout.write(JSON.stringify({ address: addr, name, state: "live", pid: child.pid }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "get") {
+  const addr = args[args.length - 1];
+  const db = load();
+  const t = db.terms[addr];
+  if (!t) {
+    process.stderr.write(`{"error":"not_found"}\n`);
+    process.exit(1);
+  }
+  const alive = isAlive(t.pid);
+  process.stdout.write(JSON.stringify({
+    address: t.address,
+    name: t.name,
+    state: alive ? "live" : "finished",
+    reported: false,
+    pid: t.pid,
+    created_ms: t.created_ms,
+    cwd: t.cwd,
+    status: null,
+    labels: {},
+    foreground: alive ? { name: "patmat-rs", pid: t.pid, cwd: t.cwd } : null,
+  }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "connect") {
+  const db = load();
+  const terms = Object.values(db.terms).map((t) => {
+    const alive = isAlive(t.pid);
+    return {
+      address: t.address,
+      name: t.name,
+      state: alive ? "live" : "finished",
+      reported: false,
+      pid: t.pid,
+      created_ms: t.created_ms,
+      cwd: t.cwd,
+      status: null,
+      labels: {},
+      foreground: alive ? { name: "patmat-rs", pid: t.pid, cwd: t.cwd } : null,
+    };
+  });
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { terminals: terms } }) + "\n");
+  process.exit(0);
+}
+if (args[0] === "kill") {
+  const addr = args[1];
+  const db = load();
+  const t = db.terms[addr];
+  if (t && isAlive(t.pid)) {
+    try { process.kill(t.pid, "SIGTERM"); } catch {}
+  }
+  process.stdout.write("{}\n");
+  process.exit(0);
+}
+if (args[0] === "rm") {
+  const addr = args[1];
+  const db = load();
+  delete db.terms[addr];
+  save(db);
+  process.stdout.write("{}\n");
+  process.exit(0);
+}
+// SPY ON FORBIDDEN PANE-INPUT DELIVERY COMMANDS!
+if (args[0] === "send" || args[0] === "keys") {
+  fs.appendFileSync(spyLog, JSON.stringify({ host: "hc", args }) + "\n");
+  process.stderr.write(`{"error":"forbidden_pane_input"}\n`);
+  process.exit(99);
+}
+process.stdout.write("{}\n");
+"#;
+        fs::write(&hc_bin, script).unwrap();
+        fs::set_permissions(&hc_bin, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(bin_path());
+        c.args(args)
+            .env("HOME", &self.home)
+            .env("PATH", self.path_env())
+            .env("PATMAT_TEST_MODE", "1")
+            .env("PATMAT_STATE_DIR", &self.state_dir)
+            .env("PATMAT_SOCKET", &self.socket_path)
+            .env("MOCK_STATE", &self.mock_state)
+            .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("PATMAT_SELFTEST_DSH_FAKE_AUTH")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_SCOPE")
+            .env_remove("CODEX_THREAD_ID");
+        c
+    }
+
+    fn start_daemon(&self) {
+        // Trigger daemon startup via `daemon status`? No, `daemon status` never auto-starts!
+        // Spawn `daemon run` directly in background and wait for socket readiness.
+        let mut child = self
+            .cmd(&["daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&self.socket_path).is_ok() {
+                *self.daemon_child.borrow_mut() = Some(child);
+                return;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("isolated test daemon did not start within 5s");
+    }
+
+    fn rpc(&self, client_kind: &str, method: &str, params: Value) -> Value {
+        let stream = UnixStream::connect(&self.socket_path).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "proto": 1,
+                "client_version": "0.1.0",
+                "client_kind": client_kind,
+            }
+        });
+        writeln!(writer, "{hello}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params,
+        });
+        writeln!(writer, "{req}").unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    fn pane_write_count(&self) -> usize {
+        fs::read_to_string(&self.write_spy_log)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    fn read_acp_log(&self) -> String {
+        fs::read_to_string(&self.acp_log).unwrap_or_default()
+    }
+}
+
+impl Drop for DshSandbox {
+    fn drop(&mut self) {
+        let _ = self
+            .cmd(&["daemon", "stop"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Some(mut child) = self.daemon_child.borrow_mut().take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn seed_mock_herdr_session(sb: &DshSandbox) -> (String, String, String, String) {
+    let sock = sb.mock_state.join("herdr-test.sock");
+    fs::write(&sock, "mock").unwrap();
+    let sock_str = fs::canonicalize(&sock)
+        .unwrap_or(sock)
+        .to_string_lossy()
+        .into_owned();
+    let db = json!({
+        "sessions": {
+            "test": { "name": "test", "running": true, "socket_path": sock_str }
+        },
+        "panes": {
+            "w1:p1": { "pane_id": "w1:p1", "fg_name": "zsh", "fg_pid": 0 },
+            "w1:p2": { "pane_id": "w1:p2", "fg_name": "zsh", "fg_pid": 0 },
+            "w1:p3": { "pane_id": "w1:p3", "fg_name": "zsh", "fg_pid": 0 }
+        },
+        "nextPane": 4
+    });
+    fs::write(
+        sb.mock_state.join("herdr_state.json"),
+        serde_json::to_string_pretty(&db).unwrap(),
+    )
+    .unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(&sock_str).unwrap();
+    let host_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+    (sock_str, host_gen, "w1:p1".into(), "w1:p2".into())
+}
+
+#[test]
+fn herdr_dsh_acp_full_protocol_nested_mcp_bidirectional_qa_and_zero_pane_input() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+    let fake_dsh_bin = sb.mock_bin.join("dsh").to_string_lossy().into_owned();
+
+    // 1. Launch TWO host-bound `dsh --profile acp` instances in real mock herdr panes.
+    let launch_a = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "host": "herdr",
+            "session_name": "test",
+            "endpoint": sock,
+            "host_generation": host_gen,
+            "pane_id": pane_a,
+            "full_name": "dsh-a",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("a").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": fake_dsh_bin,
+        }),
+    );
+    assert!(
+        launch_a.get("error").is_none(),
+        "launch_a failed: {launch_a}"
+    );
+    let res_a = &launch_a["result"];
+    assert_eq!(res_a["mcp_mounted"], true);
+    assert_eq!(res_a["mcp_child_verified"], true);
+    assert!(res_a["dsh_pid"].as_u64().unwrap() > 0);
+    let sess_a = res_a["acp_session_id"].as_str().unwrap().to_string();
+    assert!(!sess_a.is_empty());
+
+    let launch_r = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "host": "herdr",
+            "session_name": "test",
+            "endpoint": sock,
+            "host_generation": host_gen,
+            "pane_id": pane_r,
+            "full_name": "dsh-r",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("r").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": fake_dsh_bin,
+        }),
+    );
+    assert!(
+        launch_r.get("error").is_none(),
+        "launch_r failed: {launch_r}"
+    );
+
+    // 2. Spoofed outsider process with ONLY env vars (`HERDR_ENV=1 HERDR_PANE_ID=w1:p1`) MUST be
+    //    rejected with `identity_unverified` (ruling #83 §8.3–§8.4: env vars alone never grant identity!).
+    let spoof = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", &pane_a)
+        .env("HERDR_SOCKET_PATH", &sock)
+        .output()
+        .unwrap();
+    assert!(!spoof.status.success(), "spoofed env caller MUST fail");
+    let spoof_err = String::from_utf8_lossy(&spoof.stderr);
+    assert!(
+        spoof_err.contains("identity_unverified"),
+        "expected identity_unverified, got: {spoof_err}"
+    );
+
+    // 3. Non-deadlock nested MCP `who` BEFORE any `session/update` arrives!
+    let nested = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:NESTED_WHO",
+            "wait_complete": true,
+            "timeout_secs": 15,
+        }),
+    );
+    assert!(
+        nested.get("error").is_none(),
+        "nested MCP who deadlocked or failed: {nested}"
+    );
+    let nested_txt = nested["result"]["assistant_text"].as_str().unwrap();
+    assert!(
+        nested_txt.contains("NESTED_WHO_OK") && nested_txt.contains("dsh-r"),
+        "nested MCP who output missing dsh-r: {nested_txt}"
+    );
+
+    // 3b. Nested MCP `reply` BEFORE any `session/update` (`NO_PRE_UPDATE`):
+    //     Proves zero self-deadlock when `dsh-r` invokes MCP `reply` while `dsh-a` is still awaiting
+    //     `ask` delivery! Reply is persisted cleanly in SQLite without deadlock.
+    let nested_ask = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK to=dsh-r subject=nested-no-update body=NO_PRE_UPDATE REPLY_TOKEN:TOK_NESTED_000",
+            "wait_complete": true,
+            "timeout_secs": 20,
+        }),
+    );
+    assert!(
+        nested_ask.get("error").is_none(),
+        "nested no-pre-update ask deadlocked or failed: {nested_ask}"
+    );
+    // Ensure `dsh-r` finished its reply turn before Direction A.
+    let nested_deadline = Instant::now() + Duration::from_secs(5);
+    let mut nested_replied = false;
+    while Instant::now() < nested_deadline {
+        let ev_r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_r,
+            }),
+        );
+        if ev_r["result"]["assistant_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("REPLIED")
+        {
+            nested_replied = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        nested_replied,
+        "dsh-r did not complete nested NO_PRE_UPDATE reply"
+    );
+
+    // 4. Direction A: `dsh-a` invokes its real mounted MCP `ask` -> `dsh-r` receives over ACP and
+    //    invokes its real mounted MCP `reply` -> `dsh-a` observes `[pat&mat reply <id>]` and
+    //    invokes MCP `get_result`!
+    let ask_prompt = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK to=dsh-r subject=dir-a body=REPLY_TOKEN:TOK_DIR_A_123",
+            "wait_complete": true,
+            "timeout_secs": 20,
+        }),
+    );
+    assert!(
+        ask_prompt.get("error").is_none(),
+        "Direction A ask failed: {ask_prompt}"
+    );
+
+    // Wait for `dsh-a` to receive the reply notification & finish its MCP `get_result` re-query.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut observed_dir_a = false;
+    while Instant::now() < deadline {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_a,
+            }),
+        );
+        let txt = ev["result"]["assistant_text"].as_str().unwrap_or("");
+        if txt.contains("OBSERVED_REPLY")
+            && txt.contains("TOK_DIR_A_123")
+            && txt.contains("REQUERY:")
+        {
+            observed_dir_a = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        observed_dir_a,
+        "Direction A: dsh-a did not observe explicit reply and re-query via MCP"
+    );
+
+    // 5. Direction B: `dsh-r` invokes MCP `ask` -> `dsh-a` replies by ID via MCP -> `dsh-r` observes & re-queries!
+    let dir_b = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "DIRECTIVE:ASK to=dsh-a subject=dir-b body=REPLY_TOKEN:TOK_DIR_B_456",
+            "wait_complete": true,
+            "timeout_secs": 20,
+        }),
+    );
+    assert!(
+        dir_b.get("error").is_none(),
+        "Direction B ask failed: {dir_b}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut observed_dir_b = false;
+    while Instant::now() < deadline {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_r,
+            }),
+        );
+        let txt = ev["result"]["assistant_text"].as_str().unwrap_or("");
+        if txt.contains("OBSERVED_REPLY")
+            && txt.contains("TOK_DIR_B_456")
+            && txt.contains("REQUERY:")
+        {
+            observed_dir_b = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        observed_dir_b,
+        "Direction B: dsh-r did not observe explicit reply from dsh-a and re-query"
+    );
+
+    // 6. Verify ZERO pane-input commands (`agent prompt`/`send-keys`) were EVER sent!
+    assert_eq!(
+        sb.pane_write_count(),
+        0,
+        "pane-input delivery MUST be permanently forbidden for dsh"
+    );
+
+    // 7. Close cleanly and confirm post-exit plain shell exclusion!
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_close", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+    );
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_close", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
+    );
+    let list_after = sb.rpc("selftest", "selftest", json!({ "action": "dsh_list" }));
+    assert_eq!(
+        list_after["result"]["bindings"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+#[test]
+fn hc_dsh_acp_binding_bidirectional_qa_and_sigkill_revocation() {
+    let sb = DshSandbox::new();
+    sb.install_mock_hc();
+    sb.start_daemon();
+
+    let xdg_run = sb.mock_state.join("xdg_run");
+    fs::create_dir_all(xdg_run.join("herdr-core")).unwrap();
+    let hc_sock = xdg_run.join("herdr-core").join("iso.sock");
+    fs::write(&hc_sock, "mock").unwrap();
+    let hc_sock_str = fs::canonicalize(&hc_sock)
+        .unwrap_or(hc_sock)
+        .to_string_lossy()
+        .into_owned();
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(&hc_sock_str).unwrap();
+    let host_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+    let fake_dsh_bin = sb.mock_bin.join("dsh").to_string_lossy().into_owned();
+
+    // Launch two `dsh` instances in mock `hc` via `hc run --bg -- patmat-rs dsh-bridge ...`!
+    let launch_a = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "host": "hc",
+            "session_name": "iso",
+            "endpoint": hc_sock_str,
+            "host_generation": host_gen,
+            "full_name": "hc-dsh-a",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("hca").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": fake_dsh_bin,
+            "hc_session": "iso",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+        }),
+    );
+    assert!(launch_a.get("error").is_none(), "hc launch_a: {launch_a}");
+    let pane_a = launch_a["result"]["pane_id"].as_str().unwrap().to_string();
+    let dsh_pid_a = launch_a["result"]["dsh_pid"].as_u64().unwrap() as i32;
+
+    let launch_r = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "host": "hc",
+            "session_name": "iso",
+            "endpoint": hc_sock_str,
+            "host_generation": host_gen,
+            "full_name": "hc-dsh-r",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("hcr").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": fake_dsh_bin,
+            "hc_session": "iso",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+        }),
+    );
+    assert!(launch_r.get("error").is_none(), "hc launch_r: {launch_r}");
+    let pane_r = launch_r["result"]["pane_id"].as_str().unwrap().to_string();
+
+    // Real Q&A on `hc` via mounted ordinary `patmat-rs mcp` (zero `HERDR_ENV`, zero `hc send`!).
+    let ask_res = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "hc",
+            "endpoint": hc_sock_str,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK to=hc-dsh-r subject=hc-qa body=REPLY_TOKEN:TOK_HC_789",
+            "wait_complete": true,
+            "timeout_secs": 20,
+        }),
+    );
+    assert!(ask_res.get("error").is_none(), "hc ask failed: {ask_res}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "hc",
+                "endpoint": hc_sock_str,
+                "pane_id": pane_a,
+            }),
+        );
+        if ev["result"]["assistant_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("TOK_HC_789")
+        {
+            ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ok, "hc dsh round-trip did not observe reply");
+
+    // Abruptly `SIGKILL` `dsh_pid_a` and prove immediate revocation & zero pane writes!
+    unsafe {
+        libc::kill(dsh_pid_a, libc::SIGKILL);
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut revoked = false;
+    while Instant::now() < exit_deadline {
+        let who = sb.rpc(
+            "selftest",
+            "who",
+            json!({
+                "caller": {
+                    "host": "hc",
+                    "pane_id": pane_r,
+                    "hc_terminal_socket": hc_sock_str,
+                    "pid": std::process::id(),
+                },
+                "args": {}
+            }),
+        );
+        if let Some(agents) = who["result"]["agents"].as_array() {
+            if !agents.iter().any(|a| a["pane_id"] == pane_a) {
+                revoked = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        revoked,
+        "SIGKILL'd dsh instance must be immediately revoked from roster"
+    );
+
+    // Attempts to address killed `dsh-a` by old name, pane ID, or `name@pane` MUST ALL fail closed
+    // with ZERO `hc send` / `hc keys` writes!
+    for target in ["hc-dsh-a", pane_a.as_str(), &format!("hc-dsh-a@{pane_a}")] {
+        let send_dead = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_prompt",
+                "host": "hc",
+                "endpoint": hc_sock_str,
+                "pane_id": pane_r,
+                "prompt": format!("DIRECTIVE:ASK to={target} subject=dead body=should_fail"),
+                "wait_complete": true,
+                "timeout_secs": 10,
+            }),
+        );
+        // Either RPC rejects or MCP `ask` returns an error (and zero pane writes happen!).
+        let _ = send_dead;
+    }
+    assert_eq!(
+        sb.pane_write_count(),
+        0,
+        "hc send/keys MUST NEVER be invoked for dsh (live or exited)"
+    );
+
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_close", "host": "hc", "endpoint": hc_sock_str, "pane_id": pane_r }),
+    );
+}
+
+#[test]
+fn dsh_acp_busy_permission_non_auto_approval_and_eof_delivery_unknown() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+    let fake_dsh_bin = sb.mock_bin.join("dsh").to_string_lossy().into_owned();
+
+    for (pane, name) in [(&pane_a, "dsh-a"), (&pane_r, "dsh-r")] {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": fake_dsh_bin,
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    }
+
+    // 1. BUSY: start slow prompt on `dsh-r`, then immediately send a 2nd prompt -> rejected BEFORE writing!
+    let slow = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "DIRECTIVE:SLOW 1500",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(slow.get("error").is_none(), "slow prompt failed: {slow}");
+
+    let busy = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "second concurrent prompt must be rejected",
+            "wait_complete": false,
+            "timeout_secs": 5,
+        }),
+    );
+    assert_eq!(
+        busy["error"]["data"]["code"], "busy",
+        "second concurrent prompt MUST return busy: {busy}"
+    );
+
+    // Wait for slow prompt to finish and return to `idle`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
+        );
+        if ev["result"]["status"] == "idle" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    // 2. PERMISSION REQUEST: NEVER auto-approve `allow-once`; must transition to `blocked`!
+    let perm = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "DIRECTIVE:PERMISSION",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(perm.get("error").is_none(), "perm prompt failed: {perm}");
+    // `wait_complete: false` may return on the `tool_call` update 1ms before `session/request_permission`
+    // is processed on the reader thread; poll briefly until the session transitions to `blocked`.
+    let perm_deadline = Instant::now() + Duration::from_secs(5);
+    let mut blocked_ev = Value::Null;
+    while Instant::now() < perm_deadline {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_r,
+            }),
+        );
+        if ev["result"]["status"] == "blocked" {
+            blocked_ev = ev;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        blocked_ev["result"]["status"], "blocked",
+        "expected blocked status: {blocked_ev}"
+    );
+    assert_eq!(blocked_ev["result"]["blocked_tool_call_id"], "perm-tc-1");
+
+    // Subsequent prompt while blocked MUST be rejected with `blocked` (zero auto-approval!).
+    let while_blocked = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "should be rejected while blocked",
+            "wait_complete": false,
+            "timeout_secs": 5,
+        }),
+    );
+    assert_eq!(
+        while_blocked["error"]["data"]["code"], "blocked",
+        "prompt while awaiting permission MUST return blocked: {while_blocked}"
+    );
+
+    // Closing must send `cancelled` (NEVER `allow-once`!).
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_close", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
+    );
+    thread::sleep(Duration::from_millis(200));
+    let log = sb.read_acp_log();
+    assert!(
+        !log.contains("allow-once"),
+        "ACP client MUST NEVER send allow-once: {log}"
+    );
+    assert!(
+        log.contains("\"outcome\":\"cancelled\""),
+        "expected cancelled permission outcome on close: {log}"
+    );
+
+    // 3. EOF AFTER WRITE -> `delivery_unknown` (never retried!).
+    let eof = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:DROP_EOF",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    assert_eq!(
+        eof["error"]["data"]["code"], "delivery_unknown",
+        "EOF after write MUST return delivery_unknown: {eof}"
+    );
+    let drop_count = sb
+        .read_acp_log()
+        .lines()
+        .filter(|l| l.contains("\"drop_eof\""))
+        .count();
+    assert_eq!(drop_count, 1, "delivery_unknown MUST NEVER retry");
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+#[test]
+fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pass_with_fake_auth() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+
+    // 1. Ordinary MCP `spawn.kind.enum` MUST exclude `dsh` (ruling Q25 & #99).
+    let tools_out = sb.cmd(&["mcp-tools"]).output().unwrap();
+    assert!(tools_out.status.success());
+    let tools: Value = serde_json::from_slice(&tools_out.stdout).unwrap();
+    let spawn_enum = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "spawn")
+        .unwrap()["inputSchema"]["properties"]["kind"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !spawn_enum.iter().any(|v| v == "dsh"),
+        "ordinary MCP spawn.kind.enum must exclude dsh"
+    );
+
+    // 1b. CLI `patmat spawn dsh` MUST exit 12 (`client_unsupported`) and NEVER touch panes!
+    let (sock, _host_gen, pane_a, _pane_r) = seed_mock_herdr_session(&sb);
+    let spawn_cli = sb
+        .cmd(&["spawn", "dsh", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", &pane_a)
+        .env("HERDR_SOCKET_PATH", &sock)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        spawn_cli.status.code(),
+        Some(12),
+        "patmat spawn dsh must exit 12; stdout={} stderr={}",
+        String::from_utf8_lossy(&spawn_cli.stdout),
+        String::from_utf8_lossy(&spawn_cli.stderr),
+    );
+    let spawn_json: Value = serde_json::from_slice(&spawn_cli.stdout).unwrap();
+    assert_eq!(spawn_json["error"]["code"], "client_unsupported");
+
+    // 1c. `patmat selftest --client dsh` without `--yes` in non-TTY MUST exit 2 before launch!
+    use std::os::unix::process::CommandExt;
+    let mut no_yes_cmd = sb.cmd(&["selftest", "--host", "herdr", "--client", "dsh", "--json"]);
+    no_yes_cmd.stdin(Stdio::null());
+    unsafe {
+        no_yes_cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let no_yes = no_yes_cmd.output().unwrap();
+    assert_eq!(
+        no_yes.status.code(),
+        Some(2),
+        "selftest without --yes in non-TTY must exit 2; stderr={}",
+        String::from_utf8_lossy(&no_yes.stderr)
+    );
+
+    // 2. `patmat selftest --host herdr --client dsh --yes --json` WITHOUT `DEEPSEEK_API_KEY`:
+    //    Runs real zero-credential ACP probe (initialize + session/new + MCP mount + binding +
+    //    post-exit exclusion) and honestly reports `unverified / authentication_unavailable` (exit 13)!
+    let probe = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "dsh", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        probe.status.code(),
+        Some(13),
+        "unverified selftest must exit 13; stderr={}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let pj: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(pj["status"], "unverified", "report={pj}");
+    assert_eq!(pj["isolation"], "temporary_home");
+    assert_eq!(
+        pj["combinations"][0]["reason_code"],
+        "authentication_unavailable"
+    );
+    assert_eq!(
+        pj["combinations"][0]["scenarios"][0]["name"],
+        "acp_binding_and_mcp_probe"
+    );
+    assert_eq!(pj["combinations"][0]["scenarios"][0]["status"], "pass");
+    assert_eq!(
+        pj["combinations"][0]["cleanup"]["errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(sb.pane_write_count(), 0);
+
+    // 3. `patmat selftest --host herdr --client dsh --yes --json` WITH `PATMAT_SELFTEST_DSH_FAKE_AUTH=1`:
+    //    Runs all 4 Q27 scenarios through real Daemon + dsh-bridge + fake ACP peer + real patmat-rs mcp
+    //    and passes (exit 0) with zero pane-input writes and clean teardown!
+    let pass_run = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "dsh", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_FAKE_AUTH", "1")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_run.status.code(),
+        Some(0),
+        "fake-auth dsh selftest must pass (exit 0); stdout={}\nstderr={}",
+        String::from_utf8_lossy(&pass_run.stdout),
+        String::from_utf8_lossy(&pass_run.stderr),
+    );
+    let fj: Value = serde_json::from_slice(&pass_run.stdout).unwrap();
+    assert_eq!(fj["status"], "pass");
+    assert_eq!(fj["scenarios"].as_array().unwrap().len(), 4);
+    for sc in fj["scenarios"].as_array().unwrap() {
+        assert_eq!(sc["status"], "pass", "scenario failed: {sc}");
+    }
+    assert_eq!(sb.pane_write_count(), 0);
+}

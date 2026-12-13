@@ -1,6 +1,7 @@
 //! Resident daemon server: lifetime `flock`, stale-socket validation, bounded IPC worker
 //! threads, same-UID handshake, periodic cleanup, and graceful shutdown (rulings Q1, Q4–Q10).
 
+pub mod dsh;
 pub mod handlers;
 pub mod state;
 
@@ -263,6 +264,7 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     // 7. Graceful shutdown: mark stopping (wakes all waiters immediately), drain active mutations
     //    within 60s and let woken waiters emit `daemon_stopping` (up to 2s), remove only our socket.
     state.request_stop();
+    state.dsh.shutdown_all();
     let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     while state.active_mutations.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(20));
