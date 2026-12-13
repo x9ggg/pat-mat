@@ -270,7 +270,7 @@ case "${{1:-}}" in
         fi
 
         # If this is Event 2 independent re-query prompt, call `patmat result` and print REQUERY_OK!
-        if grep -q 'Independent re-query ' <<<"$text" && [ "$mode" != "skip_requery" ]; then
+        if grep -q 'Independent re-query ' <<<"$text" && [ "$mode" != "skip_requery" ] && [ "$mode" != "skip_requery_and_fail_hc_rm" ]; then
           rq_nonce=$(printf '%s' "$text" | sed -n 's/.*Independent re-query \([A-Za-z0-9_-]*\).*/\1/p')
           ask_id=$(printf '%s' "$text" | sed -n 's/.*REQUERY_OK [A-Za-z0-9_-]* \([A-Za-z0-9_-]*\).*/\1/p')
           if [ -n "$rq_nonce" ] && [ -n "$ask_id" ]; then
@@ -290,10 +290,20 @@ case "${{1:-}}" in
           ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
           rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
           delay=0.05
-          if grep -q 'Selftest S3-A' <<<"$text"; then
+          if [ "$mode" = "forward_s3" ]; then
+            if grep -q 'Selftest S3-B' <<<"$text"; then
+              delay=0.35
+            elif grep -q 'Selftest S4' <<<"$text"; then
+              delay=0.45
+            fi
+          elif grep -q 'Selftest S3-A' <<<"$text"; then
             delay=0.35
           elif grep -q 'Selftest S4' <<<"$text"; then
             delay=0.45
+          fi
+          if [ -f "$state/dirty_repo_target" ]; then
+            dirty_file=$(cat "$state/dirty_repo_target")
+            printf 'unintended write\n' >"$dirty_file"
           fi
           if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
             (
@@ -431,7 +441,7 @@ case "${{1:-}}" in
   rm)
     addr=$2
     mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
-    if [ "$mode" = "fail_hc_rm" ] && [ "$addr" = "t1" ]; then
+    if ([ "$mode" = "fail_hc_rm" ] || [ "$mode" = "skip_requery_and_fail_hc_rm" ]) && [ "$addr" = "t1" ]; then
       printf '{{"error":{{"kind":"internal","message":"mock rm denied for %s"}}}}\n' "$addr" >&2
       exit 1
     fi
@@ -467,7 +477,7 @@ case "${{1:-}}" in
       ) >/dev/null 2>&1 &
     fi
 
-    if grep -q 'Independent re-query ' <<<"$text" && [ "$mode" != "skip_requery" ]; then
+    if grep -q 'Independent re-query ' <<<"$text" && [ "$mode" != "skip_requery" ] && [ "$mode" != "skip_requery_and_fail_hc_rm" ]; then
       rq_nonce=$(printf '%s' "$text" | sed -n 's/.*Independent re-query \([A-Za-z0-9_-]*\).*/\1/p')
       ask_id=$(printf '%s' "$text" | sed -n 's/.*REQUERY_OK [A-Za-z0-9_-]* \([A-Za-z0-9_-]*\).*/\1/p')
       if [ -n "$rq_nonce" ] && [ -n "$ask_id" ]; then
@@ -1207,4 +1217,211 @@ fn issue_14_other_clis_transport_workspace_root_requery_and_cleanup_regressions(
     );
     assert!(!cj["cleanup"]["errors"].as_array().unwrap().is_empty());
     assert!(!cj["cleanup"]["retained"].as_array().unwrap().is_empty());
+}
+
+/// Regression tests for MF-21 (existing-auth gate + `--workspace-root` repo diff check) and
+/// MF-22 (S3 forward reply order MUST fail + cleanup failure flips `unverified` -> `fail`):
+#[test]
+fn mf21_existing_auth_gate_repo_diff_and_mf22_forward_s3_and_unverified_cleanup_fail() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.install_mock_client("codex", "codex-cli 0.177.3-mock");
+    sb.install_mock_client("claude", "2.1.339-mock (Claude Code)");
+
+    // 1. MF-21 / ruling #147: In production mode (`PATMAT_TEST_MODE` unset) in non-TTY,
+    //    `--yes` ALONE (even with `--workspace-root`) MUST exit 2 with exact JSON error on stdout
+    //    and ZERO daemon/host/workspace side effects!
+    let prod_home = TempDir::new().unwrap();
+    let trusted_dir = prod_home.path().join("trusted");
+    fs::create_dir_all(&trusted_dir).unwrap();
+    for extra in [
+        vec![],
+        vec!["--workspace-root", trusted_dir.to_str().unwrap()],
+    ] {
+        let mut args = vec![
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ];
+        args.extend(extra);
+        let mut cmd = Command::new(sb.patmat_bin());
+        cmd.args(&args)
+            .env_clear()
+            .env("PATH", sb.path_env())
+            .env("HOME", prod_home.path())
+            .env("MOCK_STATE", &sb.mock_state)
+            .stdin(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "MF-21: --yes without --allow-existing-auth in non-TTY prod mode MUST exit 2; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "usage");
+        assert_eq!(doc["error"]["stage"], "selftest");
+        assert!(
+            doc["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-existing-auth")
+        );
+        assert!(
+            doc["error"]["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-existing-auth")
+        );
+        assert!(
+            !sb.mock_state.join("herdr.log").exists(),
+            "existing-auth gate must reject BEFORE any host command"
+        );
+        assert!(
+            fs::read_dir(&trusted_dir).unwrap().next().is_none(),
+            "existing-auth gate must reject BEFORE creating workspace"
+        );
+    }
+
+    // 2. MF-22: Scenario 3 (`concurrent_reverse_order`) MUST FAIL with `reply_order_not_reversed`
+    //    when replies arrive in forward order (`A` before `B`)!
+    fs::write(sb.mock_state.join("mock_mode"), "forward_s3").unwrap();
+    let fwd = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        fwd.status.code(),
+        Some(13),
+        "MF-22: forward S3 order MUST fail (exit 13); stdout={}",
+        String::from_utf8_lossy(&fwd.stdout)
+    );
+    let fj: Value = serde_json::from_slice(&fwd.stdout).unwrap();
+    assert_eq!(fj["status"], "fail");
+    let s3 = fj["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "concurrent_reverse_order")
+        .unwrap();
+    assert_eq!(s3["status"], "fail");
+    assert_eq!(s3["reason_code"], "reply_order_not_reversed");
+    assert_eq!(
+        s3["reply_order"],
+        serde_json::json!(["selftest-a", "selftest-b"])
+    );
+
+    // 3. MF-22: When a run finishes `unverified` (`skip_requery`) AND teardown hits `hc rm` error,
+    //    `run_combination` MUST flip `unverified` -> `fail` (`cleanup_failed`, exit 13)!
+    fs::write(
+        sb.mock_state.join("mock_mode"),
+        "skip_requery_and_fail_hc_rm",
+    )
+    .unwrap();
+    let unv_cln = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "claude", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(unv_cln.status.code(), Some(13));
+    let ucj: Value = serde_json::from_slice(&unv_cln.stdout).unwrap();
+    assert_eq!(
+        ucj["status"], "fail",
+        "MF-22: cleanup error on unverified run MUST flip status to fail: {ucj}"
+    );
+    assert_eq!(ucj["combinations"][0]["reason_code"], "cleanup_failed");
+    assert!(!ucj["cleanup"]["errors"].as_array().unwrap().is_empty());
+
+    // 4. MF-21: `--workspace-root` inside a git repository MUST detect unexpected repo changes
+    //    outside the run workspace, fail with `repo_modified`, and NEVER auto-clean the file!
+    fs::write(sb.mock_state.join("mock_mode"), "ok").unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q", repo_dir.path().to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let ws_root = repo_dir.path().join("target_ws");
+    fs::create_dir_all(&ws_root).unwrap();
+    fs::write(repo_dir.path().join(".gitignore"), "target_ws/\n").unwrap();
+    let _ = Command::new("git")
+        .args([
+            "-C",
+            repo_dir.path().to_str().unwrap(),
+            "config",
+            "user.name",
+            "Test",
+        ])
+        .status();
+    let _ = Command::new("git")
+        .args([
+            "-C",
+            repo_dir.path().to_str().unwrap(),
+            "config",
+            "user.email",
+            "t@example.com",
+        ])
+        .status();
+    let _ = Command::new("git")
+        .args(["-C", repo_dir.path().to_str().unwrap(), "add", ".gitignore"])
+        .status();
+    let _ = Command::new("git")
+        .args([
+            "-C",
+            repo_dir.path().to_str().unwrap(),
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .status();
+
+    let stray_file = repo_dir.path().join("unexpected-write.txt");
+    fs::write(
+        sb.mock_state.join("dirty_repo_target"),
+        stray_file.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+
+    let dirty = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "codex",
+            "--workspace-root",
+            ws_root.to_str().unwrap(),
+            "--yes",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        dirty.status.code(),
+        Some(13),
+        "MF-21: unexpected repo change under --workspace-root MUST fail (exit 13): stdout={}",
+        String::from_utf8_lossy(&dirty.stdout)
+    );
+    let dj: Value = serde_json::from_slice(&dirty.stdout).unwrap();
+    assert_eq!(dj["status"], "fail");
+    assert_eq!(dj["combinations"][0]["reason_code"], "repo_modified");
+    assert!(
+        stray_file.exists(),
+        "MF-21: selftest MUST NOT auto-reset or git-clean unexpected repo changes"
+    );
 }

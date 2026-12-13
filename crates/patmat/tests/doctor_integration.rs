@@ -361,3 +361,212 @@ fn doctor_reports_delivery_unknown_and_management_clients_and_matches_mcp_errors
     assert_eq!(cli_who_doc["error"]["host"], "herdr");
     assert!(cli_who_doc["error"]["next_step"].is_string());
 }
+
+/// Regression tests for MF-20 (Q26 strict 7-layer ordering + upfront active service-startup notice)
+/// and MF-19a (`ask --json` exit 6/7 durable `"data"` + `--json` parse error JSON output across CLI).
+#[test]
+fn mf20_doctor_layer_order_and_upfront_notice_and_mf19a_cli_json_contracts() {
+    let sb = DoctorSandbox::new();
+    // Custom mock `herdr` that supports `agent list`, `agent get`, and `agent prompt` returning
+    // `agent_prompt_stalled` (exit 7) or `agent_blocked` (exit 6) on demand!
+    let herdr_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+case "${1:-}" in
+  --version) printf 'herdr 0.9.5-mock\n' ;;
+  integration) printf 'claude: current (/mock)\ncodex: current (/mock)\n' ;;
+  session)
+    if [ "${2:-}" = list ]; then
+      printf '{"sessions":[{"name":"default","running":true,"socket_path":"%s/herdr.sock"}]}\n' "$state"
+    fi
+    ;;
+  agent)
+    case "${2:-}" in
+      list) cat "$state/agents.json" ;;
+      get)
+        target=$3
+        if [ "$target" = "w1:p1" ] || [ "$target" = "web" ]; then
+          printf '{"result":{"agent":{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-web"},"tokens":{"name":"web"}}}}\n'
+        elif [ "$target" = "w1:p2" ] || [ "$target" = "db" ]; then
+          printf '{"result":{"agent":{"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"idle","cwd":"/tmp/db","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-db"},"tokens":{"name":"db"}}}}\n'
+        else
+          printf '{"error":{"code":"not_found","message":"no agent"}}\n' >&2
+          exit 1
+        fi
+        ;;
+      prompt)
+        mode=$(cat "$state/prompt_mode" 2>/dev/null || echo stalled)
+        if [ "$mode" = "blocked" ]; then
+          printf '{"error":{"code":"agent_blocked","message":"waiting on approval"}}\n' >&2
+          exit 1
+        else
+          printf '{"error":{"code":"agent_prompt_stalled","message":"prompt stalled"}}\n' >&2
+          exit 1
+        fi
+        ;;
+    esac
+    ;;
+  pane)
+    printf '{"error":{"code":"not_found","message":"no pane"}}\n' >&2
+    exit 1
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), herdr_script);
+    fs::write(sb.mock_state.join("herdr.sock"), "mock").unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[
+          {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-web"},"tokens":{"name":"web"}},
+          {"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"idle","cwd":"/tmp/db","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-db"},"tokens":{"name":"db"}}
+        ]}}"#,
+    )
+    .unwrap();
+
+    // 1. MF-20: Active `doctor --json` MUST place checks in exact Q26 monotonic 7-layer order:
+    //    `install`, `version`, `daemon`, `host`, `identity`, `login`, `management`, with
+    //    `daemon_version` inside `version` BEFORE any `daemon` check!
+    let active_json = sb
+        .cmd(&["doctor", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", sb.mock_state.join("herdr.sock"))
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&active_json.stdout).unwrap();
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    let layer_rank = |l: &str| -> usize {
+        match l {
+            "install" => 0,
+            "version" => 1,
+            "daemon" => 2,
+            "host" => 3,
+            "identity" => 4,
+            "login" => 5,
+            "management" => 6,
+            other => panic!("unexpected doctor layer {other}"),
+        }
+    };
+    let mut prev_rank = 0usize;
+    let mut saw_daemon_version = false;
+    for chk in checks {
+        let l = chk["layer"].as_str().unwrap();
+        let rank = layer_rank(l);
+        assert!(
+            rank >= prev_rank,
+            "MF-20: doctor checks out of Q26 7-layer order (saw {l} after rank {prev_rank}): {checks:?}"
+        );
+        prev_rank = rank;
+        if l == "version" && chk["component"] == "daemon" {
+            saw_daemon_version = true;
+        }
+    }
+    assert!(
+        saw_daemon_version,
+        "expected version/daemon check in active doctor output"
+    );
+
+    // 2. MF-20: Non-JSON active `doctor` prints upfront active service-startup notice on stdout
+    //    as the very first line; `--no-start` does NOT print the active startup notice.
+    let active_txt = sb
+        .cmd(&["doctor"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", sb.mock_state.join("herdr.sock"))
+        .output()
+        .unwrap();
+    let first_line = String::from_utf8_lossy(&active_txt.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        first_line.contains("active check may start the patmat daemon"),
+        "MF-20: expected upfront active startup notice as first line, got: {first_line:?}"
+    );
+    let passive_txt = sb.cmd(&["doctor", "--no-start"]).output().unwrap();
+    let passive_stdout = String::from_utf8_lossy(&passive_txt.stdout);
+    assert!(!passive_stdout.contains("active check may start the patmat daemon"));
+
+    // 3. MF-19a: `ask --json` hitting `agent_prompt_stalled` (exit 7) and `agent_blocked` (exit 6)
+    //    MUST include the durable `RequestRecord` in `"data"` alongside `"ok": false` and `"error"`.
+    for (mode, exp_exit, exp_code, exp_deliv) in [
+        ("stalled", 7, "delivery_unknown", "unknown"),
+        ("blocked", 6, "blocked", "failed"),
+    ] {
+        fs::write(sb.mock_state.join("prompt_mode"), mode).unwrap();
+        let mut child = sb
+            .cmd(&["ask", "db", "-s", "mf19-test", "--json"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .env("HERDR_SOCKET_PATH", sb.mock_state.join("herdr.sock"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"hello mf19")
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exp_exit),
+            "mode={mode}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["error"]["code"], exp_code);
+        assert!(
+            j["data"].is_object(),
+            "MF-19a: ask --json exit {exp_exit} MUST include durable data object: {j}"
+        );
+        assert_eq!(j["data"]["id"], j["error"]["request_id"]);
+        assert_eq!(j["data"]["delivery"], exp_deliv);
+        assert_eq!(j["data"]["to"]["pane_id"], "w1:p2");
+    }
+
+    // 4. MF-19a: Parse errors across ALL JSON-capable CLI commands emit one structured JSON error
+    //    on stdout regardless of whether `--json` appears BEFORE or AFTER the bad flag!
+    for args in [
+        vec!["who", "--json", "--bad"],
+        vec!["who", "--bad", "--json"],
+        vec!["doctor", "--bad", "--json"],
+        vec!["spawn", "codex", "--bad", "--json"],
+        vec!["dismiss", "foo", "--bad", "--json"],
+        vec!["ask", "--bad", "--json"],
+        vec!["card", "--bad", "--json"],
+        vec!["tell", "--bad", "--json"],
+        vec!["daemon", "status", "--json", "--bad"],
+        vec!["daemon", "status", "--bad", "--json"],
+        vec!["reply", "--bad", "--json"],
+        vec!["result", "--bad", "--json"],
+    ] {
+        let out = sb.cmd(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "parse error must exit 2: {args:?}"
+        );
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "MF-19a: {args:?} MUST emit valid JSON error on stdout (err={e}): stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(j["ok"], false, "expected ok:false for {args:?}: {j}");
+        assert_eq!(
+            j["error"]["code"], "usage",
+            "expected usage error for {args:?}: {j}"
+        );
+    }
+}

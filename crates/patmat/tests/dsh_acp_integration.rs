@@ -894,15 +894,12 @@ fn hc_dsh_acp_binding_bidirectional_qa_and_sigkill_revocation() {
     while Instant::now() < exit_deadline {
         let who = sb.rpc(
             "selftest",
-            "who",
+            "selftest",
             json!({
-                "caller": {
-                    "host": "hc",
-                    "pane_id": pane_r,
-                    "hc_terminal_socket": hc_sock_str,
-                    "pid": std::process::id(),
-                },
-                "args": {}
+                "action": "dsh_who",
+                "host": "hc",
+                "endpoint": hc_sock_str,
+                "pane_id": pane_r,
             }),
         );
         if let Some(agents) = who["result"]["agents"].as_array() {
@@ -1256,5 +1253,197 @@ fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pas
     for sc in fj["scenarios"].as_array().unwrap() {
         assert_eq!(sc["status"], "pass", "scenario failed: {sc}");
     }
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+/// Regression tests for MF-01, MF-17, and MF-21 (`dsh` isolated HOME):
+/// 1. MF-01: `client_kind = "selftest"` from a non-descendant PID MUST be rejected with
+///    `identity_unverified` on `who`, `ask`, `reply`, `tell`, `card`, and `get_result`.
+/// 2. MF-17: When `dsh-a` is `Working` (`DIRECTIVE:SLOW`), an incoming reply notification
+///    (`deliver_acp`) waits cleanly for `Idle` instead of dropping Event 1 with `acp_session_busy`,
+///    and verified delivered prompts appear in `AcpTranscriptSnapshot.delivered_prompts`.
+/// 3. MF-21: Passing `isolated_home` isolates `HOME` for the spawned `dsh --profile acp` child
+///    so it does NOT inherit the user's real `$HOME`.
+#[test]
+fn mf01_selftest_provenance_enforced_mf17_busy_reply_waits_and_mf21_isolated_home() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+
+    // Install a small wrapper around `fake_acp_peer.mjs` that also logs `process.env.HOME`
+    // into `sb.mock_state/observed_dsh_home.txt` so we prove MF-21 `HOME` isolation end-to-end.
+    let home_probe_log = sb.mock_state.join("observed_dsh_home.txt");
+    let fake_dsh = sb.mock_bin.join("dsh");
+    let peer = fixture_peer_path();
+    let wrapper = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$HOME\" >> {}\nexport FAKE_ACP_LOG={}\nexec node {} \"$@\"\n",
+        sh_quote(&home_probe_log.to_string_lossy()),
+        sh_quote(&sb.acp_log.to_string_lossy()),
+        sh_quote(&peer.to_string_lossy()),
+    );
+    fs::write(&fake_dsh, wrapper).unwrap();
+    fs::set_permissions(&fake_dsh, Permissions::from_mode(0o755)).unwrap();
+
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+    let iso_home_a = sb.dsh_home.join("iso_home_a");
+    let iso_home_r = sb.dsh_home.join("iso_home_r");
+    fs::create_dir_all(&iso_home_a).unwrap();
+    fs::create_dir_all(&iso_home_r).unwrap();
+
+    for (pane, name, iso_h) in [
+        (&pane_a, "dsh-a", &iso_home_a),
+        (&pane_r, "dsh-r", &iso_home_r),
+    ] {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "isolated_home": iso_h.to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": fake_dsh.to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    }
+
+    // 1. MF-21: Confirm `dsh --profile acp` inherited the isolated HOME, NOT `sb.home`!
+    let homes = fs::read_to_string(&home_probe_log).unwrap_or_default();
+    let home_lines: Vec<&str> = homes.lines().collect();
+    assert!(
+        home_lines
+            .iter()
+            .any(|l| *l == iso_home_a.to_string_lossy()),
+        "expected dsh-a HOME to be {}, got {home_lines:?}",
+        iso_home_a.display()
+    );
+    assert!(
+        home_lines
+            .iter()
+            .any(|l| *l == iso_home_r.to_string_lossy()),
+        "expected dsh-r HOME to be {}, got {home_lines:?}",
+        iso_home_r.display()
+    );
+    assert!(
+        !home_lines.iter().any(|l| *l == sb.home.to_string_lossy()),
+        "dsh must NEVER inherit user HOME when isolated_home is set: {home_lines:?}"
+    );
+
+    // 2. MF-01: Non-descendant IPC client sending `client_kind="selftest"` MUST be rejected with
+    //    `identity_unverified` across `who`, `ask`, `reply`, `tell`, `card`, and `get_result`!
+    let spoof_caller = json!({
+        "host": "herdr",
+        "pane_id": pane_a,
+        "socket_path": sock,
+        "pid": std::process::id(),
+    });
+    for (idx, (method, args)) in [
+        ("who", json!({})),
+        (
+            "ask",
+            json!({ "to": "dsh-r", "subject": "spoof", "body": "should fail" }),
+        ),
+        ("tell", json!({ "to": "dsh-r", "body": "should fail" })),
+        ("card", json!({ "doing": "spoofed" })),
+        (
+            "reply",
+            json!({ "re": "dsh-a-00000000000000000000000000000001", "body": "spoof" }),
+        ),
+        (
+            "get_result",
+            json!({ "id": "dsh-a-00000000000000000000000000000001", "wait_seconds": 0 }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op_id = format!("op_{:032x}", idx + 1);
+        let resp = sb.rpc(
+            "selftest",
+            method,
+            json!({
+                "operation_id": op_id,
+                "caller": spoof_caller,
+                "args": args,
+            }),
+        );
+        assert_eq!(
+            resp["error"]["data"]["code"], "identity_unverified",
+            "MF-01: client_kind=selftest from non-descendant PID MUST fail {method} with identity_unverified; got {resp}"
+        );
+    }
+
+    // 3. MF-17: Trigger an ask from `dsh-a` -> `dsh-r` while immediately making `dsh-a` busy
+    //    (`DIRECTIVE:SLOW 500`) right as `dsh-r` replies; verify reply notification waits cleanly
+    //    for `dsh-a` to return to `Idle` and records `[pat&mat reply ...]` in `delivered_prompts`!
+    let ask_prompt = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK to=dsh-r subject=mf17-busy body=REPLY_TOKEN:TOK_MF17_BUSY",
+            "wait_complete": true,
+            "timeout_secs": 15,
+        }),
+    );
+    assert!(
+        ask_prompt.get("error").is_none(),
+        "ask failed: {ask_prompt}"
+    );
+    // Immediately occupy `dsh-a` with a short `SLOW 400` turn so `dsh-r`'s reply arrives while
+    // `dsh-a` is `Working` (or right around the transition).
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:SLOW 400",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delivered_in_snapshot = false;
+    while Instant::now() < deadline {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_a,
+            }),
+        );
+        if let Some(prompts) = ev["result"]["delivered_prompts"].as_array() {
+            if prompts.iter().any(|p| {
+                let s = p.as_str().unwrap_or("");
+                s.contains("[pat&mat reply ") && s.contains("TOK_MF17_BUSY")
+            }) {
+                delivered_in_snapshot = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        delivered_in_snapshot,
+        "MF-17: busy reply notification must wait for idle and record verified reply envelope in delivered_prompts"
+    );
     assert_eq!(sb.pane_write_count(), 0);
 }

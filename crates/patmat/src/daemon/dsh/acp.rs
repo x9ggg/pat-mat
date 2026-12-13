@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 const MAX_ACP_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
 const MAX_TOOL_CALLS_RETAINED: usize = 256;
+const MAX_DELIVERED_PROMPTS_RETAINED: usize = 128;
 
 /// Live state machine of one ACP session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +80,10 @@ pub struct AcpTranscriptSnapshot {
     pub prompt_count: u64,
     pub tool_calls: Vec<AcpToolCallEvent>,
     pub assistant_text: String,
+    /// Verified ACP-delivered incoming prompt envelopes (recorded ONLY after ACP confirms
+    /// delivery; never populated on pre-delivery rejection or `delivery_unknown`; MF-17).
+    #[serde(default)]
+    pub delivered_prompts: Vec<String>,
     pub blocked_tool_call_id: Option<String>,
     pub last_stop_reason: Option<String>,
     pub last_error: Option<String>,
@@ -138,6 +143,7 @@ struct AcpInner {
     pending_control: HashMap<u64, RpcOutcome>,
     tool_calls: Vec<AcpToolCallEvent>,
     assistant_text: String,
+    delivered_prompts: Vec<String>,
     last_stop_reason: Option<String>,
     last_error: Option<String>,
 }
@@ -155,9 +161,17 @@ impl AcpInner {
             pending_control: HashMap::new(),
             tool_calls: Vec::new(),
             assistant_text: String::new(),
+            delivered_prompts: Vec::new(),
             last_stop_reason: None,
             last_error: None,
         }
+    }
+
+    fn record_delivered_prompt(&mut self, text: &str) {
+        if self.delivered_prompts.len() >= MAX_DELIVERED_PROMPTS_RETAINED {
+            self.delivered_prompts.remove(0);
+        }
+        self.delivered_prompts.push(text.to_string());
     }
 
     fn bump_seq(&mut self) {
@@ -274,6 +288,7 @@ impl AcpClient {
             prompt_count: g.prompt_count,
             tool_calls: g.tool_calls.clone(),
             assistant_text: g.assistant_text.clone(),
+            delivered_prompts: g.delivered_prompts.clone(),
             blocked_tool_call_id,
             last_stop_reason: g.last_stop_reason.clone(),
             last_error: g.last_error.clone(),
@@ -581,6 +596,7 @@ impl AcpClient {
                                 .get("stopReason")
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
+                            g.record_delivered_prompt(text);
                             AcpPromptDelivery::Delivered {
                                 execution: ExecutionState::TurnEnded,
                                 stop_reason,
@@ -607,6 +623,7 @@ impl AcpClient {
                                 }
                             } else if g.inflight_saw_progress {
                                 // Turn started and then errored after prompt was delivered.
+                                g.record_delivered_prompt(text);
                                 AcpPromptDelivery::Delivered {
                                     execution: ExecutionState::TurnEnded,
                                     stop_reason: Some("error".into()),
@@ -629,14 +646,17 @@ impl AcpClient {
                 ref tool_call_id, ..
             } = g.state
             {
+                let tc_id = tool_call_id.clone();
+                g.record_delivered_prompt(text);
                 return AcpPromptDelivery::Delivered {
                     execution: ExecutionState::Blocked,
                     stop_reason: None,
-                    blocked_tool_call_id: Some(tool_call_id.clone()),
+                    blocked_tool_call_id: Some(tc_id),
                 };
             }
 
             if g.inflight_saw_progress {
+                g.record_delivered_prompt(text);
                 return AcpPromptDelivery::Delivered {
                     execution: ExecutionState::Started,
                     stop_reason: None,
@@ -944,12 +964,17 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
         }
     }
 
-    match kind {
+    // MF-17 / Q17: Only correlated turn-execution updates count as prompt admission progress;
+    // uncorrelated metadata notifications (`available_commands_update`, `config_option_update`, etc.)
+    // MUST NEVER confirm prompt delivery.
+    let is_turn_progress = match kind {
         "agent_message_chunk" => {
             if let Some(txt) = update.pointer("/content/text").and_then(Value::as_str) {
                 g.append_assistant_text(txt);
             }
+            true
         }
+        "agent_thought_chunk" => true,
         "tool_call" => {
             let tool_call_id = update
                 .get("toolCallId")
@@ -976,6 +1001,7 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
                     output_text: None,
                 });
             }
+            true
         }
         "tool_call_update" => {
             let tool_call_id = update
@@ -1010,11 +1036,12 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
                     output_text,
                 });
             }
+            true
         }
-        _ => {}
-    }
+        _ => false,
+    };
 
-    if g.inflight_prompt_id.is_some() {
+    if is_turn_progress && g.inflight_prompt_id.is_some() {
         g.inflight_saw_progress = true;
     }
     g.bump_seq();
@@ -1144,6 +1171,146 @@ mod tests {
         ));
 
         client.close("acp-sess-1", Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn uncorrelated_metadata_updates_never_confirm_prompt_delivery_and_verified_prompts_recorded() {
+        let (client_sock, peer_sock) = UnixStream::pair().unwrap();
+        let client_r = client_sock.try_clone().unwrap();
+        let client = AcpClient::start(Box::new(client_r), Box::new(client_sock));
+
+        let peer = thread::spawn(move || {
+            let mut br = BufReader::new(peer_sock.try_clone().unwrap());
+            let mut bw = BufWriter::new(peer_sock);
+            let mut read_msg = || -> Option<Value> {
+                let mut line = String::new();
+                if br.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                serde_json::from_str(&line).ok()
+            };
+            let mut send = |v: Value| {
+                let mut b = serde_json::to_vec(&v).unwrap();
+                b.push(b'\n');
+                bw.write_all(&b).unwrap();
+                bw.flush().unwrap();
+            };
+
+            let init = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }));
+            let ns = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": ns["id"],
+                "result": { "sessionId": "acp-mf17", "configOptions": [] }
+            }));
+
+            // Prompt 1: peer emits unrelated metadata updates (`available_commands_update`,
+            // `config_option_update`) BEFORE rejecting with `-32602`. Client MUST return
+            // `RejectedBeforeDelivery`, NOT `Delivered { Started }`!
+            let p1 = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-mf17",
+                    "update": { "sessionUpdate": "available_commands_update", "commands": [] }
+                }
+            }));
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-mf17",
+                    "update": { "sessionUpdate": "config_option_update", "configOptions": [] }
+                }
+            }));
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": p1["id"],
+                "error": { "code": -32602, "message": "a prompt is already in flight" }
+            }));
+
+            // Prompt 2: peer emits correlated `agent_message_chunk` (WITHOUT echoing raw reply header)
+            // and finishes turn -> MUST return `Delivered` AND record the delivered prompt envelope!
+            let p2 = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-mf17",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Got it, thanks!" }
+                    }
+                }
+            }));
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": { "stopReason": "end_turn" }
+            }));
+
+            // Prompt 3: peer emits unrelated `available_commands_update` then drops EOF -> MUST return
+            // `DeliveryUnknown` and MUST NOT record prompt 3 in `delivered_prompts`!
+            let _p3 = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-mf17",
+                    "update": { "sessionUpdate": "available_commands_update", "commands": [] }
+                }
+            }));
+            drop(bw);
+        });
+
+        client.initialize(Duration::from_secs(2)).unwrap();
+        client
+            .new_session("/tmp", vec![], Duration::from_secs(2))
+            .unwrap();
+
+        let d1 = client.deliver_prompt("acp-mf17", "rejected-prompt", Duration::from_secs(2));
+        assert!(
+            matches!(
+                d1,
+                AcpPromptDelivery::RejectedBeforeDelivery {
+                    code: ErrorCode::Busy,
+                    ..
+                }
+            ),
+            "metadata updates + -32602 MUST yield RejectedBeforeDelivery, got {d1:?}"
+        );
+        assert!(
+            client.snapshot().delivered_prompts.is_empty(),
+            "rejected prompt must NOT be recorded in delivered_prompts"
+        );
+
+        let reply_env = "[pat&mat reply ask-1] from=dsh-r\nPM1R-token-xyz";
+        let d2 = client.deliver_prompt("acp-mf17", reply_env, Duration::from_secs(2));
+        assert!(matches!(d2, AcpPromptDelivery::Delivered { .. }));
+        let _ = client.wait_until_not_working(Duration::from_secs(2));
+        let snap2 = client.snapshot();
+        assert_eq!(snap2.delivered_prompts, vec![reply_env.to_string()]);
+        assert_eq!(snap2.assistant_text, "Got it, thanks!");
+
+        let d3 = client.deliver_prompt("acp-mf17", "eof-prompt", Duration::from_secs(2));
+        assert!(
+            matches!(d3, AcpPromptDelivery::DeliveryUnknown { .. }),
+            "metadata update + EOF MUST yield DeliveryUnknown, got {d3:?}"
+        );
+        let snap3 = client.snapshot();
+        assert_eq!(
+            snap3.delivered_prompts,
+            vec![reply_env.to_string()],
+            "DeliveryUnknown prompt must NOT be recorded in delivered_prompts"
+        );
+
         peer.join().unwrap();
     }
 }

@@ -238,6 +238,7 @@ pub struct SelftestOptions {
     pub host: HostSelector,
     pub client: ClientSelector,
     pub yes: bool,
+    pub allow_existing_auth: bool,
     pub keep_on_fail: bool,
     pub timeout_secs: u64,
     pub as_json: bool,
@@ -508,11 +509,12 @@ impl SelftestReport {
     }
 }
 
-/// Parse `patmat selftest` CLI arguments (rulings Q20, Q27).
+/// Parse `patmat selftest` CLI arguments (rulings Q20, Q27, #147).
 pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatError> {
     let mut host: Option<HostSelector> = None;
     let mut client: Option<ClientSelector> = None;
     let mut yes = false;
+    let mut allow_existing_auth = false;
     let mut keep_on_fail = false;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut as_json = false;
@@ -556,6 +558,10 @@ pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatErr
             }
             "--yes" | "--confirm-paid" => {
                 yes = true;
+                i += 1;
+            }
+            "--allow-existing-auth" => {
+                allow_existing_auth = true;
                 i += 1;
             }
             "--keep-on-fail" => {
@@ -612,7 +618,7 @@ pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatErr
                 return Err(PatmatError::new(
                     ErrorCode::Usage,
                     format!(
-                        "selftest: unknown argument {other}. Usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json]"
+                        "selftest: unknown argument {other}. Usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json]"
                     ),
                 )
                 .with_stage("selftest"));
@@ -639,6 +645,7 @@ pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatErr
         host,
         client,
         yes,
+        allow_existing_auth,
         keep_on_fail,
         timeout_secs,
         as_json,
@@ -646,7 +653,32 @@ pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatErr
     })
 }
 
-/// Format the upfront paid-model cost notice printed before launching any real session (rulings Q27).
+/// Clients that reuse existing `$HOME` authenticated profiles in live mode (`!test_mode`) and
+/// therefore require explicit separate authorization (`--allow-existing-auth` or interactive
+/// `/dev/tty` confirmation) per rulings #100 & #147.
+pub fn clients_requiring_existing_auth(
+    opts: &SelftestOptions,
+    test_mode: bool,
+) -> Vec<SelftestClient> {
+    if test_mode {
+        return Vec::new();
+    }
+    opts.client
+        .expand()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c,
+                SelftestClient::Codex
+                    | SelftestClient::Agy
+                    | SelftestClient::Claude
+                    | SelftestClient::Grok
+            )
+        })
+        .collect()
+}
+
+/// Format the upfront paid-model cost notice printed before launching any real session (rulings Q27, #147).
 pub fn format_cost_notice(opts: &SelftestOptions) -> String {
     let hosts = opts.host.expand();
     let clients = opts.client.expand();
@@ -657,12 +689,31 @@ pub fn format_cost_notice(opts: &SelftestOptions) -> String {
     } else {
         "clean up only resources created by this run automatically; never touch pre-existing sessions or user daemon"
     };
-    let isolation_note = match &opts.workspace_root {
-        Some(root) => format!(
-            "reduced isolation (existing auth reused read-only; trusted_subdirectory under {}; existing user dotfiles are never modified)",
-            root.display()
-        ),
-        None => "reduced isolation in live mode (existing auth reused read-only; isolated system temp workspace + dedicated test sessions; existing user dotfiles are never modified)".to_string(),
+    let only_dsh = clients.iter().all(|c| *c == SelftestClient::Dsh);
+    let includes_dsh = clients.contains(&SelftestClient::Dsh);
+    let isolation_note = if only_dsh {
+        match &opts.workspace_root {
+            Some(root) => format!(
+                "temporary_home (isolated temp HOME and DSH_HOME; trusted_subdirectory under {}; ~/.dsh credentials are never read, copied, or linked; uses DEEPSEEK_API_KEY only if provided)",
+                root.display()
+            ),
+            None => "temporary_home (isolated temp HOME and DSH_HOME; ~/.dsh credentials are never read, copied, or linked; uses DEEPSEEK_API_KEY only if provided)".to_string(),
+        }
+    } else {
+        let dsh_suffix = if includes_dsh {
+            "; dsh runs in temporary_home without reusing ~/.dsh"
+        } else {
+            ""
+        };
+        match &opts.workspace_root {
+            Some(root) => format!(
+                "reduced isolation (isolated_workdir_with_existing_auth for existing-auth clients, requires --allow-existing-auth or /dev/tty confirmation; trusted_subdirectory under {}; existing user dotfiles are never modified{dsh_suffix})",
+                root.display()
+            ),
+            None => format!(
+                "reduced isolation in live mode (isolated_workdir_with_existing_auth for existing-auth clients, requires --allow-existing-auth or /dev/tty confirmation; isolated system temp workspace + dedicated test sessions; existing user dotfiles are never modified{dsh_suffix})"
+            ),
+        }
     };
     format!(
         "patmat selftest cost notice:\n  host: {}  client: {}  combinations: {}  isolated test sessions: {}\n  scenarios: round_trip_initiate, round_trip_receive, concurrent_reverse_order, stop_waiter_reconnect (timeout={}s)\n  isolation: {}\n  cleanup: {}\nThis selftest starts real {} sessions on {} and may incur model usage charges.",
@@ -727,6 +778,50 @@ fn confirm_paid_execution(opts: &SelftestOptions) -> Result<(), PatmatError> {
     }
 }
 
+/// Require explicit `--allow-existing-auth` or a SEPARATE interactive `/dev/tty` confirmation
+/// before reusing existing `$HOME` auth profiles in live mode (rulings #100 & #147).
+/// Strictly independent of `--yes`/`--confirm-paid` and `--workspace-root`.
+fn confirm_existing_auth_reuse(
+    opts: &SelftestOptions,
+    paths: &RuntimePaths,
+) -> Result<(), PatmatError> {
+    let auth_clients = clients_requiring_existing_auth(opts, paths.test_mode);
+    if auth_clients.is_empty() || opts.allow_existing_auth {
+        return Ok(());
+    }
+
+    let client_list: Vec<&str> = auth_clients.iter().map(|c| c.as_str()).collect();
+    let clients_label = client_list.join(", ");
+
+    let auth_err = || {
+        PatmatError::new(
+            ErrorCode::Usage,
+            "selftest requires separate authorization to reuse existing authenticated client profiles via /dev/tty or --allow-existing-auth.",
+        )
+        .with_stage("selftest")
+        .with_next_step("Re-run interactively and confirm existing authentication reuse, or pass --allow-existing-auth in addition to paid-model confirmation.")
+    };
+
+    let tty_in = OpenOptions::new().read(true).open("/dev/tty");
+    let tty_out = OpenOptions::new().write(true).open("/dev/tty");
+    let (Ok(in_file), Ok(mut out_file)) = (tty_in, tty_out) else {
+        return Err(auth_err());
+    };
+
+    let _ = write!(
+        out_file,
+        "This selftest will reuse existing authenticated client profiles for {clients_label} with reduced isolation. Allow existing authentication reuse? [y/N] "
+    );
+    let _ = out_file.flush();
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(in_file);
+    if reader.read_line(&mut line).is_err() || !is_affirmative_confirmation(&line) {
+        return Err(auth_err());
+    }
+    Ok(())
+}
+
 pub fn is_affirmative_confirmation(input: &str) -> bool {
     let trimmed = input.trim().to_ascii_lowercase();
     trimmed == "y" || trimmed == "yes"
@@ -747,6 +842,21 @@ pub fn run_selftest_cli(args: &[String]) -> i32 {
         }
     };
 
+    // Resolve paths purely (no daemon start, no workspace creation) so `test_mode` is verified
+    // before enforcing paid-model and existing-auth authorization gates (ruling #147).
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            let err = err.normalized();
+            if opts.as_json {
+                let doc = json!({ "ok": false, "error": err });
+                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+            }
+            eprintln!("{}", err.cli_text());
+            return err.exit_code;
+        }
+    };
+
     if let Err(err) = confirm_paid_execution(&opts) {
         let err = err.normalized();
         if opts.as_json {
@@ -757,7 +867,17 @@ pub fn run_selftest_cli(args: &[String]) -> i32 {
         return err.exit_code;
     }
 
-    match execute_selftest(&opts) {
+    if let Err(err) = confirm_existing_auth_reuse(&opts, &paths) {
+        let err = err.normalized();
+        if opts.as_json {
+            let doc = json!({ "ok": false, "error": err });
+            println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+        }
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+
+    match execute_selftest(&opts, &paths) {
         Ok(report) => {
             if opts.as_json {
                 println!(
@@ -1226,14 +1346,16 @@ pub fn aggregate_status(statuses: &[SelftestStatus]) -> SelftestStatus {
 }
 
 /// Execute all selected `(host, client)` combinations and persist the redacted report.
-fn execute_selftest(opts: &SelftestOptions) -> Result<SelftestReport, PatmatError> {
+fn execute_selftest(
+    opts: &SelftestOptions,
+    paths: &RuntimePaths,
+) -> Result<SelftestReport, PatmatError> {
     let run_started = Instant::now();
     let run_id = generate_run_id();
-    let paths = RuntimePaths::resolve()?;
 
     // Connect to the per-user daemon (or isolated test daemon in `test-support` mode) using
     // `ClientKind::Selftest` (rulings Q5, Q27).
-    let client = DaemonClient::connect_or_start(&paths, ClientKind::Selftest)?;
+    let client = DaemonClient::connect_or_start(paths, ClientKind::Selftest)?;
     let daemon_version = client.hello().daemon_version.clone();
     let daemon_id = client.hello().daemon_id.clone();
     drop(client);
@@ -1247,7 +1369,7 @@ fn execute_selftest(opts: &SelftestOptions) -> Result<SelftestReport, PatmatErro
 
     for host in &hosts {
         for cli in &clients {
-            let combo = run_combination(&run_id, *host, *cli, opts, &paths);
+            let combo = run_combination(&run_id, *host, *cli, opts, paths);
             agg_cleanup.merge(&combo.cleanup);
             combinations.push(combo);
         }
@@ -1400,6 +1522,13 @@ fn run_combination(
         );
     }
 
+    // MF-21 / ruling #100: Capture read-only git repository status BEFORE creating the workspace
+    // or launching agents when `--workspace-root` (`trusted_subdirectory`) is supplied.
+    let repo_status_before = opts
+        .workspace_root
+        .as_deref()
+        .and_then(capture_git_repo_status);
+
     // Create private temporary workspace `<base>/patmat-selftest-<run_id>-<host>-<client>/`.
     let ws = match SelftestWorkspace::create(
         run_id,
@@ -1530,10 +1659,27 @@ fn run_combination(
                 .errors
                 .push(format!("failed to remove temp workspace: {e}"));
         }
-        if !cleanup.errors.is_empty() && status == SelftestStatus::Pass {
+        // MF-22 / Q27: Any required cleanup error MUST flip non-Fail status (`Pass`/`Unverified`/`Skip`) to `Fail`.
+        if !cleanup.errors.is_empty() && status != SelftestStatus::Fail {
             status = SelftestStatus::Fail;
             top_reason = Some("cleanup_failed".to_string());
             top_message = Some(cleanup.errors.join("; "));
+        }
+    }
+
+    // MF-21 / ruling #100: Read-only post-run git status check under `--workspace-root`
+    // (flags unexpected repo modifications without EVER running `git reset` or `git clean`).
+    if let Some((ref repo_top, ref before_lines)) = repo_status_before {
+        let ignored_prefix = workspace_retained.as_ref().map(|_| ws.root.as_path());
+        if let Some(diff_msg) =
+            detect_unexpected_repo_changes(repo_top, before_lines, ignored_prefix)
+        {
+            cleanup.errors.push(diff_msg.clone());
+            if status != SelftestStatus::Fail {
+                status = SelftestStatus::Fail;
+                top_reason = Some("repo_modified".to_string());
+                top_message = Some(diff_msg);
+            }
         }
     }
 
@@ -1575,8 +1721,8 @@ struct AgentSlot {
     location: String,
 }
 
-/// Host-specific lifecycle & screen inspection interface implemented for `herdr` and `hc`.
-trait IsolatedHostEnv {
+/// Host-specific lifecycle & screen inspection interface implemented for `herdr`, `hc`, and `dsh`.
+trait IsolatedHostEnv: Sync {
     fn setup_three_agents(
         &mut self,
         client: SelftestClient,
@@ -1589,6 +1735,94 @@ trait IsolatedHostEnv {
     fn read_screen(&self, slot: &AgentSlot) -> Result<String, PatmatError>;
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport;
+
+    /// Read-only `get_result` observation for a selftest slot (overridden by `DshSelftestEnv` to
+    /// use `SelftestDshAction::DshGetResult` without relaxing `verify_caller_provenance`; MF-01).
+    fn observe_get_result(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+        wait_seconds: u64,
+    ) -> Result<GetResultResult, PatmatError> {
+        daemon_get_result(paths, &slot.claims, ask_id, wait_seconds)
+    }
+
+    /// Read-only cancellable `get_result` observation for S4 stop-waiter-reconnect.
+    fn observe_get_result_cancellable(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+        wait_seconds: u64,
+        cancel: &CancelToken,
+    ) -> CancellableCall<GetResultResult> {
+        let mut client = match DaemonClient::connect_or_start(paths, ClientKind::Selftest) {
+            Ok(c) => c,
+            Err(e) => return CancellableCall::Err(e),
+        };
+        let params = OrdinaryParams {
+            operation_id: None,
+            caller: slot.claims.clone(),
+            args: GetResultArgs {
+                id: Some(ask_id.to_string()),
+                operation_id: None,
+                wait_seconds,
+            },
+        };
+        client.call_cancellable(
+            "get_result",
+            &params,
+            Duration::from_secs(wait_seconds.saturating_add(5)),
+            Some(cancel),
+            || false,
+        )
+    }
+
+    /// Submit a scenario 3/4 ask from `requester` to `target` and return the admitted `ask_id`.
+    /// Default submits via daemon `ask` (for `herdr`/`hc` hosts); `DshSelftestEnv` prompts the
+    /// real bound `dsh` instance so its mounted `patmat-rs mcp` child submits with verified kernel
+    /// `peer_pid` ancestry (MF-01).
+    fn submit_selftest_ask(
+        &self,
+        paths: &RuntimePaths,
+        requester: &AgentSlot,
+        target: &AgentSlot,
+        subject: String,
+        body: String,
+        deadline: Instant,
+    ) -> Result<String, PatmatError> {
+        let mut res = daemon_ask(
+            paths,
+            &requester.claims,
+            &target.name,
+            Some(subject.clone()),
+            body.clone(),
+        );
+        while matches!(&res, Err(e) if e.code == ErrorCode::Busy) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(200));
+            res = daemon_ask(
+                paths,
+                &requester.claims,
+                &target.name,
+                Some(subject.clone()),
+                body.clone(),
+            );
+        }
+        match res {
+            Ok(r) => Ok(r.record.id),
+            Err(e) if e.code == ErrorCode::DeliveryUnknown && e.request_id().is_some() => {
+                Ok(e.request_id().unwrap().to_string())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// True for single-inflight transports (e.g. `dsh` ACP) where a responder can process only one
+    /// incoming prompt at a time.
+    fn is_single_inflight(&self) -> bool {
+        false
+    }
 }
 
 /// Run all 4 Q27 scenarios against the 3 isolated agents via the real `patmat-rs` daemon.
@@ -1851,7 +2085,7 @@ fn run_real_bidirectional_scenario(
         let mut candidates = extract_prefixed_ids(&delta_req, &id_prefix);
         candidates.extend(extract_prefixed_ids(&delta_tgt, &id_prefix));
         for cand in candidates {
-            if let Ok(res) = daemon_get_result(paths, &requester.claims, &cand, 0) {
+            if let Ok(res) = env.observe_get_result(paths, requester, &cand, 0) {
                 if res.record.to.pane_id == target.pane_id
                     && res.record.from.pane_id.as_deref() == Some(requester.pane_id.as_str())
                     && res.record.subject == subject
@@ -1890,7 +2124,7 @@ fn run_real_bidirectional_scenario(
     };
 
     // Wait for explicit answer from the real target (delivery receipt alone MUST NOT pass!).
-    let record = wait_for_answer(paths, &requester.claims, &ask_id, deadline);
+    let record = wait_for_answer(env, paths, requester, &ask_id, deadline);
 
     // Event 1: Wait for the actual delivered `[pat&mat reply <ask_id>] from=` envelope + reply_token
     // to visibly render in the originating window (prompt echo & ask receipt are excluded!).
@@ -1908,7 +2142,8 @@ fn run_real_bidirectional_scenario(
     );
 
     // Independent daemon cross-check by original ask ID.
-    let daemon_crosscheck = daemon_get_result(paths, &requester.claims, &ask_id, 0)
+    let daemon_crosscheck = env
+        .observe_get_result(paths, requester, &ask_id, 0)
         .ok()
         .map(|r| r.record);
 
@@ -2152,73 +2387,54 @@ fn run_scenario_3_concurrent(
     );
 
     // Submit BOTH asks concurrently from two independent threads (rulings Q27 & Issue #13).
-    let paths_a = paths.clone();
-    let claims_a = agents.init_a.claims.clone();
-    let target_a = agents.resp.name.clone();
     let subj_a = format!("selftest-s3a-{}", &run_id[..run_id.len().min(11)]);
-    let body_a_retry = body_a.clone();
-    let subj_a_retry = subj_a.clone();
-    let handle_a =
-        thread::spawn(move || daemon_ask(&paths_a, &claims_a, &target_a, Some(subj_a), body_a));
-
-    let paths_b = paths.clone();
-    let claims_b = agents.init_b.claims.clone();
-    let target_b = agents.resp.name.clone();
     let subj_b = format!("selftest-s3b-{}", &run_id[..run_id.len().min(11)]);
-    let body_b_retry = body_b.clone();
-    let subj_b_retry = subj_b.clone();
-    let handle_b =
-        thread::spawn(move || daemon_ask(&paths_b, &claims_b, &target_b, Some(subj_b), body_b));
+    let submit_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+    let stagger_a = env.is_single_inflight();
 
-    let mut res_a = handle_a.join().unwrap_or_else(|_| {
-        Err(PatmatError::new(
-            ErrorCode::InternalError,
-            "S3 thread A panicked",
-        ))
+    let (res_a, res_b) = thread::scope(|s| {
+        let handle_b = s.spawn(|| {
+            env.submit_selftest_ask(
+                paths,
+                &agents.init_b,
+                &agents.resp,
+                subj_b,
+                body_b,
+                submit_deadline,
+            )
+        });
+        let handle_a = s.spawn(|| {
+            if stagger_a {
+                // Single-inflight transports (e.g. `dsh` ACP) process one responder turn at a time;
+                // yield briefly so B claims the responder slot first while A submits right behind.
+                thread::sleep(Duration::from_millis(120));
+            }
+            env.submit_selftest_ask(
+                paths,
+                &agents.init_a,
+                &agents.resp,
+                subj_a,
+                body_a,
+                submit_deadline,
+            )
+        });
+        let rb = handle_b.join().unwrap_or_else(|_| {
+            Err(PatmatError::new(
+                ErrorCode::InternalError,
+                "S3 thread B panicked",
+            ))
+        });
+        let ra = handle_a.join().unwrap_or_else(|_| {
+            Err(PatmatError::new(
+                ErrorCode::InternalError,
+                "S3 thread A panicked",
+            ))
+        });
+        (ra, rb)
     });
-    let mut res_b = handle_b.join().unwrap_or_else(|_| {
-        Err(PatmatError::new(
-            ErrorCode::InternalError,
-            "S3 thread B panicked",
-        ))
-    });
 
-    // Single-inflight transports (e.g. `dsh` ACP) reject a colliding second prompt BEFORE writing
-    // with `ErrorCode::Busy` (never `delivery_unknown`). Retry ONLY `ErrorCode::Busy` once the
-    // responder finishes its active turn; NEVER retry `DeliveryUnknown`.
-    let busy_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
-    while matches!(&res_a, Err(e) if e.code == ErrorCode::Busy) && Instant::now() < busy_deadline {
-        thread::sleep(Duration::from_millis(200));
-        res_a = daemon_ask(
-            paths,
-            &agents.init_a.claims,
-            &agents.resp.name,
-            Some(subj_a_retry.clone()),
-            body_a_retry.clone(),
-        );
-    }
-    while matches!(&res_b, Err(e) if e.code == ErrorCode::Busy) && Instant::now() < busy_deadline {
-        thread::sleep(Duration::from_millis(200));
-        res_b = daemon_ask(
-            paths,
-            &agents.init_b.claims,
-            &agents.resp.name,
-            Some(subj_b_retry.clone()),
-            body_b_retry.clone(),
-        );
-    }
-
-    // Note: on hc when two asks hit the same agent simultaneously, the second `hc send` can return
-    // `delivery_unknown` (`started:false`) while still queueing into the terminal; extract the
-    // admitted request_id from `error.request_id` if present so we still verify actual reply delivery!
-    let id_a = match &res_a {
-        Ok(r) => Some(r.record.id.clone()),
-        Err(e) => e.request_id().map(str::to_string),
-    };
-    let id_b = match &res_b {
-        Ok(r) => Some(r.record.id.clone()),
-        Err(e) => e.request_id().map(str::to_string),
-    };
+    let id_a = res_a.as_ref().ok().cloned();
+    let id_b = res_b.as_ref().ok().cloned();
 
     let (Some(id_a), Some(id_b)) = (id_a, id_b) else {
         let msg = format!(
@@ -2254,10 +2470,11 @@ fn run_scenario_3_concurrent(
 
     let deadline = Instant::now() + timeout;
     let (rec_a, rec_b) = wait_for_two_answers(
+        env,
         paths,
-        &agents.init_a.claims,
+        &agents.init_a,
         &id_a,
-        &agents.init_b.claims,
+        &agents.init_b,
         &id_b,
         deadline,
     );
@@ -2279,19 +2496,21 @@ fn run_scenario_3_concurrent(
         deadline.min(Instant::now() + Duration::from_secs(15)),
     );
 
-    let req_a = daemon_get_result(paths, &agents.init_a.claims, &id_a, 0)
+    let req_a = env
+        .observe_get_result(paths, &agents.init_a, &id_a, 0)
         .ok()
         .map(|r| r.record);
-    let req_b = daemon_get_result(paths, &agents.init_b.claims, &id_b, 0)
+    let req_b = env
+        .observe_get_result(paths, &agents.init_b, &id_b, 0)
         .ok()
         .map(|r| r.record);
 
     // Cross-requester access isolation check: init_a MUST NOT read init_b's ask, and vice versa!
     let cross_read_blocked = matches!(
-        daemon_get_result(paths, &agents.init_a.claims, &id_b, 0),
+        env.observe_get_result(paths, &agents.init_a, &id_b, 0),
         Err(ref e) if e.code == ErrorCode::NotAuthorized
     ) && matches!(
-        daemon_get_result(paths, &agents.init_b.claims, &id_a, 0),
+        env.observe_get_result(paths, &agents.init_b, &id_a, 0),
         Err(ref e) if e.code == ErrorCode::NotAuthorized
     );
 
@@ -2336,19 +2555,12 @@ fn run_scenario_3_concurrent(
         duration_ms: started.elapsed().as_millis() as u64,
     });
 
-    let reply_order = match (
+    let (reply_order, reverse_order_ok) = evaluate_reverse_reply_order(
         rec_a.as_ref().and_then(|r| r.reply.as_ref()),
         rec_b.as_ref().and_then(|r| r.reply.as_ref()),
-    ) {
-        (Some(ra), Some(rb)) => {
-            if rb.saved_at <= ra.saved_at {
-                Some(vec![agents.init_b.name.clone(), agents.init_a.name.clone()])
-            } else {
-                Some(vec![agents.init_a.name.clone(), agents.init_b.name.clone()])
-            }
-        }
-        _ => None,
-    };
+        &agents.init_a.name,
+        &agents.init_b.name,
+    );
 
     let mut combined_status = aggregate_status(&[eval_a.status, eval_b.status]);
     let mut reason = eval_a
@@ -2365,6 +2577,15 @@ fn run_scenario_3_concurrent(
         combined_status = SelftestStatus::Fail;
         reason = Some("cross_requester_access_leak".to_string());
         msg = Some("Peer requester was not rejected with not_authorized when querying the other requester's ask ID.".to_string());
+    }
+    // MF-22 / Q27: `concurrent_reverse_order` MUST fail if replies arrived in forward/tied order!
+    if combined_status == SelftestStatus::Pass && !reverse_order_ok {
+        combined_status = SelftestStatus::Fail;
+        reason = Some("reply_order_not_reversed".to_string());
+        msg = Some(format!(
+            "Expected reverse reply order ({} strictly before {}), but observed {:?}",
+            agents.init_b.name, agents.init_a.name, reply_order
+        ));
     }
 
     ScenarioReport {
@@ -2412,17 +2633,16 @@ fn run_scenario_4_stop_waiter(
     let body = format!(
         "Selftest S4 marker {marker}. Please reply to this ask with exact token {reply_token} {reply_how}."
     );
-    let ask_id = match daemon_ask(
+    let submit_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+    let ask_id = match env.submit_selftest_ask(
         paths,
-        &agents.init_a.claims,
-        &agents.resp.name,
-        Some(format!("selftest-s4-{}", &run_id[..run_id.len().min(11)])),
+        &agents.init_a,
+        &agents.resp,
+        format!("selftest-s4-{}", &run_id[..run_id.len().min(11)]),
         body,
+        submit_deadline,
     ) {
-        Ok(r) => r.record.id,
-        Err(err) if err.code == ErrorCode::DeliveryUnknown && err.request_id().is_some() => {
-            err.request_id().unwrap().to_string()
-        }
+        Ok(id) => id,
         Err(err) => {
             return ScenarioReport {
                 name: "stop_waiter_reconnect".to_string(),
@@ -2458,35 +2678,15 @@ fn run_scenario_4_stop_waiter(
         thread::sleep(Duration::from_millis(250));
         cancel_bg.cancel();
     });
-    let waiter_cancelled = match DaemonClient::connect_or_start(paths, ClientKind::Selftest) {
-        Ok(mut client) => {
-            let params = OrdinaryParams {
-                operation_id: None,
-                caller: agents.init_a.claims.clone(),
-                args: GetResultArgs {
-                    id: Some(ask_id.clone()),
-                    operation_id: None,
-                    wait_seconds: 15,
-                },
-            };
-            matches!(
-                client.call_cancellable::<_, GetResultResult>(
-                    "get_result",
-                    &params,
-                    Duration::from_secs(20),
-                    Some(&cancel),
-                    || false,
-                ),
-                CancellableCall::Cancelled
-            )
-        }
-        Err(_) => false,
-    };
+    let waiter_cancelled = matches!(
+        env.observe_get_result_cancellable(paths, &agents.init_a, &ask_id, 15, &cancel),
+        CancellableCall::Cancelled
+    );
     let _ = stopper.join();
 
     // Reconnect with a fresh IPC client and wait for the saved reply!
     let deadline = Instant::now() + timeout;
-    let record = wait_for_answer(paths, &agents.init_a.claims, &ask_id, deadline);
+    let record = wait_for_answer(env, paths, &agents.init_a, &ask_id, deadline);
 
     let screen_a_delta = wait_for_screen_reply(
         env,
@@ -2500,7 +2700,8 @@ fn run_scenario_4_stop_waiter(
         &screen_b_before,
         &env.read_screen(&agents.init_b).unwrap_or_default(),
     );
-    let requery = daemon_get_result(paths, &agents.init_a.claims, &ask_id, 0)
+    let requery = env
+        .observe_get_result(paths, &agents.init_a, &ask_id, 0)
         .ok()
         .map(|r| r.record);
 
@@ -2537,9 +2738,30 @@ fn run_scenario_4_stop_waiter(
     rep
 }
 
+/// Evaluate whether Scenario 3 (`concurrent_reverse_order`) strictly answered `B` before `A`
+/// (`rb.saved_at < ra.saved_at`; MF-22 / Q27).
+pub fn evaluate_reverse_reply_order(
+    reply_a: Option<&patmat_proto::ReplyInfo>,
+    reply_b: Option<&patmat_proto::ReplyInfo>,
+    name_a: &str,
+    name_b: &str,
+) -> (Option<Vec<String>>, bool) {
+    match (reply_a, reply_b) {
+        (Some(ra), Some(rb)) => {
+            if rb.saved_at < ra.saved_at {
+                (Some(vec![name_b.to_string(), name_a.to_string()]), true)
+            } else {
+                (Some(vec![name_a.to_string(), name_b.to_string()]), false)
+            }
+        }
+        _ => (None, false),
+    }
+}
+
 fn wait_for_answer(
+    env: &dyn IsolatedHostEnv,
     paths: &RuntimePaths,
-    claims: &CallerClaims,
+    slot: &AgentSlot,
     ask_id: &str,
     deadline: Instant,
 ) -> Option<RequestRecord> {
@@ -2549,7 +2771,7 @@ fn wait_for_answer(
             .saturating_duration_since(Instant::now())
             .as_secs()
             .clamp(1, 5);
-        if let Ok(res) = daemon_get_result(paths, claims, ask_id, remaining) {
+        if let Ok(res) = env.observe_get_result(paths, slot, ask_id, remaining) {
             let answered = res.record.answer == "answered" && res.record.reply.is_some();
             last_record = Some(res.record);
             if answered {
@@ -2558,17 +2780,18 @@ fn wait_for_answer(
         }
         thread::sleep(Duration::from_millis(250));
     }
-    if let Ok(res) = daemon_get_result(paths, claims, ask_id, 0) {
+    if let Ok(res) = env.observe_get_result(paths, slot, ask_id, 0) {
         last_record = Some(res.record);
     }
     last_record
 }
 
 fn wait_for_two_answers(
+    env: &dyn IsolatedHostEnv,
     paths: &RuntimePaths,
-    claims_a: &CallerClaims,
+    slot_a: &AgentSlot,
     id_a: &str,
-    claims_b: &CallerClaims,
+    slot_b: &AgentSlot,
     id_b: &str,
     deadline: Instant,
 ) -> (Option<RequestRecord>, Option<RequestRecord>) {
@@ -2585,12 +2808,12 @@ fn wait_for_two_answers(
             break;
         }
         if !a_done {
-            if let Ok(res) = daemon_get_result(paths, claims_a, id_a, 1) {
+            if let Ok(res) = env.observe_get_result(paths, slot_a, id_a, 1) {
                 rec_a = Some(res.record);
             }
         }
         if !b_done {
-            if let Ok(res) = daemon_get_result(paths, claims_b, id_b, 1) {
+            if let Ok(res) = env.observe_get_result(paths, slot_b, id_b, 1) {
                 rec_b = Some(res.record);
             }
         }
@@ -2607,16 +2830,16 @@ fn wait_for_screen_reply(
     reply_token: &str,
     deadline: Instant,
 ) -> String {
-    let mut delta = String::new();
-    while Instant::now() < deadline {
+    loop {
         let now_screen = env.read_screen(slot).unwrap_or_default();
-        delta = screen_delta(before, &now_screen);
-        if screen_contains_delivered_reply(&delta, ask_id, reply_token) {
+        let delta = screen_delta(before, &now_screen);
+        if screen_contains_delivered_reply(&delta, ask_id, reply_token)
+            || Instant::now() >= deadline
+        {
             return delta;
         }
         thread::sleep(Duration::from_millis(400));
     }
-    delta
 }
 
 /// Extract newly appended content relative to a pre-scenario screen snapshot.
@@ -2749,7 +2972,7 @@ pub struct SelftestLaunchConfig {
 struct SelftestWorkspace {
     root: PathBuf,
     base_parent: PathBuf,
-    _home_dir: PathBuf,
+    home_dir: PathBuf,
     work_dir: PathBuf,
     bin_dir: PathBuf,
     _artifacts_dir: PathBuf,
@@ -2959,11 +3182,97 @@ pub fn safe_remove_owned_dir(
     fs::remove_dir_all(path).map_err(|e| format!("remove_dir_all {}: {e}", path.display()))
 }
 
-/// Build the restricted `<bin>/patmat` wrapper script for selftest sessions (ruling #106 Q1 §3.4).
+/// Capture a read-only git repository status snapshot (`git status --porcelain --untracked-files=all`)
+/// for `--workspace-root` before/after diff checking (MF-21 / ruling #100). Never mutates git state.
+pub fn capture_git_repo_status(dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let top_out = Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !top_out.status.success() {
+        return None;
+    }
+    let top_str = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if top_str.is_empty() {
+        return None;
+    }
+    let repo_top = fs::canonicalize(&top_str).unwrap_or_else(|_| PathBuf::from(&top_str));
+    let status_out = Command::new("git")
+        .args([
+            "-C",
+            &repo_top.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let lines = String::from_utf8_lossy(&status_out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    Some((repo_top, lines))
+}
+
+/// Compare post-run read-only git status against the pre-run snapshot and return an error summary
+/// if unexpected repository changes occurred outside an optionally retained workspace directory.
+/// NEVER executes `git reset` or `git clean` (MF-21 / ruling #100).
+pub fn detect_unexpected_repo_changes(
+    repo_top: &Path,
+    before_lines: &[String],
+    retained_workspace: Option<&Path>,
+) -> Option<String> {
+    let (_, after_lines) = capture_git_repo_status(repo_top)?;
+    let before_set: HashSet<&str> = before_lines.iter().map(String::as_str).collect();
+    let retained_rel: Option<String> = retained_workspace.and_then(|ws| {
+        let canon_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+        canon_ws
+            .strip_prefix(repo_top)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    });
+
+    let mut unexpected = Vec::new();
+    for line in &after_lines {
+        if before_set.contains(line.as_str()) {
+            continue;
+        }
+        let path_part = line.get(3..).unwrap_or(line).trim();
+        if let Some(ref rel) = retained_rel {
+            let rel_slash = format!("{rel}/");
+            if path_part == rel || path_part.starts_with(&rel_slash) {
+                continue;
+            }
+        }
+        unexpected.push(line.clone());
+    }
+
+    if unexpected.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "unexpected repository changes detected under --workspace-root (not auto-cleaned): {}",
+            unexpected.join(", ")
+        ))
+    }
+}
+
+/// Build the restricted `<bin>/patmat` wrapper script for selftest sessions (rulings #106 Q1 & #147 Q1).
 ///
 /// Permits ONLY ordinary `mcp` (no `--manage` or extra flags), `who`, `doctor`, `ask` (only to
-/// selftest agent/pane targets), `reply`, and `result`. Rejects `manage`, `spawn`, `dismiss`,
-/// `daemon`, `selftest`, `card`, `tell`, `install`, `uninstall`, and any unknown command with exit 2.
+/// selftest agent/pane targets with allowlisted flags), `reply` (valid request ID & allowlisted
+/// flags), and `result` (valid request ID & allowlisted flags). Rejects `manage`, `spawn`,
+/// `dismiss`, `daemon`, `selftest`, `card`, `tell`, `install`, `uninstall`, and any unknown
+/// subcommand/flag with exit 2.
 pub fn build_restricted_patmat_wrapper(
     current_exe: &Path,
     wrapper_log: &Path,
@@ -2985,41 +3294,160 @@ pub fn build_restricted_patmat_wrapper(
         sh_quote(&wrapper_log.to_string_lossy())
     ));
     body.push_str(
-        r#"subcmd=${1:-}
-case "$subcmd" in
-  mcp)
-    if [ "$#" -ne 1 ]; then
-      echo "patmat selftest wrapper: only plain 'patmat mcp' (without extra flags) is permitted" >&2
-      exit 2
-    fi
-    ;;
-  who|doctor)
-    ;;
-  ask)
-    target=${2:-}
-    case "$target" in
-      selftest-a|selftest-b|selftest-r|selftest-*@*|w[0-9]*:p[0-9]*|t[0-9]*)
-        printf 'ask %s\n' "$target" >>"$LOG_FILE" 2>/dev/null || true
-        ;;
-      *)
-        echo "patmat selftest wrapper: disallowed ask target '$target'" >&2
+        r#"valid_id() {
+  case "$1" in
+    ""|-*|*[!A-Za-z0-9_-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+validate_and_log() {
+  subcmd=${1:-}
+  case "$subcmd" in
+    mcp)
+      if [ "$#" -ne 1 ]; then
+        echo "patmat selftest wrapper: only plain 'patmat mcp' (without extra flags) is permitted" >&2
         exit 2
-        ;;
-    esac
-    ;;
-  reply)
-    req_id=${2:-}
-    printf 'reply %s\n' "$req_id" >>"$LOG_FILE" 2>/dev/null || true
-    ;;
-  result)
-    req_id=${2:-}
-    printf 'result %s\n' "$req_id" >>"$LOG_FILE" 2>/dev/null || true
-    ;;
-  *)
-    echo "patmat selftest wrapper: subcommand '$subcmd' is forbidden in selftest mode" >&2
-    exit 2
-    ;;
-esac
+      fi
+      ;;
+    who)
+      shift
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --json) shift ;;
+          *)
+            echo "patmat selftest wrapper: disallowed who flag '$1'" >&2
+            exit 2
+            ;;
+        esac
+      done
+      ;;
+    doctor)
+      shift
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --no-start|--json) shift ;;
+          *)
+            echo "patmat selftest wrapper: disallowed doctor flag '$1'" >&2
+            exit 2
+            ;;
+        esac
+      done
+      ;;
+    ask)
+      shift
+      target=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -s|--subject|--wait|--timeout)
+            if [ "$#" -lt 2 ]; then
+              echo "patmat selftest wrapper: $1 requires a value" >&2
+              exit 2
+            fi
+            shift 2
+            ;;
+          --json)
+            shift
+            ;;
+          -*)
+            echo "patmat selftest wrapper: disallowed ask flag '$1'" >&2
+            exit 2
+            ;;
+          *)
+            if [ -n "$target" ]; then
+              echo "patmat selftest wrapper: unexpected extra ask positional '$1'" >&2
+              exit 2
+            fi
+            target=$1
+            shift
+            ;;
+        esac
+      done
+      case "$target" in
+        selftest-a|selftest-b|selftest-r|selftest-*@*|w[0-9]*:p[0-9]*|t[0-9]*)
+          printf 'ask %s\n' "$target" >>"$LOG_FILE" 2>/dev/null || true
+          ;;
+        *)
+          echo "patmat selftest wrapper: disallowed ask target '$target'" >&2
+          exit 2
+          ;;
+      esac
+      ;;
+    reply)
+      shift
+      req_id=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --re)
+            if [ "$#" -lt 2 ]; then
+              echo "patmat selftest wrapper: --re requires a request id" >&2
+              exit 2
+            fi
+            req_id=$2
+            shift 2
+            ;;
+          --json|--refuse)
+            shift
+            ;;
+          -*)
+            echo "patmat selftest wrapper: disallowed reply flag '$1'" >&2
+            exit 2
+            ;;
+          *)
+            if [ -z "$req_id" ]; then
+              req_id=$1
+            fi
+            shift
+            ;;
+        esac
+      done
+      if ! valid_id "$req_id"; then
+        echo "patmat selftest wrapper: invalid reply request id '$req_id'" >&2
+        exit 2
+      fi
+      printf 'reply %s\n' "$req_id" >>"$LOG_FILE" 2>/dev/null || true
+      ;;
+    result)
+      shift
+      req_id=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --wait|--timeout)
+            if [ "$#" -lt 2 ]; then
+              echo "patmat selftest wrapper: $1 requires a value" >&2
+              exit 2
+            fi
+            shift 2
+            ;;
+          --json)
+            shift
+            ;;
+          -*)
+            echo "patmat selftest wrapper: disallowed result flag '$1'" >&2
+            exit 2
+            ;;
+          *)
+            if [ -n "$req_id" ]; then
+              echo "patmat selftest wrapper: unexpected extra result positional '$1'" >&2
+              exit 2
+            fi
+            req_id=$1
+            shift
+            ;;
+        esac
+      done
+      if ! valid_id "$req_id"; then
+        echo "patmat selftest wrapper: invalid result request id '$req_id'" >&2
+        exit 2
+      fi
+      printf 'result %s\n' "$req_id" >>"$LOG_FILE" 2>/dev/null || true
+      ;;
+    *)
+      echo "patmat selftest wrapper: subcommand '$subcmd' is forbidden in selftest mode" >&2
+      exit 2
+      ;;
+  esac
+}
+validate_and_log "$@"
 "#,
     );
     body.push_str(&format!(
@@ -3134,16 +3562,7 @@ impl SelftestWorkspace {
 
         if client == SelftestClient::Agy {
             let canon_work = fs::canonicalize(&work_dir).unwrap_or_else(|_| work_dir.clone());
-            let wrapper_cmd = format!("command({})", patmat_wrapper.display());
-            let cfg = json!({
-                "model": "Gemini 4 Neon (Low)",
-                "toolPermission": "always-proceed",
-                "trustedWorkspaces": [canon_work.to_string_lossy()],
-                "permissions": {
-                    "allow": [wrapper_cmd],
-                    "deny": ["command(rm *)", "command(git *)"]
-                }
-            });
+            let cfg = build_agy_selftest_settings(&canon_work, &patmat_wrapper);
             write_private_file(
                 &agy_settings_json,
                 &format!(
@@ -3157,7 +3576,7 @@ impl SelftestWorkspace {
         Ok(SelftestWorkspace {
             root,
             base_parent,
-            _home_dir: home_dir,
+            home_dir,
             work_dir,
             bin_dir,
             _artifacts_dir: artifacts_dir,
@@ -3208,6 +3627,33 @@ impl SelftestWorkspace {
             Err(errs.join("; "))
         }
     }
+}
+
+/// Build the strict `agy --settings` JSON object (MF-21 / ruling #147 Q1):
+/// - NEVER sets `"toolPermission": "always-proceed"` (or leaves it unset, since `agy v1.5.7+`
+///   defaults to `auto` mode).
+/// - Uses `"agentMode": ""`, `"toolPermission": "request-review"`, `"allowNonWorkspaceAccess": false`,
+///   explicitly allows ONLY `command(<absolute_patmat_wrapper>)`, and denies destructive/file/net/MCP tools.
+pub fn build_agy_selftest_settings(canon_work: &Path, patmat_wrapper: &Path) -> Value {
+    let wrapper_cmd = format!("command({})", patmat_wrapper.display());
+    json!({
+        "model": "Gemini 4 Neon (Low)",
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": false,
+        "trustedWorkspaces": [canon_work.to_string_lossy()],
+        "permissions": {
+            "allow": [wrapper_cmd],
+            "deny": [
+                "command(rm)",
+                "command(git)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)"
+            ]
+        }
+    })
 }
 
 fn sh_quote(s: &str) -> String {
@@ -4305,6 +4751,11 @@ fn run_dsh_combination(
     paths: &RuntimePaths,
     path_env: &str,
 ) -> CombinationReport {
+    let repo_status_before = opts
+        .workspace_root
+        .as_deref()
+        .and_then(capture_git_repo_status);
+
     let ws = match SelftestWorkspace::create(
         run_id,
         host,
@@ -4555,6 +5006,20 @@ fn run_dsh_combination(
         }
     }
 
+    if let Some((ref repo_top, ref before_lines)) = repo_status_before {
+        let ignored_prefix = workspace_retained.as_ref().map(|_| ws.root.as_path());
+        if let Some(diff_msg) =
+            detect_unexpected_repo_changes(repo_top, before_lines, ignored_prefix)
+        {
+            cleanup.errors.push(diff_msg.clone());
+            if status != SelftestStatus::Fail {
+                status = SelftestStatus::Fail;
+                top_reason = Some("repo_modified".to_string());
+                top_message = Some(diff_msg);
+            }
+        }
+    }
+
     CombinationReport {
         host: host.as_str().to_string(),
         host_version,
@@ -4581,6 +5046,7 @@ struct DshSelftestEnv {
     host: HostKind,
     herdr: Option<HerdrSelftestEnv>,
     hc: Option<HcSelftestEnv>,
+    home_dir: PathBuf,
     work_dir: PathBuf,
     dsh_home: PathBuf,
     patmat_exe: PathBuf,
@@ -4621,6 +5087,7 @@ impl DshSelftestEnv {
             host,
             herdr,
             hc,
+            home_dir: ws.home_dir.clone(),
             work_dir: ws.work_dir.clone(),
             dsh_home,
             patmat_exe,
@@ -4891,7 +5358,11 @@ impl DshSelftestEnv {
         manifest_path: &Path,
     ) -> Result<DshSessionSummary, PatmatError> {
         let dsh_sub_home = self.dsh_home.join(full_name);
-        let _ = fs::create_dir_all(&dsh_sub_home);
+        let dsh_isolated_home = self.home_dir.join(full_name);
+        let mut db = DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        let _ = db.create(&dsh_sub_home);
+        let _ = db.create(&dsh_isolated_home);
         let (hc_session, hc_xdg_run, hc_xdg_state, hc_xdg_cfg) = match &self.hc {
             Some(hc) => (
                 Some(hc.session_name.clone()),
@@ -4900,6 +5371,13 @@ impl DshSelftestEnv {
                 Some(hc.xdg_cfg.to_string_lossy().into_owned()),
             ),
             None => (None, None, None, None),
+        };
+        // MF-01: Only send `patmat_bin` IPC override in `test_mode`; in production the daemon
+        // resolves its own `current_exe()` directly.
+        let patmat_bin_override = if self.paths.test_mode {
+            Some(self.patmat_exe.to_string_lossy().into_owned())
+        } else {
+            None
         };
         let req = DshLaunchRequest {
             host: self.host,
@@ -4911,7 +5389,8 @@ impl DshSelftestEnv {
             short_label: Some(full_name.to_string()),
             cwd: self.work_dir.to_string_lossy().into_owned(),
             dsh_home: dsh_sub_home.to_string_lossy().into_owned(),
-            patmat_bin: Some(self.patmat_exe.to_string_lossy().into_owned()),
+            isolated_home: Some(dsh_isolated_home.to_string_lossy().into_owned()),
+            patmat_bin: patmat_bin_override,
             deepseek_api_key: self.deepseek_api_key.clone(),
             dsh_bin_override: self.dsh_bin_override.clone(),
             hc_session,
@@ -4971,6 +5450,28 @@ impl DshSelftestEnv {
         }
     }
 
+    fn dsh_who(&self, endpoint: &str, pane_id: &str) -> Result<WhoResult, PatmatError> {
+        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "dsh_who",
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": pane_id,
+        });
+        client.call_with_timeout("selftest", &params, Duration::from_secs(10))
+    }
+
+    fn slot_endpoint<'a>(&self, slot: &'a AgentSlot) -> &'a str {
+        match self.host {
+            HostKind::Herdr => slot.claims.socket_path.as_deref().unwrap_or(""),
+            HostKind::Hc => slot
+                .claims
+                .hc_terminal_socket
+                .as_deref()
+                .unwrap_or("default"),
+        }
+    }
+
     /// Zero-credential, zero-paid-call real `dsh --profile acp` probe (ruling #99):
     /// Proves `initialize` + `session/new` + ordinary `patmat-rs mcp` mount + live host/process
     /// binding + `who` discovery + clean `session/close` + immediate post-exit exclusion.
@@ -5001,14 +5502,8 @@ impl DshSelftestEnv {
             .with_host(self.host.as_str()));
         }
 
-        // Verify Daemon `who` lists this exact bound `dsh` instance!
-        let claims = make_dsh_claims(
-            self.host,
-            &endpoint,
-            &summary.pane_id,
-            &self.work_dir.to_string_lossy(),
-        );
-        let who = daemon_who(&self.paths, &claims)?;
+        // Verify Daemon roster projection (`augment_roster`) lists this exact bound `dsh` instance!
+        let who = self.dsh_who(&summary.endpoint, &summary.pane_id)?;
         let listed = who.agents.iter().any(|a| {
             a.get("pane_id").and_then(Value::as_str) == Some(summary.pane_id.as_str())
                 && a.get("agent").and_then(Value::as_str) == Some("dsh")
@@ -5033,9 +5528,9 @@ impl DshSelftestEnv {
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         let mut excluded = false;
         while Instant::now() < exit_deadline {
-            match daemon_who(&self.paths, &claims) {
+            match self.dsh_who(&summary.endpoint, &summary.pane_id) {
                 Err(_) => {
-                    // Expected on plain shell (`herdr`) or finished terminal (`hc`)!
+                    // Expected once binding is evicted and host terminal returned to shell/finished!
                     excluded = true;
                     break;
                 }
@@ -5122,11 +5617,38 @@ impl IsolatedHostEnv for DshSelftestEnv {
         let init_a = slots.remove(0);
         let init_b = slots.remove(0);
         let resp = slots.remove(0);
-        wait_for_roster_ready(
-            &self.paths,
-            &init_a.claims,
-            &["selftest-a", "selftest-b", "selftest-r"],
-        )?;
+        // Wait for all 3 bound `dsh` instances to appear via read-only `dsh_who` (MF-01).
+        let ready_deadline = Instant::now() + Duration::from_secs(20);
+        let mut last_err = None;
+        let expected = ["selftest-a", "selftest-b", "selftest-r"];
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            match self.dsh_who(self.slot_endpoint(&init_a), &init_a.pane_id) {
+                Ok(who) => {
+                    let names: HashSet<&str> = who
+                        .agents
+                        .iter()
+                        .filter_map(|a| a.get("name").and_then(Value::as_str))
+                        .collect();
+                    if expected.iter().all(|n| names.contains(n)) {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if !ready {
+            return Err(last_err.unwrap_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::WaitTimeout,
+                    "timed out waiting for bound dsh agents to appear in daemon roster",
+                )
+                .with_stage("selftest")
+                .with_host(self.host.as_str())
+            }));
+        }
 
         Ok(ThreeAgents {
             session_label: format!("{}/{}", self.host.as_str(), session_name),
@@ -5137,14 +5659,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
     }
 
     fn send_user_prompt(&self, slot: &AgentSlot, prompt: &str) -> Result<(), PatmatError> {
-        let endpoint = match self.host {
-            HostKind::Herdr => slot.claims.socket_path.as_deref().unwrap_or(""),
-            HostKind::Hc => slot
-                .claims
-                .hc_terminal_socket
-                .as_deref()
-                .unwrap_or("default"),
-        };
+        let endpoint = self.slot_endpoint(slot);
         let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_prompt",
@@ -5161,14 +5676,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
     }
 
     fn read_screen(&self, slot: &AgentSlot) -> Result<String, PatmatError> {
-        let endpoint = match self.host {
-            HostKind::Herdr => slot.claims.socket_path.as_deref().unwrap_or(""),
-            HostKind::Hc => slot
-                .claims
-                .hc_terminal_socket
-                .as_deref()
-                .unwrap_or("default"),
-        };
+        let endpoint = self.slot_endpoint(slot);
         let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_events",
@@ -5192,7 +5700,178 @@ impl IsolatedHostEnv for DshSelftestEnv {
                 rendered.push_str(out);
             }
         }
+        // MF-17: Append verified ACP-delivered incoming prompt envelopes distinctly so real `dsh`
+        // models satisfy Event 1 without needing to echo raw `[pat&mat reply <id>] from=` headers.
+        for prompt in &snap.delivered_prompts {
+            rendered.push('\n');
+            rendered.push_str("[acp_delivered_prompt]\n");
+            rendered.push_str(prompt);
+            rendered.push('\n');
+        }
         Ok(rendered)
+    }
+
+    fn observe_get_result(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+        wait_seconds: u64,
+    ) -> Result<GetResultResult, PatmatError> {
+        let endpoint = self.slot_endpoint(slot);
+        let mut client = DaemonClient::connect_or_start(paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "dsh_get_result",
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": slot.pane_id,
+            "ask_id": ask_id,
+            "wait_seconds": wait_seconds,
+        });
+        let timeout = Duration::from_secs(wait_seconds.saturating_add(8));
+        client.call_with_timeout("selftest", &params, timeout)
+    }
+
+    fn observe_get_result_cancellable(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+        wait_seconds: u64,
+        cancel: &CancelToken,
+    ) -> CancellableCall<GetResultResult> {
+        let endpoint = self.slot_endpoint(slot);
+        let mut client = match DaemonClient::connect_or_start(paths, ClientKind::Selftest) {
+            Ok(c) => c,
+            Err(e) => return CancellableCall::Err(e),
+        };
+        let params = json!({
+            "action": "dsh_get_result",
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": slot.pane_id,
+            "ask_id": ask_id,
+            "wait_seconds": wait_seconds,
+        });
+        client.call_cancellable(
+            "selftest",
+            &params,
+            Duration::from_secs(wait_seconds.saturating_add(5)),
+            Some(cancel),
+            || false,
+        )
+    }
+
+    fn submit_selftest_ask(
+        &self,
+        paths: &RuntimePaths,
+        requester: &AgentSlot,
+        target: &AgentSlot,
+        subject: String,
+        body: String,
+        deadline: Instant,
+    ) -> Result<String, PatmatError> {
+        // MF-01: Submit via the real `dsh` instance's mounted ordinary `patmat-rs mcp` child so
+        // kernel `peer_pid` provenance is strictly enforced (zero `ClientKind::Selftest` bypass).
+        let prompt = format!(
+            "Patmat selftest S1 (read-only; do NOT edit files or run shell commands): \
+             Use the patmat MCP tool `ask` right now with to=\"{}\", subject=\"{}\", \
+             and body=\"{}\". After calling `ask`, print the exact returned ask id on its own line and wait.",
+            target.name, subject, body
+        );
+        let id_prefix = format!("{}-", requester.name);
+        let mut last_err: Option<PatmatError> = None;
+        let mut failed_ids: HashSet<String> = HashSet::new();
+
+        while Instant::now() < deadline {
+            let screen_before = self.read_screen(requester).unwrap_or_default();
+            match self.send_user_prompt(requester, &prompt) {
+                Ok(()) => {}
+                Err(e) if e.code == ErrorCode::Busy => {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+
+            // Poll requester screen until a real ask ID with matching subject and non-failed
+            // delivery is verified, OR requester finishes idle with a `busy`/failed attempt so we
+            // retry cleanly once the single-inflight responder becomes idle.
+            let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(12));
+            let mut saw_retryable_failure = false;
+            while Instant::now() < attempt_deadline {
+                let delta_req = screen_delta(
+                    &screen_before,
+                    &self.read_screen(requester).unwrap_or_default(),
+                );
+                for cand in extract_prefixed_ids(&delta_req, &id_prefix) {
+                    if failed_ids.contains(&cand) {
+                        continue;
+                    }
+                    if let Ok(res) = self.observe_get_result(paths, requester, &cand, 0) {
+                        if res.record.to.pane_id == target.pane_id
+                            && res.record.from.pane_id.as_deref()
+                                == Some(requester.pane_id.as_str())
+                            && res.record.subject == subject
+                        {
+                            if res.record.delivery == "failed" {
+                                failed_ids.insert(cand);
+                                saw_retryable_failure = true;
+                            } else {
+                                return Ok(cand);
+                            }
+                        }
+                    }
+                }
+                // Check if requester finished its turn with a `busy` error so we can retry cleanly.
+                let ep = self.slot_endpoint(requester);
+                if let Ok(mut client) = DaemonClient::connect_or_start(paths, ClientKind::Selftest)
+                {
+                    let ev_params = json!({
+                        "action": "dsh_events",
+                        "host": self.host,
+                        "endpoint": ep,
+                        "pane_id": requester.pane_id,
+                    });
+                    if let Ok(snap) = client.call_with_timeout::<_, AcpTranscriptSnapshot>(
+                        "selftest",
+                        &ev_params,
+                        Duration::from_secs(5),
+                    ) {
+                        if snap.status == "idle"
+                            && (saw_retryable_failure
+                                || delta_req.to_ascii_lowercase().contains("busy"))
+                        {
+                            saw_retryable_failure = true;
+                            break;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+            if saw_retryable_failure {
+                thread::sleep(Duration::from_millis(150));
+                continue;
+            }
+            break;
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            PatmatError::new(
+                ErrorCode::WaitTimeout,
+                format!(
+                    "timed out waiting for dsh requester {} to submit ask ({subject})",
+                    requester.name
+                ),
+            )
+            .with_stage("selftest")
+            .with_host(self.host.as_str())
+        }))
+    }
+
+    fn is_single_inflight(&self) -> bool {
+        true
     }
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport {
@@ -5850,6 +6529,12 @@ mod tests {
             vec!["selftest", "--host", "herdr"],
             vec!["mcp", "--manage", "--client", "claude-desktop"],
             vec!["ask", "user-prod-pane"],
+            vec!["who", "--bogus"],
+            vec!["doctor", "--bogus"],
+            vec!["ask", "selftest-r", "--bogus"],
+            vec!["reply", "--bogus", "id-1"],
+            vec!["result", "--operation", "op_1"],
+            vec!["result", "--json"],
         ] {
             let out = Command::new(&wrapper).args(&bad_args).output().unwrap();
             assert_eq!(
@@ -5875,9 +6560,21 @@ mod tests {
             .unwrap();
         assert_eq!(ok_res.status.code(), Some(0));
 
+        // `result --json <id>` preserves all args to exec AND logs `result <id>` (ruling #147).
+        let ok_res_json = Command::new(&wrapper)
+            .args(["result", "--json", "selftest-a-abcdef123456"])
+            .output()
+            .unwrap();
+        assert_eq!(ok_res_json.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&ok_res_json.stdout)
+                .contains("OK result --json selftest-a-abcdef123456")
+        );
+
         let log_text = fs::read_to_string(&log_file).unwrap();
         assert!(log_text.contains("ask selftest-r"));
         assert!(log_text.contains("result selftest-a-0123456789abcdef0123456789abcdef"));
+        assert!(log_text.contains("result selftest-a-abcdef123456"));
     }
 
     #[test]
@@ -5928,5 +6625,112 @@ mod tests {
             screen_delta("line1\nline2\n", "line1\nline2\nline3\n"),
             "line3\n"
         );
+    }
+
+    #[test]
+    fn agy_settings_enforce_request_review_and_forbid_always_proceed() {
+        let cfg = build_agy_selftest_settings(
+            Path::new("/private/tmp/ws/work"),
+            Path::new("/private/tmp/ws/bin/patmat"),
+        );
+        assert_eq!(cfg["agentMode"], "");
+        assert_eq!(cfg["toolPermission"], "request-review");
+        assert_ne!(cfg["toolPermission"], "always-proceed");
+        assert_eq!(cfg["allowNonWorkspaceAccess"], false);
+        assert_eq!(cfg["trustedWorkspaces"], json!(["/private/tmp/ws/work"]));
+        assert_eq!(
+            cfg["permissions"]["allow"],
+            json!(["command(/private/tmp/ws/bin/patmat)"])
+        );
+        assert_eq!(
+            cfg["permissions"]["deny"],
+            json!([
+                "command(rm)",
+                "command(git)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)"
+            ])
+        );
+        assert!(cfg["permissions"].get("ask").is_none());
+    }
+
+    #[test]
+    fn existing_auth_matrix_and_cost_notice_follow_ruling_147() {
+        let opts_codex = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "codex".into(),
+            "--yes".into(),
+        ])
+        .unwrap();
+        assert!(!opts_codex.allow_existing_auth);
+        assert_eq!(
+            clients_requiring_existing_auth(&opts_codex, false),
+            vec![SelftestClient::Codex]
+        );
+        assert!(clients_requiring_existing_auth(&opts_codex, true).is_empty());
+
+        let opts_dsh = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "dsh".into(),
+            "--yes".into(),
+        ])
+        .unwrap();
+        assert!(clients_requiring_existing_auth(&opts_dsh, false).is_empty());
+        let dsh_notice = format_cost_notice(&opts_dsh);
+        assert!(dsh_notice.contains("temporary_home"));
+        assert!(!dsh_notice.contains("existing auth reused read-only"));
+
+        let opts_all = parse_selftest_args(&[
+            "--host".into(),
+            "all".into(),
+            "--client".into(),
+            "all".into(),
+            "--yes".into(),
+            "--allow-existing-auth".into(),
+        ])
+        .unwrap();
+        assert!(opts_all.allow_existing_auth);
+        assert_eq!(
+            clients_requiring_existing_auth(&opts_all, false),
+            vec![
+                SelftestClient::Codex,
+                SelftestClient::Agy,
+                SelftestClient::Claude,
+                SelftestClient::Grok,
+            ]
+        );
+        let all_notice = format_cost_notice(&opts_all);
+        assert!(all_notice.contains("isolated_workdir_with_existing_auth"));
+        assert!(all_notice.contains("dsh runs in temporary_home"));
+    }
+
+    #[test]
+    fn reverse_reply_order_requires_b_strictly_before_a() {
+        let mk = |ts: i64| ReplyInfo {
+            kind: "answer".into(),
+            by_instance_id: "i_1".into(),
+            by_address: "selftest-r@w1:p3".into(),
+            body: "ok".into(),
+            saved_at: ts,
+        };
+        let (ord_ok, ok) = evaluate_reverse_reply_order(Some(&mk(200)), Some(&mk(100)), "a", "b");
+        assert!(ok);
+        assert_eq!(ord_ok, Some(vec!["b".to_string(), "a".to_string()]));
+
+        // Forward order (A before B) MUST fail!
+        let (ord_fwd, ok_fwd) =
+            evaluate_reverse_reply_order(Some(&mk(100)), Some(&mk(200)), "a", "b");
+        assert!(!ok_fwd);
+        assert_eq!(ord_fwd, Some(vec!["a".to_string(), "b".to_string()]));
+
+        // Tied timestamp MUST NOT pass as strictly reversed!
+        let (_, ok_tie) = evaluate_reverse_reply_order(Some(&mk(100)), Some(&mk(100)), "a", "b");
+        assert!(!ok_tie);
     }
 }

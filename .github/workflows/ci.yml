@@ -32,6 +32,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run test suite (macOS Bash 3.2 + Rust)
         run: /bin/bash tests/run.sh
