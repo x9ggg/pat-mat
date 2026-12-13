@@ -1,18 +1,20 @@
 //! Codex Desktop (`codex-desktop`, Codex view inside `/Applications/ChatGPT.app`) profile —
-//! exclusively owned by Issue #17 (`[14] Codex Desktop 接入`).
+//! exclusively owned by Issue #17 (`[14] Codex Desktop 接入`) and ruling #184 Item 2.
 //!
-//! Security & product boundaries (ruling #83 Parts 1 & 2):
+//! Security & product boundaries (rulings #83 Parts 1 & 2, #184 Item 2):
 //! - Expected macOS bundle: `/Applications/ChatGPT.app` (`CFBundleIdentifier = com.openai.codex`,
 //!   `CFBundleExecutable = ChatGPT`, `TeamIdentifier = 2DC432GLL2`, Apple Developer ID).
 //! - Scope is STRICTLY the **Codex view** inside `/Applications/ChatGPT.app`. ChatGPT Work and
 //!   standalone `codex` CLI CANNOT substitute for Codex Desktop acceptance.
 //! - Shared config `~/.codex/config.toml`: `[mcp_servers.patmat]` remains ordinary; management
 //!   uses the dedicated credential-free `[mcp_servers.patmat-manage]` table. Because this file is
-//!   shared with `codex` CLI and live `ChatGPT.app` provenance still requires human verification,
-//!   `safe_to_suggest_shared_write` stays `false` until live desktop-only provenance is proven.
-//! - Origin provenance fails closed: NEVER authorizes unsigned `codex-cli/bin/codex`, bundled
-//!   `CodexCLI.app/Contents/MacOS/codex`, external `codex` CLI, arbitrary helpers, bundle path
-//!   prefixes, or Team ID alone.
+//!   shared with `codex` CLI, `safe_to_suggest_shared_write` stays `false` until live Codex-view
+//!   proofs pass.
+//! - Origin provenance fails closed and ONLY authorizes the exact leaf-to-root 2-intermediate chain:
+//!   `patmat-rs <- CodexCLI.app/Contents/MacOS/codex (app-server) <- Codex (Aperitif).app (--type=utility --utility-sub-type=node.mojom.NodeService) <- ChatGPT.app/Contents/MacOS/ChatGPT`
+//!   where all three Apple-signed nodes carry Team ID `2DC432GLL2` Developer ID static + dynamic
+//!   verification. Standalone `codex`, unsigned `codex-cli/bin/codex`, `exec-server`, wrong
+//!   Aperitif roles, missing/reordered hops, shell wrappers, and Team ID alone all fail closed.
 //! - Per-call conversation attribution parses ONLY verified
 //!   `_meta["x-codex-turn-metadata"].thread_id` without cross-call caching, falling back to
 //!   [`ConversationKey::ConnectionLocal`]. Generic `_meta.{conversation_id,session_id,thread_id}`
@@ -23,11 +25,12 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::desktop::profile::{
-    AllowedHelperRule, AllowedLaunchChain, ConversationKey, DesktopProfile, ExpectedIdentity,
-    OriginDecision, SigningPolicy,
+    AllowedChainHopRule, AllowedIntermediateChain, AllowedLaunchChain, ConversationKey,
+    DesktopProfile, ExpectedIdentity, OriginDecision, ProcessArgvRole, RelativePathMatch,
+    SigningPolicy,
 };
 use crate::desktop::provenance::{
-    VerifiedChain, evaluate_against_allowed_chain, is_forbidden_origin_basename, path_within_bundle,
+    VerifiedChain, evaluate_against_allowed_chain, path_within_bundle,
 };
 use crate::desktop::registration::{
     ConfigIsolation, MANAGEMENT_SERVER_NAME, RegistrationFormat, RegistrationPlan, management_args,
@@ -52,24 +55,42 @@ pub const CODEX_TEAM_ID: &str = "2DC432GLL2";
 /// Verified `CFBundleExecutable` path relative to `/Applications/ChatGPT.app`.
 pub const CODEX_MAIN_EXECUTABLE_REL_PATH: &str = "Contents/MacOS/ChatGPT";
 
-/// Verified `kSecCodeInfoIdentifier` of the embedded `Codex (Aperitif).app` helper inside
-/// `Codex Framework.framework`.
+/// Policy version for the ordered 2-intermediate Codex Desktop launch chain (ruling #184 Item 2).
+/// Bumping from v1 (`allow_direct_launch=true`, single helper) invalidates legacy pairings.
+pub const CODEX_LAUNCH_CHAIN_POLICY_VERSION: u32 = 2;
+
+/// Verified `CFBundleIdentifier` and `kSecCodeInfoIdentifier` of `Codex (Aperitif).app`.
+pub const CODEX_APERITIF_HELPER_BUNDLE_ID: &str = "com.openai.codex.helper";
 pub const CODEX_APERITIF_HELPER_SIGNING_ID: &str = "com.openai.codex.helper";
 
-/// Canonical path of the observed signed `Codex (Aperitif).app` helper inside
-/// `/Applications/ChatGPT.app` (`Codex Framework.framework` v`159.0.8154.59`).
+/// Framework versions prefix and helper suffix for `Codex (Aperitif).app` inside `ChatGPT.app`.
+/// Matched with [`RelativePathMatch::SingleNumericVersion`] so `<ver>` must be a single numeric
+/// dotted version directory component (e.g. `159.0.8154.59`).
+pub const CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX: &str =
+    "Contents/Frameworks/Codex Framework.framework/Versions";
+pub const CODEX_APERITIF_HELPER_SUFFIX: &str =
+    "Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)";
+
+/// Observed canonical path of `Codex (Aperitif).app` for framework version `159.0.8154.59`.
 pub const CODEX_APERITIF_HELPER_REL_PATH: &str = "Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)";
+
+/// Verified `CFBundleIdentifier`, `kSecCodeInfoIdentifier`, and canonical path of `CodexCLI.app`.
+pub const CODEX_CLI_APP_BUNDLE_ID: &str = "com.openai.codex.cli";
+pub const CODEX_CLI_APP_SIGNING_ID: &str = "codex";
+pub const CODEX_CLI_APP_REL_PATH: &str =
+    "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
+/// Verified role names for the ordered Codex Desktop launch chain.
+pub const CODEX_CLI_APP_SERVER_ROLE: &str = "codex_cli_app_server";
+pub const CODEX_APERITIF_NODE_SERVICE_ROLE: &str = "codex_aperitif_node_service";
+pub const CODEX_DESKTOP_VERIFIED_CHAIN_ROLE: &str =
+    "codex_cli_app_server->codex_aperitif_node_service";
 
 /// Shared TOML configuration file read by both Codex Desktop and standalone `codex` CLI.
 pub const CODEX_SHARED_CONFIG_PATH: &str = "~/.codex/config.toml";
 
 /// Maximum accepted byte length for a verified `x-codex-turn-metadata.thread_id`.
 const MAX_VERIFIED_THREAD_ID_BYTES: usize = 256;
-
-/// Relative directory prefix of the bundled `codex-cli` binaries inside `ChatGPT.app` which MUST
-/// NEVER be authorized as a management launcher (unsigned `bin/codex` wrapper and CLI broker
-/// `CodexCLI.app/Contents/MacOS/codex`).
-const FORBIDDEN_BUNDLED_CODEX_CLI_PREFIX: &str = "Contents/Resources/codex-cli";
 
 pub struct CodexDesktopProfile;
 
@@ -95,14 +116,40 @@ impl DesktopProfile for CodexDesktopProfile {
 
     fn allowed_launch_chain(&self) -> AllowedLaunchChain {
         AllowedLaunchChain {
-            policy_version: 1,
-            allow_direct_launch: true,
-            allowed_helpers: vec![AllowedHelperRule {
-                role: "codex_aperitif_helper".to_string(),
-                signing_id: CODEX_APERITIF_HELPER_SIGNING_ID.to_string(),
-                team_id: CODEX_TEAM_ID.to_string(),
-                signing_policy: SigningPolicy::AppleGenericDeveloperId,
-                relative_executable_path: CODEX_APERITIF_HELPER_REL_PATH.to_string(),
+            policy_version: CODEX_LAUNCH_CHAIN_POLICY_VERSION,
+            allow_direct_launch: false,
+            allowed_helpers: Vec::new(),
+            allowed_chains: vec![AllowedIntermediateChain {
+                role: CODEX_DESKTOP_VERIFIED_CHAIN_ROLE.to_string(),
+                hops: vec![
+                    // Leaf-to-root index 0: direct parent of `patmat-rs` (`CodexCLI.app app-server`).
+                    AllowedChainHopRule {
+                        role: CODEX_CLI_APP_SERVER_ROLE.to_string(),
+                        signing_id: CODEX_CLI_APP_SIGNING_ID.to_string(),
+                        bundle_id: Some(CODEX_CLI_APP_BUNDLE_ID.to_string()),
+                        team_id: CODEX_TEAM_ID.to_string(),
+                        signing_policy: SigningPolicy::AppleGenericDeveloperId,
+                        path_match: RelativePathMatch::Exact {
+                            path: CODEX_CLI_APP_REL_PATH.to_string(),
+                        },
+                        required_argv_role: Some(ProcessArgvRole::CodexCliAppServer),
+                        exempt_forbidden_cli_basename: Some("codex".to_string()),
+                    },
+                    // Leaf-to-root index 1: parent of `CodexCLI.app` (`Codex (Aperitif).app` NodeService).
+                    AllowedChainHopRule {
+                        role: CODEX_APERITIF_NODE_SERVICE_ROLE.to_string(),
+                        signing_id: CODEX_APERITIF_HELPER_SIGNING_ID.to_string(),
+                        bundle_id: Some(CODEX_APERITIF_HELPER_BUNDLE_ID.to_string()),
+                        team_id: CODEX_TEAM_ID.to_string(),
+                        signing_policy: SigningPolicy::AppleGenericDeveloperId,
+                        path_match: RelativePathMatch::SingleNumericVersion {
+                            prefix: CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX.to_string(),
+                            suffix: CODEX_APERITIF_HELPER_SUFFIX.to_string(),
+                        },
+                        required_argv_role: Some(ProcessArgvRole::CodexAperitifNodeService),
+                        exempt_forbidden_cli_basename: None,
+                    },
+                ],
             }],
         }
     }
@@ -162,41 +209,27 @@ impl DesktopProfile for CodexDesktopProfile {
             || anchor.signature.signing_policy != SigningPolicy::AppleGenericDeveloperId
             || anchor.signature.signing_id.as_deref() != Some(CODEX_SIGNING_ID)
             || anchor.signature.team_id.as_deref() != Some(CODEX_TEAM_ID)
+            || anchor
+                .signature
+                .bundle_id
+                .as_deref()
+                .is_some_and(|bid| bid != CODEX_BUNDLE_ID)
         {
             return OriginDecision::Deny {
                 reason: "codex-desktop anchor failed Developer ID com.openai.codex / Team 2DC432GLL2 verification".to_string(),
             };
         }
 
-        if chain.intermediates.len() > 1 {
+        if chain.intermediates.len() != 2 {
             return OriginDecision::Deny {
                 reason: format!(
-                    "codex-desktop rejects multi-hop intermediate chains (found {} intermediates)",
+                    "codex-desktop requires the exact 2-intermediate ordered chain [CodexCLI app-server, Aperitif NodeService] (found {} intermediates)",
                     chain.intermediates.len()
                 ),
             };
         }
 
-        let forbidden_codex_cli_dir = chain
-            .paired_app_path
-            .join(FORBIDDEN_BUNDLED_CODEX_CLI_PREFIX);
-
         for mid in &chain.intermediates {
-            if let Some(base) = is_forbidden_origin_basename(&mid.canonical_executable) {
-                return OriginDecision::Deny {
-                    reason: format!(
-                        "codex-desktop rejects shell or CLI broker intermediate ({base})"
-                    ),
-                };
-            }
-            if mid
-                .canonical_executable
-                .starts_with(&forbidden_codex_cli_dir)
-            {
-                return OriginDecision::Deny {
-                    reason: "codex-desktop rejects bundled codex-cli launcher binaries (unsigned bin/codex or CodexCLI.app broker cannot authorize management access)".to_string(),
-                };
-            }
             if !mid.in_paired_bundle
                 || !path_within_bundle(&mid.canonical_executable, &chain.paired_app_path)
             {
@@ -414,8 +447,8 @@ mod tests {
 
     use super::*;
     use crate::desktop::provenance::{
-        InspectedBundle, VerifiedCodeSignature, VerifiedProcessNode,
-        evaluate_origin_with_invariants, verify_inspected_bundle,
+        FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, VerifiedCodeSignature, VerifiedProcessNode,
+        evaluate_origin_with_invariants, verify_inspected_bundle, verify_stored_origin_record,
     };
     use crate::desktop::registration::validate_registration_plan;
 
@@ -450,12 +483,14 @@ mod tests {
             in_paired_bundle: false,
             signature: VerifiedCodeSignature {
                 valid: true,
+                bundle_id: None,
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,
                 cdhash: None,
                 matches_paired_requirement: false,
             },
+            argv_role: None,
         }
     }
 
@@ -469,12 +504,105 @@ mod tests {
             canonical_executable: exe,
             signature: VerifiedCodeSignature {
                 valid: true,
+                bundle_id: Some(CODEX_BUNDLE_ID.to_string()),
                 signing_id: Some(sig_id.to_string()),
                 team_id: Some(team.to_string()),
                 signing_policy: SigningPolicy::AppleGenericDeveloperId,
                 cdhash: Some("188b01c171d52d96a17b52921a8c208b680f1fb6".to_string()),
                 matches_paired_requirement: true,
             },
+            argv_role: None,
+        }
+    }
+
+    fn aperitif_node(
+        app: &Path,
+        pid: i32,
+        ppid: i32,
+        start_time_us: u64,
+        version: &str,
+        argv_role: Option<ProcessArgvRole>,
+    ) -> VerifiedProcessNode {
+        let exe = app.join(format!(
+            "{CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX}/{version}/{CODEX_APERITIF_HELPER_SUFFIX}"
+        ));
+        VerifiedProcessNode {
+            pid,
+            ppid,
+            start_time_us,
+            in_paired_bundle: path_within_bundle(&exe, app),
+            canonical_executable: exe,
+            signature: VerifiedCodeSignature {
+                valid: true,
+                bundle_id: Some(CODEX_APERITIF_HELPER_BUNDLE_ID.to_string()),
+                signing_id: Some(CODEX_APERITIF_HELPER_SIGNING_ID.to_string()),
+                team_id: Some(CODEX_TEAM_ID.to_string()),
+                signing_policy: SigningPolicy::AppleGenericDeveloperId,
+                cdhash: Some("51b1bc51b79ac8a0d65ab3b5bfd55a9d6722ae85".to_string()),
+                matches_paired_requirement: false,
+            },
+            argv_role,
+        }
+    }
+
+    fn codex_cli_node(
+        app: &Path,
+        pid: i32,
+        ppid: i32,
+        start_time_us: u64,
+        argv_role: Option<ProcessArgvRole>,
+    ) -> VerifiedProcessNode {
+        let exe = app.join(CODEX_CLI_APP_REL_PATH);
+        VerifiedProcessNode {
+            pid,
+            ppid,
+            start_time_us,
+            in_paired_bundle: path_within_bundle(&exe, app),
+            canonical_executable: exe,
+            signature: VerifiedCodeSignature {
+                valid: true,
+                bundle_id: Some(CODEX_CLI_APP_BUNDLE_ID.to_string()),
+                signing_id: Some(CODEX_CLI_APP_SIGNING_ID.to_string()),
+                team_id: Some(CODEX_TEAM_ID.to_string()),
+                signing_policy: SigningPolicy::AppleGenericDeveloperId,
+                cdhash: Some("84ec8d648f8c1136f76b19292e58b8bb7b8f4d1a".to_string()),
+                matches_paired_requirement: false,
+            },
+            argv_role,
+        }
+    }
+
+    fn valid_two_hop_codex_chain(version: &str) -> VerifiedChain {
+        let app = chatgpt_app();
+        VerifiedChain {
+            paired_app_path: app.clone(),
+            paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
+            paired_team_id: CODEX_TEAM_ID.to_string(),
+            peer: peer_node(2002),
+            intermediates: vec![
+                codex_cli_node(
+                    &app,
+                    2002,
+                    2001,
+                    2_500_000,
+                    Some(ProcessArgvRole::CodexCliAppServer),
+                ),
+                aperitif_node(
+                    &app,
+                    2001,
+                    1000,
+                    2_000_000,
+                    version,
+                    Some(ProcessArgvRole::CodexAperitifNodeService),
+                ),
+            ],
+            anchor: Some(anchor_node(
+                &app,
+                CODEX_MAIN_EXECUTABLE_REL_PATH,
+                CODEX_SIGNING_ID,
+                CODEX_TEAM_ID,
+            )),
+            truncated: false,
         }
     }
 
@@ -497,12 +625,26 @@ mod tests {
     }
 
     #[test]
-    fn identity_and_registration_plan_match_ruling_83() {
+    fn identity_and_registration_plan_match_ruling_83_and_184() {
+        assert!(
+            FORBIDDEN_ORIGIN_BASENAMES.contains(&"codex"),
+            "`codex` must remain in FORBIDDEN_ORIGIN_BASENAMES"
+        );
         let ident = PROFILE.expected_identity();
         assert_eq!(ident.bundle_id, "com.openai.codex");
         assert_eq!(ident.signing_id, "com.openai.codex");
         assert_eq!(ident.team_id, "2DC432GLL2");
         assert_eq!(ident.signing_policy, SigningPolicy::AppleGenericDeveloperId);
+
+        let chain_policy = PROFILE.allowed_launch_chain();
+        assert_eq!(
+            chain_policy.policy_version,
+            CODEX_LAUNCH_CHAIN_POLICY_VERSION
+        );
+        assert!(!chain_policy.allow_direct_launch);
+        assert!(chain_policy.allowed_helpers.is_empty());
+        assert_eq!(chain_policy.allowed_chains.len(), 1);
+        assert_eq!(chain_policy.allowed_chains[0].hops.len(), 2);
 
         let exe = Path::new("/Users/nineofour/.local/bin/patmat");
         let plan = PROFILE.registration(exe);
@@ -523,73 +665,42 @@ mod tests {
     }
 
     #[test]
-    fn origin_allows_verified_direct_chatgpt_and_signed_aperitif_helper() {
+    fn origin_allows_only_verified_ordered_two_hop_codex_cli_aperitif_chain() {
         let record = verify_inspected_bundle(&PROFILE, &valid_chatgpt_bundle()).unwrap();
 
-        let direct = direct_chatgpt_chain();
-        let role = evaluate_origin_with_invariants(&PROFILE, &record, &direct).unwrap();
-        assert_eq!(role, "main_app_direct");
+        let observed = valid_two_hop_codex_chain("159.0.8154.59");
+        let role = evaluate_origin_with_invariants(&PROFILE, &record, &observed).unwrap();
+        assert_eq!(role, CODEX_DESKTOP_VERIFIED_CHAIN_ROLE);
 
-        let app = chatgpt_app();
-        let helper_exe = app.join(CODEX_APERITIF_HELPER_REL_PATH);
-        let helper_chain = VerifiedChain {
-            paired_app_path: app.clone(),
-            paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
-            paired_team_id: CODEX_TEAM_ID.to_string(),
-            peer: peer_node(2000),
-            intermediates: vec![VerifiedProcessNode {
-                pid: 2000,
-                ppid: 1000,
-                start_time_us: 2_000_000,
-                canonical_executable: helper_exe,
-                in_paired_bundle: true,
-                signature: VerifiedCodeSignature {
-                    valid: true,
-                    signing_id: Some(CODEX_APERITIF_HELPER_SIGNING_ID.to_string()),
-                    team_id: Some(CODEX_TEAM_ID.to_string()),
-                    signing_policy: SigningPolicy::AppleGenericDeveloperId,
-                    cdhash: Some("51b1bc51b79ac8a0d65ab3b5bfd55a9d6722ae85".to_string()),
-                    matches_paired_requirement: false,
-                },
-            }],
-            anchor: Some(anchor_node(
-                &app,
-                CODEX_MAIN_EXECUTABLE_REL_PATH,
-                CODEX_SIGNING_ID,
-                CODEX_TEAM_ID,
-            )),
-            truncated: false,
-        };
-        let role = evaluate_origin_with_invariants(&PROFILE, &record, &helper_chain).unwrap();
-        assert_eq!(role, "codex_aperitif_helper");
+        // Updated single numeric framework version must also pass without hardcoded CDHashes.
+        let updated_ver = valid_two_hop_codex_chain("160.2.9001.12");
+        let role2 = evaluate_origin_with_invariants(&PROFILE, &record, &updated_ver).unwrap();
+        assert_eq!(role2, CODEX_DESKTOP_VERIFIED_CHAIN_ROLE);
     }
 
     #[test]
-    fn origin_rejects_unsigned_bundled_codex_signed_codex_cli_and_external_codex() {
+    fn origin_rejects_direct_single_hop_reordered_bad_argv_traversal_and_cli_brokers() {
         let record = verify_inspected_bundle(&PROFILE, &valid_chatgpt_bundle()).unwrap();
         let app = chatgpt_app();
 
-        // 1. Unsigned bundled `Contents/Resources/codex-cli/bin/codex` MUST fail closed.
-        let unsigned_bundled = VerifiedChain {
+        // 1. Direct ChatGPT.app launch (0 intermediates) is now denied by default.
+        let direct = direct_chatgpt_chain();
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &direct).is_err());
+
+        // 2. Single-hop Aperitif -> ChatGPT.app (missing CodexCLI) is denied.
+        let only_aperitif = VerifiedChain {
             paired_app_path: app.clone(),
             paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
             paired_team_id: CODEX_TEAM_ID.to_string(),
-            peer: peer_node(2000),
-            intermediates: vec![VerifiedProcessNode {
-                pid: 2000,
-                ppid: 1000,
-                start_time_us: 2_000_000,
-                canonical_executable: app.join("Contents/Resources/codex-cli/bin/codex"),
-                in_paired_bundle: true,
-                signature: VerifiedCodeSignature {
-                    valid: false,
-                    signing_id: None,
-                    team_id: None,
-                    signing_policy: SigningPolicy::Unsigned,
-                    cdhash: None,
-                    matches_paired_requirement: false,
-                },
-            }],
+            peer: peer_node(2001),
+            intermediates: vec![aperitif_node(
+                &app,
+                2001,
+                1000,
+                2_000_000,
+                "159.0.8154.59",
+                Some(ProcessArgvRole::CodexAperitifNodeService),
+            )],
             anchor: Some(anchor_node(
                 &app,
                 CODEX_MAIN_EXECUTABLE_REL_PATH,
@@ -597,36 +708,152 @@ mod tests {
                 CODEX_TEAM_ID,
             )),
             truncated: false,
+        };
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &only_aperitif).is_err());
+
+        // 3. Single-hop CodexCLI -> ChatGPT.app (missing Aperitif, e.g. PID 16328 shape) is denied.
+        let missing_aperitif = VerifiedChain {
+            paired_app_path: app.clone(),
+            paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
+            paired_team_id: CODEX_TEAM_ID.to_string(),
+            peer: peer_node(2002),
+            intermediates: vec![codex_cli_node(
+                &app,
+                2002,
+                1000,
+                2_000_000,
+                Some(ProcessArgvRole::CodexCliAppServer),
+            )],
+            anchor: Some(anchor_node(
+                &app,
+                CODEX_MAIN_EXECUTABLE_REL_PATH,
+                CODEX_SIGNING_ID,
+                CODEX_TEAM_ID,
+            )),
+            truncated: false,
+        };
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &missing_aperitif).is_err());
+
+        // 4. Out-of-order `[Aperitif, CodexCLI]` -> ChatGPT.app is denied.
+        let reordered = VerifiedChain {
+            paired_app_path: app.clone(),
+            paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
+            paired_team_id: CODEX_TEAM_ID.to_string(),
+            peer: peer_node(2002),
+            intermediates: vec![
+                aperitif_node(
+                    &app,
+                    2002,
+                    2001,
+                    2_500_000,
+                    "159.0.8154.59",
+                    Some(ProcessArgvRole::CodexAperitifNodeService),
+                ),
+                codex_cli_node(
+                    &app,
+                    2001,
+                    1000,
+                    2_000_000,
+                    Some(ProcessArgvRole::CodexCliAppServer),
+                ),
+            ],
+            anchor: Some(anchor_node(
+                &app,
+                CODEX_MAIN_EXECUTABLE_REL_PATH,
+                CODEX_SIGNING_ID,
+                CODEX_TEAM_ID,
+            )),
+            truncated: false,
+        };
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &reordered).is_err());
+
+        // 5. Missing/unclassified argv_role on CodexCLI (e.g. exec-server or `-c x=app-server exec`).
+        let mut bad_cli_argv = valid_two_hop_codex_chain("159.0.8154.59");
+        bad_cli_argv.intermediates[0].argv_role = None;
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &bad_cli_argv).is_err());
+
+        // 6. Missing/unclassified argv_role on Aperitif (e.g. gpu-process or NetworkService).
+        let mut bad_aperitif_argv = valid_two_hop_codex_chain("159.0.8154.59");
+        bad_aperitif_argv.intermediates[1].argv_role = None;
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &bad_aperitif_argv).is_err());
+
+        // 7. Wrong bundle ID, wrong Team ID, or ad-hoc signature on CodexCLI is denied.
+        let mut wrong_cli_bid = valid_two_hop_codex_chain("159.0.8154.59");
+        wrong_cli_bid.intermediates[0].signature.bundle_id = Some("com.openai.other".to_string());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_cli_bid).is_err());
+
+        let mut wrong_cli_team = valid_two_hop_codex_chain("159.0.8154.59");
+        wrong_cli_team.intermediates[0].signature.team_id = Some("FOREIGN123".to_string());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_cli_team).is_err());
+
+        let mut adhoc_cli = valid_two_hop_codex_chain("159.0.8154.59");
+        adhoc_cli.intermediates[0].signature.signing_policy = SigningPolicy::Adhoc;
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &adhoc_cli).is_err());
+
+        // 8. Non-numeric / traversal `<ver>` component (`Current`, `..`, `159.0-beta`) is denied.
+        for bad_ver in ["Current", "..", "159.0-beta", "159.0/evil"] {
+            let bad_chain = valid_two_hop_codex_chain(bad_ver);
+            assert!(
+                evaluate_origin_with_invariants(&PROFILE, &record, &bad_chain).is_err(),
+                "framework version `{bad_ver}` must be rejected"
+            );
+        }
+
+        // 9. Unsigned bundled `Contents/Resources/codex-cli/bin/codex` MUST fail closed.
+        let mut unsigned_bundled = valid_two_hop_codex_chain("159.0.8154.59");
+        unsigned_bundled.intermediates[0].canonical_executable =
+            app.join("Contents/Resources/codex-cli/bin/codex");
+        unsigned_bundled.intermediates[0].signature = VerifiedCodeSignature {
+            valid: false,
+            bundle_id: None,
+            signing_id: None,
+            team_id: None,
+            signing_policy: SigningPolicy::Unsigned,
+            cdhash: None,
+            matches_paired_requirement: false,
         };
         assert!(evaluate_origin_with_invariants(&PROFILE, &record, &unsigned_bundled).is_err());
-        assert!(matches!(
-            PROFILE.evaluate_origin(&unsigned_bundled),
-            OriginDecision::Deny { .. }
-        ));
 
-        // 2. Signed bundled `CodexCLI.app/Contents/MacOS/codex` (same Team ID + inside bundle)
-        //    MUST STILL fail closed (cannot authorize via bundle prefix or Team ID alone).
-        let signed_bundled_cli = VerifiedChain {
+        // 10. Extra shell hop (`zsh` between CodexCLI and Aperitif) MUST fail closed.
+        let extra_shell = VerifiedChain {
             paired_app_path: app.clone(),
             paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
             paired_team_id: CODEX_TEAM_ID.to_string(),
-            peer: peer_node(2000),
-            intermediates: vec![VerifiedProcessNode {
-                pid: 2000,
-                ppid: 1000,
-                start_time_us: 2_000_000,
-                canonical_executable: app
-                    .join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
-                in_paired_bundle: true,
-                signature: VerifiedCodeSignature {
-                    valid: true,
-                    signing_id: Some("codex".to_string()),
-                    team_id: Some(CODEX_TEAM_ID.to_string()),
-                    signing_policy: SigningPolicy::AppleGenericDeveloperId,
-                    cdhash: Some("84ec8d648f8c1136f76b19292e58b8bb7b8f4d1a".to_string()),
-                    matches_paired_requirement: false,
+            peer: peer_node(2003),
+            intermediates: vec![
+                codex_cli_node(
+                    &app,
+                    2003,
+                    2002,
+                    2_600_000,
+                    Some(ProcessArgvRole::CodexCliAppServer),
+                ),
+                VerifiedProcessNode {
+                    pid: 2002,
+                    ppid: 2001,
+                    start_time_us: 2_300_000,
+                    canonical_executable: PathBuf::from("/bin/zsh"),
+                    in_paired_bundle: false,
+                    signature: VerifiedCodeSignature {
+                        valid: true,
+                        bundle_id: None,
+                        signing_id: Some("com.apple.zsh".to_string()),
+                        team_id: Some("APPLE".to_string()),
+                        signing_policy: SigningPolicy::AppleGenericDeveloperId,
+                        cdhash: None,
+                        matches_paired_requirement: false,
+                    },
+                    argv_role: None,
                 },
-            }],
+                aperitif_node(
+                    &app,
+                    2001,
+                    1000,
+                    2_000_000,
+                    "159.0.8154.59",
+                    Some(ProcessArgvRole::CodexAperitifNodeService),
+                ),
+            ],
             anchor: Some(anchor_node(
                 &app,
                 CODEX_MAIN_EXECUTABLE_REL_PATH,
@@ -635,49 +862,9 @@ mod tests {
             )),
             truncated: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &signed_bundled_cli).is_err());
-        assert!(matches!(
-            PROFILE.evaluate_origin(&signed_bundled_cli),
-            OriginDecision::Deny { .. }
-        ));
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &extra_shell).is_err());
 
-        // 3. Bundled `codex-code-mode-host` under `Contents/Resources/codex-cli/bin/` MUST fail.
-        let code_mode_host = VerifiedChain {
-            paired_app_path: app.clone(),
-            paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
-            paired_team_id: CODEX_TEAM_ID.to_string(),
-            peer: peer_node(2000),
-            intermediates: vec![VerifiedProcessNode {
-                pid: 2000,
-                ppid: 1000,
-                start_time_us: 2_000_000,
-                canonical_executable: app
-                    .join("Contents/Resources/codex-cli/bin/codex-code-mode-host"),
-                in_paired_bundle: true,
-                signature: VerifiedCodeSignature {
-                    valid: true,
-                    signing_id: Some("codex-code-mode-host".to_string()),
-                    team_id: Some(CODEX_TEAM_ID.to_string()),
-                    signing_policy: SigningPolicy::AppleGenericDeveloperId,
-                    cdhash: None,
-                    matches_paired_requirement: false,
-                },
-            }],
-            anchor: Some(anchor_node(
-                &app,
-                CODEX_MAIN_EXECUTABLE_REL_PATH,
-                CODEX_SIGNING_ID,
-                CODEX_TEAM_ID,
-            )),
-            truncated: false,
-        };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &code_mode_host).is_err());
-        assert!(matches!(
-            PROFILE.evaluate_origin(&code_mode_host),
-            OriginDecision::Deny { .. }
-        ));
-
-        // 4. External Homebrew `codex` CLI (same OpenAI Team ID `2DC432GLL2`, outside bundle) MUST fail.
+        // 11. External Homebrew `codex` CLI (same OpenAI Team ID `2DC432GLL2`) MUST fail closed.
         let external_cli = VerifiedChain {
             paired_app_path: app.clone(),
             paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
@@ -693,25 +880,41 @@ mod tests {
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: None,
                     signing_id: Some("codex".to_string()),
                     team_id: Some(CODEX_TEAM_ID.to_string()),
                     signing_policy: SigningPolicy::AppleGenericDeveloperId,
                     cdhash: Some("42a2c0499b455cfdfbdd135b7ebf0a27639ae7f6".to_string()),
                     matches_paired_requirement: false,
                 },
+                argv_role: Some(ProcessArgvRole::CodexCliAppServer),
             }],
             anchor: None,
             truncated: true,
         };
         assert!(evaluate_origin_with_invariants(&PROFILE, &record, &external_cli).is_err());
-        assert!(matches!(
-            PROFILE.evaluate_origin(&external_cli),
-            OriginDecision::Deny { .. }
-        ));
 
-        // 5. Wrong anchor executable name (`Contents/MacOS/App` instead of `Contents/MacOS/ChatGPT`)
-        //    MUST fail closed.
-        let mut wrong_anchor = direct_chatgpt_chain();
+        // 12. Legacy v1 persisted `codex-desktop` policy (policy_version=1, allow_direct_launch=true)
+        //     MUST be rejected by `verify_stored_origin_record` and require re-pairing!
+        let mut stale_v1_record = record.clone();
+        stale_v1_record.allowed_launch_chain = AllowedLaunchChain {
+            policy_version: 1,
+            allow_direct_launch: true,
+            allowed_helpers: Vec::new(),
+            allowed_chains: Vec::new(),
+        };
+        let stale_json = serde_json::to_string(&stale_v1_record).unwrap();
+        let stale_err = verify_stored_origin_record(&PROFILE, &stale_json).unwrap_err();
+        assert_eq!(stale_err.code, patmat_core::error::ErrorCode::AuthDenied);
+        assert!(
+            stale_err
+                .next_step
+                .unwrap_or_default()
+                .contains("manage pair")
+        );
+
+        // 13. Wrong anchor executable name (`Contents/MacOS/App`) MUST fail closed.
+        let mut wrong_anchor = valid_two_hop_codex_chain("159.0.8154.59");
         wrong_anchor.anchor.as_mut().unwrap().canonical_executable = app.join("Contents/MacOS/App");
         assert!(matches!(
             PROFILE.evaluate_origin(&wrong_anchor),

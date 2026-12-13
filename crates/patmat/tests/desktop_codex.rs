@@ -32,16 +32,18 @@ use std::time::Duration;
 
 use desktop_common::{
     DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
-    mock_signed_sig, mock_unsigned_sig,
+    mock_process_node_with_role, mock_signed_sig, mock_signed_sig_with_bundle, mock_unsigned_sig,
 };
 use patmat::desktop::codex::{
-    CODEX_APERITIF_HELPER_REL_PATH, CODEX_APERITIF_HELPER_SIGNING_ID, CODEX_BUNDLE_ID,
-    CODEX_CLIENT_ID, CODEX_TEAM_ID, PROFILE, merge_codex_toml_management_entry,
+    CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX, CODEX_APERITIF_HELPER_BUNDLE_ID,
+    CODEX_APERITIF_HELPER_SIGNING_ID, CODEX_APERITIF_HELPER_SUFFIX, CODEX_BUNDLE_ID,
+    CODEX_CLI_APP_BUNDLE_ID, CODEX_CLI_APP_REL_PATH, CODEX_CLI_APP_SIGNING_ID, CODEX_CLIENT_ID,
+    CODEX_LAUNCH_CHAIN_POLICY_VERSION, CODEX_TEAM_ID, PROFILE, merge_codex_toml_management_entry,
     remove_codex_toml_management_entry,
 };
 use patmat::desktop::{
-    ConfigIsolation, DesktopProfile, RegistrationFormat, SigningPolicy, VerifiedChain,
-    validate_registration_plan,
+    ConfigIsolation, DesktopProfile, ProcessArgvRole, RegistrationFormat, SigningPolicy,
+    VerifiedChain, classify_process_argv, validate_registration_plan,
 };
 use serde_json::{Value, json};
 
@@ -63,25 +65,48 @@ fn extract_ask_id_for_nonce(sb: &DesktopSandbox, nonce: &str) -> String {
     after.split(']').next().unwrap().to_string()
 }
 
-fn chatgpt_aperitif_helper_chain(sb: &DesktopSandbox, app_path: &Path) -> VerifiedChain {
-    let helper = mock_process_node(
+fn chatgpt_codex_two_hop_chain(
+    sb: &DesktopSandbox,
+    app_path: &Path,
+    framework_version: &str,
+) -> VerifiedChain {
+    let codex_cli = mock_process_node_with_role(
+        2002,
+        2001,
+        2_500_000,
+        app_path.join(CODEX_CLI_APP_REL_PATH),
+        true,
+        mock_signed_sig_with_bundle(
+            CODEX_CLI_APP_BUNDLE_ID,
+            CODEX_CLI_APP_SIGNING_ID,
+            CODEX_TEAM_ID,
+            SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        Some(ProcessArgvRole::CodexCliAppServer),
+    );
+    let aperitif = mock_process_node_with_role(
         2001,
         1000,
         2_000_000,
-        app_path.join(CODEX_APERITIF_HELPER_REL_PATH),
+        app_path.join(format!(
+            "{CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX}/{framework_version}/{CODEX_APERITIF_HELPER_SUFFIX}"
+        )),
         true,
-        mock_signed_sig(
+        mock_signed_sig_with_bundle(
+            CODEX_APERITIF_HELPER_BUNDLE_ID,
             CODEX_APERITIF_HELPER_SIGNING_ID,
             CODEX_TEAM_ID,
             SigningPolicy::AppleGenericDeveloperId,
             false,
         ),
+        Some(ProcessArgvRole::CodexAperitifNodeService),
     );
     mock_helper_launch_chain(
         app_path,
         CODEX_BUNDLE_ID,
         CODEX_TEAM_ID,
-        vec![helper],
+        vec![codex_cli, aperitif],
         &sb.patmat_bin(),
     )
 }
@@ -94,7 +119,7 @@ fn pair_codex_desktop(sb: &DesktopSandbox) -> std::path::PathBuf {
         CODEX_TEAM_ID,
         SigningPolicy::AppleGenericDeveloperId,
     );
-    let chain = mock_direct_launch_chain(&app, CODEX_BUNDLE_ID, CODEX_TEAM_ID, &sb.patmat_bin());
+    let chain = chatgpt_codex_two_hop_chain(sb, &app, "159.0.8154.59");
     sb.set_mock_chain(CODEX_CLIENT_ID, &chain);
 
     let out = sb.pair_desktop(CODEX_CLIENT_ID, &app);
@@ -140,9 +165,10 @@ fn codex_desktop_two_host_roundtrip_unique_nonce_and_requery() {
         "expected 64-hex-char 256-bit credential"
     );
 
-    // First verify signed `Codex (Aperitif).app` helper chain is accepted by the daemon.
-    let helper_chain = chatgpt_aperitif_helper_chain(&sb, &app);
-    sb.set_mock_chain(CODEX_CLIENT_ID, &helper_chain);
+    // Verify the exact leaf-to-root ordered 2-intermediate chain
+    // `[CodexCLI app-server, Aperitif NodeService] -> ChatGPT.app` is accepted by the daemon.
+    let two_hop_chain = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    sb.set_mock_chain(CODEX_CLIENT_ID, &two_hop_chain);
 
     let mcp_log = sb.home_dir().join("codex-mcp.log");
     let mcp_log_str = mcp_log.to_string_lossy().into_owned();
@@ -261,10 +287,10 @@ fn codex_desktop_two_host_roundtrip_unique_nonce_and_requery() {
     assert_eq!(rq_d["reply"]["body"], "HERDR_ACK_CODEX_17A");
     assert_eq!(rq_d["from"]["conversation_id"], conv_herdr);
 
-    // 2. Switch to verified direct ChatGPT.app launch chain and verify `hc/app/ops@t1` roundtrip.
-    let direct_chain =
-        mock_direct_launch_chain(&app, CODEX_BUNDLE_ID, CODEX_TEAM_ID, &sb.patmat_bin());
-    sb.set_mock_chain(CODEX_CLIENT_ID, &direct_chain);
+    // 2. Switch to an updated single-numeric framework version (`160.2.0.1`) on the same ordered
+    //    2-hop chain and verify `hc/app/ops@t1` roundtrip (proving no hardcoded CDHashes/version).
+    let updated_ver_chain = chatgpt_codex_two_hop_chain(&sb, &app, "160.2.0.1");
+    sb.set_mock_chain(CODEX_CLIENT_ID, &updated_ver_chain);
 
     let hc_nonce = "CODEX_NONCE_HC_17B";
     let raw_thread_hc = "codex-desktop-secret-thread-hc";
@@ -696,11 +722,18 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
         "pairing must reject ad-hoc signature"
     );
 
-    // Pair the legitimate ChatGPT.app now.
+    // Pair the legitimate ChatGPT.app now and confirm persisted policy_version == 2.
     let app = pair_codex_desktop(&sb);
+    assert_eq!(
+        PROFILE.allowed_launch_chain().policy_version,
+        CODEX_LAUNCH_CHAIN_POLICY_VERSION
+    );
 
-    // 2. External `codex` CLI reading the shared `~/.codex/config.toml` MUST get `[]` and `auth_denied`.
-    let external_codex_chain = VerifiedChain {
+    let patmat_canon = fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin());
+
+    // 2. Standalone Homebrew `codex` CLI (default & `--no-daemon`, same Team ID `2DC432GLL2`)
+    //    MUST get `[]` and `auth_denied`.
+    let standalone_codex_default = VerifiedChain {
         paired_app_path: app.clone(),
         paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
         paired_team_id: CODEX_TEAM_ID.to_string(),
@@ -708,11 +741,11 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
             3000,
             2000,
             3_000_000,
-            fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin()),
+            patmat_canon.clone(),
             false,
             mock_signed_sig("patmat-rs", "", SigningPolicy::Adhoc, false),
         ),
-        intermediates: vec![mock_process_node(
+        intermediates: vec![mock_process_node_with_role(
             2000,
             1000,
             2_000_000,
@@ -726,50 +759,243 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
                 SigningPolicy::AppleGenericDeveloperId,
                 false,
             ),
+            classify_process_argv(Path::new("/opt/homebrew/bin/codex"), &["codex"]),
         )],
         anchor: None,
         truncated: true,
     };
 
-    // 3. Unsigned bundled `Contents/Resources/codex-cli/bin/codex` MUST get `[]` and `auth_denied`.
-    let unsigned_bundled_codex = mock_helper_launch_chain(
-        &app,
-        CODEX_BUNDLE_ID,
-        CODEX_TEAM_ID,
-        vec![mock_process_node(
+    let standalone_codex_no_daemon = VerifiedChain {
+        paired_app_path: app.clone(),
+        paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
+        paired_team_id: CODEX_TEAM_ID.to_string(),
+        peer: mock_process_node(
+            3001,
+            2001,
+            3_000_000,
+            patmat_canon.clone(),
+            false,
+            mock_signed_sig("patmat-rs", "", SigningPolicy::Adhoc, false),
+        ),
+        intermediates: vec![mock_process_node_with_role(
             2001,
             1000,
             2_000_000,
-            app.join("Contents/Resources/codex-cli/bin/codex"),
-            true,
-            mock_unsigned_sig(),
-        )],
-        &sb.patmat_bin(),
-    );
-
-    // 4. Signed bundled `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`
-    //    (same Team ID + inside bundle) MUST STILL get `[]` and `auth_denied`.
-    let signed_bundled_codex = mock_helper_launch_chain(
-        &app,
-        CODEX_BUNDLE_ID,
-        CODEX_TEAM_ID,
-        vec![mock_process_node(
-            2002,
-            1000,
-            2_000_000,
-            app.join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
-            true,
+            std::path::PathBuf::from(
+                "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+            ),
+            false,
             mock_signed_sig(
                 "codex",
                 CODEX_TEAM_ID,
                 SigningPolicy::AppleGenericDeveloperId,
                 false,
             ),
+            classify_process_argv(
+                Path::new("/opt/homebrew/bin/codex"),
+                &["codex", "--no-daemon"],
+            ),
+        )],
+        anchor: None,
+        truncated: true,
+    };
+
+    // 3. Unsigned bundled `Contents/Resources/codex-cli/bin/codex` under Aperitif MUST fail.
+    let mut unsigned_bundled_codex = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    unsigned_bundled_codex.intermediates[0].canonical_executable =
+        app.join("Contents/Resources/codex-cli/bin/codex");
+    unsigned_bundled_codex.intermediates[0].signature = mock_unsigned_sig();
+
+    // 4. Shell-launched `CodexCLI.app` (launched via `/bin/zsh`, no ChatGPT.app anchor) MUST fail.
+    let shell_launched_codex_cli = VerifiedChain {
+        paired_app_path: app.clone(),
+        paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
+        paired_team_id: CODEX_TEAM_ID.to_string(),
+        peer: mock_process_node(
+            3002,
+            2002,
+            3_000_000,
+            patmat_canon,
+            false,
+            mock_signed_sig("patmat-rs", "", SigningPolicy::Adhoc, false),
+        ),
+        intermediates: vec![
+            mock_process_node_with_role(
+                2002,
+                2001,
+                2_500_000,
+                app.join(CODEX_CLI_APP_REL_PATH),
+                true,
+                mock_signed_sig_with_bundle(
+                    CODEX_CLI_APP_BUNDLE_ID,
+                    CODEX_CLI_APP_SIGNING_ID,
+                    CODEX_TEAM_ID,
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+                Some(ProcessArgvRole::CodexCliAppServer),
+            ),
+            mock_process_node(
+                2001,
+                1,
+                2_000_000,
+                std::path::PathBuf::from("/bin/zsh"),
+                false,
+                mock_signed_sig(
+                    "com.apple.zsh",
+                    "APPLE",
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+            ),
+        ],
+        anchor: None,
+        truncated: true,
+    };
+
+    // 5. `CodexCLI.app exec-server` (PID 16328 real shape: direct child of ChatGPT.app AND under Aperitif).
+    let exec_server_role = classify_process_argv(
+        &app.join(CODEX_CLI_APP_REL_PATH),
+        &[
+            "codex",
+            "-c",
+            "features.statsig_gates=true",
+            "-c",
+            "forced_login_method=\"chatgpt\"",
+            "exec-server",
+            "--concurrent-requests",
+            "32",
+        ],
+    );
+    assert_eq!(exec_server_role, None);
+    let mut codex_cli_exec_server_under_aperitif =
+        chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    codex_cli_exec_server_under_aperitif.intermediates[0].argv_role = exec_server_role;
+
+    let codex_cli_exec_server_direct = mock_helper_launch_chain(
+        &app,
+        CODEX_BUNDLE_ID,
+        CODEX_TEAM_ID,
+        vec![mock_process_node_with_role(
+            2002,
+            1000,
+            2_000_000,
+            app.join(CODEX_CLI_APP_REL_PATH),
+            true,
+            mock_signed_sig_with_bundle(
+                CODEX_CLI_APP_BUNDLE_ID,
+                CODEX_CLI_APP_SIGNING_ID,
+                CODEX_TEAM_ID,
+                SigningPolicy::AppleGenericDeveloperId,
+                false,
+            ),
+            exec_server_role,
         )],
         &sb.patmat_bin(),
     );
 
-    // 5. Unallowlisted helper inside bundle (e.g., `Codex (Renderer).app`) MUST get `[]` and `auth_denied`.
+    // 6. `CodexCLI.app -c x=app-server exec` (naive-contains trap) MUST fail!
+    let spoofed_flag_role = classify_process_argv(
+        &app.join(CODEX_CLI_APP_REL_PATH),
+        &["codex", "-c", "x=app-server", "exec", "hello"],
+    );
+    assert_eq!(spoofed_flag_role, None);
+    let mut codex_cli_spoofed_flag = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    codex_cli_spoofed_flag.intermediates[0].argv_role = spoofed_flag_role;
+
+    // 7. Wrong Aperitif flags (`--type=utility --utility-sub-type=network.mojom.NetworkService`).
+    let wrong_aperitif_role = classify_process_argv(
+        &app.join(format!(
+            "{CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX}/159.0.8154.59/{CODEX_APERITIF_HELPER_SUFFIX}"
+        )),
+        &[
+            "Codex (Aperitif)",
+            "--type=utility",
+            "--utility-sub-type=network.mojom.NetworkService",
+        ],
+    );
+    assert_eq!(wrong_aperitif_role, None);
+    let mut wrong_aperitif_flags = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    wrong_aperitif_flags.intermediates[1].argv_role = wrong_aperitif_role;
+
+    // 8. Missing Aperitif (`CodexCLI.app app-server -> ChatGPT.app`) & direct `ChatGPT.app` launch.
+    let missing_aperitif = mock_helper_launch_chain(
+        &app,
+        CODEX_BUNDLE_ID,
+        CODEX_TEAM_ID,
+        vec![mock_process_node_with_role(
+            2002,
+            1000,
+            2_000_000,
+            app.join(CODEX_CLI_APP_REL_PATH),
+            true,
+            mock_signed_sig_with_bundle(
+                CODEX_CLI_APP_BUNDLE_ID,
+                CODEX_CLI_APP_SIGNING_ID,
+                CODEX_TEAM_ID,
+                SigningPolicy::AppleGenericDeveloperId,
+                false,
+            ),
+            Some(ProcessArgvRole::CodexCliAppServer),
+        )],
+        &sb.patmat_bin(),
+    );
+    let direct_launch =
+        mock_direct_launch_chain(&app, CODEX_BUNDLE_ID, CODEX_TEAM_ID, &sb.patmat_bin());
+
+    // 9. Out-of-order `[Aperitif, CodexCLI] -> ChatGPT.app` MUST fail!
+    let reordered_chain = mock_helper_launch_chain(
+        &app,
+        CODEX_BUNDLE_ID,
+        CODEX_TEAM_ID,
+        vec![
+            mock_process_node_with_role(
+                2002,
+                2001,
+                2_500_000,
+                app.join(format!(
+                    "{CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX}/159.0.8154.59/{CODEX_APERITIF_HELPER_SUFFIX}"
+                )),
+                true,
+                mock_signed_sig_with_bundle(
+                    CODEX_APERITIF_HELPER_BUNDLE_ID,
+                    CODEX_APERITIF_HELPER_SIGNING_ID,
+                    CODEX_TEAM_ID,
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+                Some(ProcessArgvRole::CodexAperitifNodeService),
+            ),
+            mock_process_node_with_role(
+                2001,
+                1000,
+                2_000_000,
+                app.join(CODEX_CLI_APP_REL_PATH),
+                true,
+                mock_signed_sig_with_bundle(
+                    CODEX_CLI_APP_BUNDLE_ID,
+                    CODEX_CLI_APP_SIGNING_ID,
+                    CODEX_TEAM_ID,
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+                Some(ProcessArgvRole::CodexCliAppServer),
+            ),
+        ],
+        &sb.patmat_bin(),
+    );
+
+    // 10. Wrong Team ID, ad-hoc signature, and path traversal / non-numeric `<ver>` MUST fail!
+    let mut wrong_team_cli = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    wrong_team_cli.intermediates[0].signature.team_id = Some("FOREIGN123".to_string());
+
+    let mut adhoc_cli = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    adhoc_cli.intermediates[0].signature.signing_policy = SigningPolicy::Adhoc;
+
+    let traversal_ver = chatgpt_codex_two_hop_chain(&sb, &app, "..");
+    let non_numeric_ver = chatgpt_codex_two_hop_chain(&sb, &app, "Current");
+
+    // 11. Unallowlisted helper inside bundle (`Codex (Renderer).app`) MUST fail.
     let unallowlisted_renderer = mock_helper_launch_chain(
         &app,
         CODEX_BUNDLE_ID,
@@ -791,9 +1017,24 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
     );
 
     for (label, bad_chain) in [
-        ("external_codex_cli", external_codex_chain),
+        ("standalone_codex_default", standalone_codex_default),
+        ("standalone_codex_no_daemon", standalone_codex_no_daemon),
         ("unsigned_bundled_codex_cli", unsigned_bundled_codex),
-        ("signed_bundled_codex_cli", signed_bundled_codex),
+        ("shell_launched_codex_cli", shell_launched_codex_cli),
+        (
+            "codex_cli_exec_server_under_aperitif",
+            codex_cli_exec_server_under_aperitif,
+        ),
+        ("codex_cli_exec_server_direct", codex_cli_exec_server_direct),
+        ("codex_cli_spoofed_c_flag", codex_cli_spoofed_flag),
+        ("wrong_aperitif_flags", wrong_aperitif_flags),
+        ("missing_aperitif", missing_aperitif),
+        ("direct_chatgpt_launch", direct_launch),
+        ("out_of_order_aperitif_codex_cli", reordered_chain),
+        ("wrong_team_id_codex_cli", wrong_team_cli),
+        ("adhoc_signature_codex_cli", adhoc_cli),
+        ("path_traversal_framework_ver", traversal_ver),
+        ("non_numeric_current_framework_ver", non_numeric_ver),
         ("unallowlisted_renderer_helper", unallowlisted_renderer),
     ] {
         sb.set_mock_chain(CODEX_CLIENT_ID, &bad_chain);
@@ -1116,4 +1357,103 @@ args = []
     assert!(!after_remove.contains("patmat-manage"));
     assert!(after_remove.contains("[mcp_servers.patmat]"));
     assert!(after_remove.contains("[mcp_servers.computer-use]"));
+}
+
+#[test]
+fn codex_desktop_rejects_stale_v1_policy_in_sqlite_and_requires_repair() {
+    let sb = DesktopSandbox::new();
+    let _hosts = sb.seed_two_host_roster();
+    let app = pair_codex_desktop(&sb);
+
+    // 1. Confirm freshly paired v2 persisted record works with the 2-hop chain.
+    {
+        let mut mcp = sb.spawn_manage_mcp(CODEX_CLIENT_ID, &[]);
+        mcp.initialize();
+        mcp.send_initialized();
+        assert_eq!(
+            tool_names(&mcp.tools_list(1)),
+            vec!["list_agents", "ask_agent", "get_result"]
+        );
+        mcp.close_and_wait();
+    }
+
+    // 2. Inspect SQLite record (must carry policy_version == 2 & ordered 2-hop allowed_chains),
+    //    then downgrade it to legacy policy_version == 1 (`allow_direct_launch = true`).
+    sb.stop_daemon();
+    {
+        let store = patmat_store::Store::open(sb.state_dir(), 1_797_118_200_000).unwrap();
+        let rec = store
+            .get_management_client(CODEX_CLIENT_ID)
+            .unwrap()
+            .expect("codex-desktop client record");
+        let mut stored: Value = serde_json::from_str(&rec.origin_requirement).unwrap();
+        assert_eq!(stored["version"], 2);
+        assert_eq!(
+            stored["allowed_launch_chain"]["policy_version"],
+            CODEX_LAUNCH_CHAIN_POLICY_VERSION
+        );
+        assert_eq!(stored["allowed_launch_chain"]["allow_direct_launch"], false);
+        assert_eq!(
+            stored["allowed_launch_chain"]["allowed_chains"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            stored["allowed_launch_chain"]["allowed_chains"][0]["hops"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        stored["allowed_launch_chain"] = json!({
+            "policy_version": 1,
+            "allow_direct_launch": true,
+            "allowed_helpers": []
+        });
+        let downgraded = serde_json::to_string(&stored).unwrap();
+        let updated = store
+            .connection()
+            .execute(
+                "UPDATE management_clients SET origin_requirement = ?1 WHERE client_id = ?2",
+                [downgraded, CODEX_CLIENT_ID.to_string()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+
+    // 3. Stale policy_version == 1 MUST fail closed on tools/list and calls, directing re-pair!
+    let mut stale_mcp = sb.spawn_manage_mcp(CODEX_CLIENT_ID, &[]);
+    stale_mcp.initialize();
+    stale_mcp.send_initialized();
+    assert!(
+        tool_names(&stale_mcp.tools_list(10)).is_empty(),
+        "stale policy_version=1 must hide all tools"
+    );
+    let call = stale_mcp.call_tool(11, "list_agents", json!({}), None);
+    assert_eq!(call["result"]["isError"], json!(true));
+    assert_eq!(
+        call["result"]["structuredContent"]["error"]["code"],
+        json!("auth_denied")
+    );
+    assert!(
+        call["result"]["structuredContent"]["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("manage pair")
+    );
+    stale_mcp.close_and_wait();
+
+    // 4. Re-pairing restores v2 policy and authorized access.
+    assert!(sb.pair_desktop(CODEX_CLIENT_ID, &app).status.success());
+    let mut fresh_mcp = sb.spawn_manage_mcp(CODEX_CLIENT_ID, &[]);
+    fresh_mcp.initialize();
+    fresh_mcp.send_initialized();
+    assert_eq!(
+        tool_names(&fresh_mcp.tools_list(20)),
+        vec!["list_agents", "ask_agent", "get_result"]
+    );
+    fresh_mcp.close_and_wait();
 }

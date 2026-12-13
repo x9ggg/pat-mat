@@ -28,7 +28,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use patmat::desktop::{SigningPolicy, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode};
+use patmat::desktop::{
+    ProcessArgvRole, SigningPolicy, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -689,6 +691,7 @@ pub fn mock_signed_sig(
 ) -> VerifiedCodeSignature {
     VerifiedCodeSignature {
         valid: true,
+        bundle_id: None,
         signing_id: Some(signing_id.to_string()),
         team_id: Some(team_id.to_string()),
         signing_policy: policy,
@@ -697,9 +700,22 @@ pub fn mock_signed_sig(
     }
 }
 
+pub fn mock_signed_sig_with_bundle(
+    bundle_id: &str,
+    signing_id: &str,
+    team_id: &str,
+    policy: SigningPolicy,
+    matches_paired_requirement: bool,
+) -> VerifiedCodeSignature {
+    let mut sig = mock_signed_sig(signing_id, team_id, policy, matches_paired_requirement);
+    sig.bundle_id = Some(bundle_id.to_string());
+    sig
+}
+
 pub fn mock_unsigned_sig() -> VerifiedCodeSignature {
     VerifiedCodeSignature {
         valid: false,
+        bundle_id: None,
         signing_id: None,
         team_id: None,
         signing_policy: SigningPolicy::Unsigned,
@@ -723,6 +739,27 @@ pub fn mock_process_node(
         canonical_executable,
         in_paired_bundle,
         signature,
+        argv_role: None,
+    }
+}
+
+pub fn mock_process_node_with_role(
+    pid: i32,
+    ppid: i32,
+    start_time_us: u64,
+    canonical_executable: PathBuf,
+    in_paired_bundle: bool,
+    signature: VerifiedCodeSignature,
+    argv_role: Option<ProcessArgvRole>,
+) -> VerifiedProcessNode {
+    VerifiedProcessNode {
+        pid,
+        ppid,
+        start_time_us,
+        canonical_executable,
+        in_paired_bundle,
+        signature,
+        argv_role,
     }
 }
 
@@ -751,6 +788,7 @@ pub fn mock_direct_launch_chain(
             false,
             VerifiedCodeSignature {
                 valid: true,
+                bundle_id: None,
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,
@@ -765,7 +803,8 @@ pub fn mock_direct_launch_chain(
             1_000_000,
             anchor_exe,
             true,
-            mock_signed_sig(
+            mock_signed_sig_with_bundle(
+                bundle_id,
                 bundle_id,
                 team_id,
                 SigningPolicy::AppleGenericDeveloperId,

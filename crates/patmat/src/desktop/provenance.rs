@@ -6,13 +6,15 @@
 //! [`DesktopProfile::evaluate_origin`] so no profile can weaken fail-closed provenance.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::profile::{
-    AllowedHelperRule, AllowedLaunchChain, DesktopProfile, OriginDecision, SigningPolicy,
+    AllowedChainHopRule, AllowedHelperRule, AllowedIntermediateChain, AllowedLaunchChain,
+    DesktopProfile, OriginDecision, ProcessArgvRole, RelativePathMatch, SigningPolicy,
 };
 
 /// Current schema version for `management_clients.origin_requirement` (P0-A).
@@ -118,8 +120,12 @@ pub struct OriginRequirementRecord {
 /// OS-verified dynamic code-signature evidence for one running process in the launch chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedCodeSignature {
-    /// True iff `SecCodeCheckValidity(guest, ..., NULL)` succeeded.
+    /// True iff `SecCodeCheckValidity(guest, ..., NULL)` succeeded (and on macOS, on-disk static
+    /// code/bundle verification also matched this running process).
     pub valid: bool,
+    /// Sealed `CFBundleIdentifier` from the process's `Info.plist` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
     /// Code-signing identifier (`kSecCodeInfoIdentifier`).
     pub signing_id: Option<String>,
     /// Apple Developer Team ID (`kSecCodeInfoTeamIdentifier`).
@@ -146,6 +152,10 @@ pub struct VerifiedProcessNode {
     pub in_paired_bundle: bool,
     /// Dynamic code-signature evidence verified for this process.
     pub signature: VerifiedCodeSignature,
+    /// Redacted process-role classification parsed from Darwin `KERN_PROCARGS2` argv
+    /// (raw argv and environment are NEVER stored, logged, or persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_role: Option<ProcessArgvRole>,
 }
 
 /// Full kernel-verified launch chain from the Unix-socket IPC peer upward (P0-B).
@@ -384,6 +394,21 @@ pub fn verify_stored_origin_record(
         .with_next_step(repair_hint));
     }
 
+    let expected_chain = profile.allowed_launch_chain();
+    if record.allowed_launch_chain.policy_version != expected_chain.policy_version
+        || record.allowed_launch_chain != expected_chain
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "stored launch-chain policy version {} for {client_id} is outdated (expected {}); re-pairing is required",
+                record.allowed_launch_chain.policy_version, expected_chain.policy_version
+            ),
+        )
+        .with_stage("auth")
+        .with_next_step(repair_hint));
+    }
+
     Ok(record)
 }
 
@@ -442,6 +467,248 @@ fn is_clean_relative_path(rel: &str) -> bool {
         return false;
     }
     p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// True iff `segment` is a single dotted numeric version directory component (e.g. `159.0.8154.59`).
+/// Rejects `..`, `.`, `/`, empty segments, non-numeric names like `Current`, and overly long strings.
+pub fn is_single_numeric_version_component(segment: &str) -> bool {
+    if segment.is_empty() || segment.len() > 64 {
+        return false;
+    }
+    if segment.starts_with('.') || segment.ends_with('.') {
+        return false;
+    }
+    let mut parts = 0usize;
+    for part in segment.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        parts += 1;
+        if parts > 8 {
+            return false;
+        }
+    }
+    parts >= 1
+}
+
+/// Verify that `canonical_executable` matches `matcher` strictly inside `paired_bundle`.
+pub fn relative_path_matches(
+    paired_bundle: &Path,
+    canonical_executable: &Path,
+    matcher: &RelativePathMatch,
+) -> bool {
+    if !path_within_bundle(canonical_executable, paired_bundle) {
+        return false;
+    }
+    let Ok(rel) = canonical_executable.strip_prefix(paired_bundle) else {
+        return false;
+    };
+    match matcher {
+        RelativePathMatch::Exact { path } => is_clean_relative_path(path) && rel == Path::new(path),
+        RelativePathMatch::SingleNumericVersion { prefix, suffix } => {
+            if !is_clean_relative_path(prefix) || !is_clean_relative_path(suffix) {
+                return false;
+            }
+            let Some(rel_comps) = normal_components(rel) else {
+                return false;
+            };
+            let Some(prefix_comps) = normal_components(Path::new(prefix)) else {
+                return false;
+            };
+            let Some(suffix_comps) = normal_components(Path::new(suffix)) else {
+                return false;
+            };
+            if rel_comps.len() != prefix_comps.len() + 1 + suffix_comps.len() {
+                return false;
+            }
+            if rel_comps[..prefix_comps.len()] != prefix_comps[..] {
+                return false;
+            }
+            if rel_comps[prefix_comps.len() + 1..] != suffix_comps[..] {
+                return false;
+            }
+            let Some(ver_str) = rel_comps[prefix_comps.len()].to_str() else {
+                return false;
+            };
+            is_single_numeric_version_component(ver_str)
+        }
+    }
+}
+
+fn normal_components(path: &Path) -> Option<Vec<&OsStr>> {
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => out.push(s),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Pure classifier for `Codex (Aperitif).app` Chromium/Electron NodeService utility argv.
+///
+/// Requires exact `--type=utility` AND `--utility-sub-type=node.mojom.NodeService` before any `--`
+/// separator, and rejects conflicting `--type=` or `--utility-sub-type=` flags.
+pub fn is_codex_aperitif_node_service_argv(argv: &[&str]) -> bool {
+    if argv.len() < 3 {
+        return false;
+    }
+    let mut has_type_utility = false;
+    let mut has_other_type = false;
+    let mut has_node_service = false;
+    let mut has_other_sub_type = false;
+
+    for &arg in &argv[1..] {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--type=utility" {
+            has_type_utility = true;
+        } else if arg == "--type" || arg.starts_with("--type=") {
+            has_other_type = true;
+        } else if arg == "--utility-sub-type=node.mojom.NodeService" {
+            has_node_service = true;
+        } else if arg == "--utility-sub-type" || arg.starts_with("--utility-sub-type=") {
+            has_other_sub_type = true;
+        }
+    }
+
+    has_type_utility && has_node_service && !has_other_type && !has_other_sub_type
+}
+
+/// Parse the true top-level subcommand of `codex [OPTIONS] <COMMAND> [ARGS]` by consuming valid
+/// global options before `<COMMAND>`.
+///
+/// Fails closed (returns `None`) on unknown flags, variadic `-i`/`--image`, `--help`/`-h`,
+/// `--version`/`-V`, missing option values, or `--` positional separators. Never uses naive
+/// substring matching.
+pub fn parse_codex_cli_subcommand<'a>(argv: &[&'a str]) -> Option<&'a str> {
+    parse_codex_cli_subcommand_index(argv).map(|idx| argv[idx])
+}
+
+fn parse_codex_cli_subcommand_index(argv: &[&str]) -> Option<usize> {
+    const VALUE_LONG_FLAGS: &[&str] = &[
+        "--config",
+        "--enable",
+        "--disable",
+        "--remote",
+        "--remote-auth-token-env",
+        "--env",
+        "--model",
+        "--local-provider",
+        "--profile",
+        "--sandbox",
+        "--cd",
+        "--add-dir",
+        "--ask-for-approval",
+    ];
+    const BOOL_LONG_FLAGS: &[&str] = &[
+        "--strict-config",
+        "--cloud",
+        "--oss",
+        "--approve-for-me",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--worktree",
+        "--search",
+        "--no-alt-screen",
+        "--no-daemon",
+    ];
+    const VALUE_SHORT_FLAGS: &[&str] = &["-c", "-m", "-p", "-s", "-C", "-a"];
+
+    if argv.len() < 2 {
+        return None;
+    }
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i];
+        if arg == "--" {
+            return None;
+        }
+        if arg.starts_with("--") {
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (arg, None),
+            };
+            if VALUE_LONG_FLAGS.contains(&flag) {
+                if inline_val.is_some() {
+                    i += 1;
+                } else {
+                    if i + 1 >= argv.len() {
+                        return None;
+                    }
+                    i += 2;
+                }
+                continue;
+            }
+            if BOOL_LONG_FLAGS.contains(&flag) {
+                if inline_val.is_some() {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            if VALUE_SHORT_FLAGS.contains(&arg) {
+                if i + 1 >= argv.len() {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            if VALUE_SHORT_FLAGS
+                .iter()
+                .any(|short| arg.starts_with(short) && arg.len() > short.len())
+            {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        return Some(i);
+    }
+
+    None
+}
+
+/// True iff `argv` invokes `codex` strictly in `app-server` mode (NOT `exec-server`, `exec`,
+/// `app-server proxy`, `app-server daemon`, `app-server generate-ts`, etc.).
+pub fn is_codex_cli_app_server_argv(argv: &[&str]) -> bool {
+    let Some(idx) = parse_codex_cli_subcommand_index(argv) else {
+        return false;
+    };
+    if argv[idx] != "app-server" {
+        return false;
+    }
+    if let Some(&next) = argv.get(idx + 1) {
+        if matches!(
+            next,
+            "daemon" | "proxy" | "generate-ts" | "generate-json-schema" | "help" | "--help" | "-h"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classify a process's verified `argv` into a redacted [`ProcessArgvRole`].
+///
+/// Raw argv is consumed in memory only and never returned, logged, or persisted.
+pub fn classify_process_argv(
+    canonical_executable: &Path,
+    argv: &[&str],
+) -> Option<ProcessArgvRole> {
+    let file_name = canonical_executable.file_name()?.to_str()?;
+    match file_name {
+        "Codex (Aperitif)" => is_codex_aperitif_node_service_argv(argv)
+            .then_some(ProcessArgvRole::CodexAperitifNodeService),
+        "codex" => is_codex_cli_app_server_argv(argv).then_some(ProcessArgvRole::CodexCliAppServer),
+        _ => None,
+    }
 }
 
 /// Validate universal P0-B launch-chain invariants BEFORE delegating to
@@ -592,9 +859,10 @@ pub fn validate_chain_invariants(
         }
     }
 
-    // Reject forbidden shells / terminal hosts / CLI brokers EVERYWHERE (including inside .app!).
+    // Reject forbidden shells / terminal hosts EVERYWHERE (never exemptable), and require every
+    // intermediate to carry its own valid production code signature.
     for mid in &chain.intermediates {
-        if let Some(base) = is_forbidden_origin_basename(&mid.canonical_executable) {
+        if let Some(base) = is_forbidden_shell_or_host_basename(&mid.canonical_executable) {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
                 format!(
@@ -629,6 +897,34 @@ pub fn validate_chain_invariants(
                 ),
             )
             .with_stage("auth"));
+        }
+    }
+
+    // Reject forbidden CLI basenames EVERYWHERE (including inside .app!), EXCEPT when the entire
+    // ordered intermediate chain satisfies an explicit multi-hop `AllowedIntermediateChain` in BOTH
+    // the persisted record and the live profile, with an explicit per-hop exemption AND mandatory
+    // argv-verified role check (ruling #184 Item 2).
+    let live_policy = profile.allowed_launch_chain();
+    for mid in &chain.intermediates {
+        if let Some(base) = is_forbidden_origin_basename(&mid.canonical_executable) {
+            let exempted_by_record = record
+                .allowed_launch_chain
+                .allowed_chains
+                .iter()
+                .any(|allowed| ordered_chain_matches(chain, allowed));
+            let exempted_by_profile = live_policy
+                .allowed_chains
+                .iter()
+                .any(|allowed| ordered_chain_matches(chain, allowed));
+            if !(exempted_by_record && exempted_by_profile) {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "desktop origin rejected for {client_id}: launched via forbidden shell/CLI broker ({base})"
+                    ),
+                )
+                .with_stage("auth"));
+            }
         }
     }
 
@@ -694,8 +990,36 @@ pub fn evaluate_against_allowed_chain(
         };
     }
 
+    if !policy.allowed_chains.is_empty() {
+        if let Some(matched_chain) = policy
+            .allowed_chains
+            .iter()
+            .find(|allowed| ordered_chain_matches(chain, allowed))
+        {
+            return OriginDecision::Allow {
+                verified_role: matched_chain.role.clone(),
+            };
+        }
+        if policy.allowed_helpers.is_empty() {
+            return OriginDecision::Deny {
+                reason: format!(
+                    "launch chain ({} intermediate hop(s)) does not match any allowed ordered intermediate chain",
+                    chain.intermediates.len()
+                ),
+            };
+        }
+    }
+
     let mut matched_roles = Vec::with_capacity(chain.intermediates.len());
     for mid in &chain.intermediates {
+        if is_forbidden_origin_basename(&mid.canonical_executable).is_some() {
+            return OriginDecision::Deny {
+                reason: format!(
+                    "disallowed shell/CLI intermediate process (pid {})",
+                    mid.pid
+                ),
+            };
+        }
         let matched = policy
             .allowed_helpers
             .iter()
@@ -717,6 +1041,59 @@ pub fn evaluate_against_allowed_chain(
     OriginDecision::Allow {
         verified_role: matched_roles.join("->"),
     }
+}
+
+fn hop_matches_rule(
+    chain: &VerifiedChain,
+    node: &VerifiedProcessNode,
+    rule: &AllowedChainHopRule,
+) -> bool {
+    if !rule.signing_policy.is_production_trusted() {
+        return false;
+    }
+    if is_forbidden_shell_or_host_basename(&node.canonical_executable).is_some() {
+        return false;
+    }
+    if let Some(base) = is_forbidden_origin_basename(&node.canonical_executable) {
+        if rule.exempt_forbidden_cli_basename.as_deref() != Some(base.as_str()) {
+            return false;
+        }
+        // Any exempted CLI basename MUST enforce an explicit argv-verified role.
+        if rule.required_argv_role.is_none() {
+            return false;
+        }
+    }
+    if let Some(expected_bundle_id) = &rule.bundle_id {
+        if node.signature.bundle_id.as_deref() != Some(expected_bundle_id.as_str()) {
+            return false;
+        }
+    }
+    if let Some(expected_argv_role) = rule.required_argv_role {
+        if node.argv_role != Some(expected_argv_role) {
+            return false;
+        }
+    }
+    node.signature.valid
+        && node.signature.signing_policy == rule.signing_policy
+        && node.signature.signing_id.as_deref() == Some(rule.signing_id.as_str())
+        && node.signature.team_id.as_deref() == Some(rule.team_id.as_str())
+        && node.in_paired_bundle
+        && relative_path_matches(
+            &chain.paired_app_path,
+            &node.canonical_executable,
+            &rule.path_match,
+        )
+}
+
+fn ordered_chain_matches(chain: &VerifiedChain, allowed: &AllowedIntermediateChain) -> bool {
+    if allowed.hops.is_empty() || chain.intermediates.len() != allowed.hops.len() {
+        return false;
+    }
+    chain
+        .intermediates
+        .iter()
+        .zip(allowed.hops.iter())
+        .all(|(mid, hop)| hop_matches_rule(chain, mid, hop))
 }
 
 fn helper_matches_rule(
@@ -810,6 +1187,7 @@ mod tests {
                 policy_version: 1,
                 allow_direct_launch: self.allow_direct,
                 allowed_helpers: self.helpers.clone(),
+                allowed_chains: Vec::new(),
             }
         }
         fn registration(&self, executable: &Path) -> RegistrationPlan {
@@ -864,12 +1242,14 @@ mod tests {
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: None,
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
                     cdhash: None,
                     matches_paired_requirement: false,
                 },
+                argv_role: None,
             },
             intermediates: Vec::new(),
             anchor: Some(VerifiedProcessNode {
@@ -882,12 +1262,14 @@ mod tests {
                 in_paired_bundle: true,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: Some("com.anthropic.claudefordesktop".to_string()),
                     signing_id: Some("com.anthropic.claudefordesktop".to_string()),
                     team_id: Some("Q6L2SF6YDW".to_string()),
                     signing_policy: SigningPolicy::AppleGenericDeveloperId,
                     cdhash: Some("abcdef0123456789".to_string()),
                     matches_paired_requirement: true,
                 },
+                argv_role: None,
             }),
             truncated: false,
         }
@@ -994,12 +1376,14 @@ mod tests {
             in_paired_bundle: true,
             signature: VerifiedCodeSignature {
                 valid: true,
+                bundle_id: None,
                 signing_id: Some("com.anthropic.claudefordesktop.helper".to_string()),
                 team_id: Some("Q6L2SF6YDW".to_string()),
                 signing_policy: SigningPolicy::AppleGenericDeveloperId,
                 cdhash: None,
                 matches_paired_requirement: false,
             },
+            argv_role: None,
         });
         assert_eq!(
             evaluate_origin_with_invariants(&profile, &record, &bundled_cli)
@@ -1021,12 +1405,14 @@ mod tests {
             in_paired_bundle: true,
             signature: VerifiedCodeSignature {
                 valid: false,
+                bundle_id: None,
                 signing_id: None,
                 team_id: None,
                 signing_policy: SigningPolicy::Unsigned,
                 cdhash: None,
                 matches_paired_requirement: false,
             },
+            argv_role: None,
         });
         assert_eq!(
             evaluate_origin_with_invariants(&profile, &record, &unsigned_helper)
@@ -1048,12 +1434,14 @@ mod tests {
             in_paired_bundle: true,
             signature: VerifiedCodeSignature {
                 valid: true,
+                bundle_id: Some("com.anthropic.claudefordesktop.helper".to_string()),
                 signing_id: Some("com.anthropic.claudefordesktop.helper".to_string()),
                 team_id: Some("Q6L2SF6YDW".to_string()),
                 signing_policy: SigningPolicy::AppleGenericDeveloperId,
                 cdhash: Some("11223344".to_string()),
                 matches_paired_requirement: false,
             },
+            argv_role: None,
         });
         assert_eq!(
             evaluate_origin_with_invariants(&profile, &record, &good_helper).unwrap(),
@@ -1080,5 +1468,154 @@ mod tests {
                 .code,
             ErrorCode::AuthDenied
         );
+    }
+
+    #[test]
+    fn numeric_version_matcher_rejects_traversal_non_numeric_and_multi_segment() {
+        let app = Path::new("/Applications/ChatGPT.app");
+        let matcher = RelativePathMatch::SingleNumericVersion {
+            prefix: "Contents/Frameworks/Codex Framework.framework/Versions".to_string(),
+            suffix: "Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)".to_string(),
+        };
+
+        assert!(relative_path_matches(
+            app,
+            &app.join("Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"),
+            &matcher,
+        ));
+        assert!(relative_path_matches(
+            app,
+            &app.join("Contents/Frameworks/Codex Framework.framework/Versions/160.1.0.2/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"),
+            &matcher,
+        ));
+
+        for bad_ver in [
+            "Current",
+            "..",
+            ".",
+            "159.0-beta",
+            "159.0..1",
+            ".159.0",
+            "159.0.",
+            "159.0/extra",
+            "159.0/../../Evil",
+            "",
+        ] {
+            let candidate = app.join(format!(
+                "Contents/Frameworks/Codex Framework.framework/Versions/{bad_ver}/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+            ));
+            assert!(
+                !relative_path_matches(app, &candidate, &matcher),
+                "bad version `{bad_ver}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_argv_classifiers_enforce_strict_subcommand_and_aperitif_utility_role() {
+        // Real observed Aperitif NodeService argv (PID 15848).
+        assert!(is_codex_aperitif_node_service_argv(&[
+            "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)",
+            "--type=utility",
+            "--utility-sub-type=node.mojom.NodeService",
+            "--lang=zh-CN",
+            "--service-sandbox-type=none",
+        ]));
+
+        // Reject other Aperitif roles, missing flags, conflicting flags, or post-`--` spoofing.
+        for bad in [
+            &["Codex (Aperitif)", "--type=gpu-process"][..],
+            &[
+                "Codex (Aperitif)",
+                "--type=utility",
+                "--utility-sub-type=network.mojom.NetworkService",
+            ][..],
+            &[
+                "Codex (Aperitif)",
+                "--type=utility",
+                "--utility-sub-type=storage.mojom.StorageService",
+            ][..],
+            &["Codex (Aperitif)", "--type=utility"][..],
+            &[
+                "Codex (Aperitif)",
+                "--utility-sub-type=node.mojom.NodeService",
+            ][..],
+            &[
+                "Codex (Aperitif)",
+                "--type=gpu-process",
+                "--type=utility",
+                "--utility-sub-type=node.mojom.NodeService",
+            ][..],
+            &[
+                "Codex (Aperitif)",
+                "--type=utility",
+                "--utility-sub-type=network.mojom.NetworkService",
+                "--utility-sub-type=node.mojom.NodeService",
+            ][..],
+            &[
+                "Codex (Aperitif)",
+                "--",
+                "--type=utility",
+                "--utility-sub-type=node.mojom.NodeService",
+            ][..],
+        ] {
+            assert!(
+                !is_codex_aperitif_node_service_argv(bad),
+                "Aperitif argv should be rejected: {bad:?}"
+            );
+        }
+
+        // Real observed CodexCLI.app app-server argv (PID 15924).
+        assert!(is_codex_cli_app_server_argv(&[
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "-c",
+            "features.code_mode_host=true",
+            "app-server",
+            "--analytics-default-enabled",
+            "-c",
+            "features.statsig_gates=true",
+        ]));
+        assert!(is_codex_cli_app_server_argv(&[
+            "codex",
+            "--config=features.code_mode_host=true",
+            "--enable",
+            "foo",
+            "app-server",
+        ]));
+        assert!(is_codex_cli_app_server_argv(&["codex", "app-server"]));
+
+        // Reject exec-server (PID 16328), `-c x=app-server exec`, `--` spoofing, unknown flags, etc.
+        for bad in [
+            &[
+                "codex",
+                "-c",
+                "features.statsig_gates=true",
+                "-c",
+                "forced_login_method=\"chatgpt\"",
+                "exec-server",
+                "--concurrent-requests",
+                "32",
+            ][..],
+            &["codex", "-c", "x=app-server", "exec", "hello"][..],
+            &["codex", "-c", "app-server"][..],
+            &["codex", "--config=x=app-server", "exec"][..],
+            &["codex", "-cx=app-server", "exec"][..],
+            &["codex", "--model", "app-server", "review"][..],
+            &["codex", "--", "app-server"][..],
+            &["codex", "exec", "app-server"][..],
+            &["codex", "--unknown-flag", "app-server"][..],
+            &["codex", "-i", "foo.png", "app-server"][..],
+            &["codex", "app-server", "proxy"][..],
+            &["codex", "app-server", "daemon"][..],
+            &["codex", "app-server", "generate-ts"][..],
+            &["codex", "app-server", "--help"][..],
+            &["codex", "--no-daemon"][..],
+            &["codex"][..],
+        ] {
+            assert!(
+                !is_codex_cli_app_server_argv(bad),
+                "CodexCLI argv should be rejected: {bad:?}"
+            );
+        }
     }
 }

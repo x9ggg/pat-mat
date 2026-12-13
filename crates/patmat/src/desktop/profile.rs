@@ -77,6 +77,67 @@ impl ExpectedIdentity {
     }
 }
 
+/// Verified process-role classification derived strictly from Darwin `KERN_PROCARGS2` argv
+/// (raw argv and environment blocks are NEVER logged, stored, or persisted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessArgvRole {
+    /// `Codex (Aperitif).app` Chromium/Electron utility helper with
+    /// `--type=utility` AND `--utility-sub-type=node.mojom.NodeService`.
+    CodexAperitifNodeService,
+    /// `CodexCLI.app/Contents/MacOS/codex` invoked with the true `app-server` subcommand
+    /// (parsed after consuming valid global flags; explicitly NOT `exec-server` or other modes).
+    CodexCliAppServer,
+}
+
+/// Canonical relative executable path matcher inside a paired `.app` bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RelativePathMatch {
+    /// Exact clean relative path inside the paired `.app` bundle (no `..` or `.`).
+    Exact { path: String },
+    /// Clean relative path with exactly one numeric dotted version component (e.g.
+    /// `159.0.8154.59`) between `prefix` and `suffix`. Rejects `..`, `.`, `/`, non-numeric
+    /// names like `Current`, and any path traversal or extra segments.
+    SingleNumericVersion { prefix: String, suffix: String },
+}
+
+/// One explicitly verified intermediate hop inside an [`AllowedIntermediateChain`] (P0-B).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedChainHopRule {
+    /// Machine-readable hop role name (e.g. `"codex_cli_app_server"`).
+    pub role: String,
+    /// Exact code-signing identifier (`kSecCodeInfoIdentifier`) required on this hop.
+    pub signing_id: String,
+    /// Optional exact sealed `CFBundleIdentifier` required on this hop's enclosing bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// Exact Apple Developer Team ID (`kSecCodeInfoTeamIdentifier`) required on this hop.
+    pub team_id: String,
+    /// Required signing policy for this hop (must be production trusted).
+    pub signing_policy: SigningPolicy,
+    /// Relative executable path matcher inside the paired `.app` bundle.
+    pub path_match: RelativePathMatch,
+    /// Optional verified process argv role required on this hop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_argv_role: Option<ProcessArgvRole>,
+    /// Optional single CLI basename from `FORBIDDEN_ORIGIN_BASENAMES` exempted ONLY at this
+    /// exact position when the entire ordered chain validates (NEVER permits shells/hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exempt_forbidden_cli_basename: Option<String>,
+}
+
+/// One complete ordered sequence of intermediate helpers allowed between `patmat-rs` and
+/// the paired main application anchor (leaf-to-root order: `hops[0]` is `patmat-rs`'s direct
+/// parent; `hops.last()` is the anchor's direct child).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedIntermediateChain {
+    /// Machine-readable role name recorded when this entire ordered chain matches.
+    pub role: String,
+    /// Ordered leaf-to-root intermediate hop rules (must be non-empty; exact length & order).
+    pub hops: Vec<AllowedChainHopRule>,
+}
+
 /// One explicitly verified intermediate helper permitted between the paired main desktop app
 /// and `patmat-rs` (P0-B).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +168,10 @@ pub struct AllowedLaunchChain {
     /// Explicitly allowlisted intermediate helper roles. Empty by default (deny-by-default).
     #[serde(default)]
     pub allowed_helpers: Vec<AllowedHelperRule>,
+    /// Explicitly allowlisted complete ordered intermediate chains (leaf-to-root).
+    /// Empty by default (deny-by-default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_chains: Vec<AllowedIntermediateChain>,
 }
 
 impl AllowedLaunchChain {
@@ -116,6 +181,7 @@ impl AllowedLaunchChain {
             policy_version: 0,
             allow_direct_launch: false,
             allowed_helpers: Vec::new(),
+            allowed_chains: Vec::new(),
         }
     }
 
@@ -125,6 +191,7 @@ impl AllowedLaunchChain {
             policy_version,
             allow_direct_launch: true,
             allowed_helpers: Vec::new(),
+            allowed_chains: Vec::new(),
         }
     }
 }

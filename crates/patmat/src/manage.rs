@@ -17,9 +17,10 @@ use std::thread;
 use std::time::Duration;
 
 use patmat::desktop::{
-    ExpectedIdentity, InspectedBundle, OriginRequirementRecord, SigningPolicy, VerifiedChain,
-    VerifiedCodeSignature, VerifiedProcessNode, evaluate_origin_with_invariants,
-    path_within_bundle, profile_for_client, verify_stored_origin_record,
+    ExpectedIdentity, InspectedBundle, OriginRequirementRecord, ProcessArgvRole, SigningPolicy,
+    VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode, classify_process_argv,
+    evaluate_origin_with_invariants, path_within_bundle, profile_for_client,
+    verify_stored_origin_record,
 };
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
@@ -112,6 +113,8 @@ unsafe extern "C" {
         valid_out: *mut i32,
         matches_req_out: *mut i32,
         apple_dev_id_out: *mut i32,
+        bundle_id_out: *mut libc::c_char,
+        bundle_cap: usize,
         signing_id_out: *mut libc::c_char,
         signing_cap: usize,
         team_id_out: *mut libc::c_char,
@@ -121,6 +124,30 @@ unsafe extern "C" {
         flags_out: *mut u32,
         err_buf: *mut libc::c_char,
         err_cap: usize,
+    ) -> i32;
+
+    #[allow(clippy::too_many_arguments)]
+    fn patmat_sec_verify_static_bundle(
+        bundle_path_utf8: *const libc::c_char,
+        bundle_id_out: *mut libc::c_char,
+        bundle_cap: usize,
+        signing_id_out: *mut libc::c_char,
+        signing_cap: usize,
+        team_id_out: *mut libc::c_char,
+        team_cap: usize,
+        cdhash_out: *mut libc::c_char,
+        cdhash_cap: usize,
+        flags_out: *mut u32,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn patmat_proc_read_argv(
+        pid: i32,
+        out_buf: *mut libc::c_char,
+        out_cap: usize,
+        out_len: *mut usize,
+        out_argc: *mut u32,
     ) -> i32;
 }
 
@@ -923,6 +950,140 @@ pub fn verify_desktop_peer_origin(
     Ok(())
 }
 
+/// Return the direct enclosing `.app` bundle directory when `canonical_exe` has the canonical
+/// macOS bundle layout `<Bundle>.app/Contents/MacOS/<Executable>`. Returns `None` for standalone
+/// Mach-O helpers outside `Contents/MacOS` (e.g. `Contents/Resources/bin/language_server`).
+fn enclosing_app_bundle_for_executable(canonical_exe: &Path) -> Option<PathBuf> {
+    let macos_dir = canonical_exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension()?.to_str()? != "app" {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_process_argv(pid: i32) -> Option<Vec<String>> {
+    const MAX_ARGV_BUF: usize = 64 * 1024;
+    let mut raw_buf = vec![0u8; MAX_ARGV_BUF];
+    let mut out_len: usize = 0;
+    let mut out_argc: u32 = 0;
+
+    let rc = unsafe {
+        patmat_proc_read_argv(
+            pid,
+            raw_buf.as_mut_ptr() as *mut libc::c_char,
+            raw_buf.len(),
+            &raw mut out_len,
+            &raw mut out_argc,
+        )
+    };
+    if rc != 0 || out_argc == 0 || out_len == 0 || out_len > raw_buf.len() {
+        raw_buf.fill(0);
+        return None;
+    }
+
+    let mut args = Vec::with_capacity(out_argc as usize);
+    let mut pos = 0usize;
+    for _ in 0..out_argc {
+        if pos >= out_len {
+            raw_buf.fill(0);
+            return None;
+        }
+        let Some(rel_nul) = raw_buf[pos..out_len].iter().position(|&b| b == 0) else {
+            raw_buf.fill(0);
+            return None;
+        };
+        let s = match std::str::from_utf8(&raw_buf[pos..pos + rel_nul]) {
+            Ok(valid) => valid.to_string(),
+            Err(_) => {
+                raw_buf.fill(0);
+                return None;
+            }
+        };
+        args.push(s);
+        pos += rel_nul + 1;
+    }
+
+    raw_buf.fill(0);
+    if args.len() != out_argc as usize {
+        return None;
+    }
+    Some(args)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_enclosing_bundle_matches_running(
+    bundle_dir: &Path,
+    running_bid: &str,
+    running_sid: &str,
+    running_team: &str,
+    running_cdhash: &str,
+) -> Option<String> {
+    if running_sid.is_empty() || running_team.is_empty() || running_cdhash.is_empty() {
+        return None;
+    }
+    let c_path = CString::new(bundle_dir.to_string_lossy().as_bytes()).ok()?;
+    let mut bid_buf = [0 as libc::c_char; 512];
+    let mut sid_buf = [0 as libc::c_char; 512];
+    let mut team_buf = [0 as libc::c_char; 128];
+    let mut cdhash_buf = [0 as libc::c_char; 128];
+    let mut flags: u32 = 0;
+    let mut err_buf = [0 as libc::c_char; 256];
+
+    let rc = unsafe {
+        patmat_sec_verify_static_bundle(
+            c_path.as_ptr(),
+            bid_buf.as_mut_ptr(),
+            bid_buf.len(),
+            sid_buf.as_mut_ptr(),
+            sid_buf.len(),
+            team_buf.as_mut_ptr(),
+            team_buf.len(),
+            cdhash_buf.as_mut_ptr(),
+            cdhash_buf.len(),
+            &raw mut flags,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 || (flags & SEC_CODE_SIGNATURE_ADHOC) != 0 {
+        return None;
+    }
+
+    let disk_bid = unsafe { CStr::from_ptr(bid_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let disk_sid = unsafe { CStr::from_ptr(sid_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let disk_team = unsafe { CStr::from_ptr(team_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let disk_cdhash = unsafe { CStr::from_ptr(cdhash_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+
+    if disk_bid.is_empty()
+        || disk_sid != running_sid
+        || disk_team != running_team
+        || disk_cdhash != running_cdhash
+    {
+        return None;
+    }
+    if !running_bid.is_empty() && running_bid != disk_bid {
+        return None;
+    }
+    Some(disk_bid)
+}
+
 #[cfg(target_os = "macos")]
 fn inspect_native_process_node(
     pid: i32,
@@ -940,6 +1101,7 @@ fn inspect_native_process_node(
     let mut valid_out: i32 = 0;
     let mut matches_req_out: i32 = 0;
     let mut apple_dev_id_out: i32 = 0;
+    let mut bid_buf = [0 as libc::c_char; 512];
     let mut sid_buf = [0 as libc::c_char; 512];
     let mut team_buf = [0 as libc::c_char; 128];
     let mut cdhash_buf = [0 as libc::c_char; 128];
@@ -953,6 +1115,8 @@ fn inspect_native_process_node(
             &raw mut valid_out,
             &raw mut matches_req_out,
             &raw mut apple_dev_id_out,
+            bid_buf.as_mut_ptr(),
+            bid_buf.len(),
             sid_buf.as_mut_ptr(),
             sid_buf.len(),
             team_buf.as_mut_ptr(),
@@ -965,15 +1129,21 @@ fn inspect_native_process_node(
         )
     };
 
-    // Re-check kernel start time & ppid AFTER inspection to detect PID reuse / replacement races.
-    let (start_after, ppid_after) = patmat_host::process::process_start_time_and_ppid(pid)?;
-    if start_after != start_before || ppid_after != ppid_before {
-        return None;
-    }
+    // Read bounded argv via Darwin `KERN_PROCARGS2` ONLY for in-bundle processes, immediately
+    // classify into a redacted `ProcessArgvRole`, and never store/log/persist raw argv or env.
+    let argv_role: Option<ProcessArgvRole> = if in_paired_bundle {
+        read_native_process_argv(pid).and_then(|argv| {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            classify_process_argv(&canonical_executable, &refs)
+        })
+    } else {
+        None
+    };
 
-    let signature = if rc != 0 {
+    let mut signature = if rc != 0 {
         VerifiedCodeSignature {
             valid: false,
+            bundle_id: None,
             signing_id: None,
             team_id: None,
             signing_policy: SigningPolicy::Unsigned,
@@ -981,6 +1151,9 @@ fn inspect_native_process_node(
             matches_paired_requirement: false,
         }
     } else {
+        let bid = unsafe { CStr::from_ptr(bid_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
         let sid = unsafe { CStr::from_ptr(sid_buf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -999,6 +1172,7 @@ fn inspect_native_process_node(
         };
         VerifiedCodeSignature {
             valid: valid_out != 0,
+            bundle_id: if bid.is_empty() { None } else { Some(bid) },
             signing_id: if sid.is_empty() { None } else { Some(sid) },
             team_id: if team.is_empty() { None } else { Some(team) },
             signing_policy,
@@ -1011,6 +1185,38 @@ fn inspect_native_process_node(
         }
     };
 
+    // For processes executing from `<Bundle>.app/Contents/MacOS/<Exe>` inside the paired bundle
+    // (main app, Aperitif helper, CodexCLI.app), verify the static on-disk `.app` bundle and
+    // confirm its signing_id, team_id, cdhash, and sealed CFBundleIdentifier match the running PID.
+    if in_paired_bundle && signature.valid {
+        if let Some(enclosing_bundle) = enclosing_app_bundle_for_executable(&canonical_executable) {
+            let verified_bid = verify_enclosing_bundle_matches_running(
+                &enclosing_bundle,
+                signature.bundle_id.as_deref().unwrap_or(""),
+                signature.signing_id.as_deref().unwrap_or(""),
+                signature.team_id.as_deref().unwrap_or(""),
+                signature.cdhash.as_deref().unwrap_or(""),
+            );
+            match verified_bid {
+                Some(bid) => {
+                    signature.bundle_id = Some(bid);
+                }
+                None => {
+                    signature.valid = false;
+                    signature.signing_policy = SigningPolicy::Unknown;
+                    signature.matches_paired_requirement = false;
+                }
+            }
+        }
+    }
+
+    // Re-check kernel start time & ppid AFTER all signature, static bundle, and KERN_PROCARGS2
+    // checks to detect PID reuse / process replacement races.
+    let (start_after, ppid_after) = patmat_host::process::process_start_time_and_ppid(pid)?;
+    if start_after != start_before || ppid_after != ppid_before {
+        return None;
+    }
+
     Some(VerifiedProcessNode {
         pid,
         ppid: ppid_before,
@@ -1018,6 +1224,7 @@ fn inspect_native_process_node(
         canonical_executable,
         in_paired_bundle,
         signature,
+        argv_role,
     })
 }
 
@@ -2294,6 +2501,229 @@ mod tests {
             assert!(!snippet.contains(&cred));
             assert!(!snippet.contains("token"));
             assert!(!instructions.is_empty());
+        }
+    }
+
+    #[test]
+    fn enclosing_app_bundle_distinguishes_nested_app_bundles_from_standalone_helpers() {
+        assert_eq!(
+            enclosing_app_bundle_for_executable(Path::new(
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+            )),
+            Some(PathBuf::from("/Applications/ChatGPT.app"))
+        );
+        assert_eq!(
+            enclosing_app_bundle_for_executable(Path::new(
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+            )),
+            Some(PathBuf::from(
+                "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.59/Helpers/Codex (Aperitif).app"
+            ))
+        );
+        assert_eq!(
+            enclosing_app_bundle_for_executable(Path::new(
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+            )),
+            Some(PathBuf::from(
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app"
+            ))
+        );
+        assert_eq!(
+            enclosing_app_bundle_for_executable(Path::new(
+                "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+            )),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kern_procargs2_reads_strict_argc_without_env_leakage() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 10",
+                "codex",
+                "-c",
+                "features.code_mode_host=true",
+                "",
+                "app-server",
+            ])
+            .env("PATMAT_PROCARGS_SECRET_ENV", "TOP_SECRET_ENV_DO_NOT_LEAK")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sh sleep");
+        let pid = child.id() as i32;
+
+        // Wait briefly for execve to complete so KERN_PROCARGS2 reflects /bin/sh rather than fork.
+        let mut observed = None;
+        for _ in 0..40 {
+            if let Some(argv) = read_native_process_argv(pid) {
+                if argv.first().map(String::as_str) == Some("/bin/sh") {
+                    observed = Some(argv);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let argv = observed.expect("read_native_process_argv must read spawned /bin/sh argv");
+        assert_eq!(
+            argv,
+            vec![
+                "/bin/sh",
+                "-c",
+                "sleep 10",
+                "codex",
+                "-c",
+                "features.code_mode_host=true",
+                "",
+                "app-server",
+            ]
+        );
+        assert!(
+            argv.iter()
+                .all(|a| !a.contains("PATMAT_PROCARGS_SECRET_ENV")
+                    && !a.contains("TOP_SECRET_ENV_DO_NOT_LEAK")),
+            "environment block must never bleed into parsed argv"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_inspect_verifies_live_codex_desktop_bundles_when_installed() {
+        let app = Path::new("/Applications/ChatGPT.app");
+        let codex_cli = app.join("Contents/Resources/codex-cli/CodexCLI.app");
+        if !app.is_dir() || !codex_cli.is_dir() {
+            return;
+        }
+        let profile = profile_for_client("codex-desktop").expect("codex-desktop profile");
+        let expected = profile.expected_identity();
+        let canonical = fs::canonicalize(app).expect("canonical ChatGPT.app");
+        let inspected =
+            inspect_native_app_bundle(&canonical, &canonical.to_string_lossy(), &expected)
+                .expect("ChatGPT.app must pass native Developer ID bundle inspection");
+        assert_eq!(inspected.bundle_id.as_deref(), Some("com.openai.codex"));
+        assert_eq!(inspected.signing_id.as_deref(), Some("com.openai.codex"));
+        assert_eq!(inspected.team_id.as_deref(), Some("2DC432GLL2"));
+
+        // Verify CodexCLI.app static bundle metadata directly via Security.framework.
+        let c_cli = CString::new(codex_cli.to_string_lossy().as_bytes()).unwrap();
+        let mut bid = [0 as libc::c_char; 512];
+        let mut sid = [0 as libc::c_char; 512];
+        let mut team = [0 as libc::c_char; 128];
+        let mut cdhash = [0 as libc::c_char; 128];
+        let mut flags: u32 = 0;
+        let mut err = [0 as libc::c_char; 256];
+        let rc = unsafe {
+            patmat_sec_verify_static_bundle(
+                c_cli.as_ptr(),
+                bid.as_mut_ptr(),
+                bid.len(),
+                sid.as_mut_ptr(),
+                sid.len(),
+                team.as_mut_ptr(),
+                team.len(),
+                cdhash.as_mut_ptr(),
+                cdhash.len(),
+                &raw mut flags,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "CodexCLI.app static bundle verification failed");
+        let bid_s = unsafe { CStr::from_ptr(bid.as_ptr()) }.to_string_lossy();
+        let sid_s = unsafe { CStr::from_ptr(sid.as_ptr()) }.to_string_lossy();
+        let team_s = unsafe { CStr::from_ptr(team.as_ptr()) }.to_string_lossy();
+        let cdhash_s = unsafe { CStr::from_ptr(cdhash.as_ptr()) }.to_string_lossy();
+        assert_eq!(bid_s, "com.openai.codex.cli");
+        assert_eq!(sid_s, "codex");
+        assert_eq!(team_s, "2DC432GLL2");
+        assert!(!cdhash_s.is_empty());
+        assert_eq!(flags & SEC_CODE_SIGNATURE_ADHOC, 0);
+
+        // Also verify Codex (Aperitif).app under its single numeric version directory.
+        let versions_dir = app.join("Contents/Frameworks/Codex Framework.framework/Versions");
+        if let Ok(entries) = fs::read_dir(&versions_dir) {
+            let mut verified_aperitif = false;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(ver) = name.to_str() else { continue };
+                if !patmat::desktop::is_single_numeric_version_component(ver) {
+                    continue;
+                }
+                let aperitif = entry.path().join("Helpers/Codex (Aperitif).app");
+                if !aperitif.is_dir() {
+                    continue;
+                }
+                let c_ap = CString::new(aperitif.to_string_lossy().as_bytes()).unwrap();
+                let rc_ap = unsafe {
+                    patmat_sec_verify_static_bundle(
+                        c_ap.as_ptr(),
+                        bid.as_mut_ptr(),
+                        bid.len(),
+                        sid.as_mut_ptr(),
+                        sid.len(),
+                        team.as_mut_ptr(),
+                        team.len(),
+                        cdhash.as_mut_ptr(),
+                        cdhash.len(),
+                        &raw mut flags,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc_ap, 0, "Aperitif static bundle verification failed");
+                assert_eq!(
+                    unsafe { CStr::from_ptr(bid.as_ptr()) }.to_string_lossy(),
+                    "com.openai.codex.helper"
+                );
+                assert_eq!(
+                    unsafe { CStr::from_ptr(sid.as_ptr()) }.to_string_lossy(),
+                    "com.openai.codex.helper"
+                );
+                assert_eq!(
+                    unsafe { CStr::from_ptr(team.as_ptr()) }.to_string_lossy(),
+                    "2DC432GLL2"
+                );
+                assert_eq!(flags & SEC_CODE_SIGNATURE_ADHOC, 0);
+                verified_aperitif = true;
+            }
+            assert!(
+                verified_aperitif,
+                "expected at least one numeric version dir containing Codex (Aperitif).app"
+            );
+        }
+
+        // Optional read-only check against live running PIDs when explicitly requested via env.
+        let record = patmat::desktop::verify_inspected_bundle(profile, &inspected)
+            .expect("verify_inspected_bundle");
+        if let Ok(pid_str) = std::env::var("PATMAT_VERIFY_LIVE_ALLOW_PID") {
+            let live_pid: i32 = pid_str.parse().expect("valid allow pid");
+            let chain = collect_native_verified_chain(live_pid, "codex-desktop", &record)
+                .expect("collect live allow chain");
+            let role = evaluate_origin_with_invariants(profile, &record, &chain)
+                .expect("live CodexCLI app-server -> Aperitif -> ChatGPT.app chain MUST PASS");
+            assert_eq!(
+                role,
+                patmat::desktop::codex::CODEX_DESKTOP_VERIFIED_CHAIN_ROLE
+            );
+        }
+        if let Ok(pid_str) = std::env::var("PATMAT_VERIFY_LIVE_DENY_PID") {
+            let deny_pid: i32 = pid_str.parse().expect("valid deny pid");
+            let chain = collect_native_verified_chain(deny_pid, "codex-desktop", &record)
+                .expect("collect live deny chain");
+            assert!(
+                evaluate_origin_with_invariants(profile, &record, &chain).is_err(),
+                "live non-app-server / exec-server PID MUST be denied"
+            );
         }
     }
 }

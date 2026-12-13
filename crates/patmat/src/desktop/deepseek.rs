@@ -108,6 +108,7 @@ impl DesktopProfile for DeepSeekDesktopProfile {
                 signing_policy: SigningPolicy::AppleGenericDeveloperId,
                 relative_executable_path: ELECTRON_HELPER_REL_PATH.to_string(),
             }],
+            allowed_chains: Vec::new(),
         }
     }
 
@@ -219,6 +220,7 @@ mod tests {
     fn dev_id_sig(signing_id: &str, team_id: &str, matches_req: bool) -> VerifiedCodeSignature {
         VerifiedCodeSignature {
             valid: true,
+            bundle_id: None,
             signing_id: Some(signing_id.to_string()),
             team_id: Some(team_id.to_string()),
             signing_policy: SigningPolicy::AppleGenericDeveloperId,
@@ -236,12 +238,14 @@ mod tests {
             in_paired_bundle: false,
             signature: VerifiedCodeSignature {
                 valid: true,
+                bundle_id: None,
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,
                 cdhash: None,
                 matches_paired_requirement: false,
             },
+            argv_role: None,
         }
     }
 
@@ -253,6 +257,7 @@ mod tests {
             canonical_executable: app.join(MAIN_EXECUTABLE_REL_PATH),
             in_paired_bundle: true,
             signature: dev_id_sig(EXPECTED_SIGNING_ID, EXPECTED_TEAM_ID, true),
+            argv_role: None,
         }
     }
 
@@ -344,6 +349,7 @@ mod tests {
             canonical_executable: app.join(ELECTRON_HELPER_REL_PATH),
             in_paired_bundle: true,
             signature: dev_id_sig(ELECTRON_HELPER_SIGNING_ID, EXPECTED_TEAM_ID, false),
+            argv_role: None,
         };
         assert_eq!(
             PROFILE.evaluate_origin(&chain_with_intermediate(helper)),
@@ -365,6 +371,7 @@ mod tests {
             canonical_executable: PathBuf::from("/opt/homebrew/bin/dsh"),
             in_paired_bundle: false,
             signature: dev_id_sig("dsh", EXPECTED_TEAM_ID, false),
+            argv_role: None,
         };
         assert!(matches!(
             PROFILE.evaluate_origin(&chain_with_intermediate(ext_dsh)),
@@ -378,6 +385,7 @@ mod tests {
             canonical_executable: app.join("Contents/Resources/runtime/cli/bin/dsh"),
             in_paired_bundle: true,
             signature: dev_id_sig("dsh", EXPECTED_TEAM_ID, false),
+            argv_role: None,
         };
         assert!(matches!(
             PROFILE.evaluate_origin(&chain_with_intermediate(bundled_dsh)),
@@ -397,6 +405,7 @@ mod tests {
                 canonical_executable: node_path,
                 in_paired_bundle: in_bundle,
                 signature: dev_id_sig("node", EXPECTED_TEAM_ID, false),
+                argv_role: None,
             };
             assert!(matches!(
                 PROFILE.evaluate_origin(&chain_with_intermediate(node)),
@@ -412,6 +421,7 @@ mod tests {
             canonical_executable: app.join("Contents/Resources/runtime/cli/link-entry"),
             in_paired_bundle: true,
             signature: dev_id_sig("link-entry", EXPECTED_TEAM_ID, false),
+            argv_role: None,
         };
         assert!(matches!(
             PROFILE.evaluate_origin(&chain_with_intermediate(link_entry)),
@@ -440,6 +450,7 @@ mod tests {
                 canonical_executable: app.join(rel),
                 in_paired_bundle: true,
                 signature: dev_id_sig(sid, EXPECTED_TEAM_ID, false),
+                argv_role: None,
             };
             assert!(
                 matches!(
@@ -484,6 +495,7 @@ mod tests {
             canonical_executable: app.join(ELECTRON_HELPER_REL_PATH),
             in_paired_bundle: true,
             signature: dev_id_sig(ELECTRON_HELPER_SIGNING_ID, EXPECTED_TEAM_ID, false),
+            argv_role: None,
         };
         let h2 = VerifiedProcessNode {
             pid: 2009,
@@ -492,6 +504,7 @@ mod tests {
             canonical_executable: app.join(ELECTRON_HELPER_REL_PATH),
             in_paired_bundle: true,
             signature: dev_id_sig(ELECTRON_HELPER_SIGNING_ID, EXPECTED_TEAM_ID, false),
+            argv_role: None,
         };
         too_deep.peer.ppid = 2010;
         too_deep.intermediates = vec![h1, h2];

@@ -230,12 +230,14 @@ mod tests {
             in_paired_bundle: in_bundle,
             signature: VerifiedCodeSignature {
                 valid: true,
+                bundle_id: None,
                 signing_id: Some(signing_id.to_string()),
                 team_id: Some(EXPECTED_TEAM_ID.to_string()),
                 signing_policy: SigningPolicy::AppleGenericDeveloperId,
                 cdhash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 matches_paired_requirement: matches_req,
             },
+            argv_role: None,
         }
     }
 
@@ -252,12 +254,14 @@ mod tests {
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: None,
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
                     cdhash: None,
                     matches_paired_requirement: false,
                 },
+                argv_role: None,
             },
             intermediates: Vec::new(),
             anchor: Some(signed_node(
@@ -416,12 +420,14 @@ mod tests {
                 in_paired_bundle: true,
                 signature: VerifiedCodeSignature {
                     valid: false,
+                    bundle_id: None,
                     signing_id: None,
                     team_id: None,
                     signing_policy: SigningPolicy::Unsigned,
                     cdhash: None,
                     matches_paired_requirement: false,
                 },
+                argv_role: None,
             });
         assert!(matches!(
             PROFILE.evaluate_origin(&unsigned_helper_chain),

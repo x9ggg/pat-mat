@@ -17,14 +17,18 @@ pub mod codex;
 pub mod deepseek;
 
 pub use profile::{
-    AllowedHelperRule, AllowedLaunchChain, ConversationKey, DesktopProfile, ExpectedIdentity,
-    OriginDecision, SigningPolicy,
+    AllowedChainHopRule, AllowedHelperRule, AllowedIntermediateChain, AllowedLaunchChain,
+    ConversationKey, DesktopProfile, ExpectedIdentity, OriginDecision, ProcessArgvRole,
+    RelativePathMatch, SigningPolicy,
 };
 pub use provenance::{
     FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, ORIGIN_RECORD_VERSION, OriginRequirementRecord,
-    VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode, evaluate_against_allowed_chain,
-    evaluate_origin_with_invariants, is_forbidden_origin_basename, path_within_bundle,
-    validate_chain_invariants, verify_inspected_bundle, verify_stored_origin_record,
+    VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode, classify_process_argv,
+    evaluate_against_allowed_chain, evaluate_origin_with_invariants,
+    is_codex_aperitif_node_service_argv, is_codex_cli_app_server_argv,
+    is_forbidden_origin_basename, is_single_numeric_version_component, parse_codex_cli_subcommand,
+    path_within_bundle, relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
+    verify_stored_origin_record,
 };
 pub use registration::{
     ConfigIsolation, MANAGEMENT_SERVER_NAME, RegistrationFormat, RegistrationPlan, management_args,
@@ -139,12 +143,14 @@ mod tests {
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: None,
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
                     cdhash: None,
                     matches_paired_requirement: false,
                 },
+                argv_role: None,
             },
             intermediates,
             anchor: Some(VerifiedProcessNode {
@@ -155,12 +161,14 @@ mod tests {
                 in_paired_bundle: true,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: Some(ident.bundle_id.to_string()),
                     signing_id: Some(ident.signing_id.to_string()),
                     team_id: Some(ident.team_id.to_string()),
                     signing_policy: ident.signing_policy,
                     cdhash: None,
                     matches_paired_requirement: true,
                 },
+                argv_role: None,
             }),
             truncated: false,
         }
@@ -214,12 +222,14 @@ mod tests {
                     in_paired_bundle: true,
                     signature: VerifiedCodeSignature {
                         valid: false,
+                        bundle_id: None,
                         signing_id: None,
                         team_id: None,
                         signing_policy: SigningPolicy::Unsigned,
                         cdhash: None,
                         matches_paired_requirement: false,
                     },
+                    argv_role: None,
                 }],
             );
             assert!(
@@ -247,12 +257,14 @@ mod tests {
                         in_paired_bundle: true,
                         signature: VerifiedCodeSignature {
                             valid: true,
+                            bundle_id: None,
                             signing_id: Some(ident.signing_id.to_string()),
                             team_id: Some(ident.team_id.to_string()),
                             signing_policy: ident.signing_policy,
                             cdhash: None,
                             matches_paired_requirement: false,
                         },
+                        argv_role: None,
                     }],
                 );
                 assert!(
