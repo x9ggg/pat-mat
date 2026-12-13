@@ -327,25 +327,56 @@ pub fn is_write_fd_closed(fd: libc::c_int) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn set_cloexec(fd: libc::c_int) {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_ne!(flags, -1, "fcntl(F_GETFD) failed");
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) },
+            0,
+            "fcntl(F_SETFD, FD_CLOEXEC) failed"
+        );
+    }
+
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if predicate() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn peer_disconnect_and_pipe_close_probes_detect_eof() {
         let (a, b) = UnixStream::pair().unwrap();
         assert!(!is_peer_disconnected(a.as_raw_fd()));
         drop(b);
-        assert!(is_peer_disconnected(a.as_raw_fd()));
+        // On macOS, `UnixStream::pair()` sets `FIOCLEX` non-atomically after `socketpair()`, so a
+        // concurrent test subprocess can briefly inherit `b` until it exits.
+        assert!(wait_until(Duration::from_secs(1), || {
+            is_peer_disconnected(a.as_raw_fd())
+        }));
 
         let mut fds = [0 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (rfd, wfd) = (fds[0], fds[1]);
-        assert!(!is_write_fd_closed(wfd));
-        unsafe {
-            libc::close(rfd);
-        }
-        assert!(is_write_fd_closed(wfd));
-        unsafe {
-            libc::close(wfd);
-        }
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_cloexec(rfd.as_raw_fd());
+        set_cloexec(wfd.as_raw_fd());
+        assert!(!is_write_fd_closed(wfd.as_raw_fd()));
+        drop(rfd);
+        // Same non-atomic `pipe()` + `FD_CLOEXEC` window on macOS under parallel test spawns.
+        assert!(wait_until(Duration::from_secs(1), || {
+            is_write_fd_closed(wfd.as_raw_fd())
+        }));
     }
 }
