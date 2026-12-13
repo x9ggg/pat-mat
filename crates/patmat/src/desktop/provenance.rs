@@ -360,11 +360,11 @@ pub fn verify_stored_origin_record(
         .with_next_step(repair_hint.clone())
     })?;
 
-    if record.version < ORIGIN_RECORD_VERSION {
+    if record.version != ORIGIN_RECORD_VERSION {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!(
-                "stored pairing record version {} for {client_id} is outdated; re-pairing is required",
+                "stored pairing record version {} for {client_id} is unsupported (expected {ORIGIN_RECORD_VERSION}); re-pairing is required",
                 record.version
             ),
         )
@@ -551,7 +551,7 @@ fn normal_components(path: &Path) -> Option<Vec<&OsStr>> {
 /// Requires exact `--type=utility` AND `--utility-sub-type=node.mojom.NodeService` before any `--`
 /// separator, and rejects conflicting `--type=` or `--utility-sub-type=` flags.
 pub fn is_codex_aperitif_node_service_argv(argv: &[&str]) -> bool {
-    if argv.len() < 3 {
+    if argv.len() < 3 || argv.first().is_none_or(|a| a.is_empty()) {
         return false;
     }
     let mut has_type_utility = false;
@@ -678,6 +678,9 @@ fn parse_codex_cli_subcommand_index(argv: &[&str]) -> Option<usize> {
 /// True iff `argv` invokes `codex` strictly in `app-server` mode (NOT `exec-server`, `exec`,
 /// `app-server proxy`, `app-server daemon`, `app-server generate-ts`, etc.).
 pub fn is_codex_cli_app_server_argv(argv: &[&str]) -> bool {
+    if argv.first().is_none_or(|a| a.is_empty()) {
+        return false;
+    }
     let Some(idx) = parse_codex_cli_subcommand_index(argv) else {
         return false;
     };
@@ -2055,5 +2058,31 @@ mod tests {
                 "disclaimer argv must be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn codex_argv_classifiers_reject_empty_argv0_and_stored_record_rejects_mismatched_version() {
+        assert!(!is_codex_cli_app_server_argv(&["", "app-server"]));
+        assert!(!is_codex_cli_app_server_argv(&[
+            "",
+            "-c",
+            "features.x=true",
+            "app-server"
+        ]));
+        assert!(!is_codex_aperitif_node_service_argv(&[
+            "",
+            "--type=utility",
+            "--utility-sub-type=node.mojom.NodeService",
+        ]));
+
+        let profile = TestProfile {
+            allow_direct: true,
+            helpers: Vec::new(),
+        };
+        let mut future_record = verify_inspected_bundle(&profile, &good_bundle()).unwrap();
+        future_record.version = ORIGIN_RECORD_VERSION + 1;
+        let raw = serde_json::to_string(&future_record).unwrap();
+        let err = verify_stored_origin_record(&profile, &raw).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
     }
 }

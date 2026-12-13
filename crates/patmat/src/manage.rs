@@ -986,6 +986,27 @@ fn enclosing_app_bundle_for_executable(canonical_exe: &Path) -> Option<PathBuf> 
 }
 
 #[cfg(target_os = "macos")]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable pointer to a byte within the slice.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn zeroize_strings(strings: &mut [String]) {
+    for s in strings.iter_mut() {
+        // SAFETY: Writing all 0x00 bytes preserves valid UTF-8.
+        let bytes = unsafe { s.as_bytes_mut() };
+        zeroize_bytes(bytes);
+        s.clear();
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn read_native_process_argv(pid: i32) -> Option<Vec<String>> {
     const MAX_ARGV_BUF: usize = 64 * 1024;
     let mut raw_buf = vec![0u8; MAX_ARGV_BUF];
@@ -1002,7 +1023,7 @@ fn read_native_process_argv(pid: i32) -> Option<Vec<String>> {
         )
     };
     if rc != 0 || out_argc == 0 || out_len == 0 || out_len > raw_buf.len() {
-        raw_buf.fill(0);
+        zeroize_bytes(&mut raw_buf);
         return None;
     }
 
@@ -1010,17 +1031,20 @@ fn read_native_process_argv(pid: i32) -> Option<Vec<String>> {
     let mut pos = 0usize;
     for _ in 0..out_argc {
         if pos >= out_len {
-            raw_buf.fill(0);
+            zeroize_bytes(&mut raw_buf);
+            zeroize_strings(&mut args);
             return None;
         }
         let Some(rel_nul) = raw_buf[pos..out_len].iter().position(|&b| b == 0) else {
-            raw_buf.fill(0);
+            zeroize_bytes(&mut raw_buf);
+            zeroize_strings(&mut args);
             return None;
         };
         let s = match std::str::from_utf8(&raw_buf[pos..pos + rel_nul]) {
             Ok(valid) => valid.to_string(),
             Err(_) => {
-                raw_buf.fill(0);
+                zeroize_bytes(&mut raw_buf);
+                zeroize_strings(&mut args);
                 return None;
             }
         };
@@ -1028,8 +1052,9 @@ fn read_native_process_argv(pid: i32) -> Option<Vec<String>> {
         pos += rel_nul + 1;
     }
 
-    raw_buf.fill(0);
+    zeroize_bytes(&mut raw_buf);
     if args.len() != out_argc as usize {
+        zeroize_strings(&mut args);
         return None;
     }
     Some(args)
@@ -1128,8 +1153,8 @@ fn bare_executable_static_matches_running(
     }
     // Bare Mach-O helpers (e.g. `Contents/Helpers/disclaimer`, `Contents/Resources/bin/language_server`)
     // do not have a bound Info.plist (`disk_bid == ""`). Never require a non-empty `CFBundleIdentifier`
-    // and never alias `signing_id` as `bundle_id`; only reject if both are present and disagree.
-    if !running_bid.is_empty() && !disk_bid.is_empty() && running_bid != disk_bid {
+    // and never alias `signing_id` as `bundle_id`; require strict equality between running and on-disk.
+    if running_bid != disk_bid {
         return false;
     }
     true
@@ -1249,11 +1274,15 @@ fn inspect_native_process_node(
     };
 
     // Read bounded argv via Darwin `KERN_PROCARGS2` ONLY for in-bundle processes, immediately
-    // classify into a redacted `ProcessArgvRole`, and never store/log/persist raw argv or env.
+    // classify into a redacted `ProcessArgvRole`, and zeroize/drop raw argv immediately after.
     let argv_role: Option<ProcessArgvRole> = if in_paired_bundle {
-        read_native_process_argv(pid).and_then(|argv| {
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            classify_process_argv_with_context(&canonical_executable, &refs, peer_argv_ctx)
+        read_native_process_argv(pid).and_then(|mut argv| {
+            let role = {
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                classify_process_argv_with_context(&canonical_executable, &refs, peer_argv_ctx)
+            };
+            zeroize_strings(&mut argv);
+            role
         })
     } else {
         None
@@ -2817,6 +2846,18 @@ mod tests {
             "Q6L2SF6YDW",
             "085a876578654cbd94659996471956894ba23eab",
         ));
+        // Negative: one empty and one non-empty bundle_id MUST be rejected.
+        assert!(!bare_executable_static_matches_running(
+            "",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+            0x0001_0000,
+            "com.anthropic.claudefordesktop",
+            "disclaimer",
+            "Q6L2SF6YDW",
+            "085a876578654cbd94659996471956894ba23eab",
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -2962,6 +3003,202 @@ mod tests {
                 .all(|a| !a.contains("PATMAT_PROCARGS_SECRET_ENV")
                     && !a.contains("TOP_SECRET_ENV_DO_NOT_LEAK")),
             "environment block must never bleed into parsed argv"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn posix_spawn_child(
+        exe: &Path,
+        argv: &[&str],
+        envp: &[&str],
+        start_suspended: bool,
+    ) -> libc::pid_t {
+        use std::ptr;
+
+        const POSIX_SPAWN_START_SUSPENDED: libc::c_short = 0x0080;
+
+        let c_exe = CString::new(exe.to_string_lossy().as_bytes()).expect("exe CString");
+        let c_argv: Vec<CString> = argv
+            .iter()
+            .map(|s| CString::new(*s).expect("argv CString"))
+            .collect();
+        let mut argv_ptrs: Vec<*mut libc::c_char> = c_argv
+            .iter()
+            .map(|s| s.as_ptr() as *mut libc::c_char)
+            .collect();
+        argv_ptrs.push(ptr::null_mut());
+
+        let c_envp: Vec<CString> = envp
+            .iter()
+            .map(|s| CString::new(*s).expect("envp CString"))
+            .collect();
+        let mut envp_ptrs: Vec<*mut libc::c_char> = c_envp
+            .iter()
+            .map(|s| s.as_ptr() as *mut libc::c_char)
+            .collect();
+        envp_ptrs.push(ptr::null_mut());
+
+        let mut attr: libc::posix_spawnattr_t = ptr::null_mut();
+        assert_eq!(unsafe { libc::posix_spawnattr_init(&mut attr) }, 0);
+        if start_suspended {
+            assert_eq!(
+                unsafe { libc::posix_spawnattr_setflags(&mut attr, POSIX_SPAWN_START_SUSPENDED) },
+                0
+            );
+        }
+
+        let mut pid: libc::pid_t = 0;
+        let rc = unsafe {
+            libc::posix_spawn(
+                &mut pid,
+                c_exe.as_ptr(),
+                ptr::null(),
+                &attr,
+                argv_ptrs.as_ptr(),
+                envp_ptrs.as_ptr(),
+            )
+        };
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut attr);
+        }
+        assert_eq!(
+            rc,
+            0,
+            "posix_spawn failed for {} with errno={rc}",
+            exe.display()
+        );
+        assert!(pid > 0);
+        pid
+    }
+
+    #[cfg(target_os = "macos")]
+    struct SpawnedChildGuard(libc::pid_t);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for SpawnedChildGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                let mut status: libc::c_int = 0;
+                let _ = libc::waitpid(self.0, &mut status, 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kern_procargs2_rejects_empty_argv0_without_envp_leakage() {
+        let sleep_bin = Path::new("/bin/sleep");
+
+        // Case 1 (MF-D1 Codex exec-server smuggling): argv=["", "exec-server"], envp[0]="app-server".
+        // Spawned suspended so KERN_PROCARGS2 holds the exact exec image without premature exit.
+        let child1 = SpawnedChildGuard(posix_spawn_child(
+            sleep_bin,
+            &["", "exec-server"],
+            &["app-server", "SECRET_TOKEN=TOPSECRET123"],
+            true,
+        ));
+        assert_eq!(
+            read_native_process_argv(child1.0),
+            None,
+            "empty argv[0] with spoofed envp[0]=app-server MUST fail closed (None)"
+        );
+
+        // Case 2 (MF-D1 Aperitif subtype smuggling): argv=["", "", "--type=gpu-process"].
+        let child2 = SpawnedChildGuard(posix_spawn_child(
+            sleep_bin,
+            &["", "", "--type=gpu-process"],
+            &[
+                "--type=utility",
+                "--utility-sub-type=node.mojom.NodeService",
+                "SECRET_TOKEN=TOPSECRET123",
+            ],
+            true,
+        ));
+        assert_eq!(
+            read_native_process_argv(child2.0),
+            None,
+            "multiple leading empty argv entries MUST fail closed (None)"
+        );
+
+        // Case 3 (live running process): argv=["", "5"], envp=["app-server", "SECRET_TOKEN=..."].
+        let child3 = SpawnedChildGuard(posix_spawn_child(
+            sleep_bin,
+            &["", "5"],
+            &["app-server", "SECRET_TOKEN=TOPSECRET123"],
+            false,
+        ));
+        // Poll briefly so execve completes; every observation MUST return None.
+        for _ in 0..10 {
+            assert_eq!(
+                read_native_process_argv(child3.0),
+                None,
+                "live process with empty argv[0] MUST fail closed with zero envp leakage"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kern_procargs2_exact_alignment_across_all_8_exec_len_residues() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let canon_dir = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+        let mut seen_residues = [false; 8];
+
+        for pad in 0..8usize {
+            let name = format!("s{}", "a".repeat(pad));
+            let link_path = canon_dir.join(&name);
+            symlink("/bin/sleep", &link_path).expect("symlink /bin/sleep");
+
+            let path_str = link_path.to_string_lossy().into_owned();
+            let residue = path_str.len() % 8;
+            seen_residues[residue] = true;
+
+            let child = SpawnedChildGuard(posix_spawn_child(
+                &link_path,
+                &[&path_str, "5"],
+                &["SENTINEL_ENV=DO_NOT_LEAK"],
+                false,
+            ));
+
+            let mut observed = None;
+            for _ in 0..40 {
+                if let Some(argv) = read_native_process_argv(child.0) {
+                    if argv.first().map(String::as_str) == Some(path_str.as_str()) {
+                        observed = Some(argv);
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            drop(child);
+
+            let argv = observed.unwrap_or_else(|| {
+                panic!(
+                    "read_native_process_argv must succeed for exec_len={} (residue={residue}): {}",
+                    path_str.len(),
+                    path_str
+                )
+            });
+            assert_eq!(
+                argv,
+                vec![path_str.clone(), "5".to_string()],
+                "exact argv mismatch at residue={residue} (exec_len={})",
+                path_str.len()
+            );
+            assert!(
+                argv.iter()
+                    .all(|a| !a.contains("SENTINEL_ENV") && !a.contains("DO_NOT_LEAK")),
+                "envp leaked at residue={residue}"
+            );
+        }
+
+        assert!(
+            seen_residues.iter().all(|&seen| seen),
+            "expected all 8 exec_len % 8 residues to be tested: {seen_residues:?}"
         );
     }
 

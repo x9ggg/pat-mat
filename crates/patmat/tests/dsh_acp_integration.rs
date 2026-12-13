@@ -3283,3 +3283,118 @@ fn ruling_221_dsh_get_result_socket_drop_waiter_isolation_and_s4_early_reply_fai
     assert_eq!(s4_early["reason_code"], "s4_answered_before_cancel");
     assert_eq!(sb.pane_write_count(), 0);
 }
+
+#[test]
+fn dsh_keep_on_fail_closes_all_live_acp_bindings_and_retains_zero_credentials() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+
+    let synth_root = TempDir::new().unwrap();
+    let secret_token = "dsh_mock_keep_on_fail_secret_999";
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        secret_token,
+    );
+
+    // Trigger deterministic S4 failure AFTER all 3 authenticated `dsh` ACP sessions are bound.
+    fs::write(sb.mock_state.join("fake_acp_mode"), "s4_early_reply").unwrap();
+
+    let out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--keep-on-fail",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(13),
+        "failing dsh selftest with --keep-on-fail must exit 13; stdout={stdout_str} stderr={stderr_str}"
+    );
+    assert!(!stdout_str.contains(secret_token));
+    assert!(!stderr_str.contains(secret_token));
+    assert!(!stdout_str.contains("sk-ref-must-never-leak"));
+
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "fail");
+    let combo = &report["combinations"][0];
+    assert_eq!(combo["status"], "fail");
+    assert!(
+        combo["cleanup"]["removed"].as_u64().unwrap_or(0) >= 3,
+        "all 3 live dsh ACP bindings MUST be closed even under --keep-on-fail: {combo}"
+    );
+    assert!(
+        combo["cleanup"]["errors"]
+            .as_array()
+            .is_some_and(|e| e.is_empty()),
+        "unexpected cleanup errors: {combo}"
+    );
+
+    // Critical MF-D3 invariant: ZERO live `dsh` ACP bindings may remain in the resident daemon!
+    let list_after = sb.rpc("selftest", "selftest", json!({ "action": "dsh_list" }));
+    let live_bindings = list_after["result"]["bindings"].as_array().unwrap();
+    assert!(
+        live_bindings.is_empty(),
+        "MF-D3 violated: live dsh ACP bindings leaked under --keep-on-fail: {list_after}"
+    );
+
+    // Non-secret diagnostics workspace MUST be retained, with ZERO credential files or secrets!
+    let retained_ws = combo["workspace_retained"]
+        .as_str()
+        .expect("workspace_retained must be present under --keep-on-fail");
+    let ws_path = std::path::Path::new(retained_ws);
+    assert!(
+        ws_path.is_dir(),
+        "retained diagnostics workspace must exist at {}",
+        ws_path.display()
+    );
+    assert!(
+        ws_path.join("resources.json").is_file(),
+        "non-secret resources.json manifest must be retained in {}",
+        ws_path.display()
+    );
+
+    fn assert_no_credentials_recursive(dir: &std::path::Path, secret_token: &str) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert_ne!(
+                name,
+                ".credentials.yaml",
+                "credential file must NEVER exist in retained workspace: {}",
+                path.display()
+            );
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                assert_no_credentials_recursive(&path, secret_token);
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                let content = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !content.contains(secret_token) && !content.contains("sk-ref-must-never-leak"),
+                    "secret material leaked into retained file {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_no_credentials_recursive(ws_path, secret_token);
+
+    // Clean up retained workspace after assertion.
+    let _ = fs::remove_dir_all(ws_path);
+}
