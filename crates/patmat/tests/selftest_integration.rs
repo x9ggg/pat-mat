@@ -610,7 +610,7 @@ fn selftest_reports_dsh_blocked_and_missing_client_skipped_with_zero_host_mutati
     assert_eq!(dsh.status.code(), Some(13));
     let dj: Value = serde_json::from_slice(&dsh.stdout).unwrap();
     assert_eq!(dj["status"], "skip");
-    assert_eq!(dj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(dj["combinations"][0]["reason_code"], "not_installed");
     assert_eq!(dj["cleanup"]["created"], 0);
 
     // Client not installed on PATH (`grok`) -> skip with not_installed.

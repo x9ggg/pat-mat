@@ -10,16 +10,18 @@ use patmat_core::doctor::{CheckStatus, DoctorCheck, DoctorLayer};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_host::{HostAdapter, WorkspaceSession};
 use patmat_proto::{
-    DoctorDaemonResult, DoctorDeliverySummary, DoctorManagementClientInfo, DoctorParams,
-    PROTO_VERSION, RpcError, rpc_code,
+    ClientKind, DoctorDaemonResult, DoctorDeliverySummary, DoctorManagementClientInfo,
+    DoctorParams, PROTO_VERSION, RpcError, rpc_code,
 };
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms};
 
 pub fn handle_doctor(
     state: &DaemonState,
+    client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -125,6 +127,7 @@ pub fn handle_doctor(
                 state,
                 host_kind,
                 claims,
+                client_kind,
                 peer.pid,
                 parsed.no_start,
                 now,
@@ -398,6 +401,7 @@ fn probe_identity(
     state: &DaemonState,
     host_kind: HostKind,
     claims: &CallerClaims,
+    client_kind: ClientKind,
     peer_pid: Option<u32>,
     no_start: bool,
     now_ms: i64,
@@ -421,10 +425,13 @@ fn probe_identity(
         return c;
     }
 
-    match state
-        .adapter(host_kind)
-        .identify_caller(claims, peer_pid, now_ms)
-    {
+    let ident_res = match dsh::identify_caller_if_dsh(state, claims, peer_pid, client_kind) {
+        Some(res) => res,
+        None => state
+            .adapter(host_kind)
+            .identify_caller(claims, peer_pid, now_ms),
+    };
+    match ident_res {
         Ok(evidence) => {
             let pane = evidence.pane_id.as_deref().unwrap_or("unknown");
             let name = evidence

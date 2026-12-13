@@ -799,7 +799,7 @@ fn check_local_versions(
                     "dsh",
                     CheckStatus::Warn,
                     format!(
-                        "dsh: {ver_str} (unsupported/blocked for Phase 1 pane-input delivery per Q25)"
+                        "dsh: {ver_str} (pane-input delivery permanently forbidden; daemon-held ACP stdio adapter available for selftest, ordinary spawn disabled per Q25)"
                     ),
                 )
                 .with_code("client_unsupported")
@@ -807,7 +807,7 @@ fn check_local_versions(
                 .with_path(bin.to_string_lossy().into_owned())
                 .with_compatibility(CompatStatus::Unsupported)
                 .with_next_step(
-                    "dsh is disabled for ordinary spawn until a verified host adapter lands (#15).",
+                    "Run patmat selftest --host <herdr|hc> --client dsh with authorized DEEPSEEK_API_KEY; ordinary `spawn dsh` remains disabled until host roundtrip is verified.",
                 ),
             );
         } else {

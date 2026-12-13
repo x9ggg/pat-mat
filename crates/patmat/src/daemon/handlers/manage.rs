@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use patmat::desktop::{profile_for_client, verify_inspected_bundle};
 use patmat_core::address::{
     ManagementCandidate, ManagementTargetQuery, RosterCandidate, TargetQuery, desktop_display_name,
     format_management_address, parse_management_target, parse_target, resolve_management_target,
@@ -41,13 +42,13 @@ use patmat_store::{
 };
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
 use crate::manage::{
-    AUTH_TIMEOUT_SECS, OriginRequirementRecord, build_registration_guidance,
-    generate_desktop_credential, inspect_desktop_app_bundle, is_valid_credential_hex,
-    remove_credential_file, verify_cli_local_auth, verify_desktop_peer_origin,
-    write_credential_file,
+    AUTH_TIMEOUT_SECS, build_registration_guidance, generate_desktop_credential,
+    inspect_desktop_app_bundle, is_valid_credential_hex, remove_credential_file,
+    verify_cli_local_auth, verify_desktop_peer_origin, write_credential_file,
 };
 use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
 
@@ -355,6 +356,75 @@ pub fn handle_manage_authorize(
             serde_json::to_value(res)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
+        ManageAuthorizeParams::DesktopCheck {
+            client_id,
+            credential,
+            connection_id,
+        } => {
+            if client_kind != ClientKind::ManageMcp {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "desktop management authorization check requires client_kind=manage_mcp",
+                    )
+                    .with_stage("auth"),
+                ));
+            }
+            let _client_rec =
+                verify_desktop_client_and_origin(state, &client_id, &credential, peer.pid)
+                    .map_err(|e| RpcError::application(&e))?;
+
+            if !is_id(IdKind::Connection, &connection_id) {
+                return Err(RpcError::application(
+                    &PatmatError::new(ErrorCode::AuthDenied, "invalid management connection_id")
+                        .with_stage("auth"),
+                ));
+            }
+
+            // Strictly side-effect-free lookup (no DB mutation, no new connection, no host wake).
+            let conn_rec = {
+                let store = state.store();
+                store
+                    .get_management_connection(&connection_id)
+                    .map_err(|e| RpcError::application(&e))?
+            };
+            let Some(conn_rec) = conn_rec else {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "unknown management connection_id; reconnect desktop MCP session",
+                    )
+                    .with_stage("auth"),
+                ));
+            };
+            if conn_rec.client_id != client_id {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        "management connection_id does not belong to this desktop client",
+                    )
+                    .with_stage("auth"),
+                ));
+            }
+            if conn_rec.disconnected_at.is_some() {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::CredentialRevoked,
+                        "management connection has been disconnected or revoked",
+                    )
+                    .with_stage("auth"),
+                ));
+            }
+
+            let res = ManageAuthorizeResult {
+                grant_id: None,
+                principal_id: format!("mgr:{client_id}"),
+                connection_id,
+                conversation_id: conn_rec.conversation_id.unwrap_or_default(),
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
     }
 }
 
@@ -613,7 +683,7 @@ pub fn handle_manage_pair(
     )
     .map_err(|e| RpcError::application(&e))?;
 
-    let Some(display_name) = desktop_display_name(&parsed.args.client_id) else {
+    let Some(profile) = profile_for_client(&parsed.args.client_id) else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::InvalidArgument,
@@ -622,16 +692,16 @@ pub fn handle_manage_pair(
             .with_stage("auth"),
         ));
     };
+    let display_name = profile.display_name();
 
-    let inspected = inspect_desktop_app_bundle(&state.paths, &parsed.args.app_path)
-        .map_err(|e| RpcError::application(&e))?;
-    let origin_rec = OriginRequirementRecord {
-        version: 1,
-        app_path: inspected.canonical_app_path.clone(),
-        bundle_id: inspected.bundle_id,
-        designated_requirement: inspected.designated_requirement.clone(),
-        test_mode_mock: inspected.test_mode_mock,
-    };
+    // P0-A: Inspect the bundle AND verify expected bundle ID, signing ID, Team ID, and signing
+    // policy BEFORE generating or rotating any credential or modifying stored pairing state.
+    let expected_identity = profile.expected_identity();
+    let inspected =
+        inspect_desktop_app_bundle(&state.paths, &parsed.args.app_path, &expected_identity)
+            .map_err(|e| RpcError::application(&e))?;
+    let origin_rec =
+        verify_inspected_bundle(profile, &inspected).map_err(|e| RpcError::application(&e))?;
     let origin_json = serde_json::to_string(&origin_rec)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
@@ -673,8 +743,8 @@ pub fn handle_manage_pair(
         operation_id: parsed.operation_id,
         client_id: parsed.args.client_id,
         display_name: display_name.to_string(),
-        app_path: inspected.canonical_app_path,
-        origin_requirement: inspected.designated_requirement,
+        app_path: origin_rec.app_path,
+        origin_requirement: origin_rec.designated_requirement,
         credential_path: cred_path.to_string_lossy().into_owned(),
         paired_at: now,
         registration_snippet: snippet,
@@ -719,9 +789,13 @@ pub fn handle_manage_connections(
     let clients = rows
         .into_iter()
         .map(|(rec, active_connections)| {
-            let app_path = serde_json::from_str::<OriginRequirementRecord>(&rec.origin_requirement)
+            let app_path = serde_json::from_str::<Value>(&rec.origin_requirement)
                 .ok()
-                .map(|o| o.app_path);
+                .and_then(|v| {
+                    v.get("app_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
             ManageConnectionInfo {
                 client_id: rec.client_id,
                 client_type: rec.client_type,
@@ -913,7 +987,7 @@ fn collect_session_agents(
     out_agents: &mut Vec<DiscoveredAgent>,
     out_unavailable: &mut Vec<UnavailableSessionInfo>,
 ) {
-    let roster = match adapter.roster(&session, now_ms) {
+    let host_roster = match adapter.roster(&session, now_ms) {
         Ok(r) => r,
         Err(err) => {
             out_unavailable.push(UnavailableSessionInfo {
@@ -926,6 +1000,7 @@ fn collect_session_agents(
             return;
         }
     };
+    let roster = dsh::augment_roster(state, &session, host_roster);
 
     let (session_id, inst_by_pane) = {
         let mut store = state.store();
@@ -1205,31 +1280,31 @@ pub fn handle_ask_agent(
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let fresh_target = adapter
-        .inspect(
-            &HostAddress {
-                session: target_disc.session.clone(),
-                pane_id: target_disc.host_agent.pane_id.clone(),
-            },
-            now_utc_ms(),
-        )
-        .map_err(|e| {
-            let mapped = if e.code == ErrorCode::TargetNotFound {
-                PatmatError::new(
-                    ErrorCode::StaleInstance,
-                    format!(
-                        "{} is no longer live; the message was not delivered.",
-                        target_disc.entry.address
-                    ),
-                )
-                .with_stage("delivery")
-                .with_host(host_kind.as_str())
-                .with_target(&target_disc.entry.address)
-            } else {
-                e
-            };
-            RpcError::application(&mapped)
-        })?;
+    let target_addr = HostAddress {
+        session: target_disc.session.clone(),
+        pane_id: target_disc.host_agent.pane_id.clone(),
+    };
+    let fresh_target = match dsh::inspect_if_dsh(state, &target_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&target_addr, now_utc_ms()),
+    }
+    .map_err(|e| {
+        let mapped = if e.code == ErrorCode::TargetNotFound {
+            PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{} is no longer live; the message was not delivered.",
+                    target_disc.entry.address
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_disc.entry.address)
+        } else {
+            e
+        };
+        RpcError::application(&mapped)
+    })?;
 
     if !fresh_target.delivery_eligible {
         return Err(RpcError::application(
@@ -1431,7 +1506,8 @@ pub fn handle_ask_agent(
         target_label: target_display.clone(),
     };
 
-    let delivery_evidence = match adapter.deliver(&verified_target, &envelope) {
+    let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
+    {
         Ok(ev) => ev,
         Err(err) => {
             let err = err

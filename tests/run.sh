@@ -25,6 +25,7 @@ fi
 printf 'Building and testing Rust workspace...\n'
 cargo build --workspace --locked --manifest-path "$repo_root/Cargo.toml"
 cargo test --workspace --locked --manifest-path "$repo_root/Cargo.toml"
+cargo test --workspace --locked --all-features --manifest-path "$repo_root/Cargo.toml"
 cargo build --locked --manifest-path "$repo_root/Cargo.toml" \
   --package patmat --bin patmat-rs --features test-support
 export PATMAT_BIN="$repo_root/target/debug/patmat-rs"

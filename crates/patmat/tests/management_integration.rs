@@ -26,6 +26,9 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/desktop.rs"]
+mod desktop_common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -126,15 +129,22 @@ impl Sandbox {
         .unwrap();
     }
 
-    fn create_mock_app(&self, name: &str, bundle_id: &str) -> PathBuf {
+    fn create_mock_app(&self, name: &str, bundle_id: &str, team_id: &str) -> PathBuf {
         let app = self.apps_dir.join(format!("{name}.app"));
         let contents = app.join("Contents");
         fs::create_dir_all(&contents).unwrap();
+        let dr = format!(
+            "identifier \"{bundle_id}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"{team_id}\""
+        );
         fs::write(
             contents.join("patmat-mock-bundle.json"),
             serde_json::to_string(&json!({
                 "bundle_id": bundle_id,
-                "designated_requirement": format!("identifier \"{bundle_id}\" and anchor apple generic"),
+                "signing_id": bundle_id,
+                "team_id": team_id,
+                "signing_policy": "apple_generic_developer_id",
+                "designated_requirement": dr,
+                "signature_valid": true,
             }))
             .unwrap(),
         )
@@ -772,7 +782,7 @@ fn desktop_pairing_mcp_surface_revocation_and_disconnect_reconnect() {
         "allowed_clients": ["claude-desktop", "codex-desktop"]
     }));
 
-    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop");
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
 
     // 1. Before pairing: Desktop MCP exposes ZERO tools and rejects forced calls with `auth_denied`.
     {
@@ -1068,8 +1078,8 @@ fn parallel_management_principals_and_conversations_do_not_cross_wire() {
         "allowed_clients": ["claude-desktop", "codex-desktop"]
     }));
 
-    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop");
-    let codex_app = sb.create_mock_app("Codex", "com.openai.codex");
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let codex_app = sb.create_mock_app("Codex", "com.openai.codex", "2DC432GLL2");
     assert!(
         sb.run_no_stdin(
             &[
@@ -1428,12 +1438,33 @@ fn auth_denials_grant_tampering_origin_mismatch_and_zero_ambient_escalation() {
         assert_eq!(subst.error.unwrap().data.unwrap()["code"], "auth_denied");
     }
 
-    // 5. Desktop origin mismatch (even with a VALID credential file!) -> `auth_denied`!
+    // 5. Desktop origin mismatch (even with a VALID paired bundle & credential file!) -> `auth_denied`!
+    //    Also verify wrong DeepSeek bundle ID (`com.deepseek.desktop`) is rejected while real
+    //    `com.deepseek.dsh` + `NAN929V4UM` pairs cleanly (ruling #83 P0-A).
     sb.set_origin_policy(json!({
         "allow_mock_bundles": true,
         "allowed_clients": []
     }));
-    let deepseek_app = sb.create_mock_app("DeepSeek", "com.deepseek.desktop");
+    let wrong_deepseek_app =
+        sb.create_mock_app("DeepSeekWrong", "com.deepseek.desktop", "NAN929V4UM");
+    let wrong_pair = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "deepseek-desktop",
+            "--app",
+            wrong_deepseek_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(wrong_pair.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&wrong_pair.stdout).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    let deepseek_app = sb.create_mock_app("DeepSeek", "com.deepseek.dsh", "NAN929V4UM");
     assert!(
         sb.run_no_stdin(
             &[
@@ -1570,7 +1601,7 @@ fn manage_cli_wait_refusal_forged_token_repair_rotation_and_body_spoofing() {
 
     // 2. Pair `antigravity-desktop`, then overwrite `.token` with a FORGED 64-hex credential ->
     //    Desktop MCP MUST expose `[]` and reject `tools/call` with `auth_denied`.
-    let agy_app = sb.create_mock_app("Antigravity", "com.google.antigravity");
+    let agy_app = sb.create_mock_app("Antigravity", "com.google.antigravity", "EQHXZ8M8AV");
     let pair1 = sb.run_no_stdin(
         &[
             "manage",
@@ -1663,4 +1694,397 @@ fn manage_cli_wait_refusal_forged_token_repair_rotation_and_body_spoofing() {
             .unwrap()
             .contains("\\[pat&mat ask mgr-11111111111111111111111111111111]")
     );
+}
+
+#[test]
+fn p0_a_product_bound_pairing_preserves_existing_cred_on_failure_and_rejects_legacy_v1() {
+    use desktop_common::DesktopSandbox;
+    use patmat::desktop::SigningPolicy;
+
+    let sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+
+    // 1. Pair `claude-desktop` with matching bundle ID + Team ID + AppleGenericDeveloperId.
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    let ok_pair = sb.pair_desktop("claude-desktop", &claude_app);
+    assert!(
+        ok_pair.status.success(),
+        "valid claude pair failed: {}",
+        String::from_utf8_lossy(&ok_pair.stderr)
+    );
+    let ok_doc: Value = serde_json::from_slice(&ok_pair.stdout).unwrap();
+    let cred_path = PathBuf::from(ok_doc["data"]["credential_path"].as_str().unwrap());
+    let orig_token = fs::read_to_string(&cred_path).unwrap();
+
+    // 2. Cross-product bundle (`ChatGPT.app` for `claude-desktop`), wrong Team ID, adhoc policy,
+    //    missing Team ID, and invalid signature MUST all fail with `auth_denied` WITHOUT rotating
+    //    or destroying the existing valid `claude-desktop` credential!
+    let wrong_product = sb.create_mock_app(
+        "ChatGPT",
+        "com.openai.codex",
+        "2DC432GLL2",
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    let wrong_team = sb.create_mock_app(
+        "ClaudeBadTeam",
+        "com.anthropic.claudefordesktop",
+        "2DC432GLL2",
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    let adhoc_app = sb.create_mock_app(
+        "ClaudeAdhoc",
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        SigningPolicy::Adhoc,
+    );
+    let missing_team = sb.create_mock_app_custom(
+        "ClaudeNoTeam",
+        json!({
+            "bundle_id": "com.anthropic.claudefordesktop",
+            "signing_id": "com.anthropic.claudefordesktop",
+            "designated_requirement": "identifier \"com.anthropic.claudefordesktop\""
+        }),
+    );
+    let bad_sig = sb.create_mock_app_custom(
+        "ClaudeBadSig",
+        json!({
+            "bundle_id": "com.anthropic.claudefordesktop",
+            "signing_id": "com.anthropic.claudefordesktop",
+            "team_id": "Q6L2SF6YDW",
+            "signing_policy": "apple_generic_developer_id",
+            "designated_requirement": "identifier \"com.anthropic.claudefordesktop\"",
+            "signature_valid": false
+        }),
+    );
+
+    for bad_app in [wrong_product, wrong_team, adhoc_app, missing_team, bad_sig] {
+        let out = sb.pair_desktop("claude-desktop", &bad_app);
+        assert_eq!(
+            out.status.code(),
+            Some(9),
+            "bad app {} should exit 9",
+            bad_app.display()
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "auth_denied");
+    }
+
+    // Existing valid token file and pairing MUST be completely intact after failed re-pair attempts!
+    assert_eq!(fs::read_to_string(&cred_path).unwrap(), orig_token);
+    {
+        let mut mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        let list = mcp.tools_list(1);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        mcp.close_and_wait();
+    }
+
+    // 3. Verify the persisted SQLite `origin_requirement` is a v2 product-bound record with
+    //    `team_id`, `signing_policy`, and `allowed_launch_chain`, then downgrade it to a legacy
+    //    v1 record -> MUST fail closed and require re-pairing!
+    sb.stop_daemon();
+    {
+        let store = patmat_store::Store::open(sb.state_dir(), 1_797_118_200_000).unwrap();
+        let rec = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .expect("claude-desktop client record");
+        let stored_origin: Value = serde_json::from_str(&rec.origin_requirement).unwrap();
+        assert_eq!(stored_origin["version"], 2);
+        assert_eq!(stored_origin["client_id"], "claude-desktop");
+        assert_eq!(stored_origin["bundle_id"], "com.anthropic.claudefordesktop");
+        assert_eq!(stored_origin["team_id"], "Q6L2SF6YDW");
+        assert_eq!(
+            stored_origin["signing_policy"],
+            "apple_generic_developer_id"
+        );
+        assert!(stored_origin["allowed_launch_chain"].is_object());
+
+        let v1_json = serde_json::to_string(&json!({
+            "version": 1,
+            "app_path": claude_app.to_string_lossy(),
+            "bundle_id": "com.anthropic.claudefordesktop",
+            "designated_requirement": "identifier \"com.anthropic.claudefordesktop\"",
+            "test_mode_mock": true
+        }))
+        .unwrap();
+        let updated = store
+            .connection()
+            .execute(
+                "UPDATE management_clients SET origin_requirement = ?1 WHERE client_id = 'claude-desktop'",
+                [v1_json],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+
+    let mut legacy_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+    assert_eq!(legacy_mcp.tools_list(1)["result"]["tools"], json!([]));
+    let call = legacy_mcp.call_tool(2, "list_agents", json!({}), None);
+    assert_eq!(call["result"]["isError"], true);
+    assert_eq!(
+        call["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
+    assert!(
+        call["result"]["structuredContent"]["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("manage pair")
+    );
+    legacy_mcp.close_and_wait();
+}
+
+#[test]
+fn p0_b_invalid_chain_fails_closed_and_tools_list_rechecks_daemon_auth_without_side_effects() {
+    use desktop_common::{
+        DesktopSandbox, mock_helper_launch_chain, mock_process_node, mock_signed_sig,
+        mock_unsigned_sig,
+    };
+    use patmat::desktop::SigningPolicy;
+
+    let sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.clear_mock_chains();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    assert!(
+        sb.pair_desktop("claude-desktop", &claude_app)
+            .status
+            .success()
+    );
+
+    // 1. An invalid launch chain — e.g. launched via a forbidden `claude` CLI intermediate even
+    //    when signed and located inside the paired `.app` bundle — MUST fail closed when evaluated
+    //    via `chains` (real provenance path), both before and after #16–#19 implement real
+    //    desktop profiles.
+    let cli_intermediate = mock_process_node(
+        0,
+        0,
+        0,
+        claude_app.join("Contents/Resources/cli/claude"),
+        true,
+        mock_signed_sig(
+            "com.anthropic.claudefordesktop",
+            "Q6L2SF6YDW",
+            SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+    );
+    let cli_intermediate_chain = mock_helper_launch_chain(
+        &claude_app,
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        vec![cli_intermediate],
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chain("claude-desktop", &cli_intermediate_chain);
+    {
+        let mut denied_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        assert_eq!(denied_mcp.tools_list(1)["result"]["tools"], json!([]));
+        let denied = denied_mcp.call_tool(2, "list_agents", json!({}), None);
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"]["code"],
+            "auth_denied"
+        );
+        denied_mcp.close_and_wait();
+    }
+
+    // 2. Side-effect-free `tools/list` daemon re-check (P0-B):
+    //    Establish an authorized session, confirm repeated `tools/list` keeps `active_connections == 1`
+    //    (zero extra connection rows), then flip origin policy to an invalid launch chain
+    //    (unsigned helper inside the paired `.app` bundle) WHILE leaving the 0600 credential file
+    //    intact on disk -> the VERY NEXT `tools/list` on the SAME open MCP process MUST return
+    //    `[]` immediately!
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+    let mut open_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+    assert_eq!(
+        open_mcp.tools_list(1)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // Repeated `tools/list` must be strictly side-effect-free (still exactly 1 active connection).
+    assert_eq!(
+        open_mcp.tools_list(2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        sb.connections_json()["data"]["clients"][0]["active_connections"],
+        1
+    );
+
+    // Revoke origin validity with an unsigned helper chain WITHOUT touching the credential file!
+    let unsigned_helper = mock_process_node(
+        0,
+        0,
+        0,
+        claude_app.join("Contents/Frameworks/Helper.app/Contents/MacOS/Helper"),
+        true,
+        mock_unsigned_sig(),
+    );
+    let unsigned_helper_chain = mock_helper_launch_chain(
+        &claude_app,
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        vec![unsigned_helper],
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chain("claude-desktop", &unsigned_helper_chain);
+    assert_eq!(
+        open_mcp.tools_list(3)["result"]["tools"],
+        json!([]),
+        "tools/list must fail closed immediately when daemon-side origin re-check denies"
+    );
+    let post_deny = open_mcp.call_tool(4, "list_agents", json!({}), None);
+    assert_eq!(post_deny["result"]["isError"], true);
+    assert_eq!(
+        post_deny["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
+    open_mcp.close_and_wait();
+}
+
+#[test]
+fn p0_c_generic_meta_ignored_and_verified_codex_thread_never_cached_across_calls() {
+    use desktop_common::DesktopSandbox;
+    use patmat::desktop::SigningPolicy;
+
+    let sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop", "codex-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    let codex_app = sb.create_mock_app(
+        "Codex",
+        "com.openai.codex",
+        "2DC432GLL2",
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+    assert!(
+        sb.pair_desktop("claude-desktop", &claude_app)
+            .status
+            .success()
+    );
+    assert!(
+        sb.pair_desktop("codex-desktop", &codex_app)
+            .status
+            .success()
+    );
+
+    // 1. On `claude-desktop`, generic `_meta.{conversation_id,session_id,thread_id}` AND even
+    //    `x-codex-turn-metadata` MUST be ignored — all calls share the connection-local `v_...`.
+    let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let c1 = claude_mcp.call_tool(
+        1,
+        "ask_agent",
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "generic meta 1" }),
+        Some(json!({ "conversation_id": "spoof-a", "session_id": "s-a", "thread_id": "t-a" })),
+    );
+    let c2 = claude_mcp.call_tool(
+        2,
+        "ask_agent",
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "generic meta 2" }),
+        Some(json!({ "conversation_id": "spoof-b" })),
+    );
+    let c3 = claude_mcp.call_tool(
+        3,
+        "ask_agent",
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "codex meta on claude" }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "not-for-claude" } })),
+    );
+    let c1_conv = c1["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap();
+    let c2_conv = c2["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap();
+    let c3_conv = c3["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap();
+    assert!(c1_conv.starts_with("v_"));
+    assert_eq!(
+        c1_conv, c2_conv,
+        "generic _meta must not forge distinct conversation IDs"
+    );
+    assert_eq!(
+        c1_conv, c3_conv,
+        "claude-desktop must ignore codex-specific metadata"
+    );
+    claude_mcp.close_and_wait();
+
+    // 2. On `codex-desktop`:
+    //    - Call 1 with verified `x-codex-turn-metadata.thread_id` -> scoped `v_...`.
+    //    - Call 2 with NO `x-codex-turn-metadata` (only spoofed generic `conversation_id`) ->
+    //      MUST NOT cache Call 1's thread AND MUST ignore generic `conversation_id`!
+    //    - Call 3 with NO `_meta` at all -> matches Call 2's connection-local `v_...`!
+    let mut codex_mcp = sb.spawn_manage_mcp("codex-desktop", &[]);
+    let x1 = codex_mcp.call_tool(
+        10,
+        "ask_agent",
+        json!({ "to": "herdr/alpha/db@w1:p2", "body": "verified codex thread" }),
+        Some(json!({ "x-codex-turn-metadata": { "thread_id": "codex-thread-real" } })),
+    );
+    let x2 = codex_mcp.call_tool(
+        11,
+        "ask_agent",
+        json!({ "to": "herdr/alpha/db@w1:p2", "body": "generic spoof after verified" }),
+        Some(json!({ "conversation_id": "spoof-generic-conv", "thread_id": "spoof-generic-t" })),
+    );
+    let x3 = codex_mcp.call_tool(
+        12,
+        "ask_agent",
+        json!({ "to": "herdr/alpha/db@w1:p2", "body": "plain call no meta" }),
+        None,
+    );
+    let x1_conv = x1["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap();
+    let x2_conv = x2["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap();
+    let x3_conv = x3["result"]["structuredContent"]["data"]["from"]["conversation_id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(
+        x1_conv, x2_conv,
+        "codex-desktop must never cache previous x-codex-turn-metadata thread across calls"
+    );
+    assert_eq!(
+        x2_conv, x3_conv,
+        "codex-desktop must ignore generic _meta and fall back to connection-local ID"
+    );
+    codex_mcp.close_and_wait();
 }

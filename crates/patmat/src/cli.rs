@@ -88,6 +88,7 @@ pub fn run(args: &[String]) -> i32 {
         "daemon" => run_daemon(&args[1..]),
         "doctor" => run_doctor_cli(&args[1..]),
         "selftest" => crate::selftest::run_selftest_cli(&args[1..]),
+        "dsh-bridge" => crate::daemon::dsh::run_dsh_bridge_cli(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
         "mcp-tools" => {
             println!(
