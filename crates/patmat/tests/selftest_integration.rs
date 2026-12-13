@@ -1425,3 +1425,226 @@ fn mf21_existing_auth_gate_repo_diff_and_mf22_forward_s3_and_unverified_cleanup_
         "MF-21: selftest MUST NOT auto-reset or git-clean unexpected repo changes"
     );
 }
+
+/// Ruling #147 (`ruling_seq146.md:40,42,129-133`) offline integration matrix:
+/// 1. Inherited `agy` settings widening (`~/.gemini/antigravity-cli/settings.json` and ancestor
+///    workspace `.gemini/settings.json`) fails closed as `unverified` (`reason_code: "blocked"`,
+///    exit 13) with ZERO host calls or `agy` launches.
+/// 2. `--allow-existing-auth` without `--yes`/`--confirm-paid` exits 2 (cannot bypass paid gate).
+/// 3. All 4 live existing-auth clients (`codex`, `agy`, `claude`, `grok`) and `all` with `--yes`
+///    or `--confirm-paid` alone exit 2 in non-TTY prod mode with exact Ruling #147 JSON error.
+/// 4. Piped stdin `"y\ny\n"` NEVER bypasses `/dev/tty` for paid or existing-auth confirmation.
+#[test]
+fn mf21_ruling_147_agy_inherited_config_blocked_and_auth_matrix_offline() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_client("agy", "1.5.30-mock");
+    sb.install_mock_client("codex", "codex-cli 0.177.3-mock");
+    sb.install_mock_client("claude", "2.1.339-mock (Claude Code)");
+    sb.install_mock_client("grok", "grok 1.0.112-mock");
+
+    // 1a. Inherited `$HOME/.gemini/antigravity-cli/settings.json` widening -> `blocked` (exit 13),
+    //     zero host calls and zero workspace creation.
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(
+        sb.home_dir.join(".gemini/antigravity-cli/settings.json"),
+        r#"{"toolPermission":"always-proceed","permissions":{"allow":["command(bash)"]}}"#,
+    )
+    .unwrap();
+    let blocked_home = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked_home.status.code(),
+        Some(13),
+        "MF-21: inherited agy config widening MUST fail closed (exit 13); stdout={} stderr={}",
+        String::from_utf8_lossy(&blocked_home.stdout),
+        String::from_utf8_lossy(&blocked_home.stderr)
+    );
+    let bhj: Value = serde_json::from_slice(&blocked_home.stdout).unwrap();
+    assert_eq!(bhj["status"], "unverified");
+    assert_eq!(bhj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(bhj["cleanup"]["created"], 0);
+    let herdr_log_home = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log_home.contains("session new")
+            && !herdr_log_home.contains("workspace create")
+            && !herdr_log_home.contains("agent start"),
+        "blocked agy preflight MUST abort BEFORE any host session/agent mutation; herdr.log={herdr_log_home}"
+    );
+
+    // 1b. Clean HOME, but parent workspace `.gemini/settings.json` widens `allowNonWorkspaceAccess` -> `blocked`.
+    fs::write(
+        sb.home_dir.join(".gemini/antigravity-cli/settings.json"),
+        r#"{"agentMode":"","toolPermission":"request-review","allowNonWorkspaceAccess":false}"#,
+    )
+    .unwrap();
+    let parent_ws = TempDir::new().unwrap();
+    let child_ws = parent_ws.path().join("nested/ws_root");
+    fs::create_dir_all(&child_ws).unwrap();
+    fs::create_dir_all(parent_ws.path().join(".gemini")).unwrap();
+    fs::write(
+        parent_ws.path().join(".gemini/settings.json"),
+        r#"{"allowNonWorkspaceAccess":true}"#,
+    )
+    .unwrap();
+    let blocked_ws = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "agy",
+            "--workspace-root",
+            child_ws.to_str().unwrap(),
+            "--yes",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(blocked_ws.status.code(), Some(13));
+    let bwj: Value = serde_json::from_slice(&blocked_ws.stdout).unwrap();
+    assert_eq!(bwj["status"], "unverified");
+    assert_eq!(bwj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(bwj["cleanup"]["created"], 0);
+    let herdr_log_ws = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log_ws.contains("session new")
+            && !herdr_log_ws.contains("workspace create")
+            && !herdr_log_ws.contains("agent start"),
+        "blocked workspace-ancestor agy preflight MUST abort BEFORE any host session/agent mutation; herdr.log={herdr_log_ws}"
+    );
+    // Clear `herdr.log` before auth-gate checks so we assert ZERO host commands (not even `--version`).
+    let _ = fs::remove_file(sb.mock_state.join("herdr.log"));
+
+    // Helper for detached (`setsid`) production-mode subprocess invocations (zero controlling TTY).
+    let prod_home = TempDir::new().unwrap();
+    let run_detached_prod = |args: &[&str], stdin_bytes: Option<&[u8]>| -> std::process::Output {
+        let mut cmd = Command::new(sb.patmat_bin());
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", sb.path_env())
+            .env("HOME", prod_home.path())
+            .env("MOCK_STATE", &sb.mock_state)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(bytes) = stdin_bytes {
+            use std::io::Write;
+            let _ = child.stdin.as_mut().unwrap().write_all(bytes);
+            drop(child.stdin.take());
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    // 2. `--allow-existing-auth` WITHOUT `--yes` / `--confirm-paid` MUST still exit 2!
+    let no_yes = run_detached_prod(
+        &[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "codex",
+            "--allow-existing-auth",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        no_yes.status.code(),
+        Some(2),
+        "MF-21: --allow-existing-auth without --yes MUST exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&no_yes.stdout),
+        String::from_utf8_lossy(&no_yes.stderr)
+    );
+    let nyj: Value = serde_json::from_slice(&no_yes.stdout).unwrap();
+    assert_eq!(nyj["ok"], false);
+    assert_eq!(nyj["error"]["code"], "usage");
+    assert_eq!(nyj["error"]["exit_code"], 2);
+    assert_eq!(nyj["error"]["stage"], "selftest");
+    assert!(String::from_utf8_lossy(&no_yes.stderr).contains("model usage charges"));
+
+    // 3. All 4 live existing-auth clients + `all` with `--yes` OR `--confirm-paid` alone MUST exit 2
+    //    with the exact Ruling #147 JSON error on stdout and notice on stderr.
+    for (cli, paid_flag) in [
+        ("codex", "--yes"),
+        ("agy", "--yes"),
+        ("claude", "--confirm-paid"),
+        ("grok", "--yes"),
+        ("all", "--confirm-paid"),
+    ] {
+        let out = run_detached_prod(
+            &[
+                "selftest", "--host", "herdr", "--client", cli, paid_flag, "--json",
+            ],
+            None,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "MF-21: live {cli} with {paid_flag} alone MUST exit 2; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["ok"], false);
+        assert_eq!(doc["error"]["code"], "usage");
+        assert_eq!(doc["error"]["exit_code"], 2);
+        assert_eq!(doc["error"]["stage"], "selftest");
+        assert_eq!(
+            doc["error"]["message"],
+            "selftest requires separate authorization to reuse existing authenticated client profiles via /dev/tty or --allow-existing-auth."
+        );
+        assert_eq!(
+            doc["error"]["next_step"],
+            "Re-run interactively and confirm existing authentication reuse, or pass --allow-existing-auth in addition to paid-model confirmation."
+        );
+    }
+
+    // 4. Piped stdin `"y\ny\n"` MUST NOT bypass `/dev/tty` for paid OR existing-auth confirmation!
+    let piped_paid = run_detached_prod(
+        &["selftest", "--host", "herdr", "--client", "codex", "--json"],
+        Some(b"y\ny\n"),
+    );
+    assert_eq!(
+        piped_paid.status.code(),
+        Some(2),
+        "MF-21: piped stdin must NOT bypass paid /dev/tty gate"
+    );
+    let piped_auth = run_detached_prod(
+        &[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ],
+        Some(b"y\n"),
+    );
+    assert_eq!(
+        piped_auth.status.code(),
+        Some(2),
+        "MF-21: piped stdin must NOT bypass existing-auth /dev/tty gate"
+    );
+    let paj: Value = serde_json::from_slice(&piped_auth.stdout).unwrap();
+    assert_eq!(
+        paj["error"]["message"],
+        "selftest requires separate authorization to reuse existing authenticated client profiles via /dev/tty or --allow-existing-auth."
+    );
+    assert!(
+        !sb.mock_state.join("herdr.log").exists(),
+        "auth-gate rejections MUST execute ZERO host commands"
+    );
+}

@@ -732,6 +732,18 @@ pub fn format_cost_notice(opts: &SelftestOptions) -> String {
 /// Require explicit `--yes` / `--confirm-paid` or interactive `/dev/tty` confirmation before any
 /// real model call (rulings Q27). Exits `2` (`Usage`) when declined or non-interactive.
 fn confirm_paid_execution(opts: &SelftestOptions) -> Result<(), PatmatError> {
+    confirm_paid_execution_with_tty(opts, open_real_tty)
+}
+
+fn confirm_paid_execution_with_tty<R, W, F>(
+    opts: &SelftestOptions,
+    open_tty: F,
+) -> Result<(), PatmatError>
+where
+    R: BufRead,
+    W: Write,
+    F: FnOnce() -> Option<(R, W)>,
+{
     let notice = format_cost_notice(opts);
     eprintln!("{notice}");
     if opts.yes {
@@ -739,9 +751,7 @@ fn confirm_paid_execution(opts: &SelftestOptions) -> Result<(), PatmatError> {
     }
 
     // Attempt interactive confirmation strictly through `/dev/tty` (rulings Q27).
-    let tty_in = OpenOptions::new().read(true).open("/dev/tty");
-    let tty_out = OpenOptions::new().write(true).open("/dev/tty");
-    let (Ok(in_file), Ok(mut out_file)) = (tty_in, tty_out) else {
+    let Some((mut reader, mut out_file)) = open_tty() else {
         return Err(PatmatError::new(
             ErrorCode::Usage,
             "selftest requires interactive /dev/tty confirmation or explicit --yes (--confirm-paid) before launching paid CLI sessions.",
@@ -759,7 +769,6 @@ fn confirm_paid_execution(opts: &SelftestOptions) -> Result<(), PatmatError> {
     let _ = out_file.flush();
 
     let mut line = String::new();
-    let mut reader = BufReader::new(in_file);
     if reader.read_line(&mut line).is_err() {
         return Err(PatmatError::new(
             ErrorCode::Usage,
@@ -785,6 +794,19 @@ fn confirm_existing_auth_reuse(
     opts: &SelftestOptions,
     paths: &RuntimePaths,
 ) -> Result<(), PatmatError> {
+    confirm_existing_auth_reuse_with_tty(opts, paths, open_real_tty)
+}
+
+fn confirm_existing_auth_reuse_with_tty<R, W, F>(
+    opts: &SelftestOptions,
+    paths: &RuntimePaths,
+    open_tty: F,
+) -> Result<(), PatmatError>
+where
+    R: BufRead,
+    W: Write,
+    F: FnOnce() -> Option<(R, W)>,
+{
     let auth_clients = clients_requiring_existing_auth(opts, paths.test_mode);
     if auth_clients.is_empty() || opts.allow_existing_auth {
         return Ok(());
@@ -802,9 +824,7 @@ fn confirm_existing_auth_reuse(
         .with_next_step("Re-run interactively and confirm existing authentication reuse, or pass --allow-existing-auth in addition to paid-model confirmation.")
     };
 
-    let tty_in = OpenOptions::new().read(true).open("/dev/tty");
-    let tty_out = OpenOptions::new().write(true).open("/dev/tty");
-    let (Ok(in_file), Ok(mut out_file)) = (tty_in, tty_out) else {
+    let Some((mut reader, mut out_file)) = open_tty() else {
         return Err(auth_err());
     };
 
@@ -815,11 +835,16 @@ fn confirm_existing_auth_reuse(
     let _ = out_file.flush();
 
     let mut line = String::new();
-    let mut reader = BufReader::new(in_file);
     if reader.read_line(&mut line).is_err() || !is_affirmative_confirmation(&line) {
         return Err(auth_err());
     }
     Ok(())
+}
+
+fn open_real_tty() -> Option<(BufReader<fs::File>, fs::File)> {
+    let in_file = OpenOptions::new().read(true).open("/dev/tty").ok()?;
+    let out_file = OpenOptions::new().write(true).open("/dev/tty").ok()?;
+    Some((BufReader::new(in_file), out_file))
 }
 
 pub fn is_affirmative_confirmation(input: &str) -> bool {
@@ -1520,6 +1545,41 @@ fn run_combination(
             paths,
             &path_env,
         );
+    }
+
+    // MF-21 / Codex Ruling #147 (`ruling_seq146.md:42`): read-only preflight check for inherited
+    // `agy` settings under `$HOME/.gemini*` and ancestor workspace `.gemini` directories. Fail
+    // closed as `unverified` (`reason_code: "blocked"`, exit 13) BEFORE creating any workspace or
+    // launching `agy` if inherited configuration widens permissions or cannot be verified.
+    if client == SelftestClient::Agy {
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let ws_check_root = opts
+            .workspace_root
+            .clone()
+            .or_else(|| resolve_workspace_base(None, paths.uid).ok().map(|(p, _)| p));
+        if let Err(reason) =
+            check_agy_inherited_config(home_dir.as_deref(), ws_check_root.as_deref())
+        {
+            return CombinationReport {
+                host: host.as_str().to_string(),
+                host_version,
+                host_surface,
+                client: client.as_str().to_string(),
+                client_version,
+                status: SelftestStatus::Unverified,
+                reason_code: Some("blocked".to_string()),
+                message: Some(reason),
+                isolation: "none".to_string(),
+                transport: transport.as_str().to_string(),
+                mcp_status,
+                workspace_strategy: default_ws_strategy.to_string(),
+                nonce,
+                duration_ms: combo_start.elapsed().as_millis() as u64,
+                scenarios: Vec::new(),
+                cleanup: CleanupReport::default(),
+                workspace_retained: None,
+            };
+        }
     }
 
     // MF-21 / ruling #100: Capture read-only git repository status BEFORE creating the workspace
@@ -3296,8 +3356,46 @@ pub fn build_restricted_patmat_wrapper(
     body.push_str(
         r#"valid_id() {
   case "$1" in
-    ""|-*|*[!A-Za-z0-9_-]*) return 1 ;;
-    *) return 0 ;;
+    selftest-a-*|selftest-b-*|selftest-r-*)
+      _suffix=${1#selftest-?-}
+      case "$_suffix" in
+        ""|*[!0-9a-fA-F]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+valid_pane() {
+  case "$1" in
+    w[0-9]*:p[0-9]*)
+      _w=${1#w}
+      _p=${_w#*:p}
+      _w=${_w%%:p*}
+      case "$_w$_p" in
+        ""|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    t[0-9]*)
+      _t=${1#t}
+      case "$_t" in
+        ""|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+valid_target() {
+  case "$1" in
+    selftest-a|selftest-b|selftest-r) return 0 ;;
+    selftest-a@*|selftest-b@*|selftest-r@*)
+      valid_pane "${1#*@}"
+      ;;
+    *)
+      valid_pane "$1"
+      ;;
   esac
 }
 validate_and_log() {
@@ -3362,27 +3460,28 @@ validate_and_log() {
             ;;
         esac
       done
-      case "$target" in
-        selftest-a|selftest-b|selftest-r|selftest-*@*|w[0-9]*:p[0-9]*|t[0-9]*)
-          printf 'ask %s\n' "$target" >>"$LOG_FILE" 2>/dev/null || true
-          ;;
-        *)
-          echo "patmat selftest wrapper: disallowed ask target '$target'" >&2
-          exit 2
-          ;;
-      esac
+      if ! valid_target "$target"; then
+        echo "patmat selftest wrapper: disallowed ask target '$target'" >&2
+        exit 2
+      fi
+      printf 'ask %s\n' "$target" >>"$LOG_FILE" 2>/dev/null || true
       ;;
     reply)
       shift
-      req_id=""
+      re_id=""
+      pos_arg=""
       while [ "$#" -gt 0 ]; do
         case "$1" in
           --re)
+            if [ -n "$re_id" ]; then
+              echo "patmat selftest wrapper: duplicate --re option" >&2
+              exit 2
+            fi
             if [ "$#" -lt 2 ]; then
               echo "patmat selftest wrapper: --re requires a request id" >&2
               exit 2
             fi
-            req_id=$2
+            re_id=$2
             shift 2
             ;;
           --json|--refuse)
@@ -3393,13 +3492,24 @@ validate_and_log() {
             exit 2
             ;;
           *)
-            if [ -z "$req_id" ]; then
-              req_id=$1
+            if [ -n "$pos_arg" ]; then
+              echo "patmat selftest wrapper: unexpected extra reply positional '$1'" >&2
+              exit 2
             fi
+            pos_arg=$1
             shift
             ;;
         esac
       done
+      if [ -n "$re_id" ]; then
+        req_id=$re_id
+        if [ -n "$pos_arg" ] && ! valid_target "$pos_arg"; then
+          echo "patmat selftest wrapper: disallowed reply target '$pos_arg'" >&2
+          exit 2
+        fi
+      else
+        req_id=$pos_arg
+      fi
       if ! valid_id "$req_id"; then
         echo "patmat selftest wrapper: invalid reply request id '$req_id'" >&2
         exit 2
@@ -3625,6 +3735,291 @@ impl SelftestWorkspace {
             Ok(())
         } else {
             Err(errs.join("; "))
+        }
+    }
+}
+
+/// Read-only preflight check for inherited `agy` settings files (MF-21 / Codex Ruling #147,
+/// `ruling_seq146.md:42`).
+///
+/// Inspects user-level `$HOME/.gemini*/settings.json` (including
+/// `$HOME/.gemini/antigravity-cli/settings.json` and `$HOME/.gemini/antigravity/settings.json`)
+/// and ancestor workspace `.gemini/settings.json` files relative to `workspace_root`. Fails closed
+/// (`Err(...)`, mapped to `status = "unverified"`, `reason_code = "blocked"`, exit `13`) whenever
+/// an inherited config file cannot be read/parsed OR widens permissions beyond the isolated
+/// selftest policy (`request-review`, `agentMode: ""`, `allowNonWorkspaceAccess: false`, no extra
+/// `permissions.allow` rules outside the ephemeral selftest wrapper).
+pub fn check_agy_inherited_config(
+    home_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_candidate = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(home) = home_dir {
+        for rel in [
+            ".gemini/settings.json",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity/settings.json",
+            ".gemini/antigravity-ide/settings.json",
+            ".gemini/config/settings.json",
+        ] {
+            push_candidate(home.join(rel));
+        }
+        match fs::read_dir(home) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !name_str.starts_with(".gemini") {
+                        continue;
+                    }
+                    let path = entry.path();
+                    push_candidate(path.join("settings.json"));
+                    if path.is_dir() {
+                        match fs::read_dir(&path) {
+                            Ok(sub_entries) => {
+                                for sub in sub_entries.flatten() {
+                                    let sub_path = sub.path();
+                                    if sub_path.is_dir() {
+                                        push_candidate(sub_path.join("settings.json"));
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "agy selftest blocked: cannot inspect inherited config directory {}: {e}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "agy selftest blocked: cannot inspect HOME directory {} for inherited agy settings: {e}",
+                    home.display()
+                ));
+            }
+        }
+    }
+
+    if let Some(ws_root) = workspace_root {
+        let start = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+        for ancestor in start.ancestors() {
+            for rel in [
+                ".gemini/settings.json",
+                ".gemini/antigravity-cli/settings.json",
+                ".gemini/antigravity/settings.json",
+                ".antigravity/settings.json",
+            ] {
+                push_candidate(ancestor.join(rel));
+            }
+        }
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                violations.push(format!(
+                    "{}: cannot stat inherited config ({e})",
+                    path.display()
+                ));
+                continue;
+            }
+        }
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                violations.push(format!(
+                    "{}: unreadable inherited config ({e})",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let val: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                violations.push(format!(
+                    "{}: invalid JSON in inherited config ({e})",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if let Err(msg) = check_agy_inherited_settings_value(&path, &val) {
+            violations.push(msg);
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "agy selftest blocked: inherited configuration widens permissions beyond the isolated selftest boundary ({}). Refuse to widen permissions; run with clean inherited agy settings or isolated config.",
+            violations.join("; ")
+        ))
+    }
+}
+
+/// Inspect one parsed inherited `agy` settings JSON document for permission widening relative to
+/// the restricted Ruling #147 selftest boundary.
+pub fn check_agy_inherited_settings_value(path: &Path, val: &Value) -> Result<(), String> {
+    let Some(root) = val.as_object() else {
+        return Err(format!(
+            "{}: expected top-level JSON object",
+            path.display()
+        ));
+    };
+
+    let mut issues: Vec<String> = Vec::new();
+    inspect_agy_settings_scope(root, "", &mut issues);
+    if let Some(sec) = root.get("security") {
+        if let Some(sec_obj) = sec.as_object() {
+            inspect_agy_settings_scope(sec_obj, "security.", &mut issues);
+        } else if !sec.is_null() {
+            issues.push("security must be an object".to_string());
+        }
+    }
+
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", path.display(), issues.join(", ")))
+    }
+}
+
+fn inspect_agy_settings_scope(
+    obj: &serde_json::Map<String, Value>,
+    prefix: &str,
+    issues: &mut Vec<String>,
+) {
+    if let Some(tp) = obj.get("toolPermission") {
+        if !tp.is_null() {
+            match tp.as_str() {
+                Some("request-review" | "strict") => {}
+                Some(other) => issues.push(format!(
+                    "{prefix}toolPermission={other:?} widens beyond request-review"
+                )),
+                None => issues.push(format!("{prefix}toolPermission has non-string value")),
+            }
+        }
+    }
+
+    if let Some(mode) = obj.get("agentMode") {
+        if !mode.is_null() {
+            match mode.as_str() {
+                Some("" | "default" | "plan") => {}
+                Some(other) => issues.push(format!(
+                    "{prefix}agentMode={other:?} widens beyond default mode"
+                )),
+                None => issues.push(format!("{prefix}agentMode has non-string value")),
+            }
+        }
+    }
+
+    if let Some(nwa) = obj.get("allowNonWorkspaceAccess") {
+        if !nwa.is_null() {
+            match nwa.as_bool() {
+                Some(false) => {}
+                Some(true) => issues.push(format!("{prefix}allowNonWorkspaceAccess=true")),
+                None => issues.push(format!(
+                    "{prefix}allowNonWorkspaceAccess has non-boolean value"
+                )),
+            }
+        }
+    }
+
+    for bool_key in ["dangerouslySkipPermissions", "autoApprove", "yolo"] {
+        if let Some(flag) = obj.get(bool_key) {
+            if !flag.is_null() {
+                match flag.as_bool() {
+                    Some(false) => {}
+                    Some(true) => issues.push(format!("{prefix}{bool_key}=true")),
+                    None => issues.push(format!("{prefix}{bool_key} has non-boolean value")),
+                }
+            }
+        }
+    }
+
+    if let Some(tw) = obj.get("trustedWorkspaces") {
+        if !tw.is_null() {
+            match tw.as_array() {
+                Some(arr) => {
+                    for entry in arr {
+                        match entry.as_str() {
+                            Some(s) if s.trim() == "*" || s.trim() == "/" => {
+                                issues.push(format!(
+                                    "{prefix}trustedWorkspaces contains broad wildcard/root {s:?}"
+                                ));
+                            }
+                            Some(_) => {}
+                            None => issues.push(format!(
+                                "{prefix}trustedWorkspaces contains non-string entry"
+                            )),
+                        }
+                    }
+                }
+                None => issues.push(format!("{prefix}trustedWorkspaces must be an array")),
+            }
+        }
+    }
+
+    if let Some(perms) = obj.get("permissions") {
+        if !perms.is_null() {
+            match perms.as_object() {
+                Some(pobj) => {
+                    if let Some(allow) = pobj.get("allow") {
+                        if !allow.is_null() {
+                            match allow.as_array() {
+                                Some(arr) if arr.is_empty() => {}
+                                Some(arr) => issues.push(format!(
+                                    "{prefix}permissions.allow adds {} inherited rule(s) outside the selftest wrapper",
+                                    arr.len()
+                                )),
+                                None => issues.push(format!(
+                                    "{prefix}permissions.allow must be an array"
+                                )),
+                            }
+                        }
+                    }
+                    if let Some(dm) = pobj.get("defaultMode") {
+                        if !dm.is_null() {
+                            match dm.as_str() {
+                                Some("default" | "request-review" | "strict") => {}
+                                Some(other) => issues.push(format!(
+                                    "{prefix}permissions.defaultMode={other:?} widens permissions"
+                                )),
+                                None => issues.push(format!(
+                                    "{prefix}permissions.defaultMode has non-string value"
+                                )),
+                            }
+                        }
+                    }
+                }
+                None => issues.push(format!("{prefix}permissions must be an object")),
+            }
         }
     }
 }
@@ -6520,7 +6915,8 @@ mod tests {
         fs::write(&wrapper, script).unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // Disallowed subcommands & flags MUST exit 2.
+        // Disallowed subcommands, flags, out-of-scope targets, unrelated request IDs, and extra
+        // positionals MUST exit 2 (MF-21 / Codex Ruling #147 `ruling_seq146.md:40,129`).
         for bad_args in [
             vec!["manage", "who"],
             vec!["spawn", "codex"],
@@ -6529,12 +6925,38 @@ mod tests {
             vec!["selftest", "--host", "herdr"],
             vec!["mcp", "--manage", "--client", "claude-desktop"],
             vec!["ask", "user-prod-pane"],
+            vec!["ask", "selftest-foo@prod-pane"],
             vec!["who", "--bogus"],
             vec!["doctor", "--bogus"],
             vec!["ask", "selftest-r", "--bogus"],
-            vec!["reply", "--bogus", "id-1"],
+            vec!["reply", "--bogus", "selftest-a-abcdef123456"],
+            vec!["reply", "prod-db-123456"],
+            vec!["reply", "--re", "prod-db-123456"],
+            vec!["reply", "selftest-x-123456"],
+            vec!["reply", "selftest-a-"],
+            vec!["reply", "selftest-a-nothexzzz"],
+            vec!["reply", "prod-db", "--re", "selftest-a-abcdef123456"],
+            vec!["reply", "selftest-a-abcdef123456", "extra-arg"],
+            vec![
+                "reply",
+                "selftest-a",
+                "--re",
+                "selftest-a-abcdef123456",
+                "extra-arg",
+            ],
+            vec![
+                "reply",
+                "--re",
+                "selftest-a-abcdef123456",
+                "--re",
+                "selftest-b-abcdef123456",
+            ],
+            vec!["reply", "--json"],
             vec!["result", "--operation", "op_1"],
             vec!["result", "--json"],
+            vec!["result", "prod-db-123456"],
+            vec!["result", "--json", "prod-db-123456"],
+            vec!["result", "selftest-a-abcdef123456", "extra-arg"],
         ] {
             let out = Command::new(&wrapper).args(&bad_args).output().unwrap();
             assert_eq!(
@@ -6553,6 +6975,30 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(ok_ask.status.code(), Some(0));
+
+        let ok_reply_pos = Command::new(&wrapper)
+            .args(["reply", "selftest-a-0123456789abcdef0123456789abcdef"])
+            .output()
+            .unwrap();
+        assert_eq!(ok_reply_pos.status.code(), Some(0));
+
+        let ok_reply_re = Command::new(&wrapper)
+            .args(["reply", "--re", "selftest-b-abcdef123456"])
+            .output()
+            .unwrap();
+        assert_eq!(ok_reply_re.status.code(), Some(0));
+
+        let ok_reply_target_re = Command::new(&wrapper)
+            .args([
+                "reply",
+                "selftest-a@w1:p1",
+                "--re",
+                "selftest-a-abcdef123456",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ok_reply_target_re.status.code(), Some(0));
 
         let ok_res = Command::new(&wrapper)
             .args(["result", "selftest-a-0123456789abcdef0123456789abcdef"])
@@ -6573,6 +7019,8 @@ mod tests {
 
         let log_text = fs::read_to_string(&log_file).unwrap();
         assert!(log_text.contains("ask selftest-r"));
+        assert!(log_text.contains("reply selftest-a-0123456789abcdef0123456789abcdef"));
+        assert!(log_text.contains("reply selftest-b-abcdef123456"));
         assert!(log_text.contains("result selftest-a-0123456789abcdef0123456789abcdef"));
         assert!(log_text.contains("result selftest-a-abcdef123456"));
     }
@@ -6732,5 +7180,209 @@ mod tests {
         // Tied timestamp MUST NOT pass as strictly reversed!
         let (_, ok_tie) = evaluate_reverse_reply_order(Some(&mk(100)), Some(&mk(100)), "a", "b");
         assert!(!ok_tie);
+    }
+
+    #[test]
+    fn mf21_agy_inherited_config_check_blocks_widening_and_invalid_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let parent_repo = tmp.path().join("repo");
+        let ws_root = parent_repo.join("sub/ws");
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+
+        // 1. Clean/restricted inherited settings pass.
+        fs::write(
+            home.join(".gemini/settings.json"),
+            r#"{"model":"gemini-2.5-pro","security":{"auth":{"selectedType":"oauth-personal"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"agentMode":"","toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"allow":[],"deny":["command(rm)"]}}"#,
+        )
+        .unwrap();
+        assert!(check_agy_inherited_config(Some(&home), Some(&ws_root)).is_ok());
+
+        // 2. `toolPermission: "always-proceed"` in `~/.gemini/antigravity-cli/settings.json` -> blocked.
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"toolPermission":"always-proceed"}"#,
+        )
+        .unwrap();
+        let err = check_agy_inherited_config(Some(&home), Some(&ws_root)).unwrap_err();
+        assert!(err.contains("always-proceed"), "err={err}");
+
+        // 3. `allowNonWorkspaceAccess: true` -> blocked.
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"allowNonWorkspaceAccess":true}"#,
+        )
+        .unwrap();
+        let err = check_agy_inherited_config(Some(&home), Some(&ws_root)).unwrap_err();
+        assert!(err.contains("allowNonWorkspaceAccess"), "err={err}");
+
+        // 4. Broad `permissions.allow` outside the selftest wrapper -> blocked.
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"permissions":{"allow":["command(bash)"]}}"#,
+        )
+        .unwrap();
+        let err = check_agy_inherited_config(Some(&home), Some(&ws_root)).unwrap_err();
+        assert!(err.contains("permissions.allow"), "err={err}");
+
+        // 5. `agentMode: "auto"` -> blocked.
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"agentMode":"auto"}"#,
+        )
+        .unwrap();
+        let err = check_agy_inherited_config(Some(&home), Some(&ws_root)).unwrap_err();
+        assert!(err.contains("agentMode"), "err={err}");
+
+        // 6. Invalid JSON -> fail closed (`blocked`).
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            "{ broken json",
+        )
+        .unwrap();
+        let err = check_agy_inherited_config(Some(&home), Some(&ws_root)).unwrap_err();
+        assert!(err.contains("invalid JSON"), "err={err}");
+
+        // 7. Clean HOME, but ancestor workspace `.gemini/settings.json` widens permissions -> blocked.
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"toolPermission":"request-review"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(parent_repo.join(".gemini")).unwrap();
+        fs::write(
+            parent_repo.join(".gemini/settings.json"),
+            r#"{"permissions":{"allow":["command(*)"]}}"#,
+        )
+        .unwrap();
+        let err = check_agy_inherited_config(Some(&home), Some(&ws_root)).unwrap_err();
+        assert!(err.contains("permissions.allow"), "err={err}");
+    }
+
+    #[test]
+    fn mf21_interactive_tty_confirmations_and_live_dsh_exemption() {
+        use std::io::Cursor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_paths = |test_mode: bool| RuntimePaths {
+            state_dir: tmp.path().to_path_buf(),
+            runtime_dir: tmp.path().to_path_buf(),
+            socket_path: tmp.path().join("d.sock"),
+            daemon_lock: tmp.path().join("daemon.lock"),
+            spawn_lock: tmp.path().join("spawn.lock"),
+            log_dir: tmp.path().join("logs"),
+            backups_dir: tmp.path().join("backups"),
+            credentials_dir: tmp.path().join("creds"),
+            uid: unsafe { libc::geteuid() },
+            test_mode,
+        };
+        let prod_paths = make_paths(false);
+        let test_paths = make_paths(true);
+
+        let opts_codex_no_flags = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "codex".into(),
+        ])
+        .unwrap();
+
+        // Paid confirmation accepts `y` / `  YES \n` and rejects `n`, empty, EOF, and missing TTY.
+        assert!(
+            confirm_paid_execution_with_tty(&opts_codex_no_flags, || {
+                Some((Cursor::new(b"  YES \n".as_slice()), Vec::<u8>::new()))
+            })
+            .is_ok()
+        );
+        for bad_input in [b"n\n".as_slice(), b"\n".as_slice(), b"".as_slice()] {
+            let err = confirm_paid_execution_with_tty(&opts_codex_no_flags, || {
+                Some((Cursor::new(bad_input), Vec::<u8>::new()))
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Usage);
+        }
+        assert_eq!(
+            confirm_paid_execution_with_tty(&opts_codex_no_flags, || {
+                None::<(Cursor<&[u8]>, Vec<u8>)>
+            })
+            .unwrap_err()
+            .code,
+            ErrorCode::Usage
+        );
+
+        // Two-step independence: paid confirmation `"y"` does NOT satisfy existing-auth confirmation
+        // when the second prompt declines / sends empty / EOF!
+        let mut prompt_out = Vec::<u8>::new();
+        assert!(
+            confirm_paid_execution_with_tty(&opts_codex_no_flags, || {
+                Some((Cursor::new(b"y\n".as_slice()), Vec::<u8>::new()))
+            })
+            .is_ok()
+        );
+        for bad_input in [b"n\n".as_slice(), b"\n".as_slice(), b"".as_slice()] {
+            let err =
+                confirm_existing_auth_reuse_with_tty(&opts_codex_no_flags, &prod_paths, || {
+                    Some((Cursor::new(bad_input), &mut prompt_out))
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Usage);
+            assert_eq!(err.stage.as_deref(), Some("selftest"));
+            assert_eq!(
+                err.message,
+                "selftest requires separate authorization to reuse existing authenticated client profiles via /dev/tty or --allow-existing-auth."
+            );
+        }
+        let prompt_str = String::from_utf8_lossy(&prompt_out);
+        assert!(prompt_str.contains(
+            "This selftest will reuse existing authenticated client profiles for codex with reduced isolation. Allow existing authentication reuse? [y/N]"
+        ));
+
+        // Explicit `"y"` on the second prompt succeeds.
+        assert!(
+            confirm_existing_auth_reuse_with_tty(&opts_codex_no_flags, &prod_paths, || {
+                Some((Cursor::new(b"y\n".as_slice()), Vec::<u8>::new()))
+            })
+            .is_ok()
+        );
+
+        // Live `--client dsh` (`test_mode == false`, NO `--allow-existing-auth`) is EXEMPT and
+        // NEVER opens `/dev/tty` for existing-auth confirmation!
+        let opts_dsh = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "dsh".into(),
+            "--yes".into(),
+        ])
+        .unwrap();
+        assert!(!opts_dsh.allow_existing_auth);
+        assert!(
+            confirm_existing_auth_reuse_with_tty(
+                &opts_dsh,
+                &prod_paths,
+                || -> Option<(Cursor<&[u8]>, Vec<u8>)> {
+                    panic!("live dsh MUST be exempt from existing-auth /dev/tty confirmation")
+                }
+            )
+            .is_ok()
+        );
+
+        // Verified `test_mode == true` is also exempt from existing-auth confirmation.
+        assert!(
+            confirm_existing_auth_reuse_with_tty(
+                &opts_codex_no_flags,
+                &test_paths,
+                || -> Option<(Cursor<&[u8]>, Vec<u8>)> {
+                    panic!("verified test_mode MUST be exempt from existing-auth confirmation")
+                }
+            )
+            .is_ok()
+        );
     }
 }
