@@ -240,12 +240,12 @@ impl DaemonState {
             store: Mutex::new(store),
             subprocess_limiter: Arc::clone(&limiter),
             herdr: HerdrAdapter::new(exec_env.clone(), Arc::clone(&limiter), test_mode),
-            hc: HcAdapter::new(exec_env.clone(), limiter, test_mode),
+            hc: HcAdapter::new(exec_env.clone(), Arc::clone(&limiter), test_mode),
             exec_env,
             instance_locks: InstanceLockTable::default(),
             waiters: WaiterRegistry::default(),
             management: ManagementRuntime::default(),
-            dsh: DshManager::new(),
+            dsh: DshManager::with_limiter(limiter),
             next_ipc_conn_id: AtomicU64::new(1),
             active_connections: AtomicUsize::new(0),
             active_waiters: AtomicUsize::new(0),
@@ -326,17 +326,6 @@ impl DaemonState {
         );
         self.instance_locks.lock_for(&key)
     }
-
-    pub fn check_accepting_mutations(&self) -> Result<(), PatmatError> {
-        if self.is_stopping() {
-            return Err(PatmatError::new(
-                ErrorCode::DaemonStopping,
-                "patmat daemon is shutting down; retry after restart",
-            )
-            .with_stage("daemon"));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -362,6 +351,10 @@ mod tests {
         };
         let exec_env = HostExecEnv::resolve("/usr/bin:/bin", None, None, false);
         let state = DaemonState::new("d_test".into(), 1_700_000_000_000, paths, store, exec_env);
+        assert!(
+            Arc::ptr_eq(&state.subprocess_limiter, state.dsh.subprocess_limiter()),
+            "MF-17: DshManager MUST share DaemonState's 16-subprocess limiter"
+        );
         assert_eq!(state.schema_version, expected_schema);
         assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
 

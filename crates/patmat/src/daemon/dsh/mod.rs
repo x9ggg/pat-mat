@@ -17,7 +17,6 @@ pub mod acp;
 pub mod binding;
 pub mod lifecycle;
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
@@ -246,34 +245,6 @@ fn default_prompt_timeout_secs() -> u64 {
     60
 }
 
-/// Race-free Dekker/SeqCst mutation guard for `dsh` RPC actions (MF-16 / Q7).
-/// Increments `active_mutations` BEFORE checking `is_stopping()` so shutdown drain never misses
-/// an admitted mutation.
-struct DshMutationGuard<'a> {
-    state: &'a DaemonState,
-}
-
-impl<'a> DshMutationGuard<'a> {
-    fn try_enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
-        state.active_mutations.fetch_add(1, Ordering::SeqCst);
-        if state.is_stopping() {
-            state.active_mutations.fetch_sub(1, Ordering::SeqCst);
-            return Err(PatmatError::new(
-                ErrorCode::DaemonStopping,
-                "patmat daemon is shutting down; retry after restart",
-            )
-            .with_stage("daemon"));
-        }
-        Ok(Self { state })
-    }
-}
-
-impl Drop for DshMutationGuard<'_> {
-    fn drop(&mut self) {
-        self.state.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 pub fn handle_selftest_dsh_rpc(
     state: &DaemonState,
     client_kind: ClientKind,
@@ -298,8 +269,9 @@ pub fn handle_selftest_dsh_rpc(
 
     match action {
         SelftestDshAction::DshLaunch(req) => {
-            let _guard =
-                DshMutationGuard::try_enter(state).map_err(|e| RpcError::application(&e))?;
+            let _guard = state
+                .try_enter_mutation()
+                .map_err(|e| RpcError::application(&e))?;
             let summary = state
                 .dsh
                 .launch_and_bind(state, *req)
@@ -315,8 +287,9 @@ pub fn handle_selftest_dsh_rpc(
             wait_complete,
             timeout_secs,
         } => {
-            let _guard =
-                DshMutationGuard::try_enter(state).map_err(|e| RpcError::application(&e))?;
+            let _guard = state
+                .try_enter_mutation()
+                .map_err(|e| RpcError::application(&e))?;
             let snap = state
                 .dsh
                 .send_selftest_prompt(
@@ -349,8 +322,9 @@ pub fn handle_selftest_dsh_rpc(
             endpoint,
             pane_id,
         } => {
-            let _guard =
-                DshMutationGuard::try_enter(state).map_err(|e| RpcError::application(&e))?;
+            let _guard = state
+                .try_enter_mutation()
+                .map_err(|e| RpcError::application(&e))?;
             let closed = state
                 .dsh
                 .close_binding(state, host, &endpoint, &pane_id)
@@ -604,7 +578,7 @@ mod tests {
     use patmat_store::Store;
 
     #[test]
-    fn dsh_mutation_guard_enforces_dekker_stopping_check_and_decrements_on_drop() {
+    fn dsh_mutation_rpc_rejects_when_daemon_stopping() {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let runtime_dir = tmp.path().join("run");
@@ -632,17 +606,31 @@ mod tests {
             hc_bin: None,
         };
         let state = DaemonState::new("d_guard".into(), now, paths, store, exec_env);
-
-        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
-        {
-            let _g = DshMutationGuard::try_enter(&state).unwrap();
-            assert_eq!(state.active_mutations.load(Ordering::SeqCst), 1);
-        }
-        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
-
         state.request_stop();
-        let err = DshMutationGuard::try_enter(&state).err().unwrap();
-        assert_eq!(err.code, ErrorCode::DaemonStopping);
-        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+
+        let err = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            json!({
+                "action": "dsh_close",
+                "host": "herdr",
+                "endpoint": "/tmp/s.sock",
+                "pane_id": "w1:p1",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("daemon_stopping")
+        );
+        assert_eq!(
+            state
+                .active_mutations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }
