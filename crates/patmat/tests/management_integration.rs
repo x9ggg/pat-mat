@@ -1845,8 +1845,11 @@ fn p0_a_product_bound_pairing_preserves_existing_cred_on_failure_and_rejects_leg
 }
 
 #[test]
-fn p0_b_stub_chain_fails_closed_and_tools_list_rechecks_daemon_auth_without_side_effects() {
-    use desktop_common::{DesktopSandbox, mock_direct_launch_chain};
+fn p0_b_invalid_chain_fails_closed_and_tools_list_rechecks_daemon_auth_without_side_effects() {
+    use desktop_common::{
+        DesktopSandbox, mock_helper_launch_chain, mock_process_node, mock_signed_sig,
+        mock_unsigned_sig,
+    };
     use patmat::desktop::SigningPolicy;
 
     let sb = DesktopSandbox::new();
@@ -1866,32 +1869,49 @@ fn p0_b_stub_chain_fails_closed_and_tools_list_rechecks_daemon_auth_without_side
             .success()
     );
 
-    // 1. Even with a syntactically valid direct launch chain, the unimplemented desktop stub MUST
-    //    deny by default (`ruling_seq80.md:420`) when evaluated via `chains` (real provenance path).
-    let direct_chain = mock_direct_launch_chain(
+    // 1. An invalid launch chain — e.g. launched via a forbidden `claude` CLI intermediate even
+    //    when signed and located inside the paired `.app` bundle — MUST fail closed when evaluated
+    //    via `chains` (real provenance path), both before and after #16–#19 implement real
+    //    desktop profiles.
+    let cli_intermediate = mock_process_node(
+        0,
+        0,
+        0,
+        claude_app.join("Contents/Resources/cli/claude"),
+        true,
+        mock_signed_sig(
+            "com.anthropic.claudefordesktop",
+            "Q6L2SF6YDW",
+            SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+    );
+    let cli_intermediate_chain = mock_helper_launch_chain(
         &claude_app,
         "com.anthropic.claudefordesktop",
         "Q6L2SF6YDW",
+        vec![cli_intermediate],
         &sb.patmat_bin(),
     );
-    sb.set_mock_chain("claude-desktop", &direct_chain);
+    sb.set_mock_chain("claude-desktop", &cli_intermediate_chain);
     {
-        let mut stub_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
-        assert_eq!(stub_mcp.tools_list(1)["result"]["tools"], json!([]));
-        let denied = stub_mcp.call_tool(2, "list_agents", json!({}), None);
+        let mut denied_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+        assert_eq!(denied_mcp.tools_list(1)["result"]["tools"], json!([]));
+        let denied = denied_mcp.call_tool(2, "list_agents", json!({}), None);
         assert_eq!(denied["result"]["isError"], true);
         assert_eq!(
             denied["result"]["structuredContent"]["error"]["code"],
             "auth_denied"
         );
-        stub_mcp.close_and_wait();
+        denied_mcp.close_and_wait();
     }
 
     // 2. Side-effect-free `tools/list` daemon re-check (P0-B):
     //    Establish an authorized session, confirm repeated `tools/list` keeps `active_connections == 1`
-    //    (zero extra connection rows), then flip origin policy to deny WHILE leaving the 0600
-    //    credential file intact on disk -> the VERY NEXT `tools/list` on the SAME open MCP process
-    //    MUST return `[]` immediately!
+    //    (zero extra connection rows), then flip origin policy to an invalid launch chain
+    //    (unsigned helper inside the paired `.app` bundle) WHILE leaving the 0600 credential file
+    //    intact on disk -> the VERY NEXT `tools/list` on the SAME open MCP process MUST return
+    //    `[]` immediately!
     sb.set_origin_policy(json!({
         "allow_mock_bundles": true,
         "allowed_clients": ["claude-desktop"]
@@ -1917,8 +1937,23 @@ fn p0_b_stub_chain_fails_closed_and_tools_list_rechecks_daemon_auth_without_side
         1
     );
 
-    // Revoke origin validity WITHOUT touching the credential file on disk!
-    sb.set_mock_chain("claude-desktop", &direct_chain);
+    // Revoke origin validity with an unsigned helper chain WITHOUT touching the credential file!
+    let unsigned_helper = mock_process_node(
+        0,
+        0,
+        0,
+        claude_app.join("Contents/Frameworks/Helper.app/Contents/MacOS/Helper"),
+        true,
+        mock_unsigned_sig(),
+    );
+    let unsigned_helper_chain = mock_helper_launch_chain(
+        &claude_app,
+        "com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW",
+        vec![unsigned_helper],
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chain("claude-desktop", &unsigned_helper_chain);
     assert_eq!(
         open_mcp.tools_list(3)["result"]["tools"],
         json!([]),
