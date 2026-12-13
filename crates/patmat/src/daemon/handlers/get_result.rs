@@ -129,7 +129,11 @@ pub fn handle_get_result(
             .with_host(host_kind.as_str()),
         ));
     };
-    let Some(caller_inc) = caller_agent.incarnation.clone() else {
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -142,30 +146,49 @@ pub fn handle_get_result(
         ));
     };
 
-    // 2. Reconcile caller's session & instance ID and perform initial read in one short lock.
+    // 2. Look up caller's matching live session & instance read-only first to avoid redundant
+    //    `F_FULLFSYNC` write transactions on every `get_result` call; only upsert/reconcile when
+    //    not yet recorded or changed.
     let (caller_instance_id, initial_ask) = {
         let mut store = state.store();
-        let sess_rec = store
-            .upsert_workspace_session(
+        let caller_inst = match store
+            .find_matching_live_instance(
                 caller.session.host,
                 &caller.session.session_name,
                 &caller.session.endpoint,
                 &caller.session.host_generation,
-                now,
-                random_16,
-            )
-            .map_err(|e| RpcError::application(&e))?;
-        let caller_inst = store
-            .reconcile_instance(
-                &sess_rec.session_id,
                 &caller_pane,
                 &caller_agent.kind,
                 &caller_inc,
                 caller_agent.name.as_deref(),
-                now,
-                random_16,
             )
-            .map_err(|e| RpcError::application(&e))?;
+            .map_err(|e| RpcError::application(&e))?
+        {
+            Some(existing) => existing,
+            None => {
+                let sess_rec = store
+                    .upsert_workspace_session(
+                        caller.session.host,
+                        &caller.session.session_name,
+                        &caller.session.endpoint,
+                        &caller.session.host_generation,
+                        now,
+                        random_16,
+                    )
+                    .map_err(|e| RpcError::application(&e))?;
+                store
+                    .reconcile_instance(
+                        &sess_rec.session_id,
+                        &caller_pane,
+                        &caller_agent.kind,
+                        &caller_inc,
+                        caller_agent.name.as_deref(),
+                        now,
+                        random_16,
+                    )
+                    .map_err(|e| RpcError::application(&e))?
+            }
+        };
 
         let ask = match (lookup_id, lookup_op) {
             (Some(id), None) => match store

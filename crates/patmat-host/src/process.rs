@@ -163,6 +163,15 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+/// Failure from executing a host command, explicitly recording whether the child process was
+/// spawned (`dispatched == true`) or rejected before process creation (`dispatched == false`,
+/// e.g. `Busy` capacity exhaustion, `E2BIG`, or `cmd.spawn()` failure).
+#[derive(Clone, Debug)]
+pub struct HostCommandError {
+    pub err: PatmatError,
+    pub dispatched: bool,
+}
+
 /// Run a host CLI command with explicit argv, sanitized env + caller-scoped overrides, optional
 /// stdin, and a hard timeout. Never invokes a shell.
 pub fn run_host_command(
@@ -174,7 +183,36 @@ pub fn run_host_command(
     timeout: Duration,
     limiter: &SubprocessLimiter,
 ) -> Result<CmdOutput, PatmatError> {
-    let _permit = limiter.acquire_within(timeout.min(Duration::from_secs(2)))?;
+    run_host_command_checked(
+        bin,
+        args,
+        exec_env,
+        extra_env,
+        stdin_bytes,
+        timeout,
+        limiter,
+    )
+    .map_err(|e| e.err)
+}
+
+/// Like [`run_host_command`], but preserves whether a child process was actually spawned so
+/// delivery callers can distinguish definitive pre-dispatch failures from post-dispatch
+/// `delivery_unknown` (rulings Q17, Q20).
+pub fn run_host_command_checked(
+    bin: &Path,
+    args: &[&str],
+    exec_env: &HostExecEnv,
+    extra_env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    limiter: &SubprocessLimiter,
+) -> Result<CmdOutput, HostCommandError> {
+    let _permit = limiter
+        .acquire_within(timeout.min(Duration::from_secs(2)))
+        .map_err(|err| HostCommandError {
+            err,
+            dispatched: false,
+        })?;
 
     let mut cmd = Command::new(bin);
     cmd.args(args);
@@ -198,7 +236,7 @@ pub fn run_host_command(
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| {
-        if e.raw_os_error() == Some(libc::E2BIG) {
+        let err = if e.raw_os_error() == Some(libc::E2BIG) {
             PatmatError::new(
                 ErrorCode::MessageTooLarge,
                 "host command rejected by OS argument-size limit",
@@ -210,6 +248,10 @@ pub fn run_host_command(
                 format!("failed to execute {}: {e}", bin.display()),
             )
             .with_stage("host")
+        };
+        HostCommandError {
+            err,
+            dispatched: false,
         }
     })?;
 
@@ -244,25 +286,32 @@ pub fn run_host_command(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(PatmatError::new(
-                        ErrorCode::HostUnavailable,
-                        format!(
-                            "host command {} timed out after {}ms",
-                            bin.display(),
-                            timeout.as_millis()
-                        ),
-                    )
-                    .with_stage("host"));
+                    return Err(HostCommandError {
+                        err: PatmatError::new(
+                            ErrorCode::HostUnavailable,
+                            format!(
+                                "host command {} timed out after {}ms",
+                                bin.display(),
+                                timeout.as_millis()
+                            ),
+                        )
+                        .with_stage("host"),
+                        dispatched: true,
+                    });
                 }
                 thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
                 let _ = child.kill();
-                return Err(PatmatError::new(
-                    ErrorCode::HostUnavailable,
-                    format!("error waiting for {}: {e}", bin.display()),
-                )
-                .with_stage("host"));
+                let _ = child.wait();
+                return Err(HostCommandError {
+                    err: PatmatError::new(
+                        ErrorCode::HostUnavailable,
+                        format!("error waiting for {}: {e}", bin.display()),
+                    )
+                    .with_stage("host"),
+                    dispatched: true,
+                });
             }
         }
     };
@@ -308,6 +357,20 @@ pub fn process_start_time_and_ppid(pid: i32) -> Option<(u64, i32)> {
 #[cfg(not(target_os = "macos"))]
 pub fn process_start_time_and_ppid(_pid: i32) -> Option<(u64, i32)> {
     None
+}
+
+/// Normalize a Unix socket path so `/tmp/...`, `/private/tmp/...`, and symlinked paths
+/// collapse to one canonical endpoint string.
+pub fn normalize_socket_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/tmp/") {
+        return format!("/private/tmp/{rest}");
+    }
+    if path == "/tmp" {
+        return "/private/tmp".into();
+    }
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
 }
 
 /// Compute a corroborated endpoint generation string from device+inode of a socket path, or fall

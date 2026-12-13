@@ -998,25 +998,31 @@ fn parse_tool_arguments(
         "card" => {
             let mut card_args = CardArgs::default();
             for (k, v) in map {
-                if v.is_null() {
-                    continue;
-                }
-                let Some(s) = v.as_str() else {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("card: {k} must be a string"),
-                    )
-                    .with_stage("mcp"));
-                };
                 match k.as_str() {
-                    "name" => card_args.name = Some(s.to_string()),
-                    "full_name" => {
-                        if !s.is_empty() {
-                            card_args.full_name = Some(s.to_string());
+                    "name" | "full_name" | "role" | "doing" => {
+                        let s = match v {
+                            Value::Null => continue,
+                            Value::String(s) => s,
+                            _ => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("card: {k} must be a string"),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        };
+                        match k.as_str() {
+                            "name" => card_args.name = Some(s),
+                            "full_name" => {
+                                if !s.is_empty() {
+                                    card_args.full_name = Some(s);
+                                }
+                            }
+                            "role" => card_args.role = Some(s),
+                            "doing" => card_args.doing = Some(s),
+                            _ => unreachable!(),
                         }
                     }
-                    "role" => card_args.role = Some(s.to_string()),
-                    "doing" => card_args.doing = Some(s.to_string()),
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -1775,5 +1781,46 @@ mod tests {
         );
         ok_op.insert("wait_seconds".into(), json!(30));
         assert!(parse_tool_arguments("get_result", ok_op).is_ok());
+    }
+
+    #[test]
+    fn card_rejects_unknown_null_and_non_string_keys() {
+        let mut unknown_null = Map::new();
+        unknown_null.insert("bogus_key".into(), Value::Null);
+        let Err(err) = parse_tool_arguments("card", unknown_null) else {
+            panic!("expected unknown null key to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("unknown argument bogus_key"));
+
+        let mut unknown_num = Map::new();
+        unknown_num.insert("bogus_key".into(), json!(123));
+        let Err(err) = parse_tool_arguments("card", unknown_num) else {
+            panic!("expected unknown numeric key to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("unknown argument bogus_key"));
+
+        let mut bad_type = Map::new();
+        bad_type.insert("role".into(), json!(42));
+        let Err(err) = parse_tool_arguments("card", bad_type) else {
+            panic!("expected non-string role to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("card: role must be a string"));
+
+        let mut valid_with_null = Map::new();
+        valid_with_null.insert("name".into(), Value::Null);
+        valid_with_null.insert("role".into(), json!("api"));
+        let Ok(parsed) = parse_tool_arguments("card", valid_with_null) else {
+            panic!("expected valid card args with null optional field to succeed");
+        };
+        match parsed {
+            ParsedTool::Card(args) => {
+                assert_eq!(args.name, None);
+                assert_eq!(args.role.as_deref(), Some("api"));
+            }
+            _ => panic!("expected ParsedTool::Card"),
+        }
     }
 }
