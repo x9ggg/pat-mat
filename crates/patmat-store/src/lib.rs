@@ -6,10 +6,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use patmat_core::address::{RosterCandidate, validate_legacy_reply_target};
+use patmat_core::envelope::SubjectSource;
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::DeliveryState;
+use patmat_core::evidence::{DeliveryState, ExecutionState, NotificationState, ReplyKind};
 use patmat_core::identity::{HostKind, Incarnation};
-use patmat_core::ids::{IdKind, format_id, format_message_id};
+use patmat_core::ids::{IdKind, format_id, format_message_id, is_legacy_ask_id};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
 };
@@ -82,6 +84,116 @@ pub enum NoticeAdmission {
     },
 }
 
+/// Parameters for Transaction A of a persistent `ask` (rulings Q8, Q10, Q14, Q19 & board #61).
+#[derive(Clone, Debug)]
+pub struct NewAskParams<'a> {
+    pub operation_id: &'a str,
+    pub principal_id: &'a str,
+    pub canonical_args: &'a [u8],
+    pub from_type: &'a str,
+    pub from_id: &'a str,
+    pub from_connection_id: Option<&'a str>,
+    pub from_conversation_id: Option<&'a str>,
+    pub from_address: &'a str,
+    pub from_session_id: Option<&'a str>,
+    pub from_pane_id: Option<&'a str>,
+    pub to_instance_id: &'a str,
+    pub to_session_id: &'a str,
+    pub to_pane_id: &'a str,
+    pub to_address: &'a str,
+    /// Unescaped single-line subject or 80-scalar summary (board #61).
+    pub subject: &'a str,
+    pub subject_source: SubjectSource,
+    /// Normalized, unescaped body (rulings Q19).
+    pub body: &'a str,
+    pub id_prefix: &'a str,
+    pub now_ms: i64,
+}
+
+/// Result of Transaction A for a persistent `ask`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskAdmission {
+    /// Newly admitted in `asks` + `deliveries(state='queued')` with a unique Q14 ask ID.
+    Admitted { ask_id: String },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Read-only snapshot of a persisted ask alongside its delivery, optional final reply, and
+/// optional notification status (foundation for both #8 and #9 `get_result`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedAskRecord {
+    pub id: String,
+    pub operation_id: String,
+    pub from_type: String,
+    pub from_id: String,
+    pub from_connection_id: Option<String>,
+    pub from_conversation_id: Option<String>,
+    pub from_address: String,
+    pub from_session_id: Option<String>,
+    pub from_pane_id: Option<String>,
+    pub to_instance_id: String,
+    pub to_host: HostKind,
+    pub to_session_id: String,
+    pub to_pane_id: String,
+    pub to_address: String,
+    pub subject: String,
+    pub subject_source: SubjectSource,
+    pub body: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub delivery: String,
+    pub execution: String,
+    pub acceptance: String,
+    pub reply: Option<PersistedReplyRecord>,
+    pub notification_state: Option<String>,
+    pub notification_error: Option<String>,
+}
+
+/// Persisted final reply row from `replies`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedReplyRecord {
+    pub ask_id: String,
+    pub operation_id: String,
+    pub by_instance_id: String,
+    pub by_address: String,
+    pub kind: ReplyKind,
+    pub body: String,
+    pub saved_at: i64,
+}
+
+/// Parameters for the atomic `reply` validation & commit transaction (rulings Q15, Q18, Q29 & board #61).
+#[derive(Clone, Debug)]
+pub struct CommitReplyParams<'a> {
+    pub operation_id: &'a str,
+    pub ask_id: &'a str,
+    pub canonical_args: &'a [u8],
+    pub caller_inst: &'a InstanceRecord,
+    pub caller_by_address: &'a str,
+    pub explicit_target: Option<&'a str>,
+    pub live_roster: &'a [RosterCandidate],
+    pub kind: ReplyKind,
+    pub body: &'a str,
+    pub now_ms: i64,
+}
+
+/// Outcome of [`Store::commit_reply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyCommitOutcome {
+    /// Reply and notification row committed atomically; caller may now attempt post-commit notification.
+    Committed(Box<PersistedAskRecord>),
+    /// Exact replay of an already committed `reply` operation_id.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
 /// A persisted authoritative parent-child ownership record (rulings Q8, Q24).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnRelationRecord {
@@ -97,6 +209,7 @@ pub struct SpawnRelationRecord {
 /// Summary returned by [`Store::run_cleanup`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
+    pub expired_asks: usize,
     pub expired_notices: usize,
     pub expired_tombstones: usize,
     pub expired_instances: usize,
@@ -1059,6 +1172,734 @@ impl Store {
         Ok(())
     }
 
+    /// Transaction A for persistent `ask` requests (rulings Q8, Q10, Q14, Q19 & board #61):
+    /// - Reserves `operation_id` (handling exact replay and `operation_conflict`).
+    /// - Allocates a unique Q14 ask ID across `deliveries`/`asks`/`notices`/`expired_tombstones`
+    ///   (retrying up to 3 times on collision; `id_generation_failed` on exhaustion).
+    /// - Persists `asks` (unescaped subject, normalized body, 90-day open retention,
+    ///   `execution = 'unknown'`, `acceptance = 'unverified'`) and `deliveries(state = 'queued')`.
+    pub fn admit_ask(
+        &mut self,
+        req: &NewAskParams<'_>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        let digest = sha256_hex(req.canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("admit_ask tx: {e}")))?;
+
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select ask op: {e}")))?;
+
+        if let Some(row) = existing {
+            if row.principal_id == req.principal_id
+                && row.method == "ask"
+                && row.args_sha256 == digest
+            {
+                return Ok(AskAdmission::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // Q14: allocate unique ask ID in the shared message namespace (up to 3 retries).
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(req.id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM deliveries WHERE message_id = ?1
+                        UNION ALL SELECT 1 FROM asks WHERE id = ?1
+                        UNION ALL SELECT 1 FROM notices WHERE id = ?1
+                        UNION ALL SELECT 1 FROM expired_tombstones WHERE id = ?1
+                    )",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check ask id uniqueness: {e}"),
+                    )
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(ask_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique ask id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'ask', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![req.operation_id, req.principal_id, digest, ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask op: {e}")))?;
+
+        let subject_source_str = match req.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let expires_at = req.now_ms.saturating_add(RETENTION_OPEN_MS);
+        tx.execute(
+            "INSERT INTO asks (
+                id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                execution, execution_evidence_json, acceptance
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'unknown', NULL, 'unverified')",
+            params![
+                ask_id,
+                req.operation_id,
+                req.from_type,
+                req.from_id,
+                req.from_connection_id,
+                req.from_conversation_id,
+                req.from_address,
+                req.from_session_id,
+                req.from_pane_id,
+                req.to_instance_id,
+                req.to_session_id,
+                req.to_pane_id,
+                req.to_address,
+                req.subject,
+                subject_source_str,
+                req.body,
+                req.now_ms,
+                expires_at,
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'ask', ?3, 'queued', NULL, NULL, NULL, NULL)",
+            params![ask_id, req.operation_id, req.to_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask delivery: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_ask: {e}")))?;
+
+        Ok(AskAdmission::Admitted { ask_id })
+    }
+
+    /// Transaction C for persistent `ask` requests (rulings Q8, Q10, Q17 & board #61):
+    /// updates `deliveries`, `asks.execution`/`execution_evidence_json` (and 30-day expiry on
+    /// definite failure if still unanswered), and `operations`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_ask_delivery_outcome(
+        &mut self,
+        ask_id: &str,
+        operation_id: &str,
+        delivery_state: DeliveryState,
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        evidence_json: &str,
+        op_state: &str,
+        outcome_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("record_ask_delivery tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE deliveries SET state = ?1, host_code = ?2, evidence_json = ?3, finished_at = ?4 WHERE message_id = ?5",
+            params![delivery_state.as_str(), host_code, evidence_json, now_ms, ask_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update ask delivery: {e}")))?;
+
+        tx.execute(
+            "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+            params![execution_state.as_str(), evidence_json, ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update ask execution: {e}"),
+            )
+        })?;
+
+        if delivery_state == DeliveryState::Failed {
+            let failed_expires_at = now_ms.saturating_add(RETENTION_ANSWERED_MS);
+            tx.execute(
+                "UPDATE asks SET expires_at = ?1 WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+                params![failed_expires_at, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update failed ask expiry: {e}"),
+                )
+            })?;
+        }
+
+        tx.execute(
+            "UPDATE operations SET state = ?1, request_id = ?2, outcome_json = ?3, updated_at = ?4 WHERE operation_id = ?5",
+            params![op_state, ask_id, outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update ask op: {e}")))?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit record_ask_delivery: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Atomically verify and commit a final reply inside one `BEGIN IMMEDIATE` SQLite transaction
+    /// (rulings Q10, Q15, Q18, Q29 & board #61):
+    ///
+    /// 1. Check `operation_id` replay / `operation_conflict`.
+    /// 2. Load the ask (or return `request_expired`, `legacy_unlinked`, or `unknown_id`).
+    /// 3. Re-verify inside the transaction that `caller_inst` is still live (`ended_at IS NULL`)
+    ///    with matching incarnation and `caller_inst.instance_id == ask.to_instance_id`.
+    ///    - Replacement on the same pane or same-name replacement after end -> `stale_instance`.
+    ///    - Any other caller -> `not_recipient` (never leaking ask body or sender details).
+    /// 4. Validate optional legacy `explicit_target` against original requester (`target_mismatch`).
+    /// 5. Insert into `replies ... ON CONFLICT(ask_id) DO NOTHING`; if 0 rows changed, rollback
+    ///    and return `already_answered` (exit 11).
+    /// 6. Recalculate `asks.expires_at` (30 days from `saved_at`), insert one `notifications` row
+    ///    (`pending` for agent requester, `skipped / no_pane` for management requester), complete
+    ///    `operations`, and `COMMIT`.
+    pub fn commit_reply(
+        &mut self,
+        req: &CommitReplyParams<'_>,
+    ) -> Result<ReplyCommitOutcome, PatmatError> {
+        let digest = sha256_hex(req.canonical_args);
+        let principal_id = req.caller_inst.instance_id.as_str();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit_reply tx: {e}")))?;
+
+        // 1. Check operation_id replay / conflict.
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing_op: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select reply op: {e}")))?;
+
+        if let Some(row) = existing_op {
+            if row.principal_id == principal_id
+                && row.method == "reply"
+                && row.args_sha256 == digest
+            {
+                return Ok(ReplyCommitOutcome::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // 2. Load the ask (or classify missing ID as expired / legacy_unlinked / unknown_id).
+        let Some(mut ask) = load_ask_in_conn(&tx, req.ask_id)? else {
+            let has_tombstone: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM expired_tombstones WHERE id = ?1)",
+                    params![req.ask_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone: {e}")))?;
+            if has_tombstone {
+                return Err(PatmatError::new(
+                    ErrorCode::RequestExpired,
+                    format!("ask {} has expired and no longer accepts replies.", req.ask_id),
+                )
+                .with_stage("request")
+                .with_request_id(req.ask_id)
+                .with_delivery(DeliveryState::Failed)
+                .with_next_step(
+                    "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+                ));
+            }
+            if is_legacy_ask_id(req.ask_id) {
+                return Err(PatmatError::new(
+                    ErrorCode::LegacyUnlinked,
+                    format!(
+                        "ask {} has no durable request record. It may have been sent by an older patmat installation.",
+                        req.ask_id
+                    ),
+                )
+                .with_stage("request")
+                .with_request_id(req.ask_id)
+                .with_delivery(DeliveryState::Failed)
+                .with_next_step(
+                    "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+                ));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::UnknownId,
+                format!("ask {} has no durable request record.", req.ask_id),
+            )
+            .with_stage("request")
+            .with_request_id(req.ask_id)
+            .with_delivery(DeliveryState::Failed)
+            .with_next_step(
+                "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+            ));
+        };
+
+        // 3. Check open-request expiry before accepting a reply (rulings Q10).
+        if ask.reply.is_none() && ask.expires_at <= req.now_ms {
+            return Err(PatmatError::new(
+                ErrorCode::RequestExpired,
+                format!("ask {} has expired and no longer accepts replies.", req.ask_id),
+            )
+            .with_stage("request")
+            .with_request_id(req.ask_id)
+            .with_delivery(DeliveryState::Failed)
+            .with_next_step(
+                "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+            ));
+        }
+
+        // 4. Recheck caller's stored instance row inside the transaction (rulings Q15 & board #61).
+        let stored_caller: Option<(String, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT incarnation_kind, incarnation_value, ended_at FROM instances WHERE instance_id = ?1",
+                params![req.caller_inst.instance_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check caller instance: {e}")))?;
+
+        match stored_caller {
+            Some((inc_kind, inc_val, None))
+                if inc_kind == req.caller_inst.incarnation_kind
+                    && inc_val == req.caller_inst.incarnation_value => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "caller instance is no longer live or incarnation changed; reply to {} refused.",
+                        req.ask_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_request_id(req.ask_id));
+            }
+        }
+
+        // 5. Verify caller IS the recorded original recipient instance (Q15: never leak body/sender).
+        if req.caller_inst.instance_id != ask.to_instance_id {
+            let orig_recipient: Option<(Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT current_name, ended_at FROM instances WHERE instance_id = ?1",
+                    params![ask.to_instance_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check orig recipient: {e}"),
+                    )
+                })?;
+
+            let same_pane_replacement = req.caller_inst.session_id == ask.to_session_id
+                && req.caller_inst.pane_id == ask.to_pane_id;
+            let same_name_replacement = matches!(
+                orig_recipient,
+                Some((Some(ref orig_name), Some(_ended)))
+                    if req.caller_inst.current_name.as_deref() == Some(orig_name.as_str())
+            ) || (matches!(orig_recipient, Some((_, Some(_ended))))
+                && ask
+                    .to_address
+                    .split_once('@')
+                    .map(|(n, _)| n)
+                    .filter(|s| !s.is_empty())
+                    == req.caller_inst.current_name.as_deref());
+
+            if same_pane_replacement || same_name_replacement {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "this agent is a replacement instance and cannot inherit ask {}; no reply was saved or delivered.",
+                        req.ask_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_request_id(req.ask_id));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::NotRecipient,
+                format!(
+                    "caller is not the original recipient of ask {}; no reply was saved or delivered.",
+                    req.ask_id
+                ),
+            )
+            .with_stage("identity")
+            .with_request_id(req.ask_id));
+        }
+
+        // 6. Validate optional legacy explicit target against original requester (Q15).
+        if let Some(target) = req.explicit_target {
+            validate_legacy_reply_target(
+                target,
+                &ask.from_type,
+                &ask.from_id,
+                &ask.from_address,
+                ask.from_pane_id.as_deref(),
+                req.live_roster,
+            )
+            .map_err(|e| e.with_request_id(req.ask_id))?;
+        }
+
+        // 7. Reserve operation_id and atomically claim the single final reply slot via
+        //    `INSERT INTO replies ... ON CONFLICT(ask_id) DO NOTHING` (board #61).
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'reply', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![req.operation_id, principal_id, digest, req.ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert reply op: {e}")))?;
+
+        let inserted = tx
+            .execute(
+                "INSERT INTO replies (ask_id, operation_id, by_instance_id, by_address, kind, body, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(ask_id) DO NOTHING",
+                params![
+                    req.ask_id,
+                    req.operation_id,
+                    req.caller_inst.instance_id,
+                    req.caller_by_address,
+                    req.kind.as_str(),
+                    req.body,
+                    req.now_ms,
+                ],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert reply: {e}")))?;
+
+        if inserted == 0 {
+            // Rollback Tx (dropping `tx` rolls back the `operations` insert cleanly).
+            return Err(PatmatError::new(
+                ErrorCode::AlreadyAnswered,
+                format!(
+                    "ask {} already has a committed final reply; duplicate reply rejected.",
+                    req.ask_id
+                ),
+            )
+            .with_stage("state")
+            .with_request_id(req.ask_id)
+            .with_operation_id(req.operation_id));
+        }
+
+        // 8. Recalculate answered ask retention (30 days from saved_at, Q10).
+        let answered_expires_at = req.now_ms.saturating_add(RETENTION_ANSWERED_MS);
+        tx.execute(
+            "UPDATE asks SET expires_at = ?1 WHERE id = ?2",
+            params![answered_expires_at, req.ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update answered expiry: {e}"),
+            )
+        })?;
+
+        // 9. Insert exactly one notification row (Q18).
+        let (notif_state, notif_error) = if ask.from_type == "agent" {
+            tx.execute(
+                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                 VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
+                params![req.ask_id, ask.from_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
+            ("pending".to_string(), None)
+        } else {
+            tx.execute(
+                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                 VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
+                params![req.ask_id, req.now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("insert management notification: {e}"),
+                )
+            })?;
+            ("skipped".to_string(), Some("no_pane".to_string()))
+        };
+
+        tx.execute(
+            "UPDATE operations SET state = 'completed', updated_at = ?1 WHERE operation_id = ?2",
+            params![req.now_ms, req.operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete reply op: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit reply tx: {e}")))?;
+
+        ask.expires_at = answered_expires_at;
+        ask.reply = Some(PersistedReplyRecord {
+            ask_id: req.ask_id.to_string(),
+            operation_id: req.operation_id.to_string(),
+            by_instance_id: req.caller_inst.instance_id.clone(),
+            by_address: req.caller_by_address.to_string(),
+            kind: req.kind,
+            body: req.body.to_string(),
+            saved_at: req.now_ms,
+        });
+        ask.notification_state = Some(notif_state);
+        ask.notification_error = notif_error;
+
+        Ok(ReplyCommitOutcome::Committed(Box::new(ask)))
+    }
+
+    /// Atomically claim a `pending` notification before invoking the host (rulings Q18).
+    /// Only the worker for which this returns `Ok(true)` may submit the reply envelope.
+    pub fn claim_notification(&mut self, ask_id: &str, now_ms: i64) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim_notification tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE notifications SET state = 'claimed', claimed_at = ?1 WHERE ask_id = ?2 AND state = 'pending'",
+                params![now_ms, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim_notification update: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("claim_notification commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Mark a `pending` notification as `skipped` without invoking the host (e.g. requester gone
+    /// or replaced, rulings Q18).
+    pub fn skip_notification(
+        &mut self,
+        ask_id: &str,
+        error_code: &str,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("skip_notification tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE notifications SET state = 'skipped', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                params![now_ms, error_code, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("skip_notification update: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("skip_notification commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Record the final outcome of a claimed notification (`delivered`, `failed`, or `unknown`,
+    /// rulings Q18).
+    pub fn finish_notification(
+        &mut self,
+        ask_id: &str,
+        state: NotificationState,
+        error_code: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_notification tx: {e}"),
+                )
+            })?;
+        tx.execute(
+            "UPDATE notifications SET state = ?1, finished_at = ?2, error_code = ?3 WHERE ask_id = ?4",
+            params![state.as_str(), now_ms, error_code, ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish_notification update: {e}"),
+            )
+        })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish_notification commit: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Fetch an instance row by `instance_id`.
+    pub fn get_instance(&self, instance_id: &str) -> Result<Option<InstanceRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![instance_id],
+                |row| {
+                    Ok(InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_instance: {e}")))
+    }
+
+    /// Fetch a workspace session row by `session_id`.
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT session_id, host, session_name, endpoint, host_generation, last_seen_at
+                 FROM workspace_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    let host_str: String = row.get(1)?;
+                    let host = if host_str == "hc" {
+                        HostKind::Hc
+                    } else {
+                        HostKind::Herdr
+                    };
+                    Ok(SessionRecord {
+                        session_id: row.get(0)?,
+                        host,
+                        session_name: row.get(2)?,
+                        endpoint: row.get(3)?,
+                        host_generation: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_session: {e}")))
+    }
+
+    /// Read-only lookup of a persisted ask alongside its delivery, reply, and notification state
+    /// (shared by #8 and #9 `get_result`).
+    pub fn get_ask_record(&self, ask_id: &str) -> Result<Option<PersistedAskRecord>, PatmatError> {
+        load_ask_in_conn(&self.conn, ask_id)
+    }
+
     /// Run retention cleanup per rulings Q10. Preserves rows referenced by foreign keys.
     pub fn run_cleanup(&mut self, now_ms: i64) -> Result<CleanupReport, PatmatError> {
         let mut report = CleanupReport::default();
@@ -1074,6 +1915,51 @@ impl Store {
                 params![tombstone_cutoff],
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tombstones: {e}")))?;
+
+        // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
+        tx.execute(
+            "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
+             SELECT a.id, ?1
+             FROM asks a
+             LEFT JOIN replies r ON r.ask_id = a.id
+             WHERE a.expires_at <= ?1 AND r.ask_id IS NULL",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("tombstone expired asks: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "DELETE FROM notifications WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask notifications: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM replies WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask replies: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM deliveries
+             WHERE message_kind = 'ask'
+               AND message_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cleanup ask deliveries: {e}"),
+            )
+        })?;
+
+        report.expired_asks = tx
+            .execute("DELETE FROM asks WHERE expires_at <= ?1", params![now_ms])
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup asks: {e}")))?;
 
         // Delete notice delivery metadata alongside expired notices (rulings Q10: 7 days).
         tx.execute(
@@ -1101,6 +1987,7 @@ impl Store {
             .execute(
                 "DELETE FROM instances
                  WHERE ended_at IS NOT NULL AND ended_at <= ?1
+                   AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
                    AND instance_id NOT IN (SELECT to_instance_id FROM asks)
                    AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
                    AND instance_id NOT IN (SELECT by_instance_id FROM replies)
@@ -1133,6 +2020,95 @@ impl Store {
         report.pruned_backups = prune_backups(&self.backup_dir, now_ms);
         Ok(report)
     }
+}
+
+fn load_ask_in_conn(
+    conn: &Connection,
+    ask_id: &str,
+) -> Result<Option<PersistedAskRecord>, PatmatError> {
+    let row_opt = conn
+        .query_row(
+            "SELECT
+                a.id, a.operation_id, a.from_type, a.from_id, a.from_connection_id,
+                a.from_conversation_id, a.from_address, a.from_session_id, a.from_pane_id,
+                a.to_instance_id, ws.host, a.to_session_id, a.to_pane_id, a.to_address,
+                a.subject, a.subject_source, a.body, a.created_at, a.expires_at,
+                COALESCE(d.state, 'unknown'), a.execution, a.acceptance,
+                r.operation_id, r.by_instance_id, r.by_address, r.kind, r.body, r.saved_at,
+                n.state, n.error_code
+             FROM asks a
+             JOIN workspace_sessions ws ON ws.session_id = a.to_session_id
+             LEFT JOIN deliveries d ON d.message_id = a.id
+             LEFT JOIN replies r ON r.ask_id = a.id
+             LEFT JOIN notifications n ON n.ask_id = a.id
+             WHERE a.id = ?1",
+            params![ask_id],
+            |row| {
+                let host_str: String = row.get(10)?;
+                let to_host = if host_str == "hc" {
+                    HostKind::Hc
+                } else {
+                    HostKind::Herdr
+                };
+                let src_str: String = row.get(15)?;
+                let subject_source = if src_str == "explicit" {
+                    SubjectSource::Explicit
+                } else {
+                    SubjectSource::Summary
+                };
+                let reply_op: Option<String> = row.get(22)?;
+                let reply = match reply_op {
+                    Some(op) => {
+                        let kind_str: String = row.get(25)?;
+                        let kind = if kind_str == "refusal" {
+                            ReplyKind::Refusal
+                        } else {
+                            ReplyKind::Answer
+                        };
+                        Some(PersistedReplyRecord {
+                            ask_id: row.get(0)?,
+                            operation_id: op,
+                            by_instance_id: row.get(23)?,
+                            by_address: row.get(24)?,
+                            kind,
+                            body: row.get(26)?,
+                            saved_at: row.get(27)?,
+                        })
+                    }
+                    None => None,
+                };
+                Ok(PersistedAskRecord {
+                    id: row.get(0)?,
+                    operation_id: row.get(1)?,
+                    from_type: row.get(2)?,
+                    from_id: row.get(3)?,
+                    from_connection_id: row.get(4)?,
+                    from_conversation_id: row.get(5)?,
+                    from_address: row.get(6)?,
+                    from_session_id: row.get(7)?,
+                    from_pane_id: row.get(8)?,
+                    to_instance_id: row.get(9)?,
+                    to_host,
+                    to_session_id: row.get(11)?,
+                    to_pane_id: row.get(12)?,
+                    to_address: row.get(13)?,
+                    subject: row.get(14)?,
+                    subject_source,
+                    body: row.get(16)?,
+                    created_at: row.get(17)?,
+                    expires_at: row.get(18)?,
+                    delivery: row.get(19)?,
+                    execution: row.get(20)?,
+                    acceptance: row.get(21)?,
+                    reply,
+                    notification_state: row.get(28)?,
+                    notification_error: row.get(29)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("load ask {ask_id}: {e}")))?;
+    Ok(row_opt)
 }
 
 /// Create a consistent SQLite online backup (including committed WAL contents) with mode `0600`.
@@ -1792,5 +2768,366 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn ask_reply_lifecycle_validation_refusal_replacement_and_expiry_tombstones() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-a".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let inc_c = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-c".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                1_000,
+                || [3u8; 16],
+            )
+            .unwrap();
+        let c = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "grok",
+                &inc_c,
+                Some("other"),
+                1_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+
+        // 1. Tx A -> Tx B -> Tx C for persistent ask (stores UNESCAPED subject per board #61).
+        let ask_adm = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_ask_1",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"{\"to\":\"db\",\"body\":\"secret-ask-body\"}",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "[pat&mat raw] \\subj",
+                    subject_source: SubjectSource::Explicit,
+                    body: "secret-ask-body",
+                    id_prefix: "web",
+                    now_ms: 2_000,
+                },
+                || Ok([0x11; 16]),
+            )
+            .unwrap();
+        let ask_id = match ask_adm {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(ask_id, "web-11111111111111111111111111111111");
+        assert!(store.claim_delivery_sending(&ask_id, 2_100).unwrap());
+        store
+            .record_ask_delivery_outcome(
+                &ask_id,
+                "op_ask_1",
+                DeliveryState::Delivered,
+                ExecutionState::Started,
+                None,
+                "{\"receipt\":true}",
+                "completed",
+                Some("{\"ok\":true}"),
+                2_200,
+            )
+            .unwrap();
+
+        let snap = store.get_ask_record(&ask_id).unwrap().unwrap();
+        assert_eq!(snap.subject, "[pat&mat raw] \\subj");
+        assert_eq!(snap.delivery, "delivered");
+        assert_eq!(snap.execution, "started");
+        assert_eq!(snap.acceptance, "unverified");
+        assert!(snap.reply.is_none());
+
+        // 2. Unlinked legacy ID & unknown ID rejected with exit 5.
+        let roster = vec![
+            RosterCandidate {
+                pane_id: "w1:p1".into(),
+                full_name: Some("web".into()),
+                short_label: None,
+                kind: "claude".into(),
+                status: "working".into(),
+                cwd: None,
+                delivery_eligible: true,
+                identity_verified: true,
+                instance_id: Some(a.instance_id.clone()),
+            },
+            RosterCandidate {
+                pane_id: "w1:p2".into(),
+                full_name: Some("db".into()),
+                short_label: None,
+                kind: "codex".into(),
+                status: "idle".into(),
+                cwd: None,
+                delivery_eligible: true,
+                identity_verified: true,
+                instance_id: Some(b.instance_id.clone()),
+            },
+        ];
+        let legacy_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_legacy",
+                ask_id: "web-00a1b2",
+                canonical_args: b"1",
+                caller_inst: &b,
+                caller_by_address: "db@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "nope",
+                now_ms: 2_300,
+            })
+            .unwrap_err();
+        assert_eq!(legacy_err.code, ErrorCode::LegacyUnlinked);
+        assert_eq!(legacy_err.exit_code, 5);
+
+        let unknown_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_unknown",
+                ask_id: "web-ffffffffffffffffffffffffffffffff",
+                canonical_args: b"2",
+                caller_inst: &b,
+                caller_by_address: "db@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "nope",
+                now_ms: 2_300,
+            })
+            .unwrap_err();
+        assert_eq!(unknown_err.code, ErrorCode::UnknownId);
+        assert_eq!(unknown_err.exit_code, 5);
+
+        // 3. Impersonator `c` -> not_recipient (exit 9), leaking ZERO ask body/subject/sender.
+        let imp_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_imp",
+                ask_id: &ask_id,
+                canonical_args: b"3",
+                caller_inst: &c,
+                caller_by_address: "other@w1:p3",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "stolen",
+                now_ms: 2_400,
+            })
+            .unwrap_err();
+        assert_eq!(imp_err.code, ErrorCode::NotRecipient);
+        assert_eq!(imp_err.exit_code, 9);
+        assert!(!imp_err.message.contains("secret-ask-body"));
+        assert!(!imp_err.message.contains("web@w1:p1"));
+
+        // 4. Wrong explicit target -> target_mismatch (exit 9).
+        let mismatch_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_mis",
+                ask_id: &ask_id,
+                canonical_args: b"4",
+                caller_inst: &b,
+                caller_by_address: "db@w1:p2",
+                explicit_target: Some("other"),
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "wrong target",
+                now_ms: 2_500,
+            })
+            .unwrap_err();
+        assert_eq!(mismatch_err.code, ErrorCode::TargetMismatch);
+        assert_eq!(mismatch_err.exit_code, 9);
+
+        // 5. Recipient renames (same incarnation -> same instance_id) and commits a refusal!
+        let b_renamed = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db-v2"),
+                2_600,
+                || [9u8; 16],
+            )
+            .unwrap();
+        assert_eq!(b_renamed.instance_id, b.instance_id);
+        let committed = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_win",
+                ask_id: &ask_id,
+                canonical_args: b"5",
+                caller_inst: &b_renamed,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: Some("web@w1:p1"),
+                live_roster: &roster,
+                kind: ReplyKind::Refusal,
+                body: "refused: out of scope",
+                now_ms: 2_700,
+            })
+            .unwrap();
+        match committed {
+            ReplyCommitOutcome::Committed(rec) => {
+                assert_eq!(rec.reply.as_ref().unwrap().kind, ReplyKind::Refusal);
+                assert_eq!(rec.notification_state.as_deref(), Some("pending"));
+                assert_eq!(rec.acceptance, "unverified");
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+
+        // 6. Second reply -> already_answered (exit 11), leaves winner intact.
+        let dup_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_dup",
+                ask_id: &ask_id,
+                canonical_args: b"6",
+                caller_inst: &b_renamed,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "second answer",
+                now_ms: 2_800,
+            })
+            .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::AlreadyAnswered);
+        assert_eq!(dup_err.exit_code, 11);
+
+        // Notification claim succeeds strictly once.
+        assert!(store.claim_notification(&ask_id, 2_850).unwrap());
+        assert!(!store.claim_notification(&ask_id, 2_860).unwrap());
+        store
+            .finish_notification(&ask_id, NotificationState::Failed, Some("blocked"), 2_900)
+            .unwrap();
+        let after_fail = store.get_ask_record(&ask_id).unwrap().unwrap();
+        assert_eq!(after_fail.notification_state.as_deref(), Some("failed"));
+        assert_eq!(after_fail.reply.unwrap().body, "refused: out of scope");
+
+        // 7. Second ask: replace recipient incarnation -> stale_instance (exit 9); expire -> tombstone -> request_expired (exit 5).
+        let ask2 = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_ask_2",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"{\"to\":\"db-v2\",\"n\":2}",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b_renamed.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db-v2@w1:p2",
+                    subject: "second ask",
+                    subject_source: SubjectSource::Summary,
+                    body: "second ask",
+                    id_prefix: "web",
+                    now_ms: 3_000,
+                },
+                || Ok([0x22; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+
+        let inc_b2 = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b-NEW".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let b_replaced = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b2,
+                Some("db-v2"),
+                3_100,
+                || [0x77; 16],
+            )
+            .unwrap();
+        assert_ne!(b_replaced.instance_id, b_renamed.instance_id);
+        let stale_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_stale",
+                ask_id: &ask2,
+                canonical_args: b"7",
+                caller_inst: &b_replaced,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "impostor replacement",
+                now_ms: 3_200,
+            })
+            .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::StaleInstance);
+        assert_eq!(stale_err.exit_code, 9);
+
+        // Expire ask2 via cleanup (> 90 days) -> tombstone created -> commit_reply returns request_expired (exit 5).
+        let report = store.run_cleanup(3_000 + 91 * DAY_MS).unwrap();
+        assert!(report.expired_asks >= 1);
+        let exp_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_exp",
+                ask_id: &ask2,
+                canonical_args: b"8",
+                caller_inst: &b_replaced,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "too late",
+                now_ms: 3_000 + 92 * DAY_MS,
+            })
+            .unwrap_err();
+        assert_eq!(exp_err.code, ErrorCode::RequestExpired);
+        assert_eq!(exp_err.exit_code, 5);
     }
 }

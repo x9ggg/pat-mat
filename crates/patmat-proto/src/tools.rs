@@ -100,24 +100,30 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "reply",
-            "description": "Deliver the final result of an ask back to the asker.",
+            "description": "Deliver the final result (or refusal) of an ask back to the asker.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["to", "re", "body"],
+                "required": ["re", "body"],
                 "properties": {
-                    "to": {
-                        "type": "string",
-                        "description": "Reply address from the ask footer (e.g. name@pane)."
-                    },
                     "re": {
                         "type": "string",
                         "pattern": "^\\S+$",
+                        "maxLength": 128,
                         "description": "Ask id from the ask header."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Optional legacy reply address from the ask footer (verified against the original asker)."
                     },
                     "body": {
                         "type": "string",
                         "description": "Outcome first, then evidence (paths, diffs, checks) and open risks/blockers."
+                    },
+                    "refuse": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Mark this final reply as an explicit refusal."
                     }
                 }
             }
@@ -244,5 +250,15 @@ mod tests {
         assert!(kinds.contains(&"antigravity"));
         assert!(kinds.contains(&"antigravity-cli"));
         assert!(!kinds.contains(&"dsh"));
+
+        // Q15: reply requires only ["re", "body"]; "to" is optional and "refuse" is boolean.
+        let reply = arr.iter().find(|t| t["name"] == "reply").unwrap();
+        assert_eq!(reply["inputSchema"]["required"], json!(["re", "body"]));
+        assert_eq!(reply["inputSchema"]["properties"]["re"]["maxLength"], 128);
+        assert_eq!(
+            reply["inputSchema"]["properties"]["refuse"]["type"],
+            "boolean"
+        );
+        assert_eq!(reply["inputSchema"]["properties"]["to"]["type"], "string");
     }
 }

@@ -177,16 +177,16 @@ test_ask_reply_tell_and_guards() {
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply tool (to=web@w1:p1, re="
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "patmat reply web@w1:p1 --re "
 
-  # Self-messaging must be blocked (both by full name and by --name label)
+  # Self-messaging must be blocked with Q20 exit 2 (self_target) (both by full name and by --name label)
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" ask web <<<'hello self' 2>&1) || rc=$?
-  assert_eq 1 "$rc" "self-ask should fail"
+  assert_eq 2 "$rc" "self-ask should fail with Q20 exit 2 (self_target)"
   assert_contains "$out" "Cannot send a message to yourself"
 
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" ask "前端" <<<'hello self by label' 2>&1) || rc=$?
-  assert_eq 1 "$rc" "self-ask via --name label should fail"
+  assert_eq 2 "$rc" "self-ask via --name label should fail with Q20 exit 2 (self_target)"
   assert_contains "$out" "Cannot send a message to yourself"
 
   # Resolving a peer by unique --name label ("数据库" -> db) succeeds automatically
@@ -195,18 +195,18 @@ test_ask_reply_tell_and_guards() {
   assert_contains "$out" "Delivered tell web-"
   assert_contains "$out" "→ db (codex, idle)"
 
-  # Reply rejects whitespace in --re and missing value cleanly (no bash line number)
+  # Reply rejects whitespace in --re (exit 2 invalid_id) and missing value (exit 2 usage) cleanly (no bash line number)
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" reply db --re "bad id" <<<'ok' 2>&1) || rc=$?
-  assert_eq 1 "$rc"
+  assert_eq 2 "$rc" "whitespace in --re must fail with Q20 exit 2 (invalid_id)"
   assert_contains "$out" "must not contain whitespace"
 
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" reply db --re 2>&1 <<<'ok') || rc=$?
-  assert_eq 1 "$rc"
-  assert_contains "$out" "patmat: --re needs a value"
+  assert_eq 2 "$rc" "missing --re value must fail with Q20 exit 2 (usage)"
+  assert_contains "$out" "--re needs a value"
   assert_not_contains "$out" "line "
 
   # Q17: Stalled prompt that advanced state_change_seq is delivery_unknown (exit 7), NEVER Delivered, with zero retry

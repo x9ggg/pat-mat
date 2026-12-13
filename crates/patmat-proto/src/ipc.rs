@@ -1,6 +1,7 @@
 //! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
+use patmat_core::envelope::SubjectSource;
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
@@ -367,6 +368,142 @@ impl TellResult {
     /// Baseline one-line confirmation printed by `patmat tell` when delivery is confirmed.
     pub fn cli_line(&self) -> String {
         format!("Delivered tell {} → {}.", self.id, self.to_brief)
+    }
+}
+
+/// Arguments for the `ask` IPC method (Issue #8; rulings Q5, Q8, Q14, Q16, Q19).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskArgs {
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body: String,
+}
+
+/// Arguments for the `reply` IPC method (Issue #8; rulings Q15, Q18, Q19, Q29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyArgs {
+    pub re: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub refuse: bool,
+}
+
+/// Original requester metadata in the Q16 standard request record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskFromInfo {
+    #[serde(rename = "type")]
+    pub from_type: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Original recipient metadata in the Q16 standard request record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskToInfo {
+    pub instance_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub pane_id: String,
+    pub address: String,
+}
+
+/// Committed final reply metadata in the Q16 standard request record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyInfo {
+    pub kind: String,
+    pub by_instance_id: String,
+    pub by_address: String,
+    pub body: String,
+    pub saved_at: i64,
+}
+
+/// Standard Q16 request record shared by `ask`, `reply`, and (#9) `get_result`.
+///
+/// Independently records `delivery`, `execution`, `answer`, `acceptance`, and `notification`
+/// (rulings Q16, Q17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestRecord {
+    pub id: String,
+    pub operation_id: String,
+    pub from: AskFromInfo,
+    pub to: AskToInfo,
+    pub subject: String,
+    pub subject_source: SubjectSource,
+    pub created_at: i64,
+    pub delivery: String,
+    pub execution: String,
+    pub answer: String,
+    pub acceptance: String,
+    pub reply: Option<ReplyInfo>,
+    pub notification: Option<String>,
+    pub timed_out: bool,
+}
+
+/// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskResult {
+    #[serde(flatten)]
+    pub record: RequestRecord,
+    pub to_brief: String,
+}
+
+impl AskResult {
+    /// Baseline one-line confirmation printed by `patmat ask` when delivery is confirmed.
+    pub fn cli_line(&self) -> String {
+        format!(
+            "Delivered ask {} → {}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
+            self.record.id, self.to_brief, self.record.id
+        )
+    }
+}
+
+/// Result returned by the `reply` IPC method (Issue #8; rulings Q15, Q16, Q18, Q20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyResult {
+    #[serde(flatten)]
+    pub record: RequestRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_brief: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl ReplyResult {
+    /// Human-facing confirmation printed by `patmat reply` (baseline phrase when delivered, Q18
+    /// warning when saved durably without confirmed notification).
+    pub fn cli_line(&self) -> String {
+        if self.record.notification.as_deref() == Some("delivered") {
+            format!(
+                "Delivered reply {} → {}.",
+                self.record.id,
+                self.to_brief
+                    .as_deref()
+                    .unwrap_or(&self.record.from.address)
+            )
+        } else if self.record.from.from_type == "management" {
+            format!(
+                "Saved reply {}. The management requester can retrieve it with patmat result {}.",
+                self.record.id, self.record.id
+            )
+        } else {
+            format!(
+                "Saved reply {}. Notification failed. The requester can retrieve it with patmat result {}.",
+                self.record.id, self.record.id
+            )
+        }
     }
 }
 

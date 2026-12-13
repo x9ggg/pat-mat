@@ -106,13 +106,15 @@ test_mcp_schema_and_runtime_contract_sync() {
     )
   ' <<<"$tools" >/dev/null || fail "MCP tool schemas failed structural validation"
 
-  # NAME_RE in scripts/patmat must match full_name.pattern on card and spawn, and name.maxLength must be 12.
-  name_re=$(awk -F"'" '/^NAME_RE=/ { print $2; exit }' "$REPO_ROOT/scripts/patmat")
-  assert_eq "$name_re" "$(jq -r '.[] | select(.name=="card") | .inputSchema.properties.full_name.pattern' <<<"$tools")" "card.full_name.pattern must match NAME_RE"
-  assert_eq "$name_re" "$(jq -r '.[] | select(.name=="spawn") | .inputSchema.properties.full_name.pattern' <<<"$tools")" "spawn.full_name.pattern must match NAME_RE"
+  # FULL_NAME_PATTERN in patmat-proto/src/tools.rs must match full_name.pattern on card and spawn, and name.maxLength must be 12.
+  name_re=$(awk -F'"' '/^pub const FULL_NAME_PATTERN:/ { print $2; exit }' "$REPO_ROOT/crates/patmat-proto/src/tools.rs")
+  assert_eq "$name_re" "$(jq -r '.[] | select(.name=="card") | .inputSchema.properties.full_name.pattern' <<<"$tools")" "card.full_name.pattern must match FULL_NAME_PATTERN"
+  assert_eq "$name_re" "$(jq -r '.[] | select(.name=="spawn") | .inputSchema.properties.full_name.pattern' <<<"$tools")" "spawn.full_name.pattern must match FULL_NAME_PATTERN"
   assert_eq "12" "$(jq -r '.[] | select(.name=="card") | .inputSchema.properties.name.maxLength' <<<"$tools")" "card.name.maxLength must be 12"
   assert_eq "12" "$(jq -r '.[] | select(.name=="spawn") | .inputSchema.properties.name.maxLength' <<<"$tools")" "spawn.name.maxLength must be 12"
   assert_eq '^\S+$' "$(jq -r '.[] | select(.name=="reply") | .inputSchema.properties.re.pattern' <<<"$tools")" "reply.re.pattern must forbid whitespace"
+  assert_eq '["re","body"]' "$(jq -c '.[] | select(.name=="reply") | .inputSchema.required' <<<"$tools")" "reply MCP schema must require only re and body (Q15)"
+  assert_eq "boolean" "$(jq -r '.[] | select(.name=="reply") | .inputSchema.properties.refuse.type' <<<"$tools")" "reply MCP schema must declare boolean refuse (Q15)"
 
   # Tool names in mcp_tools() must match MCP_CALL branches 1-to-1.
   mcp_names=$(jq -r '.[].name' <<<"$tools" | sort -u)
@@ -151,15 +153,26 @@ test_mcp_schema_and_runtime_contract_sync() {
 }
 
 test_cross_file_hc_and_mod_js_parity() {
-  local sh_ttl js_ttl_expr js_ttl sh_shell_re js_shell_re
-  sh_ttl=$(awk -F'[= ]' '/^DOING_TTL_MS=/ { print $2; exit }' "$REPO_ROOT/scripts/patmat")
+  local rust_ttl js_ttl_expr js_ttl rust_shells js_shells
+  rust_ttl=$(awk '/^pub const DOING_TTL_MS:/ { gsub(/[^0-9]/, "", $NF); print $NF; exit }' "$REPO_ROOT/crates/patmat-core/src/lib.rs")
   js_ttl_expr=$(awk -F'=' '/^const DOING_TTL_MS =/ { sub(/;.*/, "", $2); print $2; exit }' "$REPO_ROOT/mods/patmat/main.js")
   js_ttl=$(( js_ttl_expr ))
-  assert_eq "$sh_ttl" "$js_ttl" "DOING_TTL_MS must match between scripts/patmat and mods/patmat/main.js"
+  assert_eq "$rust_ttl" "$js_ttl" "DOING_TTL_MS must match between patmat-core and mods/patmat/main.js"
 
-  sh_shell_re=$(awk -F'"' '/test\("\^\(sh\|/ { print $2; exit }' "$REPO_ROOT/scripts/patmat")
-  js_shell_re=$(awk -F'/' '/^const SHELL_RE =/ { print $2; exit }' "$REPO_ROOT/mods/patmat/main.js")
-  assert_eq "$sh_shell_re" "$js_shell_re" "shell detection regex must match between HC_AGENT and mods/patmat/main.js"
+  rust_shells=$(awk '
+    /^pub const SHELL_NAMES:/ { on = 1; next }
+    on && /^\];/ { exit }
+    on {
+      line = $0
+      while (match(line, /"[a-z]+"/)) {
+        print substr(line, RSTART + 1, RLENGTH - 2)
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }
+  ' "$REPO_ROOT/crates/patmat-core/src/identity.rs" | sort -u | tr '\n' '|')
+  js_shells=$(awk -F'/' '/^const SHELL_RE =/ { print $2; exit }' "$REPO_ROOT/mods/patmat/main.js" \
+    | sed -E 's/^\^\(//; s/\)\$$//' | tr '|' '\n' | sort -u | tr '\n' '|')
+  assert_eq "$rust_shells" "$js_shells" "shell detection list must match between patmat-core SHELL_NAMES and mods/patmat/main.js"
 }
 
 test_pointer_skill_and_markdown_links() {
@@ -216,17 +229,14 @@ test_pointer_skill_and_markdown_links() {
 }
 
 test_host_calls_stay_in_the_host_adapter() {
-  # CLI and MCP reach herdr / hc only through the host adapter section, the seam the Daemon (#6) replaces.
-  local f="$REPO_ROOT/scripts/patmat" markers leaks
-  markers=$(grep -cE '^# (>>>|<<<) host adapter$' "$f" || true)
-  assert_eq 2 "$markers" "scripts/patmat must have exactly one host adapter section"
+  # Q3: All collaboration commands (who, card, ask, reply, tell, spawn, dismiss) are migrated to
+  # the resident Rust daemon; scripts/patmat must contain ZERO direct host collaboration paths.
+  local f="$REPO_ROOT/scripts/patmat" leaks
   leaks=$(awk '
-    /^# >>> host adapter$/ { on = 1; next }
-    /^# <<< host adapter$/ { on = 0; next }
-    on || /^[[:space:]]*#/ { next }
-    /herdr_call|hc_call|hc_get_agent|find_codex_pane|\$BACKEND|\$\{BACKEND/ { print FILENAME ":" NR ": " $0 }
+    /^[[:space:]]*#/ { next }
+    /herdr_call|hc_call|hc_get_agent|host_roster|host_agent|host_deliver|host_self|find_codex_pane|HC_AGENT|new_id\(|herdr agent |hc send |hc connect|hc run / { print FILENAME ":" NR ": " $0 }
   ' "$f")
-  [ -z "$leaks" ] || fail "host calls outside the host adapter section: $leaks"
+  [ -z "$leaks" ] || fail "direct host collaboration calls remain in scripts/patmat: $leaks"
 }
 
 echo "Running static lint & cross-file contract tests..."

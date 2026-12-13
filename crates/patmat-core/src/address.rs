@@ -367,6 +367,136 @@ pub fn resolve_target<'a>(
     Ok(matched)
 }
 
+/// Validate a legacy explicit reply target (`patmat reply <target> --re <id>` or MCP `reply{to,re}`)
+/// against the recorded original requester (rulings Q15):
+/// - Accept the exact stored full name, pane, qualified address, or management reply address.
+/// - Accept a current live address that resolves uniquely to the original requester instance.
+/// - An original qualified address remains valid as a historical assertion after a rename.
+/// - If a supplied unqualified name currently identifies a different live instance, return `target_mismatch`.
+/// - Never derive the actual notification destination from the supplied text.
+pub fn validate_legacy_reply_target(
+    explicit_target: &str,
+    from_type: &str,
+    from_id: &str,
+    from_address: &str,
+    from_pane_id: Option<&str>,
+    live_roster: &[RosterCandidate],
+) -> Result<(), PatmatError> {
+    let query = parse_target(explicit_target)?;
+
+    if from_type == "management" {
+        if explicit_target == from_address || explicit_target == from_id {
+            return Ok(());
+        }
+        return Err(PatmatError::new(
+            ErrorCode::TargetMismatch,
+            format!(
+                "explicit reply target {explicit_target} does not match the original requester of this ask; no reply was saved or delivered."
+            ),
+        )
+        .with_stage("identity")
+        .with_target(explicit_target));
+    }
+
+    let original_full_name = from_address
+        .split_once('@')
+        .map(|(n, _)| n)
+        .filter(|s| !s.is_empty());
+
+    match query {
+        TargetQuery::Qualified { full_name, pane_id } => {
+            // 1. Live qualified address uniquely pointing to the original sender instance.
+            if let Some(live) = live_roster.iter().find(|c| c.pane_id == pane_id) {
+                if live.instance_id.as_deref() == Some(from_id)
+                    && live.full_name.as_deref() == Some(full_name)
+                {
+                    return Ok(());
+                }
+            }
+            // 2. Exact historical qualified address stored on the ask (remains valid after rename or exit).
+            if explicit_target == from_address {
+                return Ok(());
+            }
+            Err(PatmatError::new(
+                ErrorCode::TargetMismatch,
+                format!(
+                    "explicit reply target {explicit_target} does not match the original requester; the message was not delivered."
+                ),
+            )
+            .with_stage("identity")
+            .with_target(explicit_target))
+        }
+        TargetQuery::Unqualified(tok) => {
+            // 1. Live pane match: if a live pane exists with this ID, it MUST be the original sender instance.
+            if let Some(by_pane) = live_roster.iter().find(|c| c.pane_id == tok) {
+                if by_pane.instance_id.as_deref() == Some(from_id) {
+                    return Ok(());
+                }
+                return Err(PatmatError::new(
+                    ErrorCode::TargetMismatch,
+                    format!(
+                        "explicit reply target {explicit_target} currently identifies a different live agent; the message was not delivered."
+                    ),
+                )
+                .with_stage("identity")
+                .with_target(explicit_target));
+            }
+
+            // 2. Live full-name match: if any live agent has this name, it MUST uniquely be the original sender.
+            let by_name: Vec<&RosterCandidate> = live_roster
+                .iter()
+                .filter(|c| c.full_name.as_deref() == Some(tok))
+                .collect();
+            if !by_name.is_empty() {
+                if by_name.len() == 1 && by_name[0].instance_id.as_deref() == Some(from_id) {
+                    return Ok(());
+                }
+                return Err(PatmatError::new(
+                    ErrorCode::TargetMismatch,
+                    format!(
+                        "explicit reply target {explicit_target} currently identifies a different or ambiguous live agent; the message was not delivered."
+                    ),
+                )
+                .with_stage("identity")
+                .with_target(explicit_target));
+            }
+
+            // 3. Live short-label match: if any live agent has this label, it MUST uniquely be the original sender.
+            let by_short: Vec<&RosterCandidate> = live_roster
+                .iter()
+                .filter(|c| c.short_label.as_deref() == Some(tok))
+                .collect();
+            if !by_short.is_empty() {
+                if by_short.len() == 1 && by_short[0].instance_id.as_deref() == Some(from_id) {
+                    return Ok(());
+                }
+                return Err(PatmatError::new(
+                    ErrorCode::TargetMismatch,
+                    format!(
+                        "explicit reply target {explicit_target} currently identifies a different or ambiguous live agent; the message was not delivered."
+                    ),
+                )
+                .with_stage("identity")
+                .with_target(explicit_target));
+            }
+
+            // 4. Historical fallback when the original sender renamed or went offline and no other live agent holds `tok`.
+            if from_pane_id == Some(tok) || original_full_name == Some(tok) || from_address == tok {
+                return Ok(());
+            }
+
+            Err(PatmatError::new(
+                ErrorCode::TargetMismatch,
+                format!(
+                    "explicit reply target {explicit_target} does not match the original requester; the message was not delivered."
+                ),
+            )
+            .with_stage("identity")
+            .with_target(explicit_target))
+        }
+    }
+}
+
 fn format_candidate_list(cands: &[&RosterCandidate]) -> String {
     cands
         .iter()
@@ -509,6 +639,118 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::SelfTarget
+        );
+    }
+
+    #[test]
+    fn validates_legacy_reply_target_across_rename_replacement_and_offline() {
+        // Original requester was i_1 (web@w1:p1), later renamed to frontend@w1:p1,
+        // and a NEW live instance i_9 on w1:p9 took the unqualified name "web".
+        let roster = vec![
+            cand("w1:p1", Some("frontend"), Some("新前端"), "/tmp/web", "i_1"),
+            cand("w1:p2", Some("db"), Some("数据库"), "/tmp/db", "i_2"),
+            cand("w1:p9", Some("web"), Some("旧名新人"), "/tmp/new", "i_9"),
+        ];
+
+        // Historical qualified address remains valid after rename (Q15).
+        assert!(
+            validate_legacy_reply_target(
+                "web@w1:p1",
+                "agent",
+                "i_1",
+                "web@w1:p1",
+                Some("w1:p1"),
+                &roster,
+            )
+            .is_ok()
+        );
+        // Current live addresses uniquely resolving to i_1 are valid.
+        for ok_target in ["frontend@w1:p1", "frontend", "w1:p1", "新前端"] {
+            assert!(
+                validate_legacy_reply_target(
+                    ok_target,
+                    "agent",
+                    "i_1",
+                    "web@w1:p1",
+                    Some("w1:p1"),
+                    &roster,
+                )
+                .is_ok(),
+                "expected {ok_target} to match original requester i_1"
+            );
+        }
+        // Unqualified "web" now identifies a DIFFERENT live instance i_9 -> target_mismatch!
+        assert_eq!(
+            validate_legacy_reply_target(
+                "web",
+                "agent",
+                "i_1",
+                "web@w1:p1",
+                Some("w1:p1"),
+                &roster
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::TargetMismatch
+        );
+        // Wrong target -> target_mismatch.
+        for bad in ["db", "w1:p2", "db@w1:p2", "web@w1:p9", "nobody"] {
+            assert_eq!(
+                validate_legacy_reply_target(
+                    bad,
+                    "agent",
+                    "i_1",
+                    "web@w1:p1",
+                    Some("w1:p1"),
+                    &roster,
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::TargetMismatch,
+                "expected {bad} to fail with target_mismatch"
+            );
+        }
+
+        // Offline original requester: historical name, pane, and qualified address all remain valid.
+        let offline_roster = vec![cand("w1:p2", Some("db"), Some("数据库"), "/tmp/db", "i_2")];
+        for ok_hist in ["web@w1:p1", "web", "w1:p1"] {
+            assert!(
+                validate_legacy_reply_target(
+                    ok_hist,
+                    "agent",
+                    "i_1",
+                    "web@w1:p1",
+                    Some("w1:p1"),
+                    &offline_roster,
+                )
+                .is_ok()
+            );
+        }
+
+        // Management requester: only exact management address or principal ID matches.
+        assert!(
+            validate_legacy_reply_target(
+                "mgr:codex-desktop#c_111",
+                "management",
+                "mgr:codex-desktop",
+                "mgr:codex-desktop#c_111",
+                None,
+                &roster,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_legacy_reply_target(
+                "frontend",
+                "management",
+                "mgr:codex-desktop",
+                "mgr:codex-desktop#c_111",
+                None,
+                &roster,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::TargetMismatch
         );
     }
 }

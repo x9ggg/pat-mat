@@ -112,14 +112,28 @@ EOF
   [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail for tell"
   assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI tell must not fall back"
 
-  out=$(printf '%s\n%s\n%s\n' \
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" ask db <<<'hi' 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail for ask"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI ask must not fall back"
+
+  rc=0
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" reply web-00000a <<<'hi' 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "unsafe socket dir must fail for reply"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon CLI reply must not fall back"
+
+  out=$(printf '%s\n%s\n%s\n%s\n%s\n' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{"json":true}}}' \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"card","arguments":{"role":"x"}}}' \
     '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"hi"}}}' \
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","body":"hi"}}}' \
+    '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"reply","arguments":{"re":"web-00000a","body":"hi"}}}' \
     | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
       PATMAT_SOCKET="$bad_sock" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
-  assert_eq "3" "$(jq -s 'map(select(.result.isError == true)) | length' <<<"$out")" "unreachable daemon MCP who/card/tell must all fail"
-  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon MCP who/card/tell must not fall back to direct herdr"
+  assert_eq "5" "$(jq -s 'map(select(.result.isError == true)) | length' <<<"$out")" "unreachable daemon MCP who/card/tell/ask/reply must all fail"
+  assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "unreachable daemon MCP who/card/tell/ask/reply must not fall back to direct herdr"
 
   rm -rf "$bad_sock_dir"
 }

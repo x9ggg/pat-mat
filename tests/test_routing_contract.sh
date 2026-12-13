@@ -124,7 +124,7 @@ ask_from() {
   via "$entry" "$pane" ask "$to" <<<"ask via $entry to $to"
   assert_eq 0 "$RC" "ask via $entry to $to failed: $OUT" || return 1
   ASK_ID=$(sed -n 's/^Delivered ask \([^ ]*\) → .*/\1/p' <<<"$OUT")
-  [[ "$ASK_ID" =~ ^${sender}-[0-9a-f]{6}$ ]] || fail "ask via $entry: id [$ASK_ID] is not ${sender}-<6 hex> in: $OUT"
+  [[ "$ASK_ID" =~ ^${sender}-[0-9a-f]{32}$ ]] || fail "ask via $entry: id [$ASK_ID] is not ${sender}-<32 hex> (Q14) in: $OUT"
   assert_eq $((n + 1)) "$(deliveries)" "ask via $entry to $to: exactly one delivery"
   assert_eq "$target_pane" "$(last_delivery pane)" "ask via $entry to $to: delivered pane"
   text=$(last_delivery text)
@@ -189,6 +189,27 @@ check_round_trips() {
       ask_from "$a" "$ASKER_PANE" "$form" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
     done
   done
+  # Q15 ID-only CLI (`patmat reply <id>`) and ID-only MCP refusal (`{re, body, refuse: true}`)
+  local id_cli id_mcp n
+  ask_from cli "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
+  id_cli=$ASK_ID
+  host_env "$PEER_PANE"
+  n=$(deliveries)
+  OUT=$(env "${ENV_ARGS[@]}" "$PATMAT" reply "$id_cli" <<<'id-only cli answer' 2>&1) || fail "ID-only CLI reply failed: $OUT"
+  assert_contains "$OUT" "Delivered reply $id_cli → " "ID-only CLI reply"
+  assert_eq $((n + 1)) "$(deliveries)" "ID-only CLI reply delivers once"
+  assert_eq "$ASKER_PANE" "$(last_delivery pane)" "ID-only CLI reply lands in asker's pane"
+
+  ask_from mcp "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
+  id_mcp=$ASK_ID
+  host_env "$PEER_PANE"
+  n=$(deliveries)
+  mcp_result "$(mcp_request reply "$(jq -cn --arg re "$id_mcp" '{re: $re, body: "refused via mcp", refuse: true}')" | env "${ENV_ARGS[@]}" "$PATMAT" mcp)"
+  assert_eq 0 "$RC" "ID-only MCP refusal failed: $OUT"
+  assert_contains "$OUT" "Delivered reply $id_mcp → " "ID-only MCP refusal"
+  assert_eq $((n + 1)) "$(deliveries)" "ID-only MCP refusal delivers once"
+  assert_eq "$ASKER_PANE" "$(last_delivery pane)" "ID-only MCP refusal lands in asker's pane"
+  assert_contains "$(last_delivery text)" "refusal reply" "ID-only MCP refusal marks refusal in envelope"
 }
 
 test_herdr_cli_and_mcp_route_alike() {
@@ -211,17 +232,38 @@ check_no_misdelivery() {
     refused "$e" "$ASKER_PANE" tell "nobody@$SHELL_PANE" "is not on the roster"
     # fullname@pane where that pane now holds someone else.
     refused "$e" "$ASKER_PANE" ask "someone@$PEER_PANE" "Pane $PEER_PANE is now $PEER, not someone"
-    refused "$e" "$ASKER_PANE" reply "someone@$PEER_PANE" "the message was not delivered"
+    # Q29: unrecorded legacy 6-hex ask ID is rejected with legacy_unlinked and zero delivery.
+    refused "$e" "$ASKER_PANE" reply "someone@$PEER_PANE" "legacy_unlinked"
     # Ambiguous names never pick one.
     refused "$e" "$ASKER_PANE" ask "$AMBIGUOUS" "$AMBIGUOUS_ERR"
-    refused "$e" "$ASKER_PANE" reply "$AMBIGUOUS" "$AMBIGUOUS_ERR"
+  done
+  # Real recorded ask: wrong/ambiguous explicit target on reply -> target_mismatch (zero delivery).
+  ask_from cli "$ASKER_PANE" "$PEER" "$ASKER" "$ASKER_PANE" "$PEER_PANE" || return 1
+  local recorded_id=$ASK_ID n
+  for e in cli mcp; do
+    n=$(deliveries)
+    via "$e" "$PEER_PANE" reply "someone@$ASKER_PANE" "$recorded_id" <<<"wrong target"
+    [ "$RC" -ne 0 ] || fail "reply via $e with mismatched target must fail"
+    assert_contains "$OUT" "target_mismatch" "reply via $e mismatched target"
+    assert_eq "$n" "$(deliveries)" "mismatched reply via $e must deliver nothing"
+
+    via "$e" "$PEER_PANE" reply "$AMBIGUOUS" "$recorded_id" <<<"ambiguous target"
+    [ "$RC" -ne 0 ] || fail "reply via $e with ambiguous wrong target must fail"
+    assert_contains "$OUT" "target_mismatch" "reply via $e ambiguous wrong target"
+    assert_eq "$n" "$(deliveries)" "ambiguous wrong reply via $e must deliver nothing"
   done
   # A recipient stopped at a prompt does not get the text typed into that prompt.
   printf 'blocked\n' >"$MOCK_STATE/$BLOCK_FILE"
   for e in cli mcp; do
     refused "$e" "$ASKER_PANE" ask "$PEER" "stopped at a confirmation or question prompt (blocked)"
-    refused "$e" "$PEER_PANE" reply "$ASKER@$ASKER_PANE" "stopped at a confirmation or question prompt (blocked)"
   done
+  # Q18: when the original requester is blocked at notification time, reply STILL commits durably
+  # (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
+  n=$(deliveries)
+  via cli "$PEER_PANE" reply "$ASKER@$ASKER_PANE" "$recorded_id" <<<"saved while asker blocked"
+  assert_eq 0 "$RC" "reply with blocked requester must still commit durably (Q18): $OUT"
+  assert_contains "$OUT" "Saved reply $recorded_id. Notification failed." "Q18 blocked notification warning"
+  assert_eq "$n" "$(deliveries)" "blocked requester must receive zero notification deliveries"
 }
 
 test_herdr_no_misdelivery() {
@@ -290,9 +332,9 @@ test_herdr_codex_first_claim_then_found_by_thread() {
   use_herdr
   cat >"$MOCK_STATE/agents.json" <<'EOF'
 {"result":{"agents":[
-  {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":1,"tokens":{"name":"db"}},
-  {"pane_id":"w1:p3","name":"cx-a","agent":"codex","agent_status":"idle","cwd":"/tmp/a","tab_id":"t3","state_change_seq":1,"tokens":{"name":"cx-a","sid":"thread-a"}},
-  {"pane_id":"w1:p5","name":"cx-new","agent":"codex","agent_status":"working","cwd":"/tmp/new","tab_id":"t5","state_change_seq":1,"tokens":{}}
+  {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":1,"agent_session":{"value":"sess-fc-2"},"tokens":{"name":"db"}},
+  {"pane_id":"w1:p3","name":"cx-a","agent":"codex","agent_status":"idle","cwd":"/tmp/a","tab_id":"t3","state_change_seq":1,"agent_session":{"value":"sess-fc-3"},"tokens":{"name":"cx-a","sid":"thread-a"}},
+  {"pane_id":"w1:p5","name":"cx-new","agent":"codex","agent_status":"working","cwd":"/tmp/new","tab_id":"t5","state_change_seq":1,"agent_session":{"value":"sess-fc-5"},"tokens":{}}
 ]}}
 EOF
   # The only working Codex session is the caller: it claims w1:p5 for its thread.
@@ -332,9 +374,10 @@ test_herdr_codex_unplaceable_thread_fails_closed() {
 
 test_hc_codex_terminals_are_isolated() {
   use_hc
-  # In the Herdr app each terminal names itself in HC_TERMINAL_ID; a Codex thread id changes nothing.
+  # In the Herdr app each terminal names itself in HC_TERMINAL_ID; a Codex thread id changes nothing on a Codex terminal.
   EXTRA_ENV=(CODEX_THREAD_ID=thread-x)
   ask_from cli t2 app api t2 t1 || return 1
+  EXTRA_ENV=()
   reply_from cli t1 app t2 || return 1
   MCP_THREAD=thread-y
   ask_from mcp t2 app api t2 t1 || return 1

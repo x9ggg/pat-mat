@@ -34,6 +34,84 @@ impl ExecutionState {
     }
 }
 
+/// Persisted answer state dimension (rulings Q17). Derived from presence of a unique final reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerState {
+    Pending,
+    Answered,
+}
+
+impl AnswerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnswerState::Pending => "pending",
+            AnswerState::Answered => "answered",
+        }
+    }
+}
+
+/// Persisted acceptance state dimension (rulings Q17). Phase 1 ALWAYS writes `unverified`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceState {
+    Unverified,
+    Accepted,
+    Rejected,
+}
+
+impl AcceptanceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AcceptanceState::Unverified => "unverified",
+            AcceptanceState::Accepted => "accepted",
+            AcceptanceState::Rejected => "rejected",
+        }
+    }
+}
+
+/// Kind of final reply stored in `replies.kind` (rulings Q15). Both close the ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyKind {
+    Answer,
+    Refusal,
+}
+
+impl ReplyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplyKind::Answer => "answer",
+            ReplyKind::Refusal => "refusal",
+        }
+    }
+}
+
+/// Notification delivery state stored in `notifications.state` (rulings Q17, Q18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationState {
+    Pending,
+    Claimed,
+    Delivered,
+    Failed,
+    Unknown,
+    Skipped,
+}
+
+impl NotificationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotificationState::Pending => "pending",
+            NotificationState::Claimed => "claimed",
+            NotificationState::Delivered => "delivered",
+            NotificationState::Failed => "failed",
+            NotificationState::Unknown => "unknown",
+            NotificationState::Skipped => "skipped",
+        }
+    }
+}
+
 /// Guidance strings prescribed by rulings Q17.
 pub const GUIDANCE_FAILED: &str =
     "The host rejected delivery. Resolve the reported cause before submitting again.";
