@@ -1231,43 +1231,54 @@ pub fn screen_contains_delivered_reply(screen: &str, ask_id: &str, reply_token: 
     let norm = normalize_ws(screen);
     let header = format!("[pat&mat reply {ask_id}] from=");
     if let Some(pos) = norm.find(&header) {
-        if norm[pos..].contains(reply_token)
-            || contains_token_wrap_resilient(
-                &screen[screen.len().min(pos).min(screen.len())..],
-                reply_token,
-            )
-        {
+        if norm[pos..].contains(reply_token) {
+            return true;
+        }
+    }
+    // Check wrap-resilient token matching strictly inside `clean` AFTER locating `header` in
+    // `clean` itself (never slice `screen` using a byte offset computed on `norm`!).
+    let clean = strip_ansi_csi(screen);
+    if let Some(pos) = clean.find(&header) {
+        if contains_token_wrap_resilient(&clean[pos..], reply_token) {
             return true;
         }
     }
     // Handle soft-wrapped `ask_id` inside `[pat&mat reply <wrapped_ask_id>] from=` on narrow TTYs
     // (still strictly requiring `from=` immediately after the closing `]` and `reply_token` AFTER it).
-    let clean = strip_ansi_csi(screen);
     let mut unwrapped = String::with_capacity(clean.len());
-    let mut lines = clean.lines().peekable();
-    while let Some(line) = lines.next() {
+    let mut prev_ended_with_id_char = false;
+    let mut first_line = true;
+    for line in clean.lines() {
         let trimmed_end = line.trim_end_matches([' ', '\t', '\r']);
-        unwrapped.push_str(trimmed_end);
-        if let Some(next_line) = lines.peek() {
-            let trimmed_next = next_line.trim_start_matches([' ', '\t']);
+        if first_line {
+            unwrapped.push_str(trimmed_end);
+            first_line = false;
+        } else {
+            let trimmed_next = trimmed_end.trim_start_matches([' ', '\t']);
             let trimmed_next = trimmed_next
                 .strip_prefix('│')
                 .or_else(|| trimmed_next.strip_prefix('┃'))
+                .or_else(|| trimmed_next.strip_prefix('▎'))
+                .or_else(|| trimmed_next.strip_prefix('▏'))
                 .or_else(|| trimmed_next.strip_prefix('›'))
+                .or_else(|| trimmed_next.strip_prefix('>'))
                 .unwrap_or(trimmed_next)
                 .trim_start_matches([' ', '\t']);
-            let prev_is_id_char = trimmed_end
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            let next_is_id_char = trimmed_next
+            let next_starts_with_id_char = trimmed_next
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            if !(prev_is_id_char && next_is_id_char) {
+            if prev_ended_with_id_char && next_starts_with_id_char {
+                unwrapped.push_str(trimmed_next);
+            } else {
                 unwrapped.push(' ');
+                unwrapped.push_str(trimmed_end);
             }
         }
+        prev_ended_with_id_char = trimmed_end
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     }
     let norm_u = normalize_ws(&unwrapped);
     if let Some(pos) = norm_u.find(&header) {
@@ -4367,7 +4378,15 @@ fn run_scenario_4_stop_waiter(
     let mut cancellation_confirmed_mono: Option<Instant> = None;
     let mut waiter_outcome: Option<CancellableCall<GetResultResult>> = None;
 
+    struct CancelOnDrop<'a>(&'a CancelToken);
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
     thread::scope(|s| {
+        let _cancel_guard = CancelOnDrop(&cancel);
         let cancel_ref = &cancel;
         let finished_ref = &waiter_finished;
         let ask_id_ref = &ask_id;
@@ -6085,11 +6104,37 @@ impl SelftestWorkspace {
         // well under macOS 103-byte `sun_path` limit (rulings Q6 & #106 Q2).
         let hc_short_dir = short_parent.join(format!("pmst-{short_tag}-{}", &combo_nonce[..2]));
 
-        create_exclusive_private_dir(&root, &base_parent, paths.uid)?;
-        if let Err(e) = create_exclusive_private_dir(&hc_short_dir, &short_parent, paths.uid) {
-            let _ = safe_remove_owned_dir(&root, &base_parent, "patmat-selftest-", paths.uid);
-            return Err(e);
+        struct DirCleanupGuard<'a> {
+            dir: &'a Path,
+            parent: &'a Path,
+            prefix: &'a str,
+            uid: u32,
+            armed: bool,
         }
+        impl Drop for DirCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = safe_remove_owned_dir(self.dir, self.parent, self.prefix, self.uid);
+                }
+            }
+        }
+
+        create_exclusive_private_dir(&root, &base_parent, paths.uid)?;
+        let mut root_guard = DirCleanupGuard {
+            dir: &root,
+            parent: &base_parent,
+            prefix: "patmat-selftest-",
+            uid: paths.uid,
+            armed: true,
+        };
+        create_exclusive_private_dir(&hc_short_dir, &short_parent, paths.uid)?;
+        let mut hc_guard = DirCleanupGuard {
+            dir: &hc_short_dir,
+            parent: &short_parent,
+            prefix: "pmst-",
+            uid: paths.uid,
+            armed: true,
+        };
 
         let home_dir = root.join("home");
         let work_dir = root.join("work");
@@ -6176,6 +6221,10 @@ impl SelftestWorkspace {
         }
 
         let manifest_path = root.join("resources.json");
+        hc_guard.armed = false;
+        root_guard.armed = false;
+        drop(hc_guard);
+        drop(root_guard);
         Ok(SelftestWorkspace {
             root,
             base_parent,
@@ -7021,27 +7070,29 @@ pub fn check_agy_effective_config(
                 }
             }
 
-            // Build effective settings incorporating preserved restrictive denies/asks!
-            let merged_session = build_agy_selftest_settings_with_inherited(
-                eff_work,
-                eff_wrapper,
-                &restrictions.extra_denies,
-                &restrictions.extra_asks,
-            );
-            let has_full_session_override = sess.pointer("/permissions/ask").is_some()
-                && sess.pointer("/permissions/allow").is_some()
-                && sess.pointer("/permissions/deny").is_some()
-                && sess.get("toolPermission").is_some()
-                && sess.get("allowNonWorkspaceAccess").is_some()
-                && sess.get("agentMode").is_some()
-                && sess.get("trustedWorkspaces").is_some();
-            let effective_input = if has_full_session_override
-                && (!restrictions.extra_denies.is_empty() || !restrictions.extra_asks.is_empty())
-            {
-                merged_session
-            } else {
-                sess.clone()
-            };
+            // Preserve caller-supplied `sess` values while appending inherited restrictive
+            // `deny`/`ask` rules (never replace `sess` wholesale so permissive caller overrides
+            // are still rejected by `check_agy_effective_settings_value`).
+            let mut effective_input = sess.clone();
+            if !restrictions.extra_denies.is_empty() || !restrictions.extra_asks.is_empty() {
+                if let Some(perms) = effective_input
+                    .get_mut("permissions")
+                    .and_then(Value::as_object_mut)
+                {
+                    for (field, extras) in [
+                        ("deny", &restrictions.extra_denies),
+                        ("ask", &restrictions.extra_asks),
+                    ] {
+                        if let Some(arr) = perms.get_mut(field).and_then(Value::as_array_mut) {
+                            for rule in extras {
+                                if !arr.iter().any(|v| v.as_str() == Some(rule.as_str())) {
+                                    arr.push(Value::String(rule.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             match compute_agy_effective_settings(&val, &effective_input) {
                 Ok(effective) => {
@@ -8813,6 +8864,12 @@ fn run_dsh_combination(
     let mut workspace_retained = None;
 
     if status != SelftestStatus::Pass && opts.keep_on_fail {
+        // Ruling #184 §1.1 item 7: NEVER retain live authenticated `dsh` ACP sessions or in-memory
+        // credentials under `--keep-on-fail`. Unconditionally close all daemon-held `dsh` ACP
+        // bindings first while retaining non-secret host diagnostics/workspace.
+        let (closed_bindings, close_errors) = dsh_env.close_all_dsh_bindings();
+        cleanup.removed += closed_bindings;
+        cleanup.errors.extend(close_errors);
         for rec in &manifest.resources {
             cleanup
                 .retained
@@ -8820,6 +8877,11 @@ fn run_dsh_combination(
         }
         workspace_retained = Some(ws.root.to_string_lossy().into_owned());
         let _ = write_private_json(&ws.manifest_path, &manifest);
+        if !cleanup.errors.is_empty() && status != SelftestStatus::Fail {
+            status = SelftestStatus::Fail;
+            top_reason = Some("cleanup_failed".to_string());
+            top_message = Some(cleanup.errors.join("; "));
+        }
     } else {
         let teardown = dsh_env.cleanup(&manifest, run_id);
         cleanup.removed = teardown.removed;
@@ -9279,17 +9341,37 @@ impl DshSelftestEnv {
         Ok(summary)
     }
 
-    fn close_one_dsh(&self, endpoint: &str, pane_id: &str) {
-        if let Ok(mut client) = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest) {
-            let params = json!({
-                "action": "dsh_close",
-                "host": self.host,
-                "endpoint": endpoint,
-                "pane_id": pane_id,
-            });
-            let _ =
-                client.call_with_timeout::<_, Value>("selftest", &params, Duration::from_secs(10));
+    fn close_one_dsh(&self, endpoint: &str, pane_id: &str) -> Result<(), String> {
+        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)
+            .map_err(|e| {
+                format!(
+                    "failed connecting to daemon to close dsh ACP binding {pane_id}: {}",
+                    e.message
+                )
+            })?;
+        let params = json!({
+            "action": "dsh_close",
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": pane_id,
+        });
+        client
+            .call_with_timeout::<_, Value>("selftest", &params, Duration::from_secs(10))
+            .map(|_| ())
+            .map_err(|e| format!("failed closing dsh ACP binding {pane_id}: {}", e.message))
+    }
+
+    fn close_all_dsh_bindings(&mut self) -> (usize, Vec<String>) {
+        let panes = std::mem::take(&mut self.bound_panes);
+        let mut closed = 0usize;
+        let mut errors = Vec::new();
+        for (ep, pane) in panes {
+            match self.close_one_dsh(&ep, &pane) {
+                Ok(()) => closed += 1,
+                Err(e) => errors.push(e),
+            }
         }
+        (closed, errors)
     }
 
     fn dsh_who(&self, endpoint: &str, pane_id: &str) -> Result<WhoResult, PatmatError> {
@@ -9374,7 +9456,9 @@ impl DshSelftestEnv {
         }
 
         // Close cleanly via ACP `session/close` + EOF and verify immediate post-exit exclusion!
-        self.close_one_dsh(&summary.endpoint, &summary.pane_id);
+        let _ = self.close_one_dsh(&summary.endpoint, &summary.pane_id);
+        self.bound_panes
+            .retain(|(ep, p)| !(ep == &summary.endpoint && p == &summary.pane_id));
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         let mut excluded = false;
         while Instant::now() < exit_deadline {
@@ -9943,17 +10027,24 @@ impl IsolatedHostEnv for DshSelftestEnv {
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport {
         // Close all daemon-held ACP sessions first so `dsh` & `dsh-bridge` exit cleanly.
-        let panes = std::mem::take(&mut self.bound_panes);
-        for (ep, pane) in panes {
-            self.close_one_dsh(&ep, &pane);
-        }
-        if let Some(ref mut h) = self.herdr {
-            return h.cleanup(manifest, expected_run_id);
-        }
-        if let Some(ref mut hc) = self.hc {
-            return hc.cleanup(manifest, expected_run_id);
-        }
-        CleanupReport::default()
+        let (_, close_errors) = self.close_all_dsh_bindings();
+        let mut report = if let Some(ref mut h) = self.herdr {
+            h.cleanup(manifest, expected_run_id)
+        } else if let Some(ref mut hc) = self.hc {
+            hc.cleanup(manifest, expected_run_id)
+        } else {
+            CleanupReport::default()
+        };
+        report.errors.extend(close_errors);
+        report
+    }
+}
+
+impl Drop for DshSelftestEnv {
+    fn drop(&mut self) {
+        // RAII safety net: guarantee no live authenticated `dsh` ACP session or in-memory
+        // credential can survive an unwind or early return.
+        let _ = self.close_all_dsh_bindings();
     }
 }
 
@@ -12583,5 +12674,72 @@ mod tests {
         )
         .expect("safe nested userSettings must pass on verified 1.5.30");
         assert!(ok.extra_denies.contains(&"command(sudo)".to_string()));
+
+        // 5. SF-D1: Permissive custom `session_settings` MUST still be rejected even when disk
+        //    `settings.json` carries restrictive `deny`/`ask` rules (never replace `sess` wholesale).
+        let mut permissive_session = build_agy_selftest_settings(&work_dir, &wrapper);
+        permissive_session["allowNonWorkspaceAccess"] = json!(true);
+        let perm_err = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&permissive_session),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        assert!(
+            perm_err.contains("allowNonWorkspaceAccess"),
+            "permissive custom session_settings must be rejected even with disk deny/ask; err={perm_err}"
+        );
+    }
+
+    #[test]
+    fn screen_contains_delivered_reply_handles_multibyte_utf8_and_rejects_prompt_echo() {
+        // 1. MF-D2: Multi-byte UTF-8 TUI box-drawing / CJK characters before the reply header must
+        //    NEVER panic when `reply_token` is wrapped across lines or still streaming/missing.
+        let wrapped_utf8 =
+            "│  hello  │  中文状态  ─ › [pat&mat reply a-123] from=resp\n│ PM1R-1234\n│ 5678";
+        assert!(screen_contains_delivered_reply(
+            wrapped_utf8,
+            "a-123",
+            "PM1R-12345678"
+        ));
+
+        let missing_utf8 = "│  hello  │ [pat&mat reply a-123] from=resp\nstill streaming...";
+        assert!(!screen_contains_delivered_reply(
+            missing_utf8,
+            "a-123",
+            "PM1R-12345678"
+        ));
+
+        let exact_boundary_repro = "│  hello  │ [pat&mat reply a-123] from=resp\nPM1R-1234\n5678";
+        assert!(screen_contains_delivered_reply(
+            exact_boundary_repro,
+            "a-123",
+            "PM1R-12345678"
+        ));
+
+        // 2. MF-D2: Leading whitespace + prompt echo of `reply_token` BEFORE the reply header with
+        //    NO reply body after the header MUST return false (zero prompt-echo false positive).
+        let prompt_echo_only = format!(
+            "{}prompt PM1R-12345678 [pat&mat reply a-123] from=resp",
+            " ".repeat(40)
+        );
+        assert!(!screen_contains_delivered_reply(
+            &prompt_echo_only,
+            "a-123",
+            "PM1R-12345678"
+        ));
+
+        let multiline_prompt_echo = format!(
+            "{}│ 中文提示 PM1R-1234\n│ 5678\n│ [pat&mat reply a-123] from=resp\n",
+            "   ".repeat(20)
+        );
+        assert!(!screen_contains_delivered_reply(
+            &multiline_prompt_echo,
+            "a-123",
+            "PM1R-12345678"
+        ));
     }
 }

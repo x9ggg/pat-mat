@@ -72,7 +72,7 @@ What this does:
 
 ```text
 Server name: patmat-manage
-Command: /Users/<you>/.local/bin/patmat
+Command: /path/to/patmat-rs
 Args: mcp --manage --client deepseek-desktop
 ```
 

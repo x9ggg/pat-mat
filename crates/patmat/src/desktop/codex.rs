@@ -209,11 +209,7 @@ impl DesktopProfile for CodexDesktopProfile {
             || anchor.signature.signing_policy != SigningPolicy::AppleGenericDeveloperId
             || anchor.signature.signing_id.as_deref() != Some(CODEX_SIGNING_ID)
             || anchor.signature.team_id.as_deref() != Some(CODEX_TEAM_ID)
-            || anchor
-                .signature
-                .bundle_id
-                .as_deref()
-                .is_some_and(|bid| bid != CODEX_BUNDLE_ID)
+            || anchor.signature.bundle_id.as_deref() != Some(CODEX_BUNDLE_ID)
         {
             return OriginDecision::Deny {
                 reason: "codex-desktop anchor failed Developer ID com.openai.codex / Team 2DC432GLL2 verification".to_string(),

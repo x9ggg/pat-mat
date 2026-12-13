@@ -55,7 +55,7 @@
 
 ### 3.1 共享配置注册与真实 `agy 1.5.30` 拒绝证明（非提权负测）
 
-- **注册方式**：临时向 `~/.gemini/config/mcp_config.json` 合并无凭据条目 `patmat-manage`（`command: "$BIN"`, `args: ["mcp", "--manage", "--client", "antigravity-desktop"]`），保留软链接 `~/.gemini/antigravity/mcp_config.json -> /Users/nineofour/.gemini/config/mcp_config.json` 及既有 `cmux-cua`。
+- **注册方式**：临时向 `~/.gemini/config/mcp_config.json` 合并无凭据条目 `patmat-manage`（`command: "$BIN"`, `args: ["mcp", "--manage", "--client", "antigravity-desktop"]`），保留软链接 `~/.gemini/antigravity/mcp_config.json -> ~/.gemini/config/mcp_config.json` 及既有 `cmux-cua`。
 - **直接 shell 负测**：`tools/list` → `{"tools": []}`；`tools/call list_agents` → `auth_denied`（`desktop launch chain for antigravity-desktop was truncated or unreadable`）。
 - **真实独立 `agy 1.5.30` CLI 负测**：执行 `agy -p ...`（`conversation_id: aa6da04b-8eec-4706-a460-b0cd1eb19b32`）读取完全相同的共享 `~/.gemini/config/mcp_config.json` → 确认 `patmat-manage` 返回 **`NONE`（0 个工具）**，零 Touch ID 弹窗，零宿主投递；运行中父 `agy`（PID `90609`）拉起 `pid 8292`（`patmat-rs mcp --manage --client antigravity-desktop`）被 Daemon 拒绝（`daemon.log`: `manage_authorize` `auth_denied`，`0 active connection(s)`）。
 

@@ -116,6 +116,8 @@ fn zeroize_string(s: &mut String) {
 /// backed by actual delivery counters rather than hardcoded text).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DshDeliveryAudit {
+    /// Count of ACP `session/prompt` deliveries actually dispatched onto the ACP transport
+    /// (excluding pre-write `Busy`/closed rejections).
     pub acp_deliveries: u64,
     pub pane_input_writes: u64,
 }
@@ -1240,7 +1242,7 @@ impl DshManager {
             Ok(v) => v,
             Err(boxed) => {
                 let (acp, err) = *boxed;
-                acp.close("", ACP_CLOSE_TIMEOUT);
+                acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
                 return Err(err);
             }
         };
@@ -1398,10 +1400,12 @@ impl DshManager {
 
         // Send via ACP `session/prompt` (NO SQLite lock held; single-inflight enforced atomically;
         // never retries on delivery_unknown; reply notifications use the bounded async queue path).
-        self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
         let outcome =
             sess.acp
                 .deliver_prompt(&binding.acp_session_id, &envelope.text, DELIVERY_TIMEOUT);
+        if !matches!(outcome, AcpPromptDelivery::RejectedBeforeDelivery { .. }) {
+            self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
+        }
         let classification = match outcome {
             AcpPromptDelivery::Delivered {
                 prompt_id,
@@ -1575,13 +1579,15 @@ impl DshManager {
                         return DshReplyNotifyResult::AlreadyClaimed;
                     }
 
-                    self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
                     let outcome = sess.acp.deliver_reserved_prompt(
                         slot,
                         &binding.acp_session_id,
                         &envelope.text,
                         DELIVERY_TIMEOUT,
                     );
+                    if !matches!(outcome, AcpPromptDelivery::RejectedBeforeDelivery { .. }) {
+                        self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
+                    }
                     let (nstate, err_code, detail) = classify_acp_notification_outcome(outcome);
                     {
                         let mut store = state.store();
@@ -1699,15 +1705,17 @@ impl DshManager {
                 .spawn(move || run_reply_notification_worker(st, s_arc))
                 .is_err()
             {
-                let drained = sess.reply_queue.close_and_drain();
-                let mut q = sess
-                    .reply_queue
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                q.worker_running = false;
-                q.closed = false;
-                drop(q);
+                let drained = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.worker_running = false;
+                    let drained: Vec<_> = q.queue.drain(..).collect();
+                    sess.reply_queue.cv.notify_all();
+                    drained
+                };
                 let mut store = state.store();
                 for dropped in drained {
                     let _ = store.fail_pending_notification(
@@ -2206,13 +2214,15 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
         }
 
         // 7. Write ONCE to ACP with ZERO SQLite locks held; NEVER auto-retry on `unknown`!
-        state.dsh.acp_deliveries.fetch_add(1, Ordering::SeqCst);
         let outcome = sess.acp.deliver_reserved_prompt(
             slot,
             &binding.acp_session_id,
             &item.envelope.text,
             DELIVERY_TIMEOUT,
         );
+        if !matches!(outcome, AcpPromptDelivery::RejectedBeforeDelivery { .. }) {
+            state.dsh.acp_deliveries.fetch_add(1, Ordering::SeqCst);
+        }
         let (nstate, err_code, _detail) = classify_acp_notification_outcome(outcome);
         {
             let mut store = state.store();
@@ -3325,7 +3335,7 @@ pub fn extract_readonly_account_credentials(
     }
 
     // Open target file with `O_NOFOLLOW` so symlinks are atomically rejected.
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&cred_path)
@@ -3377,15 +3387,26 @@ pub fn extract_readonly_account_credentials(
         .with_stage("dsh"));
     }
 
-    let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut raw_bytes).map_err(|_| {
+    let mut raw_bytes =
+        Vec::with_capacity((meta.len() as usize).min(MAX_CREDENTIALS_FILE_BYTES as usize));
+    file.take(MAX_CREDENTIALS_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|_| {
+            zeroize_bytes(&mut raw_bytes);
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                "failed reading existing dsh credentials file",
+            )
+            .with_stage("dsh")
+        })?;
+    if raw_bytes.len() as u64 > MAX_CREDENTIALS_FILE_BYTES {
         zeroize_bytes(&mut raw_bytes);
-        PatmatError::new(
+        return Err(PatmatError::new(
             ErrorCode::AuthDenied,
-            "failed reading existing dsh credentials file",
+            "existing dsh credentials file exceeds bounded size limit",
         )
-        .with_stage("dsh")
-    })?;
+        .with_stage("dsh"));
+    }
 
     let parsed = parse_dsh_credentials_yaml_readonly(&raw_bytes);
     zeroize_bytes(&mut raw_bytes);

@@ -39,7 +39,7 @@
 - **Resources created / paid calls**: `0` (`cleanup: { created: 0, removed: 0, retained: [], errors: [] }` on both `herdr` and `hc`; zero host sessions spawned, zero `agy` processes started, zero paid calls, zero dotfile mutations).
 - **Exact Preflight Guard Diagnostics Cited on Both Hosts**:
   - `status="unverified"`, `reason_code="blocked"`, `isolation="none"`, `mcp_status="unverified_dotfile_freeze"`
-  - Recursive `check_agy_shared_override_value` inspection of `/Users/nineofour/.gemini/config/config.json` (SHA-256 `da9d4e831c22b25c755c3bdc3d3fb76f6f538956880760468c8c83556e9c416b`, untouched) detected and cited all **4** unsafe `userSettings.*` keys:
+  - Recursive `check_agy_shared_override_value` inspection of `~/.gemini/config/config.json` (SHA-256 `da9d4e831c22b25c755c3bdc3d3fb76f6f538956880760468c8c83556e9c416b`, untouched) detected and cited all **4** unsafe `userSettings.*` keys:
     1. `userSettings.permissionPreset="AGENT_PERMISSION_PRESET_TURBO"` (`widens shared permissions and is not proven neutralized by --settings`)
     2. `userSettings.nonWorkspaceFileAccessPolicy="AGENT_SETTING_POLICY_ALLOW"` (`allows non-workspace access and is not proven neutralized by --settings`)
     3. `userSettings.autoExecutionPolicy="CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"` (`widens automatic command execution and is not proven neutralized by --settings`)
@@ -118,4 +118,4 @@ Verified before and after `st_b6ceeb469f0384667831fce4344b0619` (and carried acr
 | `~/.grok/config.toml` | `4aa15a410a922db8ca994401e66c8be43b39aa11348cd6535e3aa56da10bf875` | **IDENTICAL** |
 | `~/.grok/trusted_folders.toml` | `bcadc66e5844492ec370dbc6d3330a1b443ce5fdfb634ae8d9045094d4bad6ff` | **IDENTICAL** |
 | `~/.codex/config.toml` | `6285b33ff296b3e090bd918f98abd9ebd5369b291b8bb525b12879c5da52c65a` | **IDENTICAL** |
-| `~/.local/bin/patmat` | `-> /Users/nineofour/pat-mat/scripts/patmat` | **UNCHANGED** |
+| `~/.local/bin/patmat` | `-> ~/pat-mat/scripts/patmat` | **UNCHANGED** |

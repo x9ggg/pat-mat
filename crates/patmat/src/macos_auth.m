@@ -114,9 +114,9 @@ static void extract_signing_info_fields(
 
     CFNumberRef flagsNum = CFDictionaryGetValue(signingInfo, kSecCodeInfoFlags);
     if (flags_out && flagsNum && CFGetTypeID(flagsNum) == CFNumberGetTypeID()) {
-        uint32_t val = 0;
-        if (CFNumberGetValue(flagsNum, kCFNumberSInt32Type, &val)) {
-            *flags_out = val;
+        int64_t val = 0;
+        if (CFNumberGetValue(flagsNum, kCFNumberSInt64Type, &val)) {
+            *flags_out = (uint32_t)val;
         }
     }
 }
@@ -665,7 +665,7 @@ int32_t patmat_proc_read_argv(
         return -1;
     }
 
-    // Skip exec_path string and trailing NUL alignment padding before argv[0].
+    // Skip exec_path string and exact XNU 64-bit pointer-alignment padding before argv[0].
     size_t pos = sizeof(int32_t);
     while (pos < actual && raw[pos] != '\0') {
         pos++;
@@ -675,14 +675,38 @@ int32_t patmat_proc_read_argv(
         free(raw);
         return -1;
     }
-    while (pos < actual && raw[pos] == '\0') {
-        pos++;
-    }
-    if (pos >= actual) {
+    size_t exec_len = pos - sizeof(int32_t);
+    if (exec_len == 0 || exec_len > SIZE_MAX - sizeof(void *)) {
         memset_s(raw, raw_cap, 0, raw_cap);
         free(raw);
         return -1;
     }
+    size_t aligned_off = (exec_len + sizeof(void *)) & ~(sizeof(void *) - 1);
+    if (aligned_off > SIZE_MAX - sizeof(int32_t)) {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+    size_t argv0_pos = sizeof(int32_t) + aligned_off;
+    if (argv0_pos >= actual) {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+    for (size_t k = pos; k < argv0_pos; k++) {
+        if (raw[k] != '\0') {
+            memset_s(raw, raw_cap, 0, raw_cap);
+            free(raw);
+            return -1;
+        }
+    }
+    // Fail closed if argv[0] is empty so envp can NEVER shift into argv.
+    if (raw[argv0_pos] == '\0') {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+    pos = argv0_pos;
 
     // Parse strictly `argc_val` NUL-terminated argv strings; never touch envp.
     size_t out_pos = 0;
