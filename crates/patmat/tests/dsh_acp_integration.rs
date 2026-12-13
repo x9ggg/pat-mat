@@ -452,6 +452,20 @@ process.stdout.write("{}\n");
         serde_json::from_str(line.trim()).unwrap()
     }
 
+    fn stop_daemon(&self) {
+        for _ in 0..15 {
+            let out = self.cmd(&["daemon", "stop"]).output();
+            if matches!(out, Ok(ref o) if o.status.success()) || !self.socket_path.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        if let Some(mut c) = self.daemon_child.borrow_mut().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     fn pane_write_count(&self) -> usize {
         fs::read_to_string(&self.write_spy_log)
             .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
@@ -1445,5 +1459,555 @@ fn mf01_selftest_provenance_enforced_mf17_busy_reply_waits_and_mf21_isolated_hom
         delivered_in_snapshot,
         "MF-17: busy reply notification must wait for idle and record verified reply envelope in delivered_prompts"
     );
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+fn write_synthetic_credentials_yaml(dir: &std::path::Path, issuer: &str, token: &str) -> PathBuf {
+    let dsh_dir = dir.join(".dsh");
+    fs::create_dir_all(&dsh_dir).unwrap();
+    fs::set_permissions(&dsh_dir, Permissions::from_mode(0o700)).unwrap();
+    let path = dsh_dir.join(".credentials.yaml");
+    let body = format!(
+        "version: 1\nrefs:\n  DEEPSEEK_API_KEY: sk-ref-must-never-leak\nrecords:\n  other-scope/extra:\n    kind: grant\n    payload:\n      token: other-secret-must-never-leak\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: {token}\n      issuer: {issuer}\n  deepseek-account-platform/device:\n    kind: grant\n    payload:\n      id: 11111111-2222-4333-8444-555555555555\n"
+    );
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+#[test]
+fn dsh_existing_auth_readonly_in_memory_selftest_selects_flash_clears_env_and_passes_all_scenarios()
+{
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_mock_synthetic_valid_001",
+    );
+    let synth_before = fs::read(&synth_creds).unwrap();
+
+    // 1. `--yes --allow-existing-auth` with synthetic credentials + hostile parent env vars:
+    //    MUST pass all 4 scenarios with `isolation="isolated_workdir_with_existing_auth"`,
+    //    select `deepseek-flash` under `deepseek-account`, strip hostile env vars via `env_clear()`,
+    //    never leak secrets, and record `pane_input_writes == 0`.
+    let out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .env("HTTP_PROXY", "http://127.0.0.1:9999")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9999")
+        .env("DEEPSEEK_BASE_URL", "https://evil.example.com")
+        .env("NODE_OPTIONS", "--no-warnings")
+        .env("OPENAI_API_KEY", "sk-openai-hostile-leak")
+        .output()
+        .unwrap();
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dsh --yes --allow-existing-auth MUST pass; stdout={stdout_str} stderr={stderr_str}"
+    );
+    assert!(!stdout_str.contains("dsh_mock_synthetic_valid_001"));
+    assert!(!stderr_str.contains("dsh_mock_synthetic_valid_001"));
+    assert!(!stdout_str.contains("sk-ref-must-never-leak"));
+
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "pass");
+    let combo = &report["combinations"][0];
+    assert_eq!(combo["isolation"], "isolated_workdir_with_existing_auth");
+    assert_eq!(combo["status"], "pass");
+    assert!(
+        combo["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pane_input_writes=0")
+    );
+    let scs = combo["scenarios"].as_array().unwrap();
+    assert_eq!(scs.len(), 4);
+    for sc in scs {
+        assert_eq!(sc["status"], "pass", "scenario failed: {sc}");
+    }
+    assert_eq!(scs[2]["name"], "concurrent_reverse_order");
+    assert_eq!(
+        scs[2]["reply_order"],
+        json!(["selftest-b", "selftest-a"]),
+        "S3 2-stage HOLD/RELEASE must strictly answer B before A"
+    );
+
+    // Inspect fake peer log: proves in-memory FD transfer, `env_clear()`, and Flash model selection!
+    let acp_log = fs::read_to_string(&sb.acp_log).unwrap();
+    assert!(!acp_log.contains("dsh_mock_synthetic_valid_001"));
+    assert!(!acp_log.contains("sk-ref-must-never-leak"));
+    let events: Vec<Value> = acp_log
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let startups: Vec<&Value> = events.iter().filter(|e| e["event"] == "startup").collect();
+    assert!(startups.len() >= 3, "expected >=3 dsh startups");
+    for st in &startups {
+        assert_eq!(st["in_memory_cred_fd_used"], true);
+        assert_eq!(
+            st["in_memory_cred_keys"],
+            json!([
+                "deepseek-account-platform/default",
+                "deepseek-account-platform/device"
+            ])
+        );
+        let env_keys: Vec<&str> = st["env_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for forbidden in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "DEEPSEEK_BASE_URL",
+            "NODE_OPTIONS",
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "PATMAT_DSH_CRED_FD",
+        ] {
+            assert!(
+                !env_keys.contains(&forbidden),
+                "env_clear() allowlist MUST strip {forbidden}; got {env_keys:?}"
+            );
+        }
+    }
+    let set_models: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"] == "set_config_option")
+        .collect();
+    assert_eq!(
+        set_models.len(),
+        3,
+        "all 3 instances must call session/set_config_option"
+    );
+    for sm in set_models {
+        assert_eq!(sm["configId"], "model");
+        assert_eq!(
+            sm["value"], "[\"deepseek-account\",\"deepseek-flash\"]",
+            "must prefer deepseek-flash over deepseek-v4-flash and never Pro"
+        );
+    }
+    assert_eq!(fs::read(&synth_creds).unwrap(), synth_before);
+    assert_eq!(sb.pane_write_count(), 0);
+
+    // 2. Bad-issuer / insecure-permission / missing credentials under `--allow-existing-auth`
+    //    MUST report `status="unverified"`, `reason_code="authentication_unavailable"`,
+    //    `isolation="isolated_workdir_with_existing_auth"`, exit 13!
+    let bad_root = TempDir::new().unwrap();
+    let bad_creds = write_synthetic_credentials_yaml(
+        bad_root.path(),
+        "https://evil.example.com",
+        "dsh_mock_evil_issuer_002",
+    );
+    let bad_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &bad_creds)
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(13));
+    let bj: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bj["status"], "unverified");
+    assert_eq!(
+        bj["combinations"][0]["isolation"],
+        "isolated_workdir_with_existing_auth"
+    );
+    assert_eq!(
+        bj["combinations"][0]["reason_code"],
+        "authentication_unavailable"
+    );
+
+    // 3. `DEEPSEEK_API_KEY` ALWAYS takes priority over `--allow-existing-auth` (`temporary_home`)!
+    let api_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("DEEPSEEK_API_KEY", "sk-synthetic-api-key-priority")
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &bad_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .output()
+        .unwrap();
+    assert_eq!(
+        api_out.status.code(),
+        Some(0),
+        "DEEPSEEK_API_KEY must take priority over --allow-existing-auth; stdout={}",
+        String::from_utf8_lossy(&api_out.stdout)
+    );
+    let aj: Value = serde_json::from_slice(&api_out.stdout).unwrap();
+    assert_eq!(aj["combinations"][0]["isolation"], "temporary_home");
+    assert_eq!(aj["status"], "pass");
+}
+
+#[test]
+fn dsh_model_selection_fallback_v4_flash_rejects_pro_wrong_current_value_and_missing_group() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_mock_model_sel_001",
+    );
+
+    // 1. Catalog with ONLY `deepseek-v4-flash` + `deepseek-pro` under `deepseek-account` ->
+    //    MUST pick `deepseek-v4-flash` (never Pro) and pass!
+    let v4_only_catalog = json!([{
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+        "options": [{
+            "group": "deepseek-account",
+            "name": "DeepSeek Account",
+            "options": [
+                { "value": "[\"deepseek-account\",\"deepseek-pro\"]", "name": "Pro" },
+                { "value": "[\"deepseek-account\",\"deepseek-v4-flash\"]", "name": "V4 Flash" }
+            ]
+        }]
+    }]);
+    fs::write(
+        sb.mock_state.join("fake_acp_config_options.json"),
+        v4_only_catalog.to_string(),
+    )
+    .unwrap();
+    let v4_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "hc",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .output()
+        .unwrap();
+    assert_eq!(
+        v4_out.status.code(),
+        Some(0),
+        "v4-flash fallback must pass; stdout={}",
+        String::from_utf8_lossy(&v4_out.stdout)
+    );
+    let vj: Value = serde_json::from_slice(&v4_out.stdout).unwrap();
+    assert!(
+        vj["combinations"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("deepseek-v4-flash")
+    );
+
+    // 2. Pro-only catalog under `deepseek-account` -> MUST FAIL (never upgrades to Pro)!
+    let pro_only_catalog = json!([{
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+        "options": [{
+            "group": "deepseek-account",
+            "options": [
+                { "value": "[\"deepseek-account\",\"deepseek-pro\"]", "name": "Pro" }
+            ]
+        }]
+    }]);
+    fs::write(
+        sb.mock_state.join("fake_acp_config_options.json"),
+        pro_only_catalog.to_string(),
+    )
+    .unwrap();
+    let pro_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "hc",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .output()
+        .unwrap();
+    assert_eq!(pro_out.status.code(), Some(13));
+    let pj: Value = serde_json::from_slice(&pro_out.stdout).unwrap();
+    assert_eq!(pj["status"], "fail");
+    assert_eq!(pj["combinations"][0]["reason_code"], "host_unsupported");
+
+    // 3. Mismatched `currentValue` returned by `session/set_config_option` -> MUST FAIL!
+    let _ = fs::remove_file(sb.mock_state.join("fake_acp_config_options.json"));
+    fs::write(
+        sb.mock_state.join("fake_acp_set_config_mode"),
+        "wrong_current_value",
+    )
+    .unwrap();
+    let mismatch_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "hc",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .output()
+        .unwrap();
+    assert_eq!(mismatch_out.status.code(), Some(13));
+    let mj: Value = serde_json::from_slice(&mismatch_out.stdout).unwrap();
+    assert_eq!(mj["status"], "fail");
+    assert_eq!(mj["combinations"][0]["reason_code"], "host_unsupported");
+    let _ = fs::remove_file(sb.mock_state.join("fake_acp_set_config_mode"));
+
+    // 4. Missing `deepseek-account` group (e.g. 401/expired account token) ->
+    //    MUST report `status="unverified"`, `reason_code="authentication_unavailable"`, exit 13!
+    let official_only_catalog = json!([{
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+        "options": [{
+            "group": "deepseek-official",
+            "options": [
+                { "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "name": "V4 Flash" }
+            ]
+        }]
+    }]);
+    fs::write(
+        sb.mock_state.join("fake_acp_config_options.json"),
+        official_only_catalog.to_string(),
+    )
+    .unwrap();
+    let unauth_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "hc",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .output()
+        .unwrap();
+    assert_eq!(unauth_out.status.code(), Some(13));
+    let uj: Value = serde_json::from_slice(&unauth_out.stdout).unwrap();
+    assert_eq!(uj["status"], "unverified");
+    assert_eq!(
+        uj["combinations"][0]["reason_code"],
+        "authentication_unavailable"
+    );
+    assert_eq!(
+        uj["combinations"][0]["isolation"],
+        "isolated_workdir_with_existing_auth"
+    );
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+#[test]
+fn dsh_s3_early_reply_rejected_and_busy_release_waits_cleanly() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_mock_s3_test_001",
+    );
+
+    // 1. Responder briefly stays busy after Stage B -> Stage C waits cleanly for ACP idle & passes!
+    fs::write(sb.mock_state.join("fake_acp_mode"), "s3_busy_release").unwrap();
+    let busy_ok = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "hc",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .output()
+        .unwrap();
+    assert_eq!(
+        busy_ok.status.code(),
+        Some(0),
+        "dsh S3 busy-before-release must wait cleanly and pass; stdout={}",
+        String::from_utf8_lossy(&busy_ok.stdout)
+    );
+
+    // 2. Responder replies immediately during Stage A HOLD -> MUST fail with `s3_a_answered_early`!
+    fs::write(sb.mock_state.join("fake_acp_mode"), "s3_early_reply").unwrap();
+    let early_fail = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "hc",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .output()
+        .unwrap();
+    assert_eq!(early_fail.status.code(), Some(13));
+    let ej: Value = serde_json::from_slice(&early_fail.stdout).unwrap();
+    let s3 = ej["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "concurrent_reverse_order")
+        .unwrap();
+    assert_eq!(s3["status"], "fail");
+    assert_eq!(s3["reason_code"], "s3_a_answered_early");
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+#[test]
+fn real_dsh_022_readonly_in_memory_credential_provider_synthetic_validation() {
+    let real_dsh = PathBuf::from("/opt/homebrew/bin/dsh");
+    if !real_dsh.is_file() {
+        eprintln!("skipping real_dsh_022 test: /opt/homebrew/bin/dsh not installed");
+        return;
+    }
+
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    // Create a synthetic 0600 credentials file with a `dsh_mock_` token (real dsh never sends
+    // `dsh_mock_` tokens over HTTP, so this makes ZERO network/paid calls while exercising the
+    // full real `dsh 0.2.2-rc.5` Cordis plugin loader + `PatmatReadonlyCredentialProvider`!).
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_mock_real_dsh_validation_token",
+    );
+    let synth_before = fs::read(&synth_creds).unwrap();
+
+    // Launch via the real `patmat-rs` daemon -> `dsh-bridge` (`env_clear()` + FD 3) -> real `dsh`!
+    // Because `dsh_mock_` tokens are rejected for inference by `dsh-deepseek-account`, `session/new`
+    // omits the `deepseek-account` group and `selftest` MUST cleanly classify it as
+    // `unverified / authentication_unavailable` (exit 13) AFTER proving real `dsh 0.2.2-rc.5`
+    // booted our read-only in-memory Cordis `CredentialProvider` cleanly with ZERO disk copies!
+    sb.stop_daemon();
+    let out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--keep-on-fail",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_BIN", &real_dsh)
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .output()
+        .unwrap();
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(13),
+        "real dsh synthetic mock-token validation should exit 13 (unverified); stdout={stdout_str} stderr={stderr_str}"
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["status"], "unverified", "doc={doc}");
+    assert_eq!(
+        doc["combinations"][0]["reason_code"],
+        "authentication_unavailable"
+    );
+    assert_eq!(
+        doc["combinations"][0]["isolation"],
+        "isolated_workdir_with_existing_auth"
+    );
+    assert!(
+        !stdout_str.contains("dsh_mock_real_dsh_validation_token"),
+        "synthetic token must never leak to stdout"
+    );
+    assert!(
+        !stderr_str.contains("dsh_mock_real_dsh_validation_token"),
+        "synthetic token must never leak to stderr"
+    );
+
+    // Inspect retained `--keep-on-fail` workspace: MUST contain ZERO secrets and ZERO
+    // `.credentials.yaml` files, while retaining the zero-secret `0600` Cordis plugin!
+    if let Some(ws_path) = doc["combinations"][0]["workspace_retained"].as_str() {
+        let ws = PathBuf::from(ws_path);
+        let dsh_a = ws.join("dsh_home").join("selftest-a");
+        assert!(
+            !dsh_a.join(".credentials.yaml").exists(),
+            "read-only provider MUST NEVER create .credentials.yaml in isolated DSH_HOME"
+        );
+        let plugin = dsh_a
+            .join("profiles")
+            .join("acp")
+            .join("patmat-readonly-credentials.mjs");
+        assert!(
+            plugin.is_file(),
+            "ephemeral ACP profile must contain patmat-readonly-credentials.mjs"
+        );
+        let plugin_txt = fs::read_to_string(&plugin).unwrap();
+        assert!(!plugin_txt.contains("dsh_mock_real_dsh_validation_token"));
+        assert!(!plugin_txt.contains("sk-ref-must-never-leak"));
+        let mode = fs::metadata(&plugin).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    // Synthetic source file untouched byte-for-byte, zero pane writes!
+    assert_eq!(fs::read(&synth_creds).unwrap(), synth_before);
     assert_eq!(sb.pane_write_count(), 0);
 }

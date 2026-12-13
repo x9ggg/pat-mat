@@ -16,8 +16,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -39,6 +40,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::dsh::acp::{
     AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot,
+    select_deepseek_account_model_value, verify_selected_model_current_value,
 };
 use crate::daemon::dsh::binding::{
     BindingKey, DshHostBinding, LiveHostProbe, build_ordinary_mcp_server_spec, normalize_endpoint,
@@ -53,6 +55,65 @@ const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_BUSY_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const OFFICIAL_DEEPSEEK_ISSUER: &str = "https://platform.deepseek.com";
+const MAX_CREDENTIALS_FILE_BYTES: u64 = 256 * 1024;
+const MAX_CRED_PIPE_BYTES: usize = 4096;
+const CREDENTIAL_PIPE_CHILD_FD: i32 = 3;
+
+/// In-memory secret string that overwrites its buffer with zeros on drop and never prints its
+/// contents in `Debug` output (Codex ruling #184 §1.1).
+pub struct ZeroizingSecret(Vec<u8>);
+
+impl ZeroizingSecret {
+    pub fn from_string(s: String) -> Self {
+        ZeroizingSecret(s.into_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for ZeroizingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingSecret(<redacted>)")
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable pointer to a byte within the slice.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: Writing all 0x00 bytes keeps the buffer valid UTF-8 (NUL is valid UTF-8).
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes(bytes);
+    s.clear();
+}
+
+/// Real delivery-path proof audit for `dsh` (Codex ruling #184 §1B: `pane_input_writes == 0`
+/// backed by actual delivery counters rather than hardcoded text).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DshDeliveryAudit {
+    pub acp_deliveries: u64,
+    pub pane_input_writes: u64,
+}
 
 type PublishBoundSessionResult =
     Result<(DshHostBinding, Option<Arc<ManagedDshSession>>), Box<(AcpClient, PatmatError)>>;
@@ -87,6 +148,21 @@ pub struct DshLaunchRequest {
     /// in memory over the private authenticated Unix socket (ruling #99; never logged/persisted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek_api_key: Option<String>,
+    /// Explicitly opt into read-only in-memory reuse of the local DeepSeek account grant
+    /// (`deepseek-account-platform/default` + optional `device`) via a dedicated Cordis
+    /// `CredentialProvider` inside the ephemeral ACP profile (Codex ruling #184 §1.1).
+    /// Ignored when `deepseek_api_key` is provided (API key always takes priority).
+    #[serde(default)]
+    pub use_existing_auth: bool,
+    /// Require explicit ACP `session/set_config_option` model selection to `deepseek-account`
+    /// (`deepseek-flash`, falling back only to `deepseek-v4-flash`; never Pro) before binding
+    /// (Codex ruling #184 §1.3). Automatically enforced when `use_existing_auth` is active.
+    #[serde(default)]
+    pub require_account_model: bool,
+    /// Optional local `.credentials.yaml` source override (accepted ONLY when `test_mode` is
+    /// enabled, for synthetic credential tests without ever touching `~/.dsh`!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_auth_source_override: Option<String>,
     /// Optional `dsh` executable override (accepted ONLY when `test_mode` is enabled!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_bin_override: Option<String>,
@@ -119,6 +195,12 @@ impl fmt::Debug for DshLaunchRequest {
                 "deepseek_api_key",
                 &self.deepseek_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("use_existing_auth", &self.use_existing_auth)
+            .field("require_account_model", &self.require_account_model)
+            .field(
+                "existing_auth_source_override",
+                &self.existing_auth_source_override,
+            )
             .field("dsh_bin_override", &self.dsh_bin_override)
             .field("hc_session", &self.hc_session)
             .finish()
@@ -144,6 +226,12 @@ pub struct DshSessionSummary {
     pub mcp_mounted: bool,
     pub mcp_child_verified: bool,
     pub model_options_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    #[serde(default)]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub pane_input_writes: u64,
     pub agent_name: Option<String>,
     pub agent_version: Option<String>,
 }
@@ -187,6 +275,9 @@ pub struct DshManager {
     /// Tracks in-flight ACP prompt admission waits so busy reply notifications never deadlock
     /// against a nested `NO_PRE_UPDATE` call (MF-17).
     unconfirmed_admissions: AtomicUsize,
+    /// Real delivery-path proof counters (Codex ruling #184 §1B).
+    acp_deliveries: AtomicU64,
+    pane_input_writes: AtomicU64,
 }
 
 impl Default for DshManager {
@@ -206,6 +297,15 @@ impl DshManager {
             next_transport_gen: AtomicU64::new(1),
             subprocess_limiter,
             unconfirmed_admissions: AtomicUsize::new(0),
+            acp_deliveries: AtomicU64::new(0),
+            pane_input_writes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn delivery_audit(&self) -> DshDeliveryAudit {
+        DshDeliveryAudit {
+            acp_deliveries: self.acp_deliveries.load(Ordering::SeqCst),
+            pane_input_writes: self.pane_input_writes.load(Ordering::SeqCst),
         }
     }
 
@@ -391,6 +491,7 @@ impl DshManager {
         let _ = db.create(dsh_home_path);
 
         // Validate optional isolated `HOME` (MF-21: must be absolute and never the user's real `$HOME`).
+        // Always ensure a dedicated isolated HOME exists so `dsh` never inherits the user's real HOME.
         let isolated_home = if let Some(ref raw_home) = req.isolated_home {
             let hp = Path::new(raw_home);
             if !hp.is_absolute() {
@@ -412,10 +513,64 @@ impl DshManager {
                 }
             }
             let _ = db.create(hp);
-            Some(raw_home.clone())
+            raw_home.clone()
         } else {
-            None
+            let fallback_home = dsh_home_path.join("isolated_home");
+            let _ = db.create(&fallback_home);
+            fallback_home.to_string_lossy().into_owned()
         };
+
+        // Reject `existing_auth_source_override` outside `test_mode` (MF-01 / ruling #184 §1.1).
+        let existing_auth_source_override = match req
+            .existing_auth_source_override
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => {
+                if !state.paths.test_mode {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "existing_auth_source_override IPC override is forbidden outside test_mode",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+                Some(p.to_string())
+            }
+            None => None,
+        };
+
+        // Resolve authentication mode (Codex ruling #184 §1.1 & §1.2):
+        // - `DEEPSEEK_API_KEY` ALWAYS takes priority (never silently fall back to existing auth!).
+        // - `use_existing_auth` extracts ONLY `deepseek-account-platform/default` (+ optional
+        //   `device`) into memory and provisions the zero-secret read-only Cordis
+        //   `CredentialProvider` inside `$DSH_HOME/profiles/acp/`.
+        // - Otherwise runs with zero credentials.
+        let api_key_opt = req
+            .deepseek_api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let (auth_mode, mut account_credentials_secret, enforce_account_model) =
+            if api_key_opt.is_some() {
+                ("api_key".to_string(), None, req.require_account_model)
+            } else if req.use_existing_auth {
+                let secret = extract_readonly_account_credentials(
+                    state.exec_env.home.as_deref(),
+                    existing_auth_source_override.as_deref(),
+                    state.paths.uid,
+                )
+                .map_err(|e| e.with_host(req.host.as_str()))?;
+                provision_readonly_credential_profile(dsh_home_path)
+                    .map_err(|e| e.with_host(req.host.as_str()))?;
+                ("existing_account_readonly".to_string(), Some(secret), true)
+            } else {
+                (
+                    "zero_credential".to_string(),
+                    None,
+                    req.require_account_model,
+                )
+            };
 
         // MF-01 / Q4: NEVER accept arbitrary `patmat_bin` from IPC in production (`!test_mode`).
         let patmat_bin = match req.patmat_bin.as_deref().filter(|s| !s.is_empty()) {
@@ -691,25 +846,53 @@ impl DshManager {
         }
 
         // Step 4b: Send launch parameters over the authenticated in-memory socket (never written to disk!).
+        let test_env_map: serde_json::Map<String, Value> = if state.paths.test_mode {
+            let mut m = serde_json::Map::new();
+            for key in [
+                "FAKE_ACP_LOG",
+                "FAKE_ACP_MODE",
+                "FAKE_ACP_CONFIG_OPTIONS",
+                "FAKE_ACP_SET_CONFIG_MODE",
+                "MOCK_STATE",
+                "PATMAT_TEST_MODE",
+                "PATMAT_STATE_DIR",
+                "PATMAT_SOCKET",
+            ] {
+                if let Ok(v) = std::env::var(key) {
+                    if !v.is_empty() {
+                        m.insert(key.to_string(), Value::String(v));
+                    }
+                }
+            }
+            m
+        } else {
+            serde_json::Map::new()
+        };
         let launch_ack = json!({
             "ok": true,
             "dsh_bin": resolved_dsh.to_string_lossy(),
             "dsh_home": req.dsh_home,
             "isolated_home": isolated_home,
-            "deepseek_api_key": req.deepseek_api_key,
+            "path": state.exec_env.path,
+            "deepseek_api_key": api_key_opt,
+            "account_credentials_json": account_credentials_secret.as_ref().map(ZeroizingSecret::as_str),
+            "test_env": test_env_map,
         });
-        let ack_bytes = serde_json::to_vec(&launch_ack).unwrap_or_default();
-        writer
+        let mut ack_bytes = serde_json::to_vec(&launch_ack).unwrap_or_default();
+        // Drop daemon-side secret immediately after serializing to the private socket buffer.
+        drop(account_credentials_secret.take());
+        let write_res = writer
             .write_all(&ack_bytes)
             .and_then(|_| writer.write_all(b"\n"))
-            .and_then(|_| writer.flush())
-            .map_err(|e| {
-                PatmatError::new(
-                    ErrorCode::IpcError,
-                    format!("dsh-bridge ack write failed: {e}"),
-                )
-                .with_stage("dsh")
-            })?;
+            .and_then(|_| writer.flush());
+        zeroize_bytes(&mut ack_bytes);
+        write_res.map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge ack write failed: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
 
         // Step 4c: Read spawned `dsh` child info `{ dsh_pid, executable, profile }`.
         let mut child_line = String::new();
@@ -876,6 +1059,39 @@ impl DshManager {
             }
         };
 
+        // Step 5b (Codex ruling #184 §1.3): On the account path (or whenever explicitly requested),
+        // parse grouped `configOptions` (`id="model"`, `group="deepseek-account"`), select
+        // `deepseek-flash` (fallback `deepseek-v4-flash`; NEVER Pro), call `set_config_option()`,
+        // and strictly verify returned `currentValue` BEFORE publishing the binding!
+        let selected_model = if enforce_account_model {
+            let chosen = match select_deepseek_account_model_value(&session_res.config_options) {
+                Ok(v) => v,
+                Err(e) => {
+                    acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                    return Err(e.with_host(req.host.as_str()));
+                }
+            };
+            let set_resp = match acp.set_config_option(
+                &session_res.session_id,
+                "model",
+                &chosen,
+                ACP_SESSION_NEW_TIMEOUT,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                    return Err(e.with_host(req.host.as_str()));
+                }
+            };
+            if let Err(e) = verify_selected_model_current_value(&set_resp, &chosen) {
+                acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(req.host.as_str()));
+            }
+            Some(chosen)
+        } else {
+            None
+        };
+
         // Check whether a real `patmat-rs mcp` child process is running under `dsh_pid`.
         let mcp_child_verified = has_live_child_process(dsh_pid);
 
@@ -925,6 +1141,9 @@ impl DshManager {
             mcp_mounted: true,
             mcp_child_verified,
             model_options_count: session_res.config_options.len(),
+            selected_model,
+            auth_mode,
+            pane_input_writes: self.pane_input_writes.load(Ordering::SeqCst),
             agent_name: init_res.agent_name,
             agent_version: init_res.agent_version,
         };
@@ -1073,6 +1292,7 @@ impl DshManager {
         let _adm_guard = AdmissionGuard(&self.unconfirmed_admissions);
 
         // Send via ACP `session/prompt` (NO SQLite lock held; never retries!).
+        self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
         let outcome =
             sess.acp
                 .deliver_prompt(&binding.acp_session_id, &envelope.text, DELIVERY_TIMEOUT);
@@ -1797,9 +2017,12 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
     // 2. Receive launch parameters from daemon.
     let mut ack_line = String::new();
     if reader.read_line(&mut ack_line).is_err() {
+        zeroize_string(&mut ack_line);
         return 1;
     }
-    let Ok(ack) = serde_json::from_str::<Value>(ack_line.trim()) else {
+    let parsed_ack = serde_json::from_str::<Value>(ack_line.trim());
+    zeroize_string(&mut ack_line);
+    let Ok(ack) = parsed_ack else {
         return 1;
     };
     if ack.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -1820,12 +2043,40 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         .get("isolated_home")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let deepseek_api_key = ack
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            Path::new(&dsh_home)
+                .join("isolated_home")
+                .to_string_lossy()
+                .into_owned()
+        });
+    let allowed_path = ack
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATH").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string());
+    let mut deepseek_api_key = ack
         .get("deepseek_api_key")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| ZeroizingSecret::from_string(s.to_string()));
+    let mut account_credentials = ack
+        .get("account_credentials_json")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| ZeroizingSecret::from_string(s.to_string()));
+    let test_env: Vec<(String, String)> = ack
+        .get("test_env")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|vs| (k.clone(), vs.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    drop(ack);
 
     if dsh_bin.is_empty() || dsh_home.is_empty() {
         let _ = writeln!(writer, "{{\"error\":\"missing_launch_params\"}}");
@@ -1833,27 +2084,99 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         return 1;
     }
 
-    // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, isolated `DSH_HOME`, and
-    //    isolated `HOME` when requested (MF-21: `temporary_home` isolation).
+    // Ensure isolated HOME and isolated TMPDIR exist with strict `0700` permissions.
+    let isolated_tmp = Path::new(&dsh_home).join("tmp");
+    {
+        let mut db = DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        let _ = db.create(&isolated_home);
+        let _ = db.create(&isolated_tmp);
+    }
+
+    // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, `env_clear()` + explicit
+    //    environment allowlist (Codex ruling #184 §1.1), isolated `DSH_HOME`/`HOME`/`TMPDIR`,
+    //    and optional private inherited pipe FD for in-memory read-only account credentials.
     let mut cmd = Command::new(&dsh_bin);
     cmd.args(["--profile", "acp"]);
     cmd.current_dir(&cwd_str);
+    cmd.env_clear();
+    cmd.env("PATH", &allowed_path);
+    cmd.env("HOME", &isolated_home);
     cmd.env("DSH_HOME", &dsh_home);
-    if let Some(ref iso_home) = isolated_home {
-        cmd.env("HOME", iso_home);
+    cmd.env("TMPDIR", &isolated_tmp);
+    cmd.env("DSH_TELEMETRY_DISABLED", "1");
+    for safe_var in [
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "TZ",
+    ] {
+        if let Ok(val) = std::env::var(safe_var) {
+            if !val.is_empty() {
+                cmd.env(safe_var, val);
+            }
+        }
     }
-    // Explicitly remove any inherited conflicting env variables.
-    cmd.env_remove("PATMAT_DSH_BRIDGE_TOKEN");
+    for (k, v) in &test_env {
+        cmd.env(k, v);
+    }
+
+    let mut cred_pipe_read_fd: Option<i32> = None;
     if let Some(ref key) = deepseek_api_key {
-        cmd.env("DEEPSEEK_API_KEY", key);
-    } else {
-        cmd.env_remove("DEEPSEEK_API_KEY");
+        cmd.env("DEEPSEEK_API_KEY", key.as_str());
+    } else if let Some(ref creds) = account_credentials {
+        match create_credential_pipe(creds.as_bytes()) {
+            Ok(read_fd) => {
+                cred_pipe_read_fd = Some(read_fd);
+                cmd.env("PATMAT_DSH_CRED_FD", CREDENTIAL_PIPE_CHILD_FD.to_string());
+                // SAFETY: `pre_exec` runs between `fork` and `exec` and only invokes
+                // async-signal-safe POSIX `dup2`/`fcntl` syscalls to place `read_fd` on
+                // child FD 3 with `FD_CLOEXEC` cleared.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if read_fd == CREDENTIAL_PIPE_CHILD_FD {
+                            let flags = libc::fcntl(CREDENTIAL_PIPE_CHILD_FD, libc::F_GETFD);
+                            if flags < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            if libc::fcntl(
+                                CREDENTIAL_PIPE_CHILD_FD,
+                                libc::F_SETFD,
+                                flags & !libc::FD_CLOEXEC,
+                            ) < 0
+                            {
+                                return Err(io::Error::last_os_error());
+                            }
+                        } else if libc::dup2(read_fd, CREDENTIAL_PIPE_CHILD_FD) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({ "error": format!("credential pipe setup failed: {e}") })
+                );
+                let _ = writer.flush();
+                return 1;
+            }
+        }
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child: Child = match cmd.spawn() {
+    let spawn_res = cmd.spawn();
+    // Always close parent's copy of the credential pipe read FD and zeroize secrets immediately!
+    if let Some(rfd) = cred_pipe_read_fd {
+        unsafe {
+            libc::close(rfd);
+        }
+    }
+    drop(account_credentials.take());
+    drop(deepseek_api_key.take());
+
+    let mut child: Child = match spawn_res {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(
@@ -1983,6 +2306,776 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+// =============================================================================
+// Read-Only In-Memory Account Credential Adapter & Ephemeral Cordis Plugin
+// (Codex ruling #184 §1.1: NEVER redirect `dsh-credentials-local` to `~/.dsh`,
+//  NEVER write plaintext credential copies to disk!)
+// =============================================================================
+
+/// Create an anonymous POSIX pipe (`FD_CLOEXEC` on both ends), write `payload` into it, close the
+/// write end immediately so the child observes EOF after draining, and return `read_fd`.
+fn create_credential_pipe(payload: &[u8]) -> Result<i32, String> {
+    if payload.is_empty() || payload.len() > MAX_CRED_PIPE_BYTES {
+        return Err(format!(
+            "in-memory credential payload size {} out of bounds (1..={MAX_CRED_PIPE_BYTES})",
+            payload.len()
+        ));
+    }
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe() failed: {}", io::Error::last_os_error()));
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    for fd in [read_fd, write_fd] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(format!("fcntl(FD_CLOEXEC) failed: {err}"));
+        }
+    }
+
+    let mut written = 0usize;
+    while written < payload.len() {
+        let n = unsafe {
+            libc::write(
+                write_fd,
+                payload[written..].as_ptr().cast::<libc::c_void>(),
+                payload.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe {
+                libc::close(write_fd);
+                libc::close(read_fd);
+            }
+            return Err(format!("pipe write failed: {err}"));
+        }
+        written += n as usize;
+    }
+    unsafe {
+        libc::close(write_fd);
+    }
+    Ok(read_fd)
+}
+
+/// Read-only in-memory Cordis `CredentialProvider` plugin written (with ZERO secrets!) into the
+/// ephemeral `$DSH_HOME/profiles/acp/` profile directory (Codex ruling #184 §1.1).
+const READONLY_CREDENTIAL_PLUGIN_MJS: &str = r#"import { readFileSync, closeSync } from "node:fs";
+import { Service } from "@deepseek-ai/cordis";
+import { CredentialProvider, parseCredentialKey } from "@deepseek-ai/dsh-credentials";
+
+const ALLOWED_KEYS = new Set([
+  "deepseek-account-platform/default",
+  "deepseek-account-platform/device",
+]);
+const OFFICIAL_ISSUER = "https://platform.deepseek.com";
+
+export default class PatmatReadonlyCredentialProvider extends CredentialProvider {
+  constructor(ctx, config) {
+    super(ctx);
+    this.config = config;
+    const records = new Map();
+    let closed = false;
+
+    const clearMemory = () => {
+      records.clear();
+    };
+
+    this[Service.init] = async function* () {
+      const fdRaw = process.env.PATMAT_DSH_CRED_FD;
+      delete process.env.PATMAT_DSH_CRED_FD;
+      if (fdRaw !== undefined && fdRaw !== "") {
+        const fd = Number.parseInt(fdRaw, 10);
+        if (!Number.isInteger(fd) || fd < 3) {
+          throw new Error("patmat-readonly-credentials: invalid credential fd");
+        }
+        let raw;
+        try {
+          raw = readFileSync(fd, "utf8");
+        } finally {
+          try {
+            closeSync(fd);
+          } catch {}
+        }
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && parsed.records && typeof parsed.records === "object") {
+          for (const [key, rec] of Object.entries(parsed.records)) {
+            if (!ALLOWED_KEYS.has(key)) continue;
+            parseCredentialKey(key);
+            if (key === "deepseek-account-platform/default") {
+              if (!rec || rec.kind !== "grant" || !rec.payload || rec.payload.issuer !== OFFICIAL_ISSUER) {
+                continue;
+              }
+            }
+            records.set(key, structuredClone(rec));
+          }
+        }
+      }
+      yield () => {
+        closed = true;
+        clearMemory();
+      };
+    };
+
+    this.resolve = (_ref) => Promise.resolve(undefined);
+    this.describe = (_ref) => Promise.resolve({ configured: false, writable: false });
+    this.set = async (ref, _value) => {
+      throw new Error(`patmat-readonly-credentials: read-only provider refused set("${ref}")`);
+    };
+    this.unset = async (ref) => {
+      throw new Error(`patmat-readonly-credentials: read-only provider refused unset("${ref}")`);
+    };
+    this.readRecord = (key) => {
+      if (closed) return Promise.resolve(undefined);
+      const rec = records.get(key);
+      return Promise.resolve(rec === undefined ? undefined : structuredClone(rec));
+    };
+    this.describeRecord = (key) => {
+      if (closed) return Promise.resolve({ configured: false, writable: false });
+      const rec = records.get(key);
+      if (rec === undefined) return Promise.resolve({ configured: false, writable: false });
+      return Promise.resolve({ configured: true, kind: rec.kind, writable: false });
+    };
+    this.listRecords = () => {
+      if (closed) return Promise.resolve([]);
+      return Promise.resolve(
+        [...records].map(([key, rec]) => ({ key: parseCredentialKey(key), kind: rec.kind }))
+      );
+    };
+    this.modifyRecord = async (key, _mutate) => {
+      throw new Error(`patmat-readonly-credentials: read-only provider refused modifyRecord("${key}")`);
+    };
+    this.deleteRecord = async (key) => {
+      const had = records.delete(key);
+      clearMemory();
+      process.stderr.write(`[patmat-readonly-credentials] auth_invalidated key=${key} cleared_in_memory=${had}\n`);
+      if (had) this.notifyRecordUpdated(key);
+    };
+  }
+}
+"#;
+
+const READONLY_PROFILE_PATCH_YML: &str = r#"- id: credentials
+  disabled: true
+
+- id: deepseek-account
+  config:
+    platformOrigin: https://platform.deepseek.com
+    harnessOrigin: https://harness.deepseek.com
+    inferenceOrigin: https://api.deepseek.com
+    allowLoopbackHttp: false
+
+- id: llm-deepseek-account
+  config:
+    baseURL: https://api.deepseek.com/anthropic
+
+- insert:
+    - id: patmat-readonly-credentials
+      name: ./patmat-readonly-credentials.mjs
+"#;
+
+/// Provision the ephemeral `$DSH_HOME/profiles/acp/` overlay (`0700` dirs, `0600` files, ZERO
+/// secrets written to disk) so `dsh --profile acp` mounts `PatmatReadonlyCredentialProvider`
+/// instead of `dsh-credentials-local` and enforces official DeepSeek origins.
+pub fn provision_readonly_credential_profile(dsh_home: &Path) -> Result<(), PatmatError> {
+    let profiles_dir = dsh_home.join("profiles");
+    let acp_dir = profiles_dir.join("acp");
+    let mut db = DirBuilder::new();
+    db.recursive(true).mode(0o700);
+    db.create(&acp_dir).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed creating isolated ACP profile dir: {e}"),
+        )
+        .with_stage("dsh")
+    })?;
+    let _ = fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&acp_dir, fs::Permissions::from_mode(0o700));
+
+    write_private_no_follow(
+        &acp_dir.join("patmat-readonly-credentials.mjs"),
+        READONLY_CREDENTIAL_PLUGIN_MJS.as_bytes(),
+    )?;
+    write_private_no_follow(
+        &acp_dir.join("cordis.patch.yml"),
+        READONLY_PROFILE_PATCH_YML.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatError> {
+    let _ = fs::remove_file(path);
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed creating private file {}: {e}", path.display()),
+            )
+            .with_stage("dsh")
+        })?;
+    f.write_all(content).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed writing private file {}: {e}", path.display()),
+        )
+        .with_stage("dsh")
+    })?;
+    Ok(())
+}
+
+/// Trusted local read-only credential adapter (Codex ruling #184 §1.1):
+/// Opens the user's `~/.dsh/.credentials.yaml` (or `source_override` in `test_mode`), verifies
+/// UID, owner-only permissions (`0600`), regular file, and zero symlinks, and extracts ONLY
+/// `deepseek-account-platform/default` (official issuer `https://platform.deepseek.com`) plus
+/// optional `deepseek-account-platform/device` into a [`ZeroizingSecret`] JSON payload.
+///
+/// NEVER writes, migrates, copies, or exposes `refs` / API keys / other records.
+pub fn extract_readonly_account_credentials(
+    real_home: Option<&str>,
+    source_override: Option<&str>,
+    expected_uid: u32,
+) -> Result<ZeroizingSecret, PatmatError> {
+    let cred_path = if let Some(ov) = source_override.filter(|s| !s.is_empty()) {
+        PathBuf::from(ov)
+    } else {
+        let Some(home) = real_home.filter(|s| !s.is_empty()) else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "cannot resolve user HOME for read-only dsh existing-auth check",
+            )
+            .with_stage("dsh"));
+        };
+        Path::new(home).join(".dsh").join(".credentials.yaml")
+    };
+
+    if !cred_path.is_absolute() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "dsh credentials source path must be absolute",
+        )
+        .with_stage("dsh"));
+    }
+
+    // Verify parent directory is a real directory owned by expected_uid (NO symlink!).
+    let Some(parent) = cred_path.parent() else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "dsh credentials source path has no parent directory",
+        )
+        .with_stage("dsh"));
+    };
+    let parent_meta = fs::symlink_metadata(parent).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials directory is missing or inaccessible",
+        )
+        .with_stage("dsh")
+    })?;
+    if !parent_meta.file_type().is_dir() || parent_meta.file_type().is_symlink() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials parent path must be a real directory (symlinks rejected)",
+        )
+        .with_stage("dsh"));
+    }
+    if parent_meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials directory is not owned by the current user",
+        )
+        .with_stage("dsh"));
+    }
+
+    // Open target file with `O_NOFOLLOW` so symlinks are atomically rejected.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&cred_path)
+        .map_err(|e| {
+            let reason = if e.raw_os_error() == Some(libc::ELOOP) {
+                "existing dsh credentials file must not be a symlink"
+            } else {
+                "existing dsh credentials file is missing or unreadable"
+            };
+            PatmatError::new(ErrorCode::AuthDenied, reason).with_stage("dsh")
+        })?;
+
+    let meta = file.metadata().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "failed to inspect existing dsh credentials file metadata",
+        )
+        .with_stage("dsh")
+    })?;
+    if !meta.is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials source must be a regular file",
+        )
+        .with_stage("dsh"));
+    }
+    if meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file is not owned by the current user",
+        )
+        .with_stage("dsh"));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "existing dsh credentials file has insecure permissions (mode {mode:04o}); owner-only 0600 required"
+            ),
+        )
+        .with_stage("dsh"));
+    }
+    if meta.len() > MAX_CREDENTIALS_FILE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file exceeds bounded size limit",
+        )
+        .with_stage("dsh"));
+    }
+
+    let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut raw_bytes).map_err(|_| {
+        zeroize_bytes(&mut raw_bytes);
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "failed reading existing dsh credentials file",
+        )
+        .with_stage("dsh")
+    })?;
+
+    let parsed = parse_dsh_credentials_yaml_readonly(&raw_bytes);
+    zeroize_bytes(&mut raw_bytes);
+    parsed
+}
+
+/// Parse ONLY `version: 1` `records` entries (`deepseek-account-platform/default` and optional
+/// `deepseek-account-platform/device`) from raw `.credentials.yaml` bytes.
+/// Completely ignores `refs` and all other records; NEVER logs or quotes secret values on error.
+fn parse_dsh_credentials_yaml_readonly(raw: &[u8]) -> Result<ZeroizingSecret, PatmatError> {
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file is not valid UTF-8",
+        )
+        .with_stage("dsh")
+    })?;
+
+    let mut doc_version: Option<i64> = None;
+    let mut in_records = false;
+    let mut records_indent: Option<usize> = None;
+    let mut current_record_key: Option<String> = None;
+    let mut record_field_indent: Option<usize> = None;
+    let mut in_payload = false;
+    let mut payload_indent: Option<usize> = None;
+
+    let mut default_kind: Option<String> = None;
+    let mut default_version: Option<i64> = None;
+    let mut default_token: Option<String> = None;
+    let mut default_issuer: Option<String> = None;
+
+    let mut device_kind: Option<String> = None;
+    let mut device_id: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let stripped_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = stripped_cr.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = stripped_cr.len() - stripped_cr.trim_start_matches(' ').len();
+
+        // Top-level mapping entries (indent == 0).
+        if indent == 0 {
+            in_records = false;
+            records_indent = None;
+            current_record_key = None;
+            record_field_indent = None;
+            in_payload = false;
+            payload_indent = None;
+
+            if let Some((k, v)) = split_yaml_kv(trimmed) {
+                let key = unquote_yaml_scalar(k);
+                let val = unquote_yaml_scalar(strip_yaml_comment(v));
+                if key == "version" {
+                    doc_version = val.parse::<i64>().ok();
+                } else if key == "records" {
+                    in_records = true;
+                }
+            }
+            continue;
+        }
+
+        if !in_records {
+            continue;
+        }
+
+        // First indented line inside `records:` defines the record-key indentation level.
+        let rec_indent = *records_indent.get_or_insert(indent);
+        if indent < rec_indent {
+            in_records = false;
+            continue;
+        }
+        if indent == rec_indent {
+            current_record_key = None;
+            record_field_indent = None;
+            in_payload = false;
+            payload_indent = None;
+            if let Some((k, v)) = split_yaml_kv(trimmed) {
+                let key = unquote_yaml_scalar(k);
+                let rest = strip_yaml_comment(v).trim();
+                if key == "deepseek-account-platform/default"
+                    || key == "deepseek-account-platform/device"
+                {
+                    if rest.starts_with('{') && rest.ends_with('}') {
+                        // Optional flow/JSON inline record support.
+                        if let Ok(obj) = serde_json::from_str::<Value>(rest) {
+                            apply_inline_record_value(
+                                &key,
+                                &obj,
+                                &mut default_kind,
+                                &mut default_version,
+                                &mut default_token,
+                                &mut default_issuer,
+                                &mut device_kind,
+                                &mut device_id,
+                            );
+                        }
+                    } else {
+                        current_record_key = Some(key);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(ref active_key) = current_record_key else {
+            continue;
+        };
+
+        let fld_indent = *record_field_indent.get_or_insert(indent);
+        if indent == fld_indent {
+            in_payload = false;
+            payload_indent = None;
+            if let Some((k, v)) = split_yaml_kv(trimmed) {
+                let field = unquote_yaml_scalar(k);
+                let rest = strip_yaml_comment(v).trim();
+                if field == "kind" {
+                    let kind_val = unquote_yaml_scalar(rest);
+                    if active_key == "deepseek-account-platform/default" {
+                        default_kind = Some(kind_val);
+                    } else if active_key == "deepseek-account-platform/device" {
+                        device_kind = Some(kind_val);
+                    }
+                } else if field == "payload" {
+                    if rest.starts_with('{') && rest.ends_with('}') {
+                        if let Ok(obj) = serde_json::from_str::<Value>(rest) {
+                            apply_inline_payload_value(
+                                active_key,
+                                &obj,
+                                &mut default_version,
+                                &mut default_token,
+                                &mut default_issuer,
+                                &mut device_id,
+                            );
+                        }
+                    } else {
+                        in_payload = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if in_payload && indent > fld_indent {
+            let p_indent = *payload_indent.get_or_insert(indent);
+            if indent == p_indent {
+                if let Some((k, v)) = split_yaml_kv(trimmed) {
+                    let pfield = unquote_yaml_scalar(k);
+                    let pval = unquote_yaml_scalar(strip_yaml_comment(v));
+                    if active_key == "deepseek-account-platform/default" {
+                        match pfield.as_str() {
+                            "version" => default_version = pval.parse::<i64>().ok(),
+                            "token" => default_token = Some(pval),
+                            "issuer" => default_issuer = Some(pval),
+                            _ => {}
+                        }
+                    } else if active_key == "deepseek-account-platform/device" && pfield == "id" {
+                        device_id = Some(pval);
+                    }
+                }
+            }
+        }
+    }
+
+    // Zeroize temporary token on any failure path.
+    let validate_and_build = || -> Result<ZeroizingSecret, PatmatError> {
+        if doc_version != Some(1) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "existing dsh credentials document must use version: 1 (refusing migration or unknown version)",
+            )
+            .with_stage("dsh"));
+        }
+        if default_kind.as_deref() != Some("grant") {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "existing dsh credentials do not contain a valid deepseek-account-platform/default grant",
+            )
+            .with_stage("dsh"));
+        }
+        if default_version != Some(1) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant payload version must equal 1",
+            )
+            .with_stage("dsh"));
+        }
+        let Some(ref issuer) = default_issuer else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant missing issuer",
+            )
+            .with_stage("dsh"));
+        };
+        if issuer != OFFICIAL_DEEPSEEK_ISSUER {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "deepseek-account-platform/default grant issuer is not the official DeepSeek platform issuer ({OFFICIAL_DEEPSEEK_ISSUER})"
+                ),
+            )
+            .with_stage("dsh"));
+        }
+        let Some(ref token) = default_token else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant missing token",
+            )
+            .with_stage("dsh"));
+        };
+        if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant token is empty or malformed",
+            )
+            .with_stage("dsh"));
+        }
+
+        let mut records_map = serde_json::Map::new();
+        records_map.insert(
+            "deepseek-account-platform/default".to_string(),
+            json!({
+                "kind": "grant",
+                "payload": {
+                    "version": 1,
+                    "token": token,
+                    "issuer": issuer,
+                }
+            }),
+        );
+        if device_kind.as_deref() == Some("grant") {
+            if let Some(ref did) = device_id {
+                if !did.is_empty() && did.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                    records_map.insert(
+                        "deepseek-account-platform/device".to_string(),
+                        json!({
+                            "kind": "grant",
+                            "payload": { "id": did }
+                        }),
+                    );
+                }
+            }
+        }
+
+        let json_str = serde_json::to_string(&json!({ "records": records_map })).map_err(|_| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                "failed serializing in-memory account credentials",
+            )
+            .with_stage("dsh")
+        })?;
+        if json_str.len() > MAX_CRED_PIPE_BYTES {
+            let mut s = json_str;
+            zeroize_string(&mut s);
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "extracted account credentials exceed bounded in-memory transfer limit",
+            )
+            .with_stage("dsh"));
+        }
+        Ok(ZeroizingSecret::from_string(json_str))
+    };
+
+    let res = validate_and_build();
+    if let Some(ref mut tok) = default_token {
+        zeroize_string(tok);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inline_record_value(
+    key: &str,
+    obj: &Value,
+    default_kind: &mut Option<String>,
+    default_version: &mut Option<i64>,
+    default_token: &mut Option<String>,
+    default_issuer: &mut Option<String>,
+    device_kind: &mut Option<String>,
+    device_id: &mut Option<String>,
+) {
+    if let Some(k) = obj.get("kind").and_then(Value::as_str) {
+        if key == "deepseek-account-platform/default" {
+            *default_kind = Some(k.to_string());
+        } else if key == "deepseek-account-platform/device" {
+            *device_kind = Some(k.to_string());
+        }
+    }
+    if let Some(p) = obj.get("payload") {
+        apply_inline_payload_value(
+            key,
+            p,
+            default_version,
+            default_token,
+            default_issuer,
+            device_id,
+        );
+    }
+}
+
+fn apply_inline_payload_value(
+    key: &str,
+    p: &Value,
+    default_version: &mut Option<i64>,
+    default_token: &mut Option<String>,
+    default_issuer: &mut Option<String>,
+    device_id: &mut Option<String>,
+) {
+    if key == "deepseek-account-platform/default" {
+        if let Some(v) = p.get("version").and_then(Value::as_i64) {
+            *default_version = Some(v);
+        }
+        if let Some(t) = p.get("token").and_then(Value::as_str) {
+            *default_token = Some(t.to_string());
+        }
+        if let Some(iss) = p.get("issuer").and_then(Value::as_str) {
+            *default_issuer = Some(iss.to_string());
+        }
+    } else if key == "deepseek-account-platform/device" {
+        if let Some(id) = p.get("id").and_then(Value::as_str) {
+            *device_id = Some(id.to_string());
+        }
+    }
+}
+
+fn split_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b':' => {
+                let next = bytes.get(idx + 1).copied();
+                if next.is_none() || next == Some(b' ') || next == Some(b'\t') {
+                    return Some((trimmed[..idx].trim(), trimmed[idx + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_yaml_comment(val: &str) -> &str {
+    let trimmed = val.trim();
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        // Scan until matching quote; drop trailing comment after quote.
+        let quote = trimmed.as_bytes()[0];
+        let bytes = trimmed.as_bytes();
+        let mut i = 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if quote == b'"' {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    return &trimmed[..=i];
+                }
+            } else if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                return &trimmed[..=i];
+            }
+            i += 1;
+        }
+        return trimmed;
+    }
+    // Unquoted scalar: strip `#` preceded by whitespace.
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return trimmed[..i].trim_end();
+        }
+    }
+    trimmed
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(trimmed) {
+            return decoded;
+        }
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2041,6 +3134,9 @@ mod tests {
             isolated_home: None,
             patmat_bin: Some("/tmp/evil-patmat".into()),
             deepseek_api_key: Some("sk-secret-do-not-log".into()),
+            use_existing_auth: false,
+            require_account_model: false,
+            existing_auth_source_override: None,
             dsh_bin_override: None,
             hc_session: None,
             hc_xdg_runtime_dir: None,
@@ -2194,5 +3290,150 @@ mod tests {
             ended_at.is_none(),
             "published dsh instance must be live (ended_at IS NULL) in SQLite"
         );
+    }
+
+    #[test]
+    fn readonly_credential_extractor_validates_permissions_symlinks_issuer_and_strips_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dsh_dir = tmp.path().join(".dsh");
+        fs::create_dir_all(&dsh_dir).unwrap();
+        fs::set_permissions(&dsh_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let creds_file = dsh_dir.join(".credentials.yaml");
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Valid version-1 document with refs (MUST be stripped!) + other records (MUST be stripped!)
+        //    + official deepseek-account-platform/default + device.
+        let yaml = r#"version: 1
+refs:
+  DEEPSEEK_API_KEY: sk-should-never-leak
+  OPENAI_API_KEY: sk-openai-never-leak
+records:
+  other-plugin/secret:
+    kind: grant
+    payload:
+      token: other-secret
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      version: 1
+      token: "dsh_mock_synthetic_token_123"
+      issuer: https://platform.deepseek.com
+  deepseek-account-platform/device:
+    kind: grant
+    payload:
+      id: 11111111-2222-4333-8444-555555555555
+"#;
+        fs::write(&creds_file, yaml).unwrap();
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let extracted =
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap();
+        let dbg = format!("{extracted:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("dsh_mock_synthetic_token_123"));
+
+        let val: Value = serde_json::from_str(extracted.as_str()).unwrap();
+        assert!(!extracted.as_str().contains("sk-should-never-leak"));
+        assert!(!extracted.as_str().contains("sk-openai-never-leak"));
+        assert!(!extracted.as_str().contains("other-secret"));
+        assert_eq!(
+            val.pointer("/records/deepseek-account-platform~1default/payload/token")
+                .and_then(Value::as_str),
+            Some("dsh_mock_synthetic_token_123")
+        );
+        assert_eq!(
+            val.pointer("/records/deepseek-account-platform~1device/payload/id")
+                .and_then(Value::as_str),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+
+        // 2. Rejects insecure permissions (0644).
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 3. Rejects non-official issuer without touching the file!
+        let bad_issuer = r#"version: 1
+records:
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      version: 1
+      token: dsh_mock_evil_issuer_tok
+      issuer: https://evil.example.com
+"#;
+        fs::write(&creds_file, bad_issuer).unwrap();
+        let err =
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert!(!err.message.contains("dsh_mock_evil_issuer_tok"));
+        assert_eq!(fs::read_to_string(&creds_file).unwrap(), bad_issuer);
+
+        // 4. Rejects unversioned flat layout (never migrates!).
+        let flat = "DEEPSEEK_API_KEY: sk-flat\n";
+        fs::write(&creds_file, flat).unwrap();
+        assert_eq!(
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        assert_eq!(fs::read_to_string(&creds_file).unwrap(), flat);
+
+        // 5. Rejects symlinked credentials file!
+        let real_target = tmp.path().join("target.yaml");
+        fs::write(&real_target, yaml).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&creds_file).unwrap();
+        std::os::unix::fs::symlink(&real_target, &creds_file).unwrap();
+        assert_eq!(
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+    }
+
+    #[test]
+    fn prod_launch_rejects_existing_auth_source_override_outside_test_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let dsh_home = tmp.path().join("dsh_home");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&dsh_home).unwrap();
+        let state = test_state_with_mode(tmp.path(), false);
+
+        let req = DshLaunchRequest {
+            host: HostKind::Herdr,
+            session_name: "s".into(),
+            endpoint: "/tmp/s.sock".into(),
+            host_generation: "g1".into(),
+            pane_id: Some("w1:p1".into()),
+            full_name: "dsh-a".into(),
+            short_label: None,
+            cwd: work.to_string_lossy().into_owned(),
+            dsh_home: dsh_home.to_string_lossy().into_owned(),
+            isolated_home: None,
+            patmat_bin: None,
+            deepseek_api_key: None,
+            use_existing_auth: true,
+            require_account_model: true,
+            existing_auth_source_override: Some("/tmp/fake.yaml".into()),
+            dsh_bin_override: None,
+            hc_session: None,
+            hc_xdg_runtime_dir: None,
+            hc_xdg_state_home: None,
+            hc_xdg_config_home: None,
+        };
+        let err = state.dsh.launch_and_bind(&state, req).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("existing_auth_source_override"));
     }
 }

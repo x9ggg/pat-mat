@@ -460,8 +460,7 @@ impl AcpClient {
         })
     }
 
-    /// Perform ACP `session/set_config_option` (e.g. switching model route when needed).
-    #[allow(dead_code)]
+    /// Perform ACP `session/set_config_option` (e.g. switching model route to `deepseek-account`).
     pub fn set_config_option(
         &self,
         session_id: &str,
@@ -763,6 +762,133 @@ impl AcpClient {
             self.shared.cv.notify_all();
         }
     }
+}
+
+/// Parse ACP `session/new` grouped `configOptions` and select the required low-cost
+/// `deepseek-account` Flash model opaque selector value (Codex ruling #184 §1.3).
+///
+/// Rules:
+/// - Find `id == "model"`, `type == "select"`.
+/// - Inspect ONLY the `group == "deepseek-account"` option group (never `deepseek-official`).
+/// - Prefer `"deepseek-flash"`, then fall back to `"deepseek-v4-flash"`.
+/// - NEVER auto-upgrade to Pro or any other model.
+/// - Return the exact opaque `value` string advertised by the catalog.
+pub fn select_deepseek_account_model_value(
+    config_options: &[Value],
+) -> Result<String, PatmatError> {
+    let Some(model_opt) = config_options.iter().find(|opt| {
+        opt.get("id").and_then(Value::as_str) == Some("model")
+            && opt.get("type").and_then(Value::as_str) == Some("select")
+    }) else {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnsupported,
+            "ACP session/new configOptions missing model select option (id=\"model\", type=\"select\")",
+        )
+        .with_stage("dsh_acp"));
+    };
+
+    let Some(groups) = model_opt.get("options").and_then(Value::as_array) else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "ACP model configOptions has no option groups; deepseek-account authentication unavailable",
+        )
+        .with_stage("dsh_acp"));
+    };
+
+    let Some(account_group) = groups
+        .iter()
+        .find(|g| g.get("group").and_then(Value::as_str) == Some("deepseek-account"))
+    else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "ACP model configOptions missing group=\"deepseek-account\"; DeepSeek account authentication unavailable or expired",
+        )
+        .with_stage("dsh_acp"));
+    };
+
+    let entries = account_group
+        .get("options")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut flash_value: Option<String> = None;
+    let mut v4_flash_value: Option<String> = None;
+
+    for entry in entries {
+        let Some(raw_val) = entry.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(raw_val) else {
+            continue;
+        };
+        let Some(arr) = parsed.as_array() else {
+            continue;
+        };
+        if arr.len() != 2 {
+            continue;
+        }
+        let Some(provider) = arr[0].as_str() else {
+            continue;
+        };
+        let Some(model) = arr[1].as_str() else {
+            continue;
+        };
+        if provider != "deepseek-account" {
+            continue;
+        }
+        if model == "deepseek-flash" && flash_value.is_none() {
+            flash_value = Some(raw_val.to_string());
+        } else if model == "deepseek-v4-flash" && v4_flash_value.is_none() {
+            v4_flash_value = Some(raw_val.to_string());
+        }
+    }
+
+    if let Some(v) = flash_value.or(v4_flash_value) {
+        return Ok(v);
+    }
+
+    Err(PatmatError::new(
+        ErrorCode::HostUnsupported,
+        "ACP deepseek-account catalog did not advertise allowed low-cost model (deepseek-flash or deepseek-v4-flash); refusing to fall back or upgrade to Pro",
+    )
+    .with_stage("dsh_acp"))
+}
+
+/// Strictly verify `session/set_config_option` returned `configOptions[].currentValue == expected_value`
+/// for `id == "model"` (Codex ruling #184 §1.3).
+pub fn verify_selected_model_current_value(
+    set_response: &Value,
+    expected_value: &str,
+) -> Result<(), PatmatError> {
+    let Some(options) = set_response.get("configOptions").and_then(Value::as_array) else {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnsupported,
+            "ACP session/set_config_option response missing configOptions array",
+        )
+        .with_stage("dsh_acp"));
+    };
+    let Some(model_opt) = options
+        .iter()
+        .find(|opt| opt.get("id").and_then(Value::as_str) == Some("model"))
+    else {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnsupported,
+            "ACP session/set_config_option response missing id=\"model\" option",
+        )
+        .with_stage("dsh_acp"));
+    };
+    let actual = model_opt.get("currentValue").and_then(Value::as_str);
+    if actual != Some(expected_value) {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnsupported,
+            format!(
+                "ACP model selection mismatch: expected currentValue={expected_value}, got {actual:?}"
+            ),
+        )
+        .with_stage("dsh_acp"));
+    }
+    Ok(())
 }
 
 fn reader_loop(reader: Box<dyn Read + Send>, shared: Arc<AcpShared>, writer: SharedWriter) {
@@ -1312,5 +1438,158 @@ mod tests {
         );
 
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn select_deepseek_account_model_prefers_flash_then_v4_flash_and_never_pro() {
+        let both = vec![json!({
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+            "options": [
+                {
+                    "group": "deepseek-official",
+                    "name": "DeepSeek",
+                    "options": [
+                        { "value": "[\"deepseek-official\",\"deepseek-flash\"]", "name": "Flash" }
+                    ]
+                },
+                {
+                    "group": "deepseek-account",
+                    "name": "DeepSeek Account",
+                    "options": [
+                        { "value": "[\"deepseek-account\",\"deepseek-pro\"]", "name": "Pro" },
+                        { "value": "[\"deepseek-account\",\"deepseek-v4-flash\"]", "name": "V4 Flash" },
+                        { "value": "[\"deepseek-account\",\"deepseek-flash\"]", "name": "Flash" }
+                    ]
+                }
+            ]
+        })];
+        assert_eq!(
+            select_deepseek_account_model_value(&both).unwrap(),
+            "[\"deepseek-account\",\"deepseek-flash\"]"
+        );
+
+        // Falls back to deepseek-v4-flash when deepseek-flash is absent.
+        let v4_only = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [
+                {
+                    "group": "deepseek-account",
+                    "options": [
+                        { "value": "[\"deepseek-account\",\"deepseek-pro\"]" },
+                        { "value": "[\"deepseek-account\",\"deepseek-v4-flash\"]" }
+                    ]
+                }
+            ]
+        })];
+        assert_eq!(
+            select_deepseek_account_model_value(&v4_only).unwrap(),
+            "[\"deepseek-account\",\"deepseek-v4-flash\"]"
+        );
+
+        // Refuses Pro-only catalog (never upgrades!).
+        let pro_only = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [
+                {
+                    "group": "deepseek-account",
+                    "options": [
+                        { "value": "[\"deepseek-account\",\"deepseek-pro\"]" },
+                        { "value": "[\"deepseek-account\",\"deepseek-v4-pro\"]" }
+                    ]
+                }
+            ]
+        })];
+        assert_eq!(
+            select_deepseek_account_model_value(&pro_only)
+                .unwrap_err()
+                .code,
+            ErrorCode::HostUnsupported
+        );
+
+        // Missing deepseek-account group (only deepseek-official present) yields AuthDenied.
+        let official_only = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [
+                {
+                    "group": "deepseek-official",
+                    "options": [
+                        { "value": "[\"deepseek-official\",\"deepseek-flash\"]" }
+                    ]
+                }
+            ]
+        })];
+        assert_eq!(
+            select_deepseek_account_model_value(&official_only)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        // Wrong provider tuple inside deepseek-account group is rejected.
+        let spoofed_provider = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [
+                {
+                    "group": "deepseek-account",
+                    "options": [
+                        { "value": "[\"deepseek-official\",\"deepseek-flash\"]" }
+                    ]
+                }
+            ]
+        })];
+        assert_eq!(
+            select_deepseek_account_model_value(&spoofed_provider)
+                .unwrap_err()
+                .code,
+            ErrorCode::HostUnsupported
+        );
+    }
+
+    #[test]
+    fn verify_selected_model_current_value_requires_strict_match() {
+        let expected = "[\"deepseek-account\",\"deepseek-flash\"]";
+        let ok_resp = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "type": "select",
+                    "currentValue": expected,
+                    "options": []
+                }
+            ]
+        });
+        assert!(verify_selected_model_current_value(&ok_resp, expected).is_ok());
+
+        let wrong_resp = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "type": "select",
+                    "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                    "options": []
+                }
+            ]
+        });
+        assert_eq!(
+            verify_selected_model_current_value(&wrong_resp, expected)
+                .unwrap_err()
+                .code,
+            ErrorCode::HostUnsupported
+        );
+
+        let missing_resp = json!({ "configOptions": [] });
+        assert_eq!(
+            verify_selected_model_current_value(&missing_resp, expected)
+                .unwrap_err()
+                .code,
+            ErrorCode::HostUnsupported
+        );
     }
 }
