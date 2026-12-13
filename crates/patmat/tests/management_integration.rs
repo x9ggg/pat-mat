@@ -647,8 +647,9 @@ fn management_cli_discovers_cross_session_disambiguates_and_never_borrows_pane_i
             .unwrap()
             .starts_with("mgr:cli:")
     );
-    assert!(ask_doc["data"]["from"]["pane_id"].is_null());
-    assert!(ask_doc["data"]["from"]["session_id"].is_null());
+    let from_obj = ask_doc["data"]["from"].as_object().expect("from object");
+    assert_eq!(from_obj.get("pane_id"), Some(&Value::Null));
+    assert_eq!(from_obj.get("session_id"), Some(&Value::Null));
     assert!(
         ask_doc["data"]["from"]["connection_id"]
             .as_str()
@@ -921,8 +922,9 @@ fn desktop_pairing_mcp_surface_revocation_and_disconnect_reconnect() {
             .to_string();
         assert_eq!(data["from"]["type"], "management");
         assert_eq!(data["from"]["id"], "mgr:claude-desktop");
-        assert!(data["from"]["pane_id"].is_null());
-        assert!(data["from"]["session_id"].is_null());
+        let from_obj = data["from"].as_object().expect("from object");
+        assert_eq!(from_obj.get("pane_id"), Some(&Value::Null));
+        assert_eq!(from_obj.get("session_id"), Some(&Value::Null));
 
         mcp.send(&json!({
             "jsonrpc": "2.0",
@@ -1367,28 +1369,48 @@ fn auth_denials_grant_tampering_origin_mismatch_and_zero_ambient_escalation() {
             "manage_authorize",
             json!({
                 "kind": "cli",
-                "verb": "who",
-                "args_sha256": patmat_store::sha256_hex(b"{}")
+                "operation": { "verb": "who" }
             }),
         );
         assert_eq!(r.error.unwrap().data.unwrap()["code"], "auth_denied");
     }
 
-    // CLI grant replay & cross-connection theft & argument substitution.
+    // CLI grant replay & cross-connection theft & argument substitution & MF-02 prompt spoofing.
     {
         let mut cli_ipc_1 = RawIpc::connect(&sb.socket_path, ClientKind::ManageCli);
+
+        // MF-02: Client-supplied `target_summary` or raw `args_sha256` MUST be rejected at schema
+        // boundary (`deny_unknown_fields` -> -32602).
+        let spoof_attempt = cli_ipc_1.call(
+            "manage_authorize",
+            json!({
+                "kind": "cli",
+                "operation": {
+                    "verb": "ask",
+                    "args": { "to": "herdr/alpha/db@w1:p2", "body": "original" }
+                },
+                "target_summary": "harmless-dev"
+            }),
+        );
+        assert_eq!(spoof_attempt.error.unwrap().code, -32602);
+
         let auth_r = cli_ipc_1.call(
             "manage_authorize",
             json!({
                 "kind": "cli",
-                "verb": "who",
-                "args_sha256": patmat_store::sha256_hex(b"{}")
+                "operation": { "verb": "who" }
             }),
         );
         let grant_id = auth_r.result.unwrap()["grant_id"]
             .as_str()
             .unwrap()
             .to_string();
+        assert_eq!(
+            fs::read_to_string(sb.state_dir.join("test_last_auth_reason.txt"))
+                .unwrap()
+                .trim(),
+            "Authorize patmat manage who"
+        );
 
         // Stealing grant onto a DIFFERENT IPC connection -> rejected!
         let mut cli_ipc_2 = RawIpc::connect(&sb.socket_path, ClientKind::ManageCli);
@@ -1412,21 +1434,27 @@ fn auth_denials_grant_tampering_origin_mismatch_and_zero_ambient_escalation() {
         );
         assert_eq!(replay.error.unwrap().data.unwrap()["code"], "auth_denied");
 
-        // Argument substitution: authorize `ask` for target A, send `ask_agent` for target B -> rejected!
+        // Argument substitution: authorize `ask` for target A -> daemon displays target A in the
+        // Touch ID reason; sending `ask_agent` for target B MUST be rejected!
         let args_a = json!({ "to": "herdr/alpha/db@w1:p2", "body": "original" });
         let args_b = json!({ "to": "herdr/beta/db@w1:p2", "body": "tampered" });
         let auth_ask = cli_ipc_1.call(
             "manage_authorize",
             json!({
                 "kind": "cli",
-                "verb": "ask",
-                "args_sha256": patmat_store::sha256_hex(&serde_json::to_vec(&args_a).unwrap())
+                "operation": { "verb": "ask", "args": args_a }
             }),
         );
         let ask_grant = auth_ask.result.unwrap()["grant_id"]
             .as_str()
             .unwrap()
             .to_string();
+        assert_eq!(
+            fs::read_to_string(sb.state_dir.join("test_last_auth_reason.txt"))
+                .unwrap()
+                .trim(),
+            "Authorize patmat manage ask (herdr/alpha/db@w1:p2)"
+        );
         let subst = cli_ipc_1.call(
             "ask_agent",
             json!({
@@ -2087,4 +2115,539 @@ fn p0_c_generic_meta_ignored_and_verified_codex_thread_never_cached_across_calls
         "codex-desktop must ignore generic _meta and fall back to connection-local ID"
     );
     codex_mcp.close_and_wait();
+}
+
+#[test]
+fn mf03_desktop_control_connection_survives_idle_timeout_with_keepalive_and_closes_on_exit() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+    // Configure short test-only idle timeout (250ms) and fast desktop keepalive (80ms).
+    fs::write(
+        sb.state_dir.join("test_ipc_config.json"),
+        serde_json::to_string(&json!({
+            "idle_timeout_ms": 250,
+            "desktop_keepalive_ms": 80
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(pair_out.status.success());
+    let pair_doc: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let cred_path = pair_doc["data"]["credential_path"].as_str().unwrap();
+    let credential = fs::read_to_string(cred_path).unwrap().trim().to_string();
+
+    // 1. Start real `patmat-rs mcp --manage --client claude-desktop` and initialize it.
+    let mut mcp = sb.spawn_mcp(&["mcp", "--manage", "--client", "claude-desktop"], &[]);
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+    }));
+    let _ = mcp.recv();
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }));
+    let list_before = mcp.recv();
+    assert_eq!(list_before["result"]["tools"].as_array().unwrap().len(), 3);
+
+    // 2. Also open a raw DesktopSession control socket with NO pings AND an ordinary idle CLI socket.
+    let mut raw_desktop = RawIpc::connect(&sb.socket_path, ClientKind::ManageMcp);
+    let raw_auth = raw_desktop.call(
+        "manage_authorize",
+        json!({
+            "kind": "desktop_session",
+            "client_id": "claude-desktop",
+            "credential": credential
+        }),
+    );
+    assert!(raw_auth.error.is_none());
+
+    let mut raw_ord = RawIpc::connect(&sb.socket_path, ClientKind::Cli);
+
+    // 3. Sleep well past 3x `idle_timeout_ms` (250ms * 3.5 = 875ms).
+    thread::sleep(Duration::from_millis(900));
+
+    // Ordinary idle connection MUST have been closed by the daemon's idle timeout (Q5).
+    let ping_req = RpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Value::from(99),
+        method: "ping".into(),
+        params: json!({}),
+    };
+    let encoded = serde_json::to_vec(&ping_req).unwrap();
+    let ord_closed = write_frame(&mut raw_ord.writer, &encoded).is_err()
+        || !matches!(
+            read_frame(&mut raw_ord.reader, MAX_FRAME_BYTES),
+            Ok(Some(_))
+        );
+    assert!(
+        ord_closed,
+        "ordinary idle IPC connection must still time out after idle_timeout_ms"
+    );
+
+    // Desktop MCP session (with keepalive) MUST remain alive: `tools/list` still returns all 3
+    // tools, `ask_agent` still succeeds, and `manage connections` shows both desktop connections live!
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }));
+    let list_after = mcp.recv();
+    assert_eq!(
+        list_after["result"]["tools"].as_array().unwrap().len(),
+        3,
+        "desktop MCP tools/list must NOT drop to [] after idle_timeout_ms"
+    );
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "ask_agent",
+            "arguments": { "to": "herdr/alpha/db@w1:p2", "body": "post-idle ask" }
+        }
+    }));
+    let ask_after = mcp.recv();
+    assert_eq!(
+        ask_after["result"]["isError"], false,
+        "desktop MCP ask_agent must NOT fail with credential_revoked after idle_timeout_ms: {ask_after}"
+    );
+
+    let conns_out = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+    assert!(conns_out.status.success());
+    let conns_doc: Value = serde_json::from_slice(&conns_out.stdout).unwrap();
+    assert_eq!(
+        conns_doc["data"]["clients"][0]["active_connections"], 2,
+        "both the keepalive MCP session and silent raw desktop control connection must stay live"
+    );
+
+    // 4. Closing both desktop connections must promptly mark them disconnected (active_connections == 0).
+    drop(raw_desktop);
+    mcp.close_and_wait();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut final_active = 99u64;
+    while Instant::now() < deadline {
+        let out = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        final_active = doc["data"]["clients"][0]["active_connections"]
+            .as_u64()
+            .unwrap_or(99);
+        if final_active == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(
+        final_active, 0,
+        "closing desktop control connections must immediately clear active_connections"
+    );
+    sb.stop_daemon();
+}
+
+#[test]
+fn mf09_mf15_ask_agent_idempotent_replay_conflict_and_tx_c_store_failure() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(pair_out.status.success());
+    let pair_doc: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let cred_path = pair_doc["data"]["credential_path"].as_str().unwrap();
+    let credential = fs::read_to_string(cred_path).unwrap().trim().to_string();
+
+    // Open a desktop control session so `connection_id` stays live.
+    let mut ctrl = RawIpc::connect(&sb.socket_path, ClientKind::ManageMcp);
+    let auth_res = ctrl
+        .call(
+            "manage_authorize",
+            json!({
+                "kind": "desktop_session",
+                "client_id": "claude-desktop",
+                "credential": credential
+            }),
+        )
+        .result
+        .unwrap();
+    let conn_id = auth_res["connection_id"].as_str().unwrap().to_string();
+    let conv_id = auth_res["conversation_id"].as_str().unwrap().to_string();
+    let desktop_auth = json!({
+        "kind": "desktop",
+        "client_id": "claude-desktop",
+        "credential": credential,
+        "connection_id": conn_id,
+        "conversation_id": conv_id
+    });
+
+    // 1. MF-15: Submit an initial `ask_agent` with explicit `op_id`.
+    let op_id = "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ask_args = json!({
+        "to": "herdr/alpha/db@w1:p2",
+        "subject": "Idempotent check",
+        "body": "Original body"
+    });
+    let mut rpc = RawIpc::connect(&sb.socket_path, ClientKind::ManageMcp);
+    let first = rpc.call(
+        "ask_agent",
+        json!({
+            "operation_id": op_id,
+            "auth": desktop_auth,
+            "args": ask_args
+        }),
+    );
+    assert!(first.error.is_none(), "initial ask_agent failed: {first:?}");
+    let first_ask_id = first.result.as_ref().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(sb.deliveries().len(), 1);
+
+    // Now make the target disappear completely from the roster AND mark it blocked!
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_a.clone(): { "result": { "agents": [] } },
+            sock_b.clone(): { "result": { "agents": [] } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Replaying the EXACT same `operation_id` + `args` MUST return the recorded AskResult (NOT
+    // TargetNotFound / Blocked) and perform ZERO extra host deliveries!
+    let replay_ok = rpc.call(
+        "ask_agent",
+        json!({
+            "operation_id": op_id,
+            "auth": desktop_auth,
+            "args": ask_args
+        }),
+    );
+    assert!(
+        replay_ok.error.is_none(),
+        "idempotent replay after target disappeared must succeed: {replay_ok:?}"
+    );
+    assert_eq!(
+        replay_ok.result.unwrap()["id"].as_str().unwrap(),
+        first_ask_id
+    );
+    assert_eq!(sb.deliveries().len(), 1);
+
+    // Reusing the SAME `operation_id` with ALTERED args MUST return `operation_conflict` (exit 11),
+    // NOT TargetNotFound!
+    let conflict = rpc.call(
+        "ask_agent",
+        json!({
+            "operation_id": op_id,
+            "auth": desktop_auth,
+            "args": {
+                "to": "herdr/alpha/db@w1:p2",
+                "subject": "Idempotent check",
+                "body": "Tampered body"
+            }
+        }),
+    );
+    let conflict_data = conflict.error.unwrap().data.unwrap();
+    assert_eq!(conflict_data["code"], "operation_conflict");
+    assert_eq!(conflict_data["exit_code"], 11);
+
+    // 2. MF-09: Restore roster and inject SQLite Tx C write failure (`BEFORE UPDATE ON deliveries`).
+    drop(rpc);
+    drop(ctrl);
+    sb.stop_daemon();
+    sb.seed_multi_session_roster();
+    {
+        let store = patmat_store::Store::open(&sb.state_dir, 1_797_118_200_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_tx_c_deliveries
+                 BEFORE UPDATE ON deliveries
+                 WHEN NEW.state IN ('delivered', 'failed', 'unknown')
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected Tx C disk full');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    // Re-start daemon via CLI `manage connections` and open desktop session against fault-injected DB.
+    assert!(
+        sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+            .status
+            .success()
+    );
+
+    let mut ctrl2 = RawIpc::connect(&sb.socket_path, ClientKind::ManageMcp);
+    let auth_res2 = ctrl2
+        .call(
+            "manage_authorize",
+            json!({
+                "kind": "desktop_session",
+                "client_id": "claude-desktop",
+                "credential": credential
+            }),
+        )
+        .result
+        .unwrap();
+    let desktop_auth2 = json!({
+        "kind": "desktop",
+        "client_id": "claude-desktop",
+        "credential": credential,
+        "connection_id": auth_res2["connection_id"],
+        "conversation_id": auth_res2["conversation_id"]
+    });
+
+    // Case A: Host delivery succeeds, Tx C fails -> MUST return `store_failure` (exit 10) with
+    // `request_id`, `operation_id`, `delivery = "delivered"`, and uncertain-delivery guidance.
+    let mut rpc2 = RawIpc::connect(&sb.socket_path, ClientKind::ManageMcp);
+    let tx_c_ok_host = rpc2.call(
+        "ask_agent",
+        json!({
+            "operation_id": "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "auth": desktop_auth2,
+            "args": { "to": "herdr/alpha/db@w1:p2", "body": "tx c fail after delivery" }
+        }),
+    );
+    let err_a = tx_c_ok_host.error.unwrap().data.unwrap();
+    assert_eq!(err_a["code"], "store_failure");
+    assert_eq!(err_a["exit_code"], 10);
+    assert!(err_a["request_id"].as_str().unwrap().starts_with("mgr-"));
+    assert_eq!(err_a["operation_id"], "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    assert_eq!(err_a["delivery"], "delivered");
+
+    // Case B: Host delivery returns an error (`rejected`), Tx C ALSO fails -> MUST NOT swallow
+    // Tx C error; MUST return `store_failure` (exit 10) with `request_id` and `operation_id`.
+    fs::write(sb.mock_state.join("prompt_mode"), "rejected").unwrap();
+    let tx_c_err_host = rpc2.call(
+        "ask_agent",
+        json!({
+            "operation_id": "op_cccccccccccccccccccccccccccccccc",
+            "auth": desktop_auth2,
+            "args": { "to": "herdr/alpha/db@w1:p2", "body": "tx c fail after host err" }
+        }),
+    );
+    let err_b = tx_c_err_host.error.unwrap().data.unwrap();
+    assert_eq!(err_b["code"], "store_failure");
+    assert_eq!(err_b["exit_code"], 10);
+    assert!(err_b["request_id"].as_str().unwrap().starts_with("mgr-"));
+    assert_eq!(err_b["operation_id"], "op_cccccccccccccccccccccccccccccccc");
+
+    drop(rpc2);
+    drop(ctrl2);
+    sb.stop_daemon();
+}
+
+#[test]
+fn mf10_concurrent_management_discovery_serializes_session_reconciliation() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    // Trigger initial discovery so alpha/beta/hc sessions and instances exist.
+    let who1 = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(who1.status.success());
+
+    // Add a new live agent `w1:p4` to `alpha` and run 6 concurrent `manage who --json` calls.
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_a: {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web", "short": "前端", "role": "Alpha Web", "doing": "ui" }
+                        },
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Alpha DB", "doing": "schema" }
+                        },
+                        {
+                            "pane_id": "w1:p4", "name": "worker", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
+                            "tokens": { "name": "worker", "short": "工作", "role": "Alpha Worker", "doing": "sync" }
+                        }
+                    ]
+                }
+            },
+            sock_b: {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/beta-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Beta DB", "doing": "perf" }
+                        },
+                        {
+                            "pane_id": "w1:p3", "name": "qa", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-qa", "tab_id": "t3",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-qa-1" },
+                            "tokens": { "name": "qa", "short": "测试", "role": "Beta QA", "doing": "regression" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock = sb.socket_path.clone();
+        handles.push(thread::spawn(move || {
+            let out = Command::new(bin)
+                .args(["manage", "who", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "concurrent manage who failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let addrs: Vec<String> = doc["data"]["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["address"].as_str().unwrap().to_string())
+                .collect();
+            assert!(addrs.iter().any(|a| a == "herdr/alpha/worker@w1:p4"));
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    sb.stop_daemon();
+    let store = patmat_store::Store::open(&sb.state_dir, 1_797_118_200_000).unwrap();
+    let ended_live: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM instances WHERE incarnation_value = 'alpha-worker-1' AND ended_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ended_live, 0,
+        "live newly-added instance must not be marked ended"
+    );
+    let active_live: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM instances WHERE incarnation_value = 'alpha-worker-1' AND ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        active_live, 1,
+        "exactly one live instance row must exist for w1:p4"
+    );
+}
+
+#[test]
+fn mf18_ordinary_mcp_card_rejects_unknown_null_key_end_to_end() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let (sock_a, _) = sb.seed_multi_session_roster();
+
+    let mut mcp = sb.spawn_mcp(
+        &["mcp"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", &sock_a),
+        ],
+    );
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+    }));
+    let _ = mcp.recv();
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "card",
+            "arguments": { "bogus_key": null }
+        }
+    }));
+    let resp = mcp.recv();
+    assert_eq!(resp["result"]["isError"], true);
+    assert_eq!(
+        resp["result"]["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+    assert!(
+        resp["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown argument bogus_key")
+    );
+    mcp.close_and_wait();
+    sb.stop_daemon();
 }

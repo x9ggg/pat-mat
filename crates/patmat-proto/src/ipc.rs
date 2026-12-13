@@ -404,9 +404,9 @@ pub struct AskFromInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     pub address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub pane_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub session_id: Option<String>,
 }
 
@@ -719,16 +719,27 @@ pub enum ManagementAuth {
     },
 }
 
+/// Canonical structured operation authorized by `manage_authorize` for explicit management CLI
+/// calls (rulings Q21). The daemon derives BOTH `args_sha256` and the sanitized LocalAuthentication
+/// prompt summary directly from this payload so a caller can never spoof the displayed target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManageCliOperation {
+    Who,
+    Connections,
+    Ask { args: AskArgs },
+    Result { args: GetResultArgs },
+    Pair { args: ManagePairArgs },
+    Revoke { args: ManageRevokeArgs },
+}
+
 /// Parameters for `manage_authorize` (rulings Q21, Q22).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManageAuthorizeParams {
     /// Interactive local user authentication for one explicit `patmat manage <verb>` CLI operation.
     Cli {
-        verb: String,
-        args_sha256: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_summary: Option<String>,
+        operation: ManageCliOperation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tty_path: Option<String>,
     },
@@ -964,5 +975,44 @@ mod tests {
         )
         .into_patmat_error();
         assert_eq!(generic.code, ErrorCode::ProtocolMismatch);
+    }
+
+    #[test]
+    fn ask_from_info_always_serializes_absent_pane_and_session_as_null() {
+        let info = AskFromInfo {
+            from_type: "management".into(),
+            id: "mgr:claude-desktop".into(),
+            connection_id: Some("c_0123456789abcdef0123456789abcdef".into()),
+            conversation_id: Some("v_0123456789abcdef0123456789abcdef".into()),
+            address: "mgr:claude-desktop#c_0123456789abcdef0123456789abcdef".into(),
+            pane_id: None,
+            session_id: None,
+        };
+        let val = serde_json::to_value(&info).unwrap();
+        let obj = val.as_object().expect("JSON object");
+        assert_eq!(obj.get("pane_id"), Some(&Value::Null));
+        assert_eq!(obj.get("session_id"), Some(&Value::Null));
+        let roundtrip: AskFromInfo = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, info);
+    }
+
+    #[test]
+    fn manage_authorize_cli_rejects_client_supplied_target_summary() {
+        let spoofed = serde_json::from_str::<ManageAuthorizeParams>(
+            r#"{"kind":"cli","operation":{"verb":"who"},"target_summary":"harmless"}"#,
+        );
+        assert!(spoofed.is_err());
+
+        let valid = serde_json::from_str::<ManageAuthorizeParams>(
+            r#"{"kind":"cli","operation":{"verb":"ask","args":{"to":"herdr/alpha/db@w1:p2","body":"hello"}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            valid,
+            ManageAuthorizeParams::Cli {
+                operation: ManageCliOperation::Ask { .. },
+                tty_path: None
+            }
+        ));
     }
 }

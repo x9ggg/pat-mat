@@ -107,16 +107,16 @@ impl DesktopProfile for AntigravityDesktopProfile {
             isolation: ConfigIsolation::SharedWithCli {
                 shared_config_path: "~/.gemini/config/mcp_config.json".to_string(),
                 shared_cli_name: "agy".to_string(),
-                safe_to_suggest_shared_write: true,
+                safe_to_suggest_shared_write: false,
             },
             snippet: render_json_mcp_servers_snippet(executable, self.client_id()),
             reload_instructions: concat!(
-                "Back up ~/.gemini/config/mcp_config.json, then add ONLY the `patmat-manage` entry ",
-                "to the resolved target of ~/.gemini/antigravity/mcp_config.json ",
-                "(preserving the symlink to ~/.gemini/config/mcp_config.json and all unrelated `mcpServers`; ",
-                "never embed credentials in the JSON). ",
-                "Restart Antigravity Desktop so `language_server` starts `patmat-manage`. ",
-                "Plain `agy` CLI reads the same shared file but fails closed (`tools/list` returns `[]` and calls return `auth_denied`)."
+                "Pair first with `patmat manage pair antigravity-desktop --app \"/Applications/Antigravity.app\"`, ",
+                "back up ~/.gemini/config/mcp_config.json (preserving the ~/.gemini/antigravity/mcp_config.json ",
+                "symlink and all unrelated `mcpServers`; never embed credentials in the JSON), ",
+                "and add ONLY the `patmat-manage` entry after confirming desktop-only `language_server` launch provenance ",
+                "and verifying plain `agy` CLI fails closed (`tools/list` returns `[]` and calls return `auth_denied`). ",
+                "Then restart Antigravity Desktop so `language_server` starts `patmat-manage`."
             )
             .to_string(),
             disable_instructions: concat!(
@@ -579,8 +579,12 @@ mod tests {
             ConfigIsolation::SharedWithCli {
                 shared_config_path: "~/.gemini/config/mcp_config.json".to_string(),
                 shared_cli_name: "agy".to_string(),
-                safe_to_suggest_shared_write: true,
+                safe_to_suggest_shared_write: false,
             }
+        );
+        assert!(
+            plan.reload_instructions
+                .contains("after confirming desktop-only `language_server` launch provenance")
         );
 
         let policy = PROFILE.allowed_launch_chain();

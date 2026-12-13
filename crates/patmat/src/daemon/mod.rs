@@ -34,8 +34,62 @@ use crate::sys::{
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(60);
+const DESKTOP_CONTROL_POLL_SLICE: Duration = Duration::from_millis(250);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn effective_idle_conn_timeout(#[allow(unused_variables)] paths: &RuntimePaths) -> Duration {
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let cfg_path = paths.state_dir.join("test_ipc_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ms) = v.get("idle_timeout_ms").and_then(|x| x.as_u64()) {
+                    return Duration::from_millis(ms.max(50));
+                }
+            }
+        }
+    }
+    IDLE_CONN_TIMEOUT
+}
+
+enum DesktopControlPoll {
+    Readable,
+    Disconnected,
+    Timeout,
+}
+
+fn poll_desktop_control_wait(
+    fd: std::os::unix::io::RawFd,
+    timeout: Duration,
+) -> DesktopControlPoll {
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return DesktopControlPoll::Disconnected;
+        }
+        if rc == 0 {
+            return DesktopControlPoll::Timeout;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            return DesktopControlPoll::Readable;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return DesktopControlPoll::Disconnected;
+        }
+        return DesktopControlPoll::Timeout;
+    }
+}
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -437,10 +491,27 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
     }
 
     // 3. Process subsequent requests on this connection (one outstanding request at a time).
-    let _ = reader.get_ref().set_read_timeout(Some(IDLE_CONN_TIMEOUT));
-    let _ = writer.get_ref().set_write_timeout(Some(IDLE_CONN_TIMEOUT));
+    let idle_timeout = effective_idle_conn_timeout(&state.paths);
+    let _ = reader.get_ref().set_read_timeout(Some(idle_timeout));
+    let _ = writer.get_ref().set_write_timeout(Some(idle_timeout));
 
     loop {
+        // Registered Desktop MCP control connections remain live across idle periods (rulings Q22),
+        // while still waking promptly for incoming keepalive `ping`s, peer EOF/disconnect, or
+        // daemon shutdown. Non-desktop connections retain the Q5 60s idle timeout.
+        if reader.buffer().is_empty() && state.management.is_desktop_control_conn(ipc_conn_id) {
+            let poll_slice = idle_timeout.min(DESKTOP_CONTROL_POLL_SLICE);
+            loop {
+                if state.is_stopping() {
+                    return;
+                }
+                match poll_desktop_control_wait(reader.get_ref().as_raw_fd(), poll_slice) {
+                    DesktopControlPoll::Readable => break,
+                    DesktopControlPoll::Disconnected => return,
+                    DesktopControlPoll::Timeout => continue,
+                }
+            }
+        }
         let frame = match read_frame(&mut reader, MAX_FRAME_BYTES) {
             Ok(Some(f)) => f,
             Ok(None) => return,
