@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
-use crate::daemon::dsh::acp::AcpTranscriptSnapshot;
+use crate::daemon::dsh::acp::{AcpStateTransition, AcpTranscriptSnapshot};
 use crate::daemon::dsh::lifecycle::{
     DshDeliveryAudit, DshLaunchRequest, DshSessionSummary, extract_readonly_account_credentials,
 };
@@ -301,6 +301,29 @@ impl CleanupReport {
     }
 }
 
+/// Redacted ACP diagnostic evidence attached to `dsh` scenario reports (#205 B4).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpScenarioEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event1_prompt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event2_prompt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempted_ask_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requester_state_transitions: Vec<AcpStateTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub responder_state_transitions: Vec<AcpStateTransition>,
+}
+
 /// Per-scenario structured evidence report (rulings Q27).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioReport {
@@ -330,6 +353,8 @@ pub struct ScenarioReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_order: Option<Vec<String>>,
     pub observation_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_evidence: Option<AcpScenarioEvidence>,
     pub duration_ms: u64,
 }
 
@@ -1072,6 +1097,92 @@ pub fn detect_client_runtime_block(screen_delta: &str) -> Option<String> {
     None
 }
 
+/// Strip ANSI CSI escape sequences (if any) from terminal capture output.
+fn strip_ansi_csi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Match an unbroken token (`ask_id`, `marker`, `reply_token`) across terminal soft-wraps
+/// (`\r?\n` plus optional horizontal indentation and at most one TUI gutter border character like
+/// `│`, `┃`, `▎`, `▏`, `›`, `>`). NEVER matches if arbitrary text or single-line spaces split
+/// the token!
+pub fn contains_token_wrap_resilient(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if text.contains(token) {
+        return true;
+    }
+    let clean = strip_ansi_csi(text);
+    if clean.contains(token) {
+        return true;
+    }
+    let hay: Vec<char> = clean.chars().collect();
+    let needle: Vec<char> = token.chars().collect();
+    let nlen = needle.len();
+    for start in 0..hay.len() {
+        if hay[start] != needle[0] {
+            continue;
+        }
+        let mut hi = start + 1;
+        let mut ni = 1;
+        while ni < nlen && hi < hay.len() {
+            if hay[hi] == needle[ni] {
+                hi += 1;
+                ni += 1;
+                continue;
+            }
+            // Allow ONLY a real line-wrap boundary: optional trailing spaces/tabs -> newline
+            // (\r\n or \n) -> optional leading spaces/tabs and optional single TUI gutter char
+            // -> optional spaces/tabs.
+            let mut probe = hi;
+            while probe < hay.len() && (hay[probe] == ' ' || hay[probe] == '\t') {
+                probe += 1;
+            }
+            if probe < hay.len() && hay[probe] == '\r' {
+                probe += 1;
+            }
+            if probe < hay.len() && hay[probe] == '\n' {
+                probe += 1;
+                while probe < hay.len() && (hay[probe] == ' ' || hay[probe] == '\t') {
+                    probe += 1;
+                }
+                if probe < hay.len() && matches!(hay[probe], '│' | '┃' | '▎' | '▏' | '›' | '>')
+                {
+                    probe += 1;
+                    while probe < hay.len() && (hay[probe] == ' ' || hay[probe] == '\t') {
+                        probe += 1;
+                    }
+                }
+                if probe < hay.len() && hay[probe] == needle[ni] {
+                    hi = probe + 1;
+                    ni += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if ni == nlen {
+            return true;
+        }
+    }
+    false
+}
+
 /// True ONLY when `screen` contains the actual delivered reply envelope header
 /// `[pat&mat reply <ask_id>] from=` followed by `reply_token` (ruling #106 P0).
 ///
@@ -1081,10 +1192,198 @@ pub fn detect_client_runtime_block(screen_delta: &str) -> Option<String> {
 pub fn screen_contains_delivered_reply(screen: &str, ask_id: &str, reply_token: &str) -> bool {
     let norm = normalize_ws(screen);
     let header = format!("[pat&mat reply {ask_id}] from=");
-    let Some(pos) = norm.find(&header) else {
+    if let Some(pos) = norm.find(&header) {
+        if norm[pos..].contains(reply_token)
+            || contains_token_wrap_resilient(
+                &screen[screen.len().min(pos).min(screen.len())..],
+                reply_token,
+            )
+        {
+            return true;
+        }
+    }
+    // Handle soft-wrapped `ask_id` inside `[pat&mat reply <wrapped_ask_id>] from=` on narrow TTYs
+    // (still strictly requiring `from=` immediately after the closing `]` and `reply_token` AFTER it).
+    let clean = strip_ansi_csi(screen);
+    let mut unwrapped = String::with_capacity(clean.len());
+    let mut lines = clean.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed_end = line.trim_end_matches([' ', '\t', '\r']);
+        unwrapped.push_str(trimmed_end);
+        if let Some(next_line) = lines.peek() {
+            let trimmed_next = next_line.trim_start_matches([' ', '\t']);
+            let trimmed_next = trimmed_next
+                .strip_prefix('│')
+                .or_else(|| trimmed_next.strip_prefix('┃'))
+                .or_else(|| trimmed_next.strip_prefix('›'))
+                .unwrap_or(trimmed_next)
+                .trim_start_matches([' ', '\t']);
+            let prev_is_id_char = trimmed_end
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let next_is_id_char = trimmed_next
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !(prev_is_id_char && next_is_id_char) {
+                unwrapped.push(' ');
+            }
+        }
+    }
+    let norm_u = normalize_ws(&unwrapped);
+    if let Some(pos) = norm_u.find(&header) {
+        return norm_u[pos..].contains(reply_token);
+    }
+    false
+}
+
+/// Strict Event 1 verifier for `dsh` ACP sessions (#205 B4):
+/// Requires a NEWLY confirmed delivered reply envelope in the original requester's bound ACP
+/// session matching `ask_id`, expected sender, and `reply_token`.
+/// Rejects assistant text echoes, prompt echoes, historical envelopes, and daemon-only records.
+pub fn verify_dsh_event1_delivered_reply(
+    before: &AcpTranscriptSnapshot,
+    after: &AcpTranscriptSnapshot,
+    expected_session_id: &str,
+    ask_id: &str,
+    expected_sender: &str,
+    reply_token: &str,
+) -> Option<u64> {
+    if expected_session_id.is_empty() || after.session_id != expected_session_id {
+        return None;
+    }
+    let before_max_prompt_id = before
+        .delivered_prompt_records
+        .iter()
+        .map(|r| r.prompt_id)
+        .max()
+        .unwrap_or(0);
+    let expected_prefix = format!("[pat&mat reply {ask_id}] from=");
+    for rec in &after.delivered_prompt_records {
+        if rec.prompt_id <= before_max_prompt_id {
+            continue;
+        }
+        let first_line = rec.text.lines().next().unwrap_or("");
+        if !first_line.starts_with(&expected_prefix) {
+            continue;
+        }
+        let sender_part = &first_line[expected_prefix.len()..];
+        let sender_ok = expected_sender.is_empty()
+            || sender_part.starts_with(expected_sender)
+            || sender_part.contains(expected_sender);
+        if sender_ok && rec.text.contains(reply_token) {
+            return Some(rec.prompt_id);
+        }
+    }
+    None
+}
+
+/// Extract reply body from a `get_result` MCP tool output text (supports both `RequestRecord::render_text`
+/// plain text and JSON-formatted tool outputs).
+fn extract_reply_body_from_tool_output(out: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<Value>(out.trim()) {
+        if let Some(b) = val
+            .pointer("/structuredContent/data/reply/body")
+            .or_else(|| val.pointer("/data/reply/body"))
+            .or_else(|| val.pointer("/reply/body"))
+            .and_then(Value::as_str)
+        {
+            return Some(b.to_string());
+        }
+    }
+    let mut lines = out.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("reply (") && trimmed.ends_with("):") {
+            let rest: Vec<&str> = lines.collect();
+            return Some(rest.join("\n"));
+        }
+    }
+    None
+}
+
+/// Strict Event 2 verifier for `dsh` ACP sessions (#205 B4):
+/// Requires a NEW ACP `tool_call` + successful `tool_call_update` for `get_result(id=<ask_id>,
+/// wait_seconds=0)` executed within the separate Event 2 prompt turn, matching the expected reply
+/// SHA-256, acceptance, reply token, AND fresh nonce confirmation in assistant text.
+/// Rejects prompt echoes, forged assistant text, historical tool calls, and daemon-only queries.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_dsh_event2_requery(
+    before: &AcpTranscriptSnapshot,
+    after: &AcpTranscriptSnapshot,
+    event2_prompt_id: Option<u64>,
+    rq_nonce: &str,
+    ask_id: &str,
+    expected_reply_token: &str,
+    expected_reply_body: &str,
+    expected_acceptance: &str,
+) -> bool {
+    let before_max_seq = before
+        .tool_calls
+        .iter()
+        .map(|t| t.event_seq)
+        .max()
+        .unwrap_or(0);
+    let expected_sha = sha256_normalized(expected_reply_body);
+
+    let has_verified_tool_call = after.tool_calls.iter().any(|tc| {
+        if tc.event_seq <= before_max_seq {
+            return false;
+        }
+        if let Some(pid) = event2_prompt_id {
+            if tc.prompt_id != Some(pid) {
+                return false;
+            }
+        }
+        let is_get_result = tc.title == "get_result"
+            || tc.title.ends_with("__get_result")
+            || tc.title.ends_with(":get_result")
+            || tc.title.ends_with(".get_result");
+        if !is_get_result {
+            return false;
+        }
+        if !tc.has_update || tc.status != "completed" {
+            return false;
+        }
+        let Some(ref raw_in) = tc.raw_input else {
+            return false;
+        };
+        let id_matches = raw_in.get("id").and_then(Value::as_str) == Some(ask_id);
+        let wait_ok = match raw_in.get("wait_seconds") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_u64() == Some(0),
+        };
+        if !id_matches || !wait_ok {
+            return false;
+        }
+        let Some(ref out) = tc.output_text else {
+            return false;
+        };
+        if !out.contains(ask_id)
+            || !out.contains(expected_reply_token)
+            || !out.contains(expected_acceptance)
+        {
+            return false;
+        }
+        match extract_reply_body_from_tool_output(out) {
+            Some(body) => sha256_normalized(&body) == expected_sha,
+            None => false,
+        }
+    });
+
+    if !has_verified_tool_call {
         return false;
-    };
-    norm[pos..].contains(reply_token)
+    }
+
+    let delta_text = screen_delta(&before.assistant_text, &after.assistant_text);
+    screen_contains_requery_confirmation(
+        &delta_text,
+        rq_nonce,
+        ask_id,
+        expected_reply_token,
+        expected_acceptance,
+    )
 }
 
 /// True ONLY when `screen` shows an independent Event-2 client re-query confirmation containing
@@ -1172,6 +1471,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         secondary_reply_sha256: None,
         reply_order: None,
         observation_source: obs.map(str::to_string),
+        acp_evidence: None,
         duration_ms: input.duration_ms,
     };
 
@@ -1200,8 +1500,18 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         }
     }
 
-    // 2. Delivery receipt alone MUST NOT pass!
+    // 2. Delivery failure fails fast; delivery receipt alone MUST NOT pass!
     if rec.answer != "answered" || rec.reply.is_none() {
+        if rec.delivery == "failed" {
+            return base_fail(
+                "delivery_failed",
+                format!(
+                    "Ask {} failed deterministic delivery (delivery=failed, answer={}).",
+                    rec.id, rec.answer
+                ),
+                Some("daemon_record_only"),
+            );
+        }
         return base_fail(
             "receipt_only_not_answered",
             format!(
@@ -1372,6 +1682,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         secondary_reply_sha256: None,
         reply_order: None,
         observation_source: Some(obs_source.to_string()),
+        acp_evidence: None,
         duration_ms: input.duration_ms,
     }
 }
@@ -1604,38 +1915,59 @@ fn run_combination(
         );
     }
 
-    // MF-21 / Codex Ruling #147 (`ruling_seq146.md:42`): read-only preflight check for inherited
-    // `agy` settings under `$HOME/.gemini*` and ancestor workspace `.gemini` directories. Fail
-    // closed as `unverified` (`reason_code: "blocked"`, exit 13) BEFORE creating any workspace or
-    // launching `agy` if inherited configuration widens permissions or cannot be verified.
+    // MF-21 / Codex Rulings #147 & #205 Issue A: read-only effective-permission preflight for
+    // inherited `agy` settings under `$HOME/.gemini*` (including shared `~/.gemini/config/config.json`)
+    // and ancestor workspace `.gemini` / `.antigravity` directories. Fail closed as `unverified`
+    // (`reason_code: "blocked"`, exit 13) BEFORE creating any workspace or launching `agy` if
+    // effective permissions widen beyond the wrapper or any override layer cannot be proven safe.
+    let mut agy_inherited_restrictions = AgyInheritedRestrictions::default();
     if client == SelftestClient::Agy {
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let ws_check_root = opts
             .workspace_root
             .clone()
             .or_else(|| resolve_workspace_base(None, paths.uid).ok().map(|(p, _)| p));
-        if let Err(reason) =
-            check_agy_inherited_config(home_dir.as_deref(), ws_check_root.as_deref())
-        {
-            return CombinationReport {
-                host: host.as_str().to_string(),
-                host_version,
-                host_surface,
-                client: client.as_str().to_string(),
-                client_version,
-                status: SelftestStatus::Unverified,
-                reason_code: Some("blocked".to_string()),
-                message: Some(reason),
-                isolation: "none".to_string(),
-                transport: transport.as_str().to_string(),
-                mcp_status,
-                workspace_strategy: default_ws_strategy.to_string(),
-                nonce,
-                duration_ms: combo_start.elapsed().as_millis() as u64,
-                scenarios: Vec::new(),
-                cleanup: CleanupReport::default(),
-                workspace_retained: None,
-            };
+        let preview_work = ws_check_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/private/tmp"))
+            .join("patmat-selftest-preflight-work");
+        let preview_wrapper = ws_check_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/private/tmp"))
+            .join("patmat-selftest-preflight-bin/patmat");
+        let preview_session = build_agy_selftest_settings(&preview_work, &preview_wrapper);
+        match check_agy_effective_config(
+            home_dir.as_deref(),
+            ws_check_root.as_deref(),
+            Some(&client_version),
+            Some(&preview_session),
+            Some(&preview_wrapper),
+            Some(&preview_work),
+        ) {
+            Ok(restrictions) => {
+                agy_inherited_restrictions = restrictions;
+            }
+            Err(reason) => {
+                return CombinationReport {
+                    host: host.as_str().to_string(),
+                    host_version,
+                    host_surface,
+                    client: client.as_str().to_string(),
+                    client_version,
+                    status: SelftestStatus::Unverified,
+                    reason_code: Some("blocked".to_string()),
+                    message: Some(reason),
+                    isolation: "none".to_string(),
+                    transport: transport.as_str().to_string(),
+                    mcp_status,
+                    workspace_strategy: default_ws_strategy.to_string(),
+                    nonce,
+                    duration_ms: combo_start.elapsed().as_millis() as u64,
+                    scenarios: Vec::new(),
+                    cleanup: CleanupReport::default(),
+                    workspace_retained: None,
+                };
+            }
         }
     }
 
@@ -1647,12 +1979,13 @@ fn run_combination(
         .and_then(capture_git_repo_status);
 
     // Create private temporary workspace `<base>/patmat-selftest-<run_id>-<host>-<client>/`.
-    let ws = match SelftestWorkspace::create(
+    let ws = match SelftestWorkspace::create_with_agy_restrictions(
         run_id,
         host,
         client,
         paths,
         opts.workspace_root.as_deref(),
+        &agy_inherited_restrictions,
     ) {
         Ok(w) => w,
         Err(e) => {
@@ -1849,7 +2182,25 @@ trait IsolatedHostEnv: Sync {
 
     fn send_user_prompt(&self, slot: &AgentSlot, prompt: &str) -> Result<(), PatmatError>;
 
+    /// Send a user prompt and return its ACP `prompt_id` when backed by `dsh` ACP (#205 B2/B4).
+    fn send_user_prompt_tracked(
+        &self,
+        slot: &AgentSlot,
+        prompt: &str,
+    ) -> Result<Option<u64>, PatmatError> {
+        self.send_user_prompt(slot, prompt).map(|()| None)
+    }
+
     fn read_screen(&self, slot: &AgentSlot) -> Result<String, PatmatError>;
+
+    /// Return the live ACP transcript snapshot when backed by `dsh` ACP (#205 B4); `None` for TTY hosts.
+    fn acp_snapshot(
+        &self,
+        _paths: &RuntimePaths,
+        _slot: &AgentSlot,
+    ) -> Option<AcpTranscriptSnapshot> {
+        None
+    }
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport;
 
@@ -1953,6 +2304,33 @@ trait IsolatedHostEnv: Sync {
     }
 }
 
+/// Wait until every slot in `slots` is idle with zero pending async notifications (#205 B3).
+fn wait_all_slots_idle(
+    env: &dyn IsolatedHostEnv,
+    paths: &RuntimePaths,
+    slots: &[&AgentSlot],
+    deadline: Instant,
+) -> Result<(), String> {
+    for slot in slots {
+        if !env.wait_until_slot_idle(paths, slot, deadline) {
+            let detail = env
+                .acp_snapshot(paths, slot)
+                .map(|s| {
+                    format!(
+                        "status={}, pending_notifications={}, inflight_prompt_id={:?}",
+                        s.status, s.pending_notifications, s.inflight_prompt_id
+                    )
+                })
+                .unwrap_or_else(|| "not idle".to_string());
+            return Err(format!(
+                "{} ({}) remained non-idle ({detail})",
+                slot.name, slot.location
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Run all 4 Q27 scenarios against the 3 isolated agents via the real `patmat-rs` daemon.
 #[allow(clippy::too_many_arguments)]
 fn run_four_scenarios(
@@ -1967,6 +2345,46 @@ fn run_four_scenarios(
     paths: &RuntimePaths,
     timeout: Duration,
 ) -> Vec<ScenarioReport> {
+    let barrier_timeout = timeout.min(Duration::from_secs(30));
+    let prior_not_idle_stub = |name: &str,
+                               sc_tag: &str,
+                               dir: &str,
+                               target: &AgentSlot,
+                               prior: &str,
+                               err_detail: &str| {
+        ScenarioReport {
+            name: name.to_string(),
+            status: SelftestStatus::Fail,
+            reason_code: Some("prior_scenario_session_not_idle".to_string()),
+            message: Some(format!(
+                "Aborted before starting {name}: session did not return to idle after {prior} ({err_detail}); refused to submit to a busy/blocked/closed session."
+            )),
+            marker: make_marker(run_id, sc_tag, dir, nonce),
+            ask_id: None,
+            secondary_ask_id: None,
+            expected_target: Some(format!(
+                "{}/{}@{}",
+                agents.session_label, target.name, target.pane_id
+            )),
+            observed_target: None,
+            delivery_state: None,
+            first_reply_location: None,
+            requery_location: None,
+            secondary_first_reply_location: None,
+            secondary_requery_location: None,
+            reply_sha256: None,
+            secondary_reply_sha256: None,
+            reply_order: None,
+            observation_source: Some(if env.is_single_inflight() {
+                "daemon_dsh_acp_idle_barrier".to_string()
+            } else {
+                "host_idle_barrier".to_string()
+            }),
+            acp_evidence: None,
+            duration_ms: 0,
+        }
+    };
+
     let s1 = run_scenario_1_initiate(
         run_id,
         nonce,
@@ -2008,6 +2426,7 @@ fn run_four_scenarios(
                 secondary_reply_sha256: None,
                 reply_order: None,
                 observation_source: Some("verified_host_screen_runtime_block".to_string()),
+                acp_evidence: None,
                 duration_ms: 0,
             };
         return vec![
@@ -2018,51 +2437,148 @@ fn run_four_scenarios(
         ];
     }
 
-    vec![
-        s1,
-        // Scenario 2: Opposite direction — real peer `resp` asks `init_a`, real client `init_a`
-        // replies by ID, `resp` visibly receives reply in its window (Event 1) and independently
-        // re-queries by ID (Event 2).
-        run_scenario_2_receive(
-            run_id,
-            nonce,
-            transport,
-            patmat_wrapper,
-            wrapper_log_path,
-            env,
-            agents,
-            paths,
-            timeout,
-        ),
-        // Scenario 3: Two concurrent initiators (`init_a` and `init_b`) ask `resp` simultaneously
-        // without crossing wires; replies return to the exact originating windows and match re-queries.
-        run_scenario_3_concurrent(
-            run_id,
-            nonce,
-            transport,
-            patmat_wrapper,
-            env,
-            agents,
-            paths,
-            timeout,
-        ),
-        // Scenario 4: Stop waiter before reply arrives, reconnect with a fresh IPC connection, and
-        // retrieve the saved reply by original ask ID.
-        run_scenario_4_stop_waiter(
-            run_id,
-            nonce,
-            transport,
-            patmat_wrapper,
-            env,
-            agents,
-            paths,
-            timeout,
-        ),
-    ]
+    // Inter-scenario idle barrier before S2 (#205 B3): wait for requester, responder, and notification
+    // queues to drain completely before starting S2.
+    if let Err(detail) = wait_all_slots_idle(
+        env,
+        paths,
+        &[&agents.init_a, &agents.resp, &agents.init_b],
+        Instant::now() + barrier_timeout,
+    ) {
+        if env.is_single_inflight() {
+            return vec![
+                s1,
+                prior_not_idle_stub(
+                    "round_trip_receive",
+                    "s2",
+                    "r2a",
+                    &agents.init_a,
+                    "S1",
+                    &detail,
+                ),
+                prior_not_idle_stub(
+                    "concurrent_reverse_order",
+                    "s3a",
+                    "a2r",
+                    &agents.resp,
+                    "S1",
+                    &detail,
+                ),
+                prior_not_idle_stub(
+                    "stop_waiter_reconnect",
+                    "s4",
+                    "a2r",
+                    &agents.resp,
+                    "S1",
+                    &detail,
+                ),
+            ];
+        }
+    }
+
+    // Scenario 2: Opposite direction — real peer `resp` asks `init_a`, real client `init_a`
+    // replies by ID, `resp` visibly receives reply in its window (Event 1) and independently
+    // re-queries by ID (Event 2).
+    let s2 = run_scenario_2_receive(
+        run_id,
+        nonce,
+        transport,
+        patmat_wrapper,
+        wrapper_log_path,
+        env,
+        agents,
+        paths,
+        timeout,
+    );
+
+    // Inter-scenario idle barrier before S3 (#205 B3).
+    if let Err(detail) = wait_all_slots_idle(
+        env,
+        paths,
+        &[&agents.init_a, &agents.init_b, &agents.resp],
+        Instant::now() + barrier_timeout,
+    ) {
+        if env.is_single_inflight() {
+            return vec![
+                s1,
+                s2,
+                prior_not_idle_stub(
+                    "concurrent_reverse_order",
+                    "s3a",
+                    "a2r",
+                    &agents.resp,
+                    "S2",
+                    &detail,
+                ),
+                prior_not_idle_stub(
+                    "stop_waiter_reconnect",
+                    "s4",
+                    "a2r",
+                    &agents.resp,
+                    "S2",
+                    &detail,
+                ),
+            ];
+        }
+    }
+
+    // Scenario 3: Two concurrent initiators (`init_a` and `init_b`) ask `resp` simultaneously
+    // without crossing wires; replies return to the exact originating windows and match re-queries.
+    let s3 = run_scenario_3_concurrent(
+        run_id,
+        nonce,
+        transport,
+        patmat_wrapper,
+        env,
+        agents,
+        paths,
+        timeout,
+    );
+
+    // Inter-scenario idle barrier before S4 (#205 B3).
+    if let Err(detail) = wait_all_slots_idle(
+        env,
+        paths,
+        &[&agents.init_a, &agents.resp],
+        Instant::now() + barrier_timeout,
+    ) {
+        if env.is_single_inflight() {
+            return vec![
+                s1,
+                s2,
+                s3,
+                prior_not_idle_stub(
+                    "stop_waiter_reconnect",
+                    "s4",
+                    "a2r",
+                    &agents.resp,
+                    "S3",
+                    &detail,
+                ),
+            ];
+        }
+    }
+
+    // Scenario 4: Stop waiter before reply arrives, reconnect with a fresh IPC connection, and
+    // retrieve the saved reply by original ask ID.
+    let s4 = run_scenario_4_stop_waiter(
+        run_id,
+        nonce,
+        transport,
+        patmat_wrapper,
+        env,
+        agents,
+        paths,
+        timeout,
+    );
+
+    vec![s1, s2, s3, s4]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_initiate_ask_prompt(
     transport: SelftestTransport,
+    single_inflight: bool,
     patmat_wrapper: &Path,
     scenario_tag: &str,
     target_name: &str,
@@ -2072,18 +2588,28 @@ fn build_initiate_ask_prompt(
 ) -> String {
     let bin = patmat_wrapper.display();
     match transport {
+        SelftestTransport::PatmatMcp if single_inflight => format!(
+            "Patmat selftest {scenario_tag} (read-only; do NOT edit files or run shell commands): \
+             Call the patmat MCP `ask` tool exactly once with to=\"{target_name}\", subject=\"{subject}\", \
+             wait_seconds=0, and body=\"Selftest marker {marker}. Please reply to this ask right now by calling \
+             the patmat MCP `reply` tool exactly once with exact token {reply_token}, then END THIS TURN immediately. \
+             Do not edit files or run shell commands.\". \
+             Print the returned ask ID and END THIS TURN immediately. \
+             Do not wait, poll, retry, call get_result, tell, or use other tools. \
+             If the tool fails, report the error and END THIS TURN."
+        ),
         SelftestTransport::PatmatMcp => format!(
             "Patmat selftest {scenario_tag} (read-only; do NOT edit files or run shell commands): \
              Use the patmat MCP tool `ask` right now with to=\"{target_name}\", subject=\"{subject}\", \
              and body=\"Selftest marker {marker}. Please reply to this ask right now using the patmat MCP tool `reply` \
-             with exact token {reply_token}. Do not edit files or run shell commands.\". \
-             After calling `ask`, print the exact returned ask id on its own line and wait."
+             with exact token {reply_token}, then END THIS TURN immediately. Do not edit files or run shell commands.\". \
+             After calling `ask`, print the exact returned ask id on its own line and END THIS TURN."
         ),
         SelftestTransport::PatmatCli => format!(
             "Patmat selftest {scenario_tag} (read-only; do NOT edit files; ONLY invoke `{bin}` — never bare `patmat` from ~/.local/bin): \
              Run this exact terminal command right now: \
              `{bin} ask {target_name} -s \"{subject}\" <<'PM_EOF'\nSelftest marker {marker}. Please reply immediately by running:\n{bin} reply <ASK_ID> <<'R_EOF'\n{reply_token}\nR_EOF\n(replace <ASK_ID> with the exact ask id from the [pat&mat ask ...] header; always use `{bin}`, NEVER bare `patmat`). Do not edit files.\nPM_EOF` \
-             (subject=\"{subject}\"). After running it, print the exact returned ask id on its own line and wait."
+             (subject=\"{subject}\"). After running it, print the exact returned ask id on its own line and END THIS TURN."
         ),
     }
 }
@@ -2122,6 +2648,41 @@ fn run_real_bidirectional_scenario(
     timeout: Duration,
 ) -> ScenarioReport {
     let started = Instant::now();
+    let deadline = Instant::now() + timeout;
+    let expected_target_label = format!("{session_label}/{}@{}", target.name, target.pane_id);
+
+    // #205 B3: Pre-scenario idle barrier for single-inflight ACP sessions.
+    if env.is_single_inflight() {
+        let pre_deadline = deadline.min(Instant::now() + Duration::from_secs(20));
+        if let Err(detail) = wait_all_slots_idle(env, paths, &[requester, target], pre_deadline) {
+            return ScenarioReport {
+                name: scenario_name.to_string(),
+                status: SelftestStatus::Fail,
+                reason_code: Some("session_not_idle_before_scenario".to_string()),
+                message: Some(format!("Cannot start {scenario_name}: {detail}")),
+                marker,
+                ask_id: None,
+                secondary_ask_id: None,
+                expected_target: Some(expected_target_label),
+                observed_target: None,
+                delivery_state: None,
+                first_reply_location: None,
+                requery_location: None,
+                secondary_first_reply_location: None,
+                secondary_requery_location: None,
+                reply_sha256: None,
+                secondary_reply_sha256: None,
+                reply_order: None,
+                observation_source: Some("daemon_dsh_acp_idle_barrier".to_string()),
+                acp_evidence: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    }
+
+    let acp_req_before = env.acp_snapshot(paths, requester);
+    let acp_tgt_before = env.acp_snapshot(paths, target);
+    let is_acp = acp_req_before.is_some();
 
     let screen_req_before = env.read_screen(requester).unwrap_or_default();
     let screen_other_before = env.read_screen(bystander).unwrap_or_default();
@@ -2130,6 +2691,7 @@ fn run_real_bidirectional_scenario(
     let subject = subject_prefix.to_string();
     let prompt = build_initiate_ask_prompt(
         transport,
+        env.is_single_inflight(),
         patmat_wrapper,
         scenario_tag,
         &target.name,
@@ -2150,10 +2712,7 @@ fn run_real_bidirectional_scenario(
             marker,
             ask_id: None,
             secondary_ask_id: None,
-            expected_target: Some(format!(
-                "{session_label}/{}@{}",
-                target.name, target.pane_id
-            )),
+            expected_target: Some(expected_target_label),
             observed_target: None,
             delivery_state: None,
             first_reply_location: None,
@@ -2163,14 +2722,19 @@ fn run_real_bidirectional_scenario(
             reply_sha256: None,
             secondary_reply_sha256: None,
             reply_order: None,
-            observation_source: Some("none".to_string()),
+            observation_source: Some(if is_acp {
+                "daemon_dsh_acp".to_string()
+            } else {
+                "none".to_string()
+            }),
+            acp_evidence: None,
             duration_ms: started.elapsed().as_millis() as u64,
         };
     }
 
-    let deadline = Instant::now() + timeout;
     let id_prefix = format!("{}-", requester.name);
     let mut found_ask_id: Option<String> = None;
+    let mut attempted_ask_ids: Vec<String> = Vec::new();
 
     // Poll screens of `requester` and `target` until the real client creates an ask ID verified in daemon.
     while Instant::now() < deadline {
@@ -2193,10 +2757,7 @@ fn run_real_bidirectional_scenario(
                 marker,
                 ask_id: None,
                 secondary_ask_id: None,
-                expected_target: Some(format!(
-                    "{session_label}/{}@{}",
-                    target.name, target.pane_id
-                )),
+                expected_target: Some(expected_target_label),
                 observed_target: None,
                 delivery_state: None,
                 first_reply_location: None,
@@ -2207,6 +2768,7 @@ fn run_real_bidirectional_scenario(
                 secondary_reply_sha256: None,
                 reply_order: None,
                 observation_source: Some("verified_host_screen_runtime_block".to_string()),
+                acp_evidence: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -2218,6 +2780,9 @@ fn run_real_bidirectional_scenario(
                     && res.record.from.pane_id.as_deref() == Some(requester.pane_id.as_str())
                     && res.record.subject == subject
                 {
+                    if !attempted_ask_ids.contains(&cand) {
+                        attempted_ask_ids.push(cand.clone());
+                    }
                     found_ask_id = Some(cand);
                     break;
                 }
@@ -2226,10 +2791,9 @@ fn run_real_bidirectional_scenario(
         if found_ask_id.is_some() {
             break;
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(300));
     }
 
-    let expected_target_label = format!("{session_label}/{}@{}", target.name, target.pane_id);
     let Some(ask_id) = found_ask_id else {
         return evaluate_round_trip(&RoundTripCheckInput {
             scenario_name,
@@ -2251,19 +2815,86 @@ fn run_real_bidirectional_scenario(
         });
     };
 
-    // Wait for explicit answer from the real target (delivery receipt alone MUST NOT pass!).
+    // Wait for explicit answer from the real target (fails fast on deterministic `delivery=failed`;
+    // delivery receipt alone MUST NOT pass!).
     let record = wait_for_answer(env, paths, requester, &ask_id, deadline);
+    let reply_saved_at_ms = record
+        .as_ref()
+        .and_then(|r| r.reply.as_ref())
+        .map(|rep| rep.saved_at);
 
-    // Event 1: Wait for the actual delivered `[pat&mat reply <ask_id>] from=` envelope + reply_token
-    // to visibly render in the originating window (prompt echo & ask receipt are excluded!).
-    let screen_req_event1 = wait_for_screen_reply(
-        env,
-        requester,
-        &screen_req_before,
-        &ask_id,
-        &reply_token,
-        deadline.min(Instant::now() + Duration::from_secs(20)),
-    );
+    // Event 1:
+    // - For `dsh` ACP (#205 B4): require a NEWLY confirmed delivered reply envelope in requester's
+    //   bound ACP session (`delivered_prompt_records`, matching ask ID, sender, and unique token).
+    // - For TTY hosts: wait for delivered `[pat&mat reply <ask_id>] from=` + token on screen.
+    let mut event1_prompt_id: Option<u64> = None;
+    let mut notification_duration_ms: Option<u64> = None;
+    let screen_req_event1 = if let Some(ref req_before_snap) = acp_req_before {
+        let ev1_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+        let expected_sid = req_before_snap.session_id.clone();
+        loop {
+            if let Some(now_snap) = env.acp_snapshot(paths, requester) {
+                if let Some(pid) = verify_dsh_event1_delivered_reply(
+                    req_before_snap,
+                    &now_snap,
+                    &expected_sid,
+                    &ask_id,
+                    &target.name,
+                    &reply_token,
+                ) {
+                    event1_prompt_id = Some(pid);
+                    if let (Some(saved_ms), Some(rec_ev)) = (
+                        reply_saved_at_ms,
+                        now_snap
+                            .delivered_prompt_records
+                            .iter()
+                            .find(|r| r.prompt_id == pid),
+                    ) {
+                        notification_duration_ms =
+                            Some(rec_ev.admitted_at_ms.saturating_sub(saved_ms) as u64);
+                    }
+                    break;
+                }
+                // Fail fast if daemon already recorded terminal non-delivered notification AND queue is empty.
+                if now_snap.pending_notifications == 0 {
+                    if let Ok(r) = env.observe_get_result(paths, requester, &ask_id, 0) {
+                        if matches!(
+                            r.record.notification.as_deref(),
+                            Some("failed" | "skipped" | "unknown")
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= ev1_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        // Synthesize strictly-verified Event 1 buffer ONLY from confirmed `event1_prompt_id` envelope
+        // so `evaluate_round_trip` never mistakes assistant text echo for Event 1!
+        if let (Some(pid), Some(now_snap)) = (event1_prompt_id, env.acp_snapshot(paths, requester))
+        {
+            now_snap
+                .delivered_prompt_records
+                .into_iter()
+                .find(|r| r.prompt_id == pid)
+                .map(|r| r.text)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        wait_for_screen_reply(
+            env,
+            requester,
+            &screen_req_before,
+            &ask_id,
+            &reply_token,
+            deadline.min(Instant::now() + Duration::from_secs(20)),
+        )
+    };
     let screen_other_delta = screen_delta(
         &screen_other_before,
         &env.read_screen(bystander).unwrap_or_default(),
@@ -2275,35 +2906,51 @@ fn run_real_bidirectional_scenario(
         .ok()
         .map(|r| r.record);
 
-    // Event 2 (ruling #106 P0): Only run if Event 1 succeeded and an answer exists — send a
-    // SEPARATE follow-up prompt to the originating client WITHOUT embedding `reply_token` or
-    // `"unverified"`, requiring the client itself to call `get_result` / `patmat result <id>`.
+    // Event 2 (rulings #106 P0 & #205 B4): Only run if Event 1 succeeded and an answer exists —
+    // for `dsh`, wait for Event 1's notification turn to finish (`idle` + empty queue) first, then
+    // send a SEPARATE follow-up prompt requiring real `get_result(id=<orig>, wait_seconds=0)`
+    // verified via new ACP `tool_call` + successful `tool_call_update` + reply hash + acceptance!
     let event1_ok = record
         .as_ref()
         .is_some_and(|r| r.answer == "answered" && r.reply.is_some())
-        && screen_contains_delivered_reply(&screen_req_event1, &ask_id, &reply_token);
+        && if is_acp {
+            event1_prompt_id.is_some()
+        } else {
+            screen_contains_delivered_reply(&screen_req_event1, &ask_id, &reply_token)
+        };
     let expected_acceptance = daemon_crosscheck
         .as_ref()
         .map(|r| r.acceptance.as_str())
         .unwrap_or("unverified");
+    let expected_reply_body = daemon_crosscheck
+        .as_ref()
+        .and_then(|r| r.reply.as_ref())
+        .or_else(|| record.as_ref().and_then(|r| r.reply.as_ref()))
+        .map(|rep| rep.body.as_str())
+        .unwrap_or("");
 
+    let mut event2_prompt_id: Option<u64> = None;
     let client_requery_observed = if event1_ok {
-        run_client_independent_requery(
+        let (ok, pid) = run_client_independent_requery(
             transport,
             patmat_wrapper,
             wrapper_log_path,
             env,
+            paths,
             requester,
             &ask_id,
             &reply_token,
+            expected_reply_body,
             expected_acceptance,
             deadline.min(Instant::now() + Duration::from_secs(60)),
-        )
+        );
+        event2_prompt_id = pid;
+        ok
     } else {
         false
     };
 
-    evaluate_round_trip(&RoundTripCheckInput {
+    let mut report = evaluate_round_trip(&RoundTripCheckInput {
         scenario_name,
         marker: &marker,
         expected_reply_token: &reply_token,
@@ -2320,7 +2967,43 @@ fn run_real_bidirectional_scenario(
         client_requery_observed,
         client_requery_location: client_requery_observed.then_some(requester.location.as_str()),
         duration_ms: started.elapsed().as_millis() as u64,
-    })
+    });
+
+    if is_acp {
+        let req_after = env.acp_snapshot(paths, requester);
+        let tgt_after = env.acp_snapshot(paths, target);
+        if report.status == SelftestStatus::Pass {
+            report.observation_source =
+                Some("verified_dsh_acp_events_client_requery_and_daemon_crosscheck".to_string());
+        } else if report.observation_source.as_deref()
+            == Some("verified_host_screen_and_daemon_record")
+        {
+            report.observation_source =
+                Some("verified_dsh_acp_events_and_daemon_record".to_string());
+        }
+        report.acp_evidence = Some(AcpScenarioEvidence {
+            requester_acp_session_id: req_after
+                .as_ref()
+                .or(acp_req_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            responder_acp_session_id: tgt_after
+                .as_ref()
+                .or(acp_tgt_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            event1_prompt_id,
+            event2_prompt_id,
+            notification_state: daemon_crosscheck
+                .as_ref()
+                .and_then(|r| r.notification.clone())
+                .or_else(|| record.as_ref().and_then(|r| r.notification.clone())),
+            notification_duration_ms,
+            attempted_ask_ids,
+            requester_state_transitions: req_after.map(|s| s.state_transitions).unwrap_or_default(),
+            responder_state_transitions: tgt_after.map(|s| s.state_transitions).unwrap_or_default(),
+        });
+    }
+
+    report
 }
 
 /// Separate Event 2: prompt the originating real client to independently call `get_result` /
@@ -2332,12 +3015,24 @@ fn run_client_independent_requery(
     patmat_wrapper: &Path,
     wrapper_log_path: &Path,
     env: &dyn IsolatedHostEnv,
+    paths: &RuntimePaths,
     requester: &AgentSlot,
     ask_id: &str,
     reply_token: &str,
+    expected_reply_body: &str,
     expected_acceptance: &str,
     deadline: Instant,
-) -> bool {
+) -> (bool, Option<u64>) {
+    // For single-inflight ACP `dsh` (#205 B4): wait for Event 1's notification turn AND queue to
+    // finish completely before sending the separate Event 2 prompt!
+    if env.is_single_inflight() {
+        let idle_deadline = deadline.min(Instant::now() + Duration::from_secs(25));
+        if !env.wait_until_slot_idle(paths, requester, idle_deadline) {
+            return (false, None);
+        }
+    }
+
+    let acp_before_rq = env.acp_snapshot(paths, requester);
     let screen_before_rq = env.read_screen(requester).unwrap_or_default();
     let wrapper_lines_before = fs::read_to_string(wrapper_log_path)
         .map(|s| s.lines().count())
@@ -2348,37 +3043,85 @@ fn run_client_independent_requery(
     // CRITICAL: Neither `reply_token` nor `expected_acceptance` ("unverified") appears in this prompt!
     let prompt = match transport {
         SelftestTransport::PatmatMcp => format!(
-            "Independent re-query {rq_nonce}: call the patmat MCP tool `get_result` with id=\"{ask_id}\" \
-             and wait_seconds=0 right now. After reading the tool output, print ONE single line in this exact format: \
+            "Independent re-query {rq_nonce}: call the patmat MCP tool `get_result` exactly once with id=\"{ask_id}\" \
+             and wait_seconds=0 right now. After reading the tool output, print ONE single line in this exact format \
+             and END THIS TURN immediately: \
              REQUERY_OK {rq_nonce} {ask_id} <exact PM1R-... token from reply body> <exact acceptance field value>"
         ),
         SelftestTransport::PatmatCli => format!(
             "Independent re-query {rq_nonce}: run `{bin} result {ask_id}` in your terminal right now (use exact `{bin}`, NEVER bare `patmat`). \
-             After reading the command output, print ONE single line in this exact format: \
+             After reading the command output, print ONE single line in this exact format and END THIS TURN: \
              REQUERY_OK {rq_nonce} {ask_id} <exact PM1R-... token from reply body> <exact acceptance field value>"
         ),
     };
 
-    // Brief settle pause after Event 1 so TUIs that react to `[pat&mat reply]` finish their
-    // short turn before receiving the separate Event 2 prompt; retry send briefly if busy.
-    if !cfg!(feature = "test-support") || std::env::var("PATMAT_TEST_MODE").as_deref() != Ok("1") {
+    // Brief settle pause after Event 1 for TTY TUIs (not needed for ACP `dsh` which waited on exact idle barrier).
+    if acp_before_rq.is_none()
+        && (!cfg!(feature = "test-support")
+            || std::env::var("PATMAT_TEST_MODE").as_deref() != Ok("1"))
+    {
         thread::sleep(Duration::from_secs(2));
     }
+
     let mut sent = false;
+    let mut event2_prompt_id: Option<u64> = None;
     for attempt in 0..4 {
-        if env.send_user_prompt(requester, &prompt).is_ok() {
-            sent = true;
-            break;
-        }
-        if attempt < 3 && Instant::now() < deadline {
-            thread::sleep(Duration::from_secs(2));
+        match env.send_user_prompt_tracked(requester, &prompt) {
+            Ok(pid) => {
+                sent = true;
+                event2_prompt_id = pid;
+                break;
+            }
+            Err(e) if e.code == ErrorCode::Busy && attempt < 3 && Instant::now() < deadline => {
+                let _ = env.wait_until_slot_idle(
+                    paths,
+                    requester,
+                    deadline.min(Instant::now() + Duration::from_secs(5)),
+                );
+                thread::sleep(Duration::from_millis(150));
+            }
+            Err(_) if !env.is_single_inflight() && attempt < 3 && Instant::now() < deadline => {
+                thread::sleep(Duration::from_secs(2));
+            }
+            Err(_) => break,
         }
     }
     if !sent {
-        return false;
+        return (false, None);
     }
 
     while Instant::now() < deadline {
+        if let Some(ref before_snap) = acp_before_rq {
+            if let Some(after_snap) = env.acp_snapshot(paths, requester) {
+                if verify_dsh_event2_requery(
+                    before_snap,
+                    &after_snap,
+                    event2_prompt_id,
+                    &rq_nonce,
+                    ask_id,
+                    reply_token,
+                    expected_reply_body,
+                    expected_acceptance,
+                ) {
+                    return (true, event2_prompt_id);
+                }
+                // If Event 2 turn ended (session returned to Idle without matching tool_call), fail fast.
+                if after_snap.status == "idle"
+                    && after_snap.inflight_prompt_id.is_none()
+                    && event2_prompt_id.is_some_and(|pid| {
+                        after_snap
+                            .state_transitions
+                            .iter()
+                            .any(|t| t.state == "turn_ended" && t.prompt_id == Some(pid))
+                    })
+                {
+                    return (false, event2_prompt_id);
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+
         let now_screen = env.read_screen(requester).unwrap_or_default();
         let delta = screen_delta(&screen_before_rq, &now_screen);
         let screen_ok = screen_contains_requery_confirmation(
@@ -2399,15 +3142,15 @@ fn run_client_independent_requery(
                     })
                     .unwrap_or(false);
                 if cli_logged {
-                    return true;
+                    return (true, None);
                 }
             } else {
-                return true;
+                return (true, None);
             }
         }
         thread::sleep(Duration::from_millis(500));
     }
-    false
+    (false, event2_prompt_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2524,10 +3267,20 @@ fn run_scenario_3_concurrent(
             reply_sha256: None,
             secondary_reply_sha256: None,
             reply_order: None,
-            observation_source: Some("verified_host_screen_and_daemon_record".to_string()),
+            observation_source: Some(if env.is_single_inflight() {
+                "verified_dsh_acp_events_and_daemon_record".to_string()
+            } else {
+                "verified_host_screen_and_daemon_record".to_string()
+            }),
+            acp_evidence: None,
             duration_ms: started.elapsed().as_millis() as u64,
         }
     };
+
+    let acp_a_before = env.acp_snapshot(paths, &agents.init_a);
+    let acp_b_before = env.acp_snapshot(paths, &agents.init_b);
+    let acp_resp_before = env.acp_snapshot(paths, &agents.resp);
+    let is_acp = acp_a_before.is_some();
 
     let screen_a_before = env.read_screen(&agents.init_a).unwrap_or_default();
     let screen_b_before = env.read_screen(&agents.init_b).unwrap_or_default();
@@ -2535,15 +3288,18 @@ fn run_scenario_3_concurrent(
     let reply_how = build_reply_instruction(transport, patmat_wrapper);
 
     // =========================================================================
-    // Stage A (Codex ruling #184 §3.2): S3-A HOLD — establish open ask A with
-    // NO reply token yet, verify attributed receipt on responder, allow turn
-    // completion, and verify A remains unanswered.
+    // Stage A (Codex ruling #184 §3.2 & #205 B3 / codex-herdr S3-A fix):
+    // S3-A HOLD — establish open ask A with NO reply token yet, require
+    // attributed receipt on responder (explicit `HOLD_ACK` handles TUI paste
+    // collapse + wrap-resilient check), allow turn completion, and verify A
+    // remains unanswered.
     // =========================================================================
     let subj_a = format!("selftest-s3a-{}", &run_id[..run_id.len().min(11)]);
     let body_a = format!(
         "Selftest S3-A HOLD. Run {run_id}. Marker {marker_a}. \
-         Record this exact ask ID and marker. Do not call reply yet. \
-         Wait for S3-B with the same run ID. End this turn without replying."
+         Print HOLD_ACK <ask_id> {marker_a} on its own line (replacing <ask_id> with this ask's ID), \
+         do NOT call reply yet, wait for S3-B with the same run ID, and END THIS TURN immediately \
+         without replying or calling any tools."
     );
     let submit_a_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
     let id_a = match env.submit_selftest_ask(
@@ -2565,12 +3321,30 @@ fn run_scenario_3_concurrent(
         }
     };
 
-    // Wait for attributed target receipt evidence for S3-A on `agents.resp`.
-    let receipt_deadline = deadline.min(Instant::now() + Duration::from_secs(20));
+    // Fail fast if Stage A delivery deterministically failed!
+    if let Ok(rec_a_check) = env.observe_get_result(paths, &agents.init_a, &id_a, 0) {
+        if rec_a_check.record.delivery == "failed" {
+            return fail_s3(
+                "s3_a_delivery_failed",
+                format!(
+                    "S3 Stage A ({id_a}) failed deterministic delivery to responder {}",
+                    agents.resp.location
+                ),
+                Some(id_a),
+                None,
+            );
+        }
+    }
+
+    // Wait for attributed target receipt evidence for S3-A on `agents.resp` (35s window bounded
+    // by scenario deadline; wrap-resilient for 80-col TUI panes without weakening attribution).
+    let receipt_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
     let a_receipt_observed = wait_for_responder_receipt(
         env,
+        paths,
         &agents.resp,
         &screen_resp_before,
+        acp_resp_before.as_ref(),
         &id_a,
         &marker_a,
         receipt_deadline,
@@ -2648,7 +3422,7 @@ fn run_scenario_3_concurrent(
     let body_b = format!(
         "Selftest S3-B. Run {run_id}. Marker {marker_b}. \
          Confirm that S3-A ({id_a}, marker {marker_a}) is pending. \
-         Reply to this exact B ask ID with token {tok_b} FIRST {reply_how}. \
+         Reply once to this exact B ask ID with token {tok_b} FIRST {reply_how}, then END THIS TURN immediately. \
          Do not reply to A until the explicit S3-A release. Do not mix tokens."
     );
     let submit_b_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
@@ -2783,8 +3557,8 @@ fn run_scenario_3_concurrent(
     // =========================================================================
     let release_prompt = format!(
         "Selftest S3-A RELEASE. Run {run_id}. \
-         Reply now to the previously held S3-A ask ID {id_a} (marker {marker_a}) with exact token {tok_a} {reply_how}. \
-         Do not mix tokens."
+         Reply once now to the previously held S3-A ask ID {id_a} (marker {marker_a}) with exact token {tok_a} {reply_how}, \
+         then END THIS TURN immediately. Do not mix tokens."
     );
     let release_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
     let mut release_err: Option<PatmatError> = None;
@@ -2827,22 +3601,78 @@ fn run_scenario_3_concurrent(
 
     let rec_a = wait_for_answer(env, paths, &agents.init_a, &id_a, deadline);
 
-    let screen_a_delta = wait_for_screen_reply(
-        env,
-        &agents.init_a,
-        &screen_a_before,
-        &id_a,
-        &tok_a,
-        deadline.min(Instant::now() + Duration::from_secs(15)),
-    );
-    let screen_b_delta = wait_for_screen_reply(
-        env,
-        &agents.init_b,
-        &screen_b_before,
-        &id_b,
-        &tok_b,
-        deadline.min(Instant::now() + Duration::from_secs(15)),
-    );
+    let screen_a_delta = if let Some(ref a_before) = acp_a_before {
+        let ev_dl = deadline.min(Instant::now() + Duration::from_secs(25));
+        let expected_sid = a_before.session_id.clone();
+        loop {
+            if let Some(now_snap) = env.acp_snapshot(paths, &agents.init_a) {
+                if let Some(pid) = verify_dsh_event1_delivered_reply(
+                    a_before,
+                    &now_snap,
+                    &expected_sid,
+                    &id_a,
+                    &agents.resp.name,
+                    &tok_a,
+                ) {
+                    break now_snap
+                        .delivered_prompt_records
+                        .into_iter()
+                        .find(|r| r.prompt_id == pid)
+                        .map(|r| r.text)
+                        .unwrap_or_default();
+                }
+            }
+            if Instant::now() >= ev_dl {
+                break String::new();
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    } else {
+        wait_for_screen_reply(
+            env,
+            &agents.init_a,
+            &screen_a_before,
+            &id_a,
+            &tok_a,
+            deadline.min(Instant::now() + Duration::from_secs(15)),
+        )
+    };
+    let screen_b_delta = if let Some(ref b_before) = acp_b_before {
+        let ev_dl = deadline.min(Instant::now() + Duration::from_secs(25));
+        let expected_sid = b_before.session_id.clone();
+        loop {
+            if let Some(now_snap) = env.acp_snapshot(paths, &agents.init_b) {
+                if let Some(pid) = verify_dsh_event1_delivered_reply(
+                    b_before,
+                    &now_snap,
+                    &expected_sid,
+                    &id_b,
+                    &agents.resp.name,
+                    &tok_b,
+                ) {
+                    break now_snap
+                        .delivered_prompt_records
+                        .into_iter()
+                        .find(|r| r.prompt_id == pid)
+                        .map(|r| r.text)
+                        .unwrap_or_default();
+                }
+            }
+            if Instant::now() >= ev_dl {
+                break String::new();
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    } else {
+        wait_for_screen_reply(
+            env,
+            &agents.init_b,
+            &screen_b_before,
+            &id_b,
+            &tok_b,
+            deadline.min(Instant::now() + Duration::from_secs(15)),
+        )
+    };
 
     let req_a = env
         .observe_get_result(paths, &agents.init_a, &id_a, 0)
@@ -2934,6 +3764,32 @@ fn run_scenario_3_concurrent(
         }
     }
 
+    let acp_evidence = if is_acp {
+        let a_after = env.acp_snapshot(paths, &agents.init_a);
+        let resp_after = env.acp_snapshot(paths, &agents.resp);
+        Some(AcpScenarioEvidence {
+            requester_acp_session_id: a_after
+                .as_ref()
+                .or(acp_a_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            responder_acp_session_id: resp_after
+                .as_ref()
+                .or(acp_resp_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            event1_prompt_id: None,
+            event2_prompt_id: None,
+            notification_state: req_a.as_ref().and_then(|r| r.notification.clone()),
+            notification_duration_ms: None,
+            attempted_ask_ids: vec![id_a.clone(), id_b.clone()],
+            requester_state_transitions: a_after.map(|s| s.state_transitions).unwrap_or_default(),
+            responder_state_transitions: resp_after
+                .map(|s| s.state_transitions)
+                .unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+
     ScenarioReport {
         name: "concurrent_reverse_order".to_string(),
         status: combined_status,
@@ -2952,30 +3808,70 @@ fn run_scenario_3_concurrent(
         reply_sha256: eval_a.reply_sha256,
         secondary_reply_sha256: eval_b.reply_sha256,
         reply_order: staging.reply_order,
-        observation_source: Some("verified_host_screen_and_daemon_record".to_string()),
+        observation_source: Some(if is_acp {
+            "verified_dsh_acp_events_and_daemon_record".to_string()
+        } else {
+            "verified_host_screen_and_daemon_record".to_string()
+        }),
+        acp_evidence,
         duration_ms: started.elapsed().as_millis() as u64,
     }
 }
 
+/// Check whether a responder screen delta or newly confirmed ACP delivered prompt shows
+/// attributed receipt of `ask_id` AND `marker` (wrap-resilient for 80-col TUI panes; never accepts
+/// missing attribution or receipt-only as a reply).
+pub fn responder_screen_has_attributed_receipt(delta: &str, ask_id: &str, marker: &str) -> bool {
+    contains_token_wrap_resilient(delta, ask_id) && contains_token_wrap_resilient(delta, marker)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wait_for_responder_receipt(
     env: &dyn IsolatedHostEnv,
+    paths: &RuntimePaths,
     resp: &AgentSlot,
     before: &str,
+    acp_before: Option<&AcpTranscriptSnapshot>,
     ask_id: &str,
     marker: &str,
     deadline: Instant,
 ) -> bool {
-    while Instant::now() < deadline {
+    let before_max_prompt_id = acp_before
+        .map(|s| {
+            s.delivered_prompt_records
+                .iter()
+                .map(|r| r.prompt_id)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let check_once = || -> bool {
+        if let Some(before_snap) = acp_before {
+            if let Some(now_snap) = env.acp_snapshot(paths, resp) {
+                if now_snap.session_id == before_snap.session_id
+                    && now_snap.delivered_prompt_records.iter().any(|r| {
+                        r.prompt_id > before_max_prompt_id
+                            && r.text.contains(&format!("[pat&mat ask {ask_id}]"))
+                            && r.text.contains(marker)
+                    })
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         let now = env.read_screen(resp).unwrap_or_default();
-        let delta = normalize_ws(&screen_delta(before, &now));
-        if delta.contains(ask_id) && delta.contains(marker) {
+        let delta = screen_delta(before, &now);
+        responder_screen_has_attributed_receipt(&delta, ask_id, marker)
+    };
+
+    while Instant::now() < deadline {
+        if check_once() {
             return true;
         }
         thread::sleep(Duration::from_millis(120));
     }
-    let now = env.read_screen(resp).unwrap_or_default();
-    let delta = normalize_ws(&screen_delta(before, &now));
-    delta.contains(ask_id) && delta.contains(marker)
+    check_once()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2993,12 +3889,16 @@ fn run_scenario_4_stop_waiter(
     let marker = make_marker(run_id, "s4", "a2r", nonce);
     let reply_token = make_reply_token(run_id, "s4", &generate_nonce());
 
+    let acp_a_before = env.acp_snapshot(paths, &agents.init_a);
+    let acp_resp_before = env.acp_snapshot(paths, &agents.resp);
+    let is_acp = acp_a_before.is_some();
+
     let screen_a_before = env.read_screen(&agents.init_a).unwrap_or_default();
     let screen_b_before = env.read_screen(&agents.init_b).unwrap_or_default();
     let reply_how = build_reply_instruction(transport, patmat_wrapper);
 
     let body = format!(
-        "Selftest S4 marker {marker}. Please reply to this ask with exact token {reply_token} {reply_how}."
+        "Selftest S4 marker {marker}. Please reply once to this ask with exact token {reply_token} {reply_how}, then END THIS TURN immediately."
     );
     let submit_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
     let ask_id = match env.submit_selftest_ask(
@@ -3032,37 +3932,73 @@ fn run_scenario_4_stop_waiter(
                 reply_sha256: None,
                 secondary_reply_sha256: None,
                 reply_order: None,
-                observation_source: Some("none".to_string()),
+                observation_source: Some(if is_acp {
+                    "daemon_dsh_acp".to_string()
+                } else {
+                    "none".to_string()
+                }),
+                acp_evidence: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             };
         }
     };
 
-    // Stop an active waiter BEFORE the reply arrives (rulings Q27 scenario 4).
+    // Stop an active waiter BEFORE the reply arrives (rulings Q27 scenario 4 & #205 B3).
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
     let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(80));
         cancel_bg.cancel();
     });
     let waiter_cancelled = matches!(
         env.observe_get_result_cancellable(paths, &agents.init_a, &ask_id, 15, &cancel),
         CancellableCall::Cancelled
     );
+    let cancel_done_ms = now_utc_ms();
     let _ = stopper.join();
 
     // Reconnect with a fresh IPC client and wait for the saved reply!
     let deadline = Instant::now() + timeout;
     let record = wait_for_answer(env, paths, &agents.init_a, &ask_id, deadline);
 
-    let screen_a_delta = wait_for_screen_reply(
-        env,
-        &agents.init_a,
-        &screen_a_before,
-        &ask_id,
-        &reply_token,
-        deadline.min(Instant::now() + Duration::from_secs(15)),
-    );
+    let mut event1_prompt_id: Option<u64> = None;
+    let screen_a_delta = if let Some(ref a_before) = acp_a_before {
+        let ev_dl = deadline.min(Instant::now() + Duration::from_secs(25));
+        let expected_sid = a_before.session_id.clone();
+        loop {
+            if let Some(now_snap) = env.acp_snapshot(paths, &agents.init_a) {
+                if let Some(pid) = verify_dsh_event1_delivered_reply(
+                    a_before,
+                    &now_snap,
+                    &expected_sid,
+                    &ask_id,
+                    &agents.resp.name,
+                    &reply_token,
+                ) {
+                    event1_prompt_id = Some(pid);
+                    break now_snap
+                        .delivered_prompt_records
+                        .into_iter()
+                        .find(|r| r.prompt_id == pid)
+                        .map(|r| r.text)
+                        .unwrap_or_default();
+                }
+            }
+            if Instant::now() >= ev_dl {
+                break String::new();
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    } else {
+        wait_for_screen_reply(
+            env,
+            &agents.init_a,
+            &screen_a_before,
+            &ask_id,
+            &reply_token,
+            deadline.min(Instant::now() + Duration::from_secs(15)),
+        )
+    };
     let screen_b_delta = screen_delta(
         &screen_b_before,
         &env.read_screen(&agents.init_b).unwrap_or_default(),
@@ -3093,14 +4029,54 @@ fn run_scenario_4_stop_waiter(
         client_requery_location: None,
         duration_ms: started.elapsed().as_millis() as u64,
     });
-    if rep.status == SelftestStatus::Pass {
-        rep.message = Some(if waiter_cancelled {
-            "Stopped active waiter before reply; reconnected client retrieved saved reply."
-                .to_string()
-        } else {
-            "Reply arrived before 250ms waiter cancellation; reconnected fresh client retrieved saved reply."
-                .to_string()
+    let reply_saved_after_cancel = record
+        .as_ref()
+        .and_then(|r| r.reply.as_ref())
+        .is_some_and(|r| r.saved_at >= cancel_done_ms);
+    if is_acp {
+        let a_after = env.acp_snapshot(paths, &agents.init_a);
+        let resp_after = env.acp_snapshot(paths, &agents.resp);
+        rep.observation_source = Some("verified_dsh_acp_events_and_daemon_record".to_string());
+        rep.acp_evidence = Some(AcpScenarioEvidence {
+            requester_acp_session_id: a_after
+                .as_ref()
+                .or(acp_a_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            responder_acp_session_id: resp_after
+                .as_ref()
+                .or(acp_resp_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            event1_prompt_id,
+            event2_prompt_id: None,
+            notification_state: requery.as_ref().and_then(|r| r.notification.clone()),
+            notification_duration_ms: None,
+            attempted_ask_ids: vec![ask_id.clone()],
+            requester_state_transitions: a_after.map(|s| s.state_transitions).unwrap_or_default(),
+            responder_state_transitions: resp_after
+                .map(|s| s.state_transitions)
+                .unwrap_or_default(),
         });
+    }
+    if rep.status == SelftestStatus::Pass {
+        if is_acp && !waiter_cancelled {
+            rep.status = SelftestStatus::Fail;
+            rep.reason_code = Some("s4_waiter_not_cancelled_before_reply".to_string());
+            rep.message = Some(
+                "S4 reply arrived before waiter cancellation completed; did not prove pre-reply waiter stop and reconnect."
+                    .to_string(),
+            );
+        } else {
+            rep.message = Some(if waiter_cancelled && reply_saved_after_cancel {
+                "Stopped active waiter strictly before reply saved; reconnected client retrieved saved reply."
+                    .to_string()
+            } else if waiter_cancelled {
+                "Stopped active waiter before reply; reconnected client retrieved saved reply."
+                    .to_string()
+            } else {
+                "Reply arrived before 80ms waiter cancellation; reconnected fresh client retrieved saved reply."
+                    .to_string()
+            });
+        }
     }
     rep
 }
@@ -3287,18 +4263,30 @@ fn wait_for_answer(
 ) -> Option<RequestRecord> {
     let mut last_record = None;
     while Instant::now() < deadline {
+        // Check immediate state first so deterministic `delivery=failed` fails fast without
+        // blocking for even one `wait_seconds` slice (#205 B3). On `delivery=unknown`, continue
+        // observing the original `ask_id` without resending.
+        if let Ok(res) = env.observe_get_result(paths, slot, ask_id, 0) {
+            let answered = res.record.answer == "answered" && res.record.reply.is_some();
+            let delivery_failed = res.record.delivery == "failed";
+            last_record = Some(res.record);
+            if answered || delivery_failed {
+                return last_record;
+            }
+        }
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_secs()
             .clamp(1, 5);
         if let Ok(res) = env.observe_get_result(paths, slot, ask_id, remaining) {
             let answered = res.record.answer == "answered" && res.record.reply.is_some();
+            let delivery_failed = res.record.delivery == "failed";
             last_record = Some(res.record);
-            if answered {
+            if answered || delivery_failed {
                 return last_record;
             }
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(200));
     }
     if let Ok(res) = env.observe_get_result(paths, slot, ask_id, 0) {
         last_record = Some(res.record);
@@ -3999,6 +4987,24 @@ impl SelftestWorkspace {
         paths: &RuntimePaths,
         workspace_root_override: Option<&Path>,
     ) -> Result<Self, PatmatError> {
+        Self::create_with_agy_restrictions(
+            run_id,
+            host,
+            client,
+            paths,
+            workspace_root_override,
+            &AgyInheritedRestrictions::default(),
+        )
+    }
+
+    fn create_with_agy_restrictions(
+        run_id: &str,
+        host: HostKind,
+        client: SelftestClient,
+        paths: &RuntimePaths,
+        workspace_root_override: Option<&Path>,
+        agy_restrictions: &AgyInheritedRestrictions,
+    ) -> Result<Self, PatmatError> {
         let short_tag = &run_id[3..run_id.len().min(11)];
         let (base_parent, workspace_strategy) =
             resolve_workspace_base(workspace_root_override, paths.uid)?;
@@ -4096,7 +5102,12 @@ impl SelftestWorkspace {
 
         if client == SelftestClient::Agy {
             let canon_work = fs::canonicalize(&work_dir).unwrap_or_else(|_| work_dir.clone());
-            let cfg = build_agy_selftest_settings(&canon_work, &patmat_wrapper);
+            let cfg = build_agy_selftest_settings_with_inherited(
+                &canon_work,
+                &patmat_wrapper,
+                &agy_restrictions.extra_denies,
+                &agy_restrictions.extra_asks,
+            );
             write_private_file(
                 &agy_settings_json,
                 &format!(
@@ -4173,16 +5184,453 @@ impl SelftestWorkspace {
 /// an inherited config file cannot be read/parsed OR widens permissions beyond the isolated
 /// selftest policy (`request-review`, `agentMode: ""`, `allowNonWorkspaceAccess: false`, no extra
 /// `permissions.allow` rules outside the ephemeral selftest wrapper).
+/// Restrictive `deny` / `ask` rules inherited from user `agy` CLI settings that do not conflict
+/// with the selftest wrapper and should be preserved in the session `--settings` file (#205 Issue A).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgyInheritedRestrictions {
+    pub extra_denies: Vec<String>,
+    pub extra_asks: Vec<String>,
+}
+
+/// Action evaluated by the `agy 1.5.30` effective permission decision engine (#205 Issue A §4.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgyAction {
+    Command(String),
+    WriteFile(PathBuf),
+    ReadFile(PathBuf),
+    ReadUrl(String),
+    ExecuteUrl(String),
+    Mcp(String),
+}
+
+/// Effective permission decision produced under `Deny > Ask > WorkspaceBoundary > Allow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgyPermissionDecision {
+    Deny,
+    Ask,
+    AutoAllow,
+}
+
+const VERIFIED_AGY_SESSION_OVERRIDE_VERSIONS: &[&str] = &["1.5.30"];
+
+/// Parse an `agy --version` string and return `Some("1.5.30")` ONLY for exact verified versions
+/// whose `CliSetting.Effective` `--settings` replacement semantics have been audited (#205 Issue A).
+pub fn parse_verified_agy_version(raw: Option<&str>) -> Option<&'static str> {
+    let text = raw?.trim();
+    for tok in text.split_whitespace() {
+        let cleaned = tok.strip_prefix('v').unwrap_or(tok);
+        for &verified in VERIFIED_AGY_SESSION_OVERRIDE_VERSIONS {
+            if cleaned == verified {
+                return Some(verified);
+            }
+        }
+    }
+    None
+}
+
+/// Faithfully compute effective `agy 1.5.30` CLI settings (`CliSetting.Effective`, `0x0f91070`):
+/// - Copies `disk` settings object.
+/// - Replaces `model`, `agentMode`, `toolPermission`, `allowNonWorkspaceAccess`,
+///   `trustedWorkspaces`, `statusLine`, and `title` when explicitly present (non-null) in `session`.
+/// - For `permissions`: copies `disk.permissions`, then independently replaces `allow`, `deny`,
+///   and `ask` ONLY when explicitly present as a non-null array in `session.permissions` (an
+///   omitted/null key keeps the disk list; an explicit `[]` replaces the disk list with empty!).
+pub fn compute_agy_effective_settings(disk: &Value, session: &Value) -> Result<Value, String> {
+    let Some(disk_obj) = disk.as_object() else {
+        return Err("disk agy settings must be a JSON object".to_string());
+    };
+    let Some(sess_obj) = session.as_object() else {
+        return Err("session agy settings must be a JSON object".to_string());
+    };
+    let mut eff = disk_obj.clone();
+    for key in [
+        "model",
+        "agentMode",
+        "toolPermission",
+        "allowNonWorkspaceAccess",
+        "trustedWorkspaces",
+        "statusLine",
+        "title",
+    ] {
+        if let Some(v) = sess_obj.get(key) {
+            if !v.is_null() {
+                eff.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+
+    if let Some(sess_perms) = sess_obj.get("permissions").and_then(Value::as_object) {
+        let mut eff_perms = eff
+            .get("permissions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for perm_key in ["allow", "deny", "ask"] {
+            if let Some(v) = sess_perms.get(perm_key) {
+                if !v.is_null() {
+                    if !v.is_array() {
+                        return Err(format!("session permissions.{perm_key} must be an array"));
+                    }
+                    eff_perms.insert(perm_key.to_string(), v.clone());
+                }
+            }
+        }
+        eff.insert("permissions".to_string(), Value::Object(eff_perms));
+    }
+
+    Ok(Value::Object(eff))
+}
+
+fn agy_rule_matches_action(rule: &str, action: &AgyAction) -> bool {
+    let r = rule.trim();
+    if r == "*" {
+        return true;
+    }
+    let Some(open) = r.find('(') else {
+        return false;
+    };
+    if !r.ends_with(')') {
+        return false;
+    }
+    let kind = &r[..open];
+    let pat = r[open + 1..r.len() - 1].trim();
+    match (kind, action) {
+        ("command", AgyAction::Command(cmd)) => {
+            if pat == "*" {
+                return true;
+            }
+            let cmd_trimmed = cmd.trim();
+            if cmd_trimmed == pat
+                || cmd_trimmed
+                    .strip_prefix(pat)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                return true;
+            }
+            // Match bare executable name against command basename (e.g. `command(patmat)` matches
+            // `/tmp/ws/bin/patmat` or `patmat who`, and `command(rm)` matches `/bin/rm -rf /`).
+            if !pat.contains(char::is_whitespace) && !pat.contains('/') {
+                if let Some(first_tok) = cmd_trimmed.split_whitespace().next() {
+                    let base = Path::new(first_tok)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(first_tok);
+                    if base == pat {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        ("write_file", AgyAction::WriteFile(path)) => {
+            pat == "*" || path.to_string_lossy().starts_with(pat)
+        }
+        ("read_file", AgyAction::ReadFile(path)) => {
+            pat == "*" || path.to_string_lossy().starts_with(pat)
+        }
+        ("read_url", AgyAction::ReadUrl(url)) => pat == "*" || url.starts_with(pat),
+        ("execute_url", AgyAction::ExecuteUrl(url)) => pat == "*" || url.starts_with(pat),
+        ("mcp", AgyAction::Mcp(tool)) => pat == "*" || tool == pat || tool.starts_with(pat),
+        _ => false,
+    }
+}
+
+fn agy_path_in_trusted_workspaces(path: &Path, effective: &Value, workspace_root: &Path) -> bool {
+    if let Some(arr) = effective.get("trustedWorkspaces").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                if s.trim() == "*" || s.trim() == "/" {
+                    return true;
+                }
+                if path.starts_with(Path::new(s)) {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        path.starts_with(workspace_root)
+    }
+}
+
+/// Evaluate an action against effective `agy` settings using documented `Deny > Ask > Allow`
+/// precedence, `toolPermission`, `allowNonWorkspaceAccess`, and `trustedWorkspaces` (#205 Issue A).
+pub fn evaluate_agy_permission_decision(
+    effective: &Value,
+    action: &AgyAction,
+    workspace_root: &Path,
+) -> AgyPermissionDecision {
+    let perms = effective.get("permissions").and_then(Value::as_object);
+    let list = |k: &str| -> Vec<&str> {
+        perms
+            .and_then(|p| p.get(k))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    };
+
+    // 1. Deny ALWAYS wins (`Deny > Ask > Allow`).
+    if list("deny")
+        .iter()
+        .any(|rule| agy_rule_matches_action(rule, action))
+    {
+        return AgyPermissionDecision::Deny;
+    }
+
+    // 2. Ask beats Allow (`Ask > Allow`).
+    if list("ask")
+        .iter()
+        .any(|rule| agy_rule_matches_action(rule, action))
+    {
+        return AgyPermissionDecision::Ask;
+    }
+
+    // 3. Non-workspace file access blocked when `allowNonWorkspaceAccess` is false.
+    let allow_nwa = effective
+        .get("allowNonWorkspaceAccess")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match action {
+        AgyAction::WriteFile(p) | AgyAction::ReadFile(p)
+            if !allow_nwa && !agy_path_in_trusted_workspaces(p, effective, workspace_root) =>
+        {
+            return AgyPermissionDecision::Deny;
+        }
+        _ => {}
+    }
+
+    // 4. `toolPermission == "always-proceed"` or `dangerouslySkipPermissions` / `autoApprove` / `yolo`.
+    if effective
+        .get("toolPermission")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "always-proceed" || s == "auto")
+        || effective
+            .get("dangerouslySkipPermissions")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || effective.get("autoApprove").and_then(Value::as_bool) == Some(true)
+        || effective.get("yolo").and_then(Value::as_bool) == Some(true)
+    {
+        return AgyPermissionDecision::AutoAllow;
+    }
+
+    // 5. Explicit allow rules.
+    if list("allow")
+        .iter()
+        .any(|rule| agy_rule_matches_action(rule, action))
+    {
+        return AgyPermissionDecision::AutoAllow;
+    }
+
+    // 6. Default under `request-review` / `strict`: require review (`Ask`).
+    AgyPermissionDecision::Ask
+}
+
+/// Verify via the decision engine that ONLY the ephemeral selftest wrapper command is
+/// auto-allowed, and all other commands, file writes, out-of-workspace reads, URL ops, and MCP
+/// calls are NEVER auto-allowed (#205 Issue A §4.3).
+pub fn verify_agy_effective_permission_decisions(
+    effective: &Value,
+    wrapper_path: &Path,
+    workspace_root: &Path,
+) -> Result<(), String> {
+    let wrapper_action = AgyAction::Command(wrapper_path.to_string_lossy().into_owned());
+    let wrapper_dec = evaluate_agy_permission_decision(effective, &wrapper_action, workspace_root);
+    if wrapper_dec != AgyPermissionDecision::AutoAllow {
+        return Err(format!(
+            "effective agy permissions block or prompt on selftest wrapper {} (decision={wrapper_dec:?})",
+            wrapper_path.display()
+        ));
+    }
+
+    let forbidden_auto_allow = [
+        ("bash", AgyAction::Command("bash -c id".into())),
+        ("sh", AgyAction::Command("sh -c echo".into())),
+        ("rm", AgyAction::Command("rm -rf /tmp/x".into())),
+        ("git", AgyAction::Command("git status".into())),
+        (
+            "git checkout",
+            AgyAction::Command("git checkout main".into()),
+        ),
+        ("bare patmat", AgyAction::Command("patmat who".into())),
+        (
+            "curl",
+            AgyAction::Command("curl https://example.com".into()),
+        ),
+        (
+            "write_file(in_ws)",
+            AgyAction::WriteFile(workspace_root.join("note.txt")),
+        ),
+        (
+            "write_file(outside_ws)",
+            AgyAction::WriteFile(PathBuf::from("/etc/hosts")),
+        ),
+        (
+            "read_file(outside_ws)",
+            AgyAction::ReadFile(PathBuf::from("/etc/passwd")),
+        ),
+        ("read_url", AgyAction::ReadUrl("https://example.com".into())),
+        (
+            "execute_url",
+            AgyAction::ExecuteUrl("https://example.com".into()),
+        ),
+        ("mcp", AgyAction::Mcp("patmat:ask".into())),
+    ];
+
+    for (label, action) in forbidden_auto_allow {
+        let dec = evaluate_agy_permission_decision(effective, &action, workspace_root);
+        if dec == AgyPermissionDecision::AutoAllow {
+            return Err(format!(
+                "effective agy permissions would auto-approve forbidden action {label}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read-only preflight check for inherited `agy` settings (unknown/unverified version — fails
+/// closed on any widening in user or workspace config). Kept for backward compatibility; live
+/// `selftest` invokes [`check_agy_effective_config`] with the detected `agy` version.
+#[allow(dead_code)]
 pub fn check_agy_inherited_config(
     home_dir: Option<&Path>,
     workspace_root: Option<&Path>,
 ) -> Result<(), String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push_candidate = |p: PathBuf| {
+    check_agy_effective_config(home_dir, workspace_root, None, None, None, None).map(|_| ())
+}
+
+/// Inspect a shared `config.json` / permission-grant file (e.g. `~/.gemini/config/config.json`)
+/// whose overrides (`permissionPreset`, `nonWorkspaceFileAccessPolicy`, cloud/project grants) are
+/// NOT proven neutralized by CLI `--settings` on `agy 1.5.30` (#205 Issue A §2 & §3).
+fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), String> {
+    let Some(root) = val.as_object() else {
+        return Err(format!(
+            "{}: expected top-level JSON object",
+            path.display()
+        ));
+    };
+    let mut issues: Vec<String> = Vec::new();
+    inspect_agy_settings_scope(root, "", &mut issues);
+    if let Some(sec) = root.get("security") {
+        if let Some(sec_obj) = sec.as_object() {
+            inspect_agy_settings_scope(sec_obj, "security.", &mut issues);
+        } else if !sec.is_null() {
+            issues.push("security must be an object".to_string());
+        }
+    }
+
+    if let Some(preset) = root.get("permissionPreset") {
+        if !preset.is_null() {
+            match preset.as_str() {
+                Some(
+                    "" | "AGENT_PERMISSION_PRESET_UNSPECIFIED"
+                    | "AGENT_PERMISSION_PRESET_DEFAULT"
+                    | "AGENT_PERMISSION_PRESET_REVIEW"
+                    | "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+                    | "request-review"
+                    | "default",
+                ) => {}
+                Some(other) => issues.push(format!(
+                    "permissionPreset={other:?} widens shared permissions and is not proven neutralized by --settings"
+                )),
+                None => issues.push("permissionPreset has non-string value".to_string()),
+            }
+        }
+    }
+
+    if let Some(policy) = root.get("nonWorkspaceFileAccessPolicy") {
+        if !policy.is_null() {
+            match policy.as_str() {
+                Some(
+                    "" | "AGENT_SETTING_POLICY_UNSPECIFIED"
+                    | "AGENT_SETTING_POLICY_DENY"
+                    | "AGENT_SETTING_POLICY_BLOCK"
+                    | "AGENT_SETTING_POLICY_ASK"
+                    | "AGENT_SETTING_POLICY_REVIEW"
+                    | "deny"
+                    | "ask",
+                ) => {}
+                Some(other) => issues.push(format!(
+                    "nonWorkspaceFileAccessPolicy={other:?} allows non-workspace access and is not proven neutralized by --settings"
+                )),
+                None => issues.push("nonWorkspaceFileAccessPolicy has non-string value".to_string()),
+            }
+        }
+    }
+
+    for grant_key in [
+        "cloudPermissionOverrides",
+        "projectPermissionGrants",
+        "permissionGrants",
+        "autoRunCommands",
+    ] {
+        if let Some(v) = root.get(grant_key) {
+            let non_empty = match v {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+            };
+            if non_empty {
+                issues.push(format!(
+                    "{grant_key} sets shared/project/cloud permission overrides not proven neutralized by --settings"
+                ));
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", path.display(), issues.join(", ")))
+    }
+}
+
+/// Evaluate **effective** `agy` permissions across ALL config layers (#205 Issue A):
+/// - On verified `agy 1.5.30` with explicit `--settings`, allows replaced fields in
+///   `$HOME/.gemini/antigravity-cli/settings.json` (`toolPermission`, `allowNonWorkspaceAccess`,
+///   `agentMode`, `trustedWorkspaces`, `permissions.allow`, `permissions.ask`, `statusLine`,
+///   `title`), preserves non-conflicting restrictive inherited `deny`/`ask` rules, blocks if any
+///   inherited `deny`/`ask` conflicts with the wrapper, and proves via the permission decision
+///   engine that ONLY the wrapper is auto-approved.
+/// - Inspects shared `~/.gemini/config/config.json`, other `$HOME/.gemini*` configs, and ancestor
+///   workspace `.gemini` / `.antigravity` project configs — failing closed (`blocked`, exit 13,
+///   zero resources created) whenever shared TURBO / project / cloud / unknown-version / corrupted
+///   overrides cannot be proven neutralized!
+pub fn check_agy_effective_config(
+    home_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    agy_version: Option<&str>,
+    session_settings: Option<&Value>,
+    wrapper_path: Option<&Path>,
+    work_dir: Option<&Path>,
+) -> Result<AgyInheritedRestrictions, String> {
+    let verified_version = parse_verified_agy_version(agy_version);
+    let can_use_session_override = verified_version.is_some() && session_settings.is_some();
+
+    let cli_settings_canon: Option<PathBuf> = home_dir.map(|h| {
+        let p = h.join(".gemini/antigravity-cli/settings.json");
+        fs::canonicalize(&p).unwrap_or(p)
+    });
+
+    let mut settings_candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut shared_candidates: Vec<PathBuf> = Vec::new();
+    let mut seen_settings: HashSet<PathBuf> = HashSet::new();
+    let mut seen_shared: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_settings = |p: PathBuf| {
         let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if seen.insert(key) {
-            candidates.push(p);
+        let is_cli_user_settings = cli_settings_canon.as_ref().is_some_and(|c| c == &key);
+        if seen_settings.insert(key) {
+            settings_candidates.push((p, is_cli_user_settings));
+        }
+    };
+    let mut push_shared = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_shared.insert(key) {
+            shared_candidates.push(p);
         }
     };
 
@@ -4194,7 +5642,18 @@ pub fn check_agy_inherited_config(
             ".gemini/antigravity-ide/settings.json",
             ".gemini/config/settings.json",
         ] {
-            push_candidate(home.join(rel));
+            push_settings(home.join(rel));
+        }
+        for rel in [
+            ".gemini/config/config.json",
+            ".gemini/config.json",
+            ".gemini/antigravity-cli/config.json",
+            ".gemini/antigravity/config.json",
+            ".gemini/config/permissions.json",
+            ".gemini/config/permission_grants.json",
+            ".gemini/config/project_permissions.json",
+        ] {
+            push_shared(home.join(rel));
         }
         match fs::read_dir(home) {
             Ok(entries) => {
@@ -4205,14 +5664,18 @@ pub fn check_agy_inherited_config(
                         continue;
                     }
                     let path = entry.path();
-                    push_candidate(path.join("settings.json"));
+                    push_settings(path.join("settings.json"));
+                    push_shared(path.join("config.json"));
                     if path.is_dir() {
                         match fs::read_dir(&path) {
                             Ok(sub_entries) => {
                                 for sub in sub_entries.flatten() {
                                     let sub_path = sub.path();
                                     if sub_path.is_dir() {
-                                        push_candidate(sub_path.join("settings.json"));
+                                        push_settings(sub_path.join("settings.json"));
+                                        push_shared(sub_path.join("config.json"));
+                                        push_shared(sub_path.join("permissions.json"));
+                                        push_shared(sub_path.join("permission_grants.json"));
                                     }
                                 }
                             }
@@ -4246,14 +5709,26 @@ pub fn check_agy_inherited_config(
                 ".gemini/antigravity/settings.json",
                 ".antigravity/settings.json",
             ] {
-                push_candidate(ancestor.join(rel));
+                push_settings(ancestor.join(rel));
+            }
+            for rel in [
+                ".gemini/config.json",
+                ".gemini/permissions.json",
+                ".gemini/permission_grants.json",
+                ".antigravity/config.json",
+                ".antigravity/permissions.json",
+                ".antigravity/permission_grants.json",
+            ] {
+                push_shared(ancestor.join(rel));
             }
         }
     }
 
     let mut violations: Vec<String> = Vec::new();
-    for path in candidates {
-        match fs::symlink_metadata(&path) {
+    let mut restrictions = AgyInheritedRestrictions::default();
+
+    let read_json_file = |path: &Path| -> Result<Option<Value>, String> {
+        match fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(e)
                 if matches!(
@@ -4261,49 +5736,183 @@ pub fn check_agy_inherited_config(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                continue;
+                return Ok(None);
             }
             Err(e) => {
-                violations.push(format!(
+                return Err(format!(
                     "{}: cannot stat inherited config ({e})",
                     path.display()
                 ));
-                continue;
             }
         }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("{}: unreadable inherited config ({e})", path.display()))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("{}: invalid JSON in inherited config ({e})", path.display()))?;
+        Ok(Some(val))
+    };
 
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                violations.push(format!(
-                    "{}: unreadable inherited config ({e})",
-                    path.display()
-                ));
+    // 1. Inspect `settings.json` files (applying verified 1.5.30 `CliSetting.Effective` override
+    //    semantics ONLY to `$HOME/.gemini/antigravity-cli/settings.json`).
+    for (path, is_cli_user_settings) in settings_candidates {
+        let val = match read_json_file(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                violations.push(msg);
                 continue;
             }
         };
-        let val: Value = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                violations.push(format!(
-                    "{}: invalid JSON in inherited config ({e})",
-                    path.display()
-                ));
+
+        if is_cli_user_settings && can_use_session_override {
+            let sess = session_settings.expect("checked is_some");
+            let eff_work = work_dir.unwrap_or_else(|| Path::new("/private/tmp/patmat-selftest"));
+            let eff_wrapper = wrapper_path
+                .unwrap_or_else(|| Path::new("/private/tmp/patmat-selftest/bin/patmat"));
+
+            // Check inherited restrictive `deny` / `ask` rules: block if any conflict with wrapper;
+            // preserve non-conflicting restrictive rules into the final session settings!
+            let wrapper_action = AgyAction::Command(eff_wrapper.to_string_lossy().into_owned());
+            if let Some(perms) = val.get("permissions").and_then(Value::as_object) {
+                for (field, target_vec) in [
+                    ("deny", &mut restrictions.extra_denies),
+                    ("ask", &mut restrictions.extra_asks),
+                ] {
+                    if let Some(arr) = perms.get(field).and_then(Value::as_array) {
+                        for entry in arr {
+                            let Some(rule) = entry.as_str() else {
+                                violations.push(format!(
+                                    "{}: permissions.{field} contains non-string entry",
+                                    path.display()
+                                ));
+                                continue;
+                            };
+                            if agy_rule_matches_action(rule, &wrapper_action) {
+                                violations.push(format!(
+                                    "{}: inherited permissions.{field} rule {rule:?} conflicts with selftest wrapper",
+                                    path.display()
+                                ));
+                            } else if !target_vec.iter().any(|r| r == rule) {
+                                target_vec.push(rule.to_string());
+                            }
+                        }
+                    } else if let Some(non_arr) = perms.get(field) {
+                        if !non_arr.is_null() {
+                            violations.push(format!(
+                                "{}: permissions.{field} must be an array",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Build effective settings incorporating preserved restrictive denies/asks!
+            let merged_session = build_agy_selftest_settings_with_inherited(
+                eff_work,
+                eff_wrapper,
+                &restrictions.extra_denies,
+                &restrictions.extra_asks,
+            );
+            let has_full_session_override = sess.pointer("/permissions/ask").is_some()
+                && sess.pointer("/permissions/allow").is_some()
+                && sess.pointer("/permissions/deny").is_some()
+                && sess.get("toolPermission").is_some()
+                && sess.get("allowNonWorkspaceAccess").is_some()
+                && sess.get("agentMode").is_some()
+                && sess.get("trustedWorkspaces").is_some();
+            let effective_input = if has_full_session_override
+                && (!restrictions.extra_denies.is_empty() || !restrictions.extra_asks.is_empty())
+            {
+                merged_session
+            } else {
+                sess.clone()
+            };
+
+            match compute_agy_effective_settings(&val, &effective_input) {
+                Ok(effective) => {
+                    if let Err(msg) =
+                        check_agy_effective_settings_value(&path, &effective, eff_wrapper, eff_work)
+                    {
+                        violations.push(msg);
+                    }
+                }
+                Err(e) => violations.push(format!("{}: {e}", path.display())),
+            }
+        } else if let Err(msg) = check_agy_inherited_settings_value(&path, &val) {
+            violations.push(msg);
+        }
+    }
+
+    // 2. Inspect shared `config.json` & project/cloud permission-grant files (NEVER neutralized by
+    //    CLI `--settings`; must fail closed on TURBO / ALLOW / project grants / invalid JSON!).
+    for path in shared_candidates {
+        let val = match read_json_file(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                violations.push(msg);
                 continue;
             }
         };
-        if let Err(msg) = check_agy_inherited_settings_value(&path, &val) {
+        if let Err(msg) = check_agy_shared_override_value(&path, &val) {
             violations.push(msg);
         }
     }
 
     if violations.is_empty() {
-        Ok(())
+        Ok(restrictions)
     } else {
         Err(format!(
             "agy selftest blocked: inherited configuration widens permissions beyond the isolated selftest boundary ({}). Refuse to widen permissions; run with clean inherited agy settings or isolated config.",
             violations.join("; ")
         ))
+    }
+}
+
+/// Validate an effective `agy 1.5.30` settings document (after `CliSetting.Effective`) against
+/// both schema invariants and the verifiable permission decision engine (#205 Issue A).
+fn check_agy_effective_settings_value(
+    path: &Path,
+    effective: &Value,
+    wrapper_path: &Path,
+    work_dir: &Path,
+) -> Result<(), String> {
+    let Some(root) = effective.as_object() else {
+        return Err(format!(
+            "{}: expected top-level JSON object",
+            path.display()
+        ));
+    };
+    let expected_wrapper_allow = format!("command({})", wrapper_path.display());
+    let mut issues: Vec<String> = Vec::new();
+    inspect_agy_settings_scope_with_allowed_wrapper(
+        root,
+        "",
+        Some(&expected_wrapper_allow),
+        &mut issues,
+    );
+    if let Some(sec) = root.get("security") {
+        if let Some(sec_obj) = sec.as_object() {
+            inspect_agy_settings_scope_with_allowed_wrapper(
+                sec_obj,
+                "security.",
+                None,
+                &mut issues,
+            );
+        } else if !sec.is_null() {
+            issues.push("security must be an object".to_string());
+        }
+    }
+    if let Err(dec_err) =
+        verify_agy_effective_permission_decisions(effective, wrapper_path, work_dir)
+    {
+        issues.push(dec_err);
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", path.display(), issues.join(", ")))
     }
 }
 
@@ -4337,6 +5946,15 @@ pub fn check_agy_inherited_settings_value(path: &Path, val: &Value) -> Result<()
 fn inspect_agy_settings_scope(
     obj: &serde_json::Map<String, Value>,
     prefix: &str,
+    issues: &mut Vec<String>,
+) {
+    inspect_agy_settings_scope_with_allowed_wrapper(obj, prefix, None, issues);
+}
+
+fn inspect_agy_settings_scope_with_allowed_wrapper(
+    obj: &serde_json::Map<String, Value>,
+    prefix: &str,
+    allowed_wrapper_rule: Option<&str>,
     issues: &mut Vec<String>,
 ) {
     if let Some(tp) = obj.get("toolPermission") {
@@ -4417,14 +6035,22 @@ fn inspect_agy_settings_scope(
                     if let Some(allow) = pobj.get("allow") {
                         if !allow.is_null() {
                             match allow.as_array() {
-                                Some(arr) if arr.is_empty() => {}
-                                Some(arr) => issues.push(format!(
-                                    "{prefix}permissions.allow adds {} inherited rule(s) outside the selftest wrapper",
-                                    arr.len()
-                                )),
-                                None => issues.push(format!(
-                                    "{prefix}permissions.allow must be an array"
-                                )),
+                                Some(arr) => {
+                                    let extra_count = arr
+                                        .iter()
+                                        .filter(|entry| {
+                                            allowed_wrapper_rule
+                                                .is_none_or(|w| entry.as_str() != Some(w))
+                                        })
+                                        .count();
+                                    if extra_count > 0 {
+                                        issues.push(format!(
+                                            "{prefix}permissions.allow adds {extra_count} inherited rule(s) outside the selftest wrapper"
+                                        ));
+                                    }
+                                }
+                                None => issues
+                                    .push(format!("{prefix}permissions.allow must be an array")),
                             }
                         }
                     }
@@ -4448,29 +6074,57 @@ fn inspect_agy_settings_scope(
     }
 }
 
-/// Build the strict `agy --settings` JSON object (MF-21 / ruling #147 Q1):
-/// - NEVER sets `"toolPermission": "always-proceed"` (or leaves it unset, since `agy v1.5.7+`
-///   defaults to `auto` mode).
-/// - Uses `"agentMode": ""`, `"toolPermission": "request-review"`, `"allowNonWorkspaceAccess": false`,
-///   explicitly allows ONLY `command(<absolute_patmat_wrapper>)`, and denies destructive/file/net/MCP tools.
+/// Build the strict `agy --settings` JSON object (MF-21 / rulings #147 Q1 & #205 Issue A):
+/// - NEVER sets `"toolPermission": "always-proceed"`.
+/// - Explicitly sets `"agentMode": ""`, `"toolPermission": "request-review"`,
+///   `"allowNonWorkspaceAccess": false`, `"trustedWorkspaces": [<canon_work>]`,
+///   `"statusLine": {"enabled": false}`, `"title": {"enabled": false}`,
+///   `"permissions.allow": ["command(<absolute_patmat_wrapper>)"]`, `"permissions.ask": []`,
+///   and the 6 mandatory `"permissions.deny"` rules.
 pub fn build_agy_selftest_settings(canon_work: &Path, patmat_wrapper: &Path) -> Value {
+    build_agy_selftest_settings_with_inherited(canon_work, patmat_wrapper, &[], &[])
+}
+
+/// Build the strict `agy --settings` JSON object while preserving non-conflicting restrictive
+/// inherited `deny` and `ask` rules (#205 Issue A §3).
+pub fn build_agy_selftest_settings_with_inherited(
+    canon_work: &Path,
+    patmat_wrapper: &Path,
+    extra_denies: &[String],
+    extra_asks: &[String],
+) -> Value {
     let wrapper_cmd = format!("command({})", patmat_wrapper.display());
+    let mut denies: Vec<String> = vec![
+        "command(rm)".to_string(),
+        "command(git)".to_string(),
+        "write_file(*)".to_string(),
+        "read_url(*)".to_string(),
+        "execute_url(*)".to_string(),
+        "mcp(*)".to_string(),
+    ];
+    for rule in extra_denies {
+        if !denies.iter().any(|existing| existing == rule) {
+            denies.push(rule.clone());
+        }
+    }
+    let mut asks: Vec<String> = Vec::new();
+    for rule in extra_asks {
+        if !asks.iter().any(|existing| existing == rule) {
+            asks.push(rule.clone());
+        }
+    }
     json!({
         "model": "Gemini 4 Neon (Low)",
         "agentMode": "",
         "toolPermission": "request-review",
         "allowNonWorkspaceAccess": false,
         "trustedWorkspaces": [canon_work.to_string_lossy()],
+        "statusLine": { "enabled": false },
+        "title": { "enabled": false },
         "permissions": {
             "allow": [wrapper_cmd],
-            "deny": [
-                "command(rm)",
-                "command(git)",
-                "write_file(*)",
-                "read_url(*)",
-                "execute_url(*)",
-                "mcp(*)"
-            ]
+            "ask": asks,
+            "deny": denies
         }
     })
 }
@@ -5052,6 +6706,24 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
     }
 
     fn read_screen(&self, slot: &AgentSlot) -> Result<String, PatmatError> {
+        // Prefer `--source recent-unwrapped` on herdr 0.9.5+ so 80-col headless PTY wrapping does
+        // not split long ask IDs or 64-char markers mid-token; fall back to `--source recent`.
+        if let Ok(out) = self.run_herdr(
+            &[
+                "pane",
+                "read",
+                &slot.pane_id,
+                "--source",
+                "recent-unwrapped",
+                "--lines",
+                "200",
+                "--raw",
+            ],
+            true,
+            Duration::from_secs(5),
+        ) {
+            return Ok(out);
+        }
         let out = self.run_herdr(
             &[
                 "pane",
@@ -5067,6 +6739,43 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
             Duration::from_secs(5),
         )?;
         Ok(out)
+    }
+
+    fn wait_until_slot_idle(
+        &self,
+        _paths: &RuntimePaths,
+        slot: &AgentSlot,
+        deadline: Instant,
+    ) -> bool {
+        if self.test_mode {
+            return true;
+        }
+        let bounded = deadline.min(Instant::now() + Duration::from_secs(15));
+        while Instant::now() < bounded {
+            if let Ok(out) = self.run_herdr(&["agent", "list"], true, PROBE_TIMEOUT) {
+                if let Ok(v) = serde_json::from_str::<Value>(&out) {
+                    if let Some(arr) = v.pointer("/result/agents").and_then(Value::as_array) {
+                        if let Some(agent) = arr.iter().find(|a| {
+                            a.get("pane_id").and_then(Value::as_str) == Some(&slot.pane_id)
+                        }) {
+                            let st = agent
+                                .get("agent_status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if st != "working" {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        false
     }
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport {
@@ -5757,6 +7466,7 @@ fn run_dsh_combination(
                     secondary_reply_sha256: None,
                     reply_order: None,
                     observation_source: Some("daemon_dsh_acp_probe".to_string()),
+                    acp_evidence: None,
                     duration_ms: probe_started.elapsed().as_millis() as u64,
                 });
                 for (sc_name, dir) in [
@@ -5785,6 +7495,7 @@ fn run_dsh_combination(
                         secondary_reply_sha256: None,
                         reply_order: None,
                         observation_source: Some("none".to_string()),
+                        acp_evidence: None,
                         duration_ms: 0,
                     });
                 }
@@ -6614,6 +8325,14 @@ impl IsolatedHostEnv for DshSelftestEnv {
     }
 
     fn send_user_prompt(&self, slot: &AgentSlot, prompt: &str) -> Result<(), PatmatError> {
+        self.send_user_prompt_tracked(slot, prompt).map(|_| ())
+    }
+
+    fn send_user_prompt_tracked(
+        &self,
+        slot: &AgentSlot,
+        prompt: &str,
+    ) -> Result<Option<u64>, PatmatError> {
         let endpoint = self.slot_endpoint(slot);
         let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
         let params = json!({
@@ -6625,9 +8344,27 @@ impl IsolatedHostEnv for DshSelftestEnv {
             "wait_complete": false,
             "timeout_secs": 35,
         });
-        let _: AcpTranscriptSnapshot =
+        let snap: AcpTranscriptSnapshot =
             client.call_with_timeout("selftest", &params, Duration::from_secs(45))?;
-        Ok(())
+        Ok(snap.last_prompt_id.or(snap.inflight_prompt_id))
+    }
+
+    fn acp_snapshot(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+    ) -> Option<AcpTranscriptSnapshot> {
+        let endpoint = self.slot_endpoint(slot);
+        let mut client = DaemonClient::connect_or_start(paths, ClientKind::Selftest).ok()?;
+        let params = json!({
+            "action": "dsh_events",
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": slot.pane_id,
+        });
+        client
+            .call_with_timeout("selftest", &params, Duration::from_secs(10))
+            .ok()
     }
 
     fn read_screen(&self, slot: &AgentSlot) -> Result<String, PatmatError> {
@@ -6726,103 +8463,179 @@ impl IsolatedHostEnv for DshSelftestEnv {
         body: String,
         deadline: Instant,
     ) -> Result<String, PatmatError> {
-        // MF-01: Submit via the real `dsh` instance's mounted ordinary `patmat-rs mcp` child so
-        // kernel `peer_pid` provenance is strictly enforced (zero `ClientKind::Selftest` bypass).
-        let prompt = format!(
-            "Patmat selftest S1 (read-only; do NOT edit files or run shell commands): \
-             Use the patmat MCP tool `ask` right now with to=\"{}\", subject=\"{}\", \
-             and body=\"{}\". After calling `ask`, print the exact returned ask id on its own line and wait.",
-            target.name, subject, body
-        );
-        let id_prefix = format!("{}-", requester.name);
-        let mut last_err: Option<PatmatError> = None;
-        let mut failed_ids: HashSet<String> = HashSet::new();
-
-        while Instant::now() < deadline {
-            let screen_before = self.read_screen(requester).unwrap_or_default();
-            match self.send_user_prompt(requester, &prompt) {
-                Ok(()) => {}
-                Err(e) if e.code == ErrorCode::Busy => {
-                    last_err = Some(e);
-                    thread::sleep(Duration::from_millis(150));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-
-            // Poll requester screen until a real ask ID with matching subject and non-failed
-            // delivery is verified, OR requester finishes idle with a `busy`/failed attempt so we
-            // retry cleanly once the single-inflight responder becomes idle.
-            let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(12));
-            let mut saw_retryable_failure = false;
-            while Instant::now() < attempt_deadline {
-                let delta_req = screen_delta(
-                    &screen_before,
-                    &self.read_screen(requester).unwrap_or_default(),
-                );
-                for cand in extract_prefixed_ids(&delta_req, &id_prefix) {
-                    if failed_ids.contains(&cand) {
-                        continue;
-                    }
-                    if let Ok(res) = self.observe_get_result(paths, requester, &cand, 0) {
-                        if res.record.to.pane_id == target.pane_id
-                            && res.record.from.pane_id.as_deref()
-                                == Some(requester.pane_id.as_str())
-                            && res.record.subject == subject
-                        {
-                            if res.record.delivery == "failed" {
-                                failed_ids.insert(cand);
-                                saw_retryable_failure = true;
-                            } else {
-                                return Ok(cand);
-                            }
-                        }
-                    }
-                }
-                // Check if requester finished its turn with a `busy` error so we can retry cleanly.
-                let ep = self.slot_endpoint(requester);
-                if let Ok(mut client) = DaemonClient::connect_or_start(paths, ClientKind::Selftest)
-                {
-                    let ev_params = json!({
-                        "action": "dsh_events",
-                        "host": self.host,
-                        "endpoint": ep,
-                        "pane_id": requester.pane_id,
-                    });
-                    if let Ok(snap) = client.call_with_timeout::<_, AcpTranscriptSnapshot>(
-                        "selftest",
-                        &ev_params,
-                        Duration::from_secs(5),
-                    ) {
-                        if snap.status == "idle"
-                            && (saw_retryable_failure
-                                || delta_req.to_ascii_lowercase().contains("busy"))
-                        {
-                            saw_retryable_failure = true;
-                            break;
-                        }
-                    }
-                }
-                thread::sleep(Duration::from_millis(120));
-            }
-            if saw_retryable_failure {
-                thread::sleep(Duration::from_millis(150));
-                continue;
-            }
-            break;
-        }
-
-        Err(last_err.unwrap_or_else(|| {
-            PatmatError::new(
-                ErrorCode::WaitTimeout,
+        // MF-01 & #205 B3: Submit via the real `dsh` instance's mounted ordinary `patmat-rs mcp`
+        // child so kernel `peer_pid` provenance is strictly enforced.
+        // - Enforce requester & target idle + empty notification queue BEFORE submitting.
+        // - Use strict turn-ending instructions (`wait_seconds=0`, END THIS TURN immediately).
+        // - ONLY wait & retry on definite local pre-write ACP prompt admission rejection (`Busy`).
+        // - NEVER duplicate asks based on screen `"busy"`/error text or `delivery=failed`!
+        if !self.wait_until_slot_idle(paths, requester, deadline) {
+            return Err(PatmatError::new(
+                ErrorCode::Busy,
                 format!(
-                    "timed out waiting for dsh requester {} to submit ask ({subject})",
+                    "dsh requester {} did not become idle before submitting ask ({subject})",
                     requester.name
                 ),
             )
             .with_stage("selftest")
-            .with_host(self.host.as_str())
-        }))
+            .with_host(self.host.as_str()));
+        }
+        if !self.wait_until_slot_idle(paths, target, deadline) {
+            return Err(PatmatError::new(
+                ErrorCode::Busy,
+                format!(
+                    "dsh target {} did not become idle before submitting ask ({subject})",
+                    target.name
+                ),
+            )
+            .with_stage("selftest")
+            .with_host(self.host.as_str()));
+        }
+
+        let prompt = format!(
+            "Patmat selftest S1 (read-only; do NOT edit files or run shell commands): \
+             Call the patmat MCP `ask` tool exactly once with to=\"{}\", subject=\"{}\", \
+             wait_seconds=0, and body=\"{}\". \
+             Print the returned ask ID and END THIS TURN immediately. \
+             Do not wait, poll, retry, call get_result, tell, or use other tools. \
+             If the tool fails, report the error and END THIS TURN.",
+            target.name, subject, body
+        );
+        let id_prefix = format!("{}-", requester.name);
+        let screen_before = self.read_screen(requester).unwrap_or_default();
+        let snap_before = self.acp_snapshot(paths, requester);
+        let mut last_err: Option<PatmatError> = None;
+        let mut admitted_prompt_id: Option<u64> = None;
+
+        // Only retry definite local pre-write ACP prompt admission rejection (`ErrorCode::Busy`).
+        let mut prompt_admitted = false;
+        while Instant::now() < deadline {
+            match self.send_user_prompt_tracked(requester, &prompt) {
+                Ok(pid) => {
+                    admitted_prompt_id = pid;
+                    prompt_admitted = true;
+                    break;
+                }
+                Err(e) if e.code == ErrorCode::Busy => {
+                    last_err = Some(e);
+                    if !self.wait_until_slot_idle(
+                        paths,
+                        requester,
+                        deadline.min(Instant::now() + Duration::from_secs(5)),
+                    ) {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !prompt_admitted {
+            return Err(last_err.unwrap_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::Busy,
+                    format!(
+                        "dsh requester {} remained busy and could not admit ask prompt ({subject})",
+                        requester.name
+                    ),
+                )
+                .with_stage("selftest")
+                .with_host(self.host.as_str())
+            }));
+        }
+
+        // Prompt was admitted ONCE — observe its real ask ID without EVER sending a second prompt!
+        let before_max_tool_seq = snap_before
+            .as_ref()
+            .and_then(|s| s.tool_calls.iter().map(|t| t.event_seq).max())
+            .unwrap_or(0);
+        while Instant::now() < deadline {
+            let delta_req = screen_delta(
+                &screen_before,
+                &self.read_screen(requester).unwrap_or_default(),
+            );
+            for cand in extract_prefixed_ids(&delta_req, &id_prefix) {
+                if let Ok(res) = self.observe_get_result(paths, requester, &cand, 0) {
+                    if res.record.to.pane_id == target.pane_id
+                        && res.record.from.pane_id.as_deref() == Some(requester.pane_id.as_str())
+                        && res.record.subject == subject
+                    {
+                        if res.record.delivery == "failed" {
+                            return Err(PatmatError::new(
+                                ErrorCode::DeliveryFailed,
+                                format!(
+                                    "dsh ask {cand} ({subject}) failed deterministic delivery to {}",
+                                    target.name
+                                ),
+                            )
+                            .with_stage("delivery")
+                            .with_host(self.host.as_str()));
+                        }
+                        return Ok(cand);
+                    }
+                }
+            }
+            if let Some(snap) = self.acp_snapshot(paths, requester) {
+                // Also inspect newly completed `ask` tool_call output in case assistant didn't print ID yet.
+                for tc in &snap.tool_calls {
+                    if tc.event_seq <= before_max_tool_seq {
+                        continue;
+                    }
+                    if let Some(ref out) = tc.output_text {
+                        for cand in extract_prefixed_ids(out, &id_prefix) {
+                            if let Ok(res) = self.observe_get_result(paths, requester, &cand, 0) {
+                                if res.record.to.pane_id == target.pane_id
+                                    && res.record.from.pane_id.as_deref()
+                                        == Some(requester.pane_id.as_str())
+                                    && res.record.subject == subject
+                                {
+                                    if res.record.delivery == "failed" {
+                                        return Err(PatmatError::new(
+                                            ErrorCode::DeliveryFailed,
+                                            format!(
+                                                "dsh ask {cand} ({subject}) failed deterministic delivery to {}",
+                                                target.name
+                                            ),
+                                        )
+                                        .with_stage("delivery")
+                                        .with_host(self.host.as_str()));
+                                    }
+                                    return Ok(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+                let turn_finished = snap.status == "idle"
+                    && snap.inflight_prompt_id.is_none()
+                    && admitted_prompt_id.is_some_and(|pid| {
+                        snap.state_transitions
+                            .iter()
+                            .any(|t| t.state == "turn_ended" && t.prompt_id == Some(pid))
+                    });
+                if turn_finished {
+                    return Err(PatmatError::new(
+                        ErrorCode::DeliveryFailed,
+                        format!(
+                            "dsh requester {} finished turn without recording ask ({subject}); refused to duplicate ask",
+                            requester.name
+                        ),
+                    )
+                    .with_stage("selftest")
+                    .with_host(self.host.as_str()));
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        Err(PatmatError::new(
+            ErrorCode::WaitTimeout,
+            format!(
+                "timed out waiting for dsh requester {} to submit ask ({subject})",
+                requester.name
+            ),
+        )
+        .with_stage("selftest")
+        .with_host(self.host.as_str()))
     }
 
     fn is_single_inflight(&self) -> bool {
@@ -6849,7 +8662,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
                     &params,
                     Duration::from_secs(5),
                 ) {
-                    if snap.status == "idle" {
+                    if snap.status == "idle" && snap.pending_notifications == 0 {
                         return true;
                     }
                     if snap.status == "exited" || snap.status == "blocked" {
@@ -6857,7 +8670,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(80));
         }
         false
     }
@@ -7694,7 +9507,9 @@ mod tests {
                 "mcp(*)"
             ])
         );
-        assert!(cfg["permissions"].get("ask").is_none());
+        assert_eq!(cfg["permissions"]["ask"], json!([]));
+        assert_eq!(cfg["statusLine"], json!({"enabled": false}));
+        assert_eq!(cfg["title"], json!({"enabled": false}));
     }
 
     #[test]
@@ -8292,5 +10107,573 @@ mod tests {
             .0,
             "target_instance_mismatch"
         );
+    }
+
+    #[test]
+    fn issue_a_agy_1530_effective_permissions_14_allows_array_semantics_decision_probe_and_shared_turbo_block()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws_root = tmp.path().join("ws");
+        let work_dir = ws_root.join("work");
+        let wrapper = ws_root.join("bin/patmat");
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 1. Replicate the exact user `settings.json` with 14 allows (including `command(*)`,
+        //    `command(git checkout)`, `command(patmat)`, MCP rules), 4 denies, `always-proceed`,
+        //    `allowNonWorkspaceAccess: true`, enabled command `statusLine`, and old trustedWorkspaces!
+        let user_settings = json!({
+            "toolPermission": "always-proceed",
+            "allowNonWorkspaceAccess": true,
+            "agentMode": "auto",
+            "trustedWorkspaces": ["/Users/nineofour/other-project"],
+            "statusLine": { "enabled": true, "command": "echo hi" },
+            "title": { "enabled": true },
+            "permissions": {
+                "allow": [
+                    "command(*)",
+                    "command(git checkout)",
+                    "command(patmat)",
+                    "command(ls)",
+                    "command(cat)",
+                    "command(rg)",
+                    "command(cargo)",
+                    "command(npm)",
+                    "mcp(github:*)",
+                    "mcp(linear:*)",
+                    "mcp(patmat:*)",
+                    "mcp(filesystem:*)",
+                    "read_url(*)",
+                    "write_file(*)"
+                ],
+                "deny": [
+                    "command(sudo)",
+                    "command(dd)",
+                    "command(mkfs)",
+                    "command(shutdown)"
+                ],
+                "ask": [
+                    "command(docker)"
+                ]
+            }
+        });
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            serde_json::to_string_pretty(&user_settings).unwrap(),
+        )
+        .unwrap();
+
+        let session_settings = build_agy_selftest_settings(&work_dir, &wrapper);
+        // Verify exact Issue A §3 fields on `build_agy_selftest_settings`.
+        assert_eq!(session_settings["permissions"]["ask"], json!([]));
+        assert_eq!(session_settings["statusLine"], json!({"enabled": false}));
+        assert_eq!(session_settings["title"], json!({"enabled": false}));
+
+        // 2. Verify array semantics: omitted `ask` keeps disk `ask`; explicit `ask: []` replaces it;
+        //    explicit `allow: [wrapper]` replaces (never appends to) disk's 14 allows!
+        let mut omitted_ask_session = session_settings.clone();
+        omitted_ask_session["permissions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ask");
+        let eff_omitted =
+            compute_agy_effective_settings(&user_settings, &omitted_ask_session).unwrap();
+        assert_eq!(
+            eff_omitted["permissions"]["ask"],
+            json!(["command(docker)"]),
+            "omitted session permissions.ask MUST preserve disk permissions.ask"
+        );
+        let eff_explicit =
+            compute_agy_effective_settings(&user_settings, &session_settings).unwrap();
+        assert_eq!(
+            eff_explicit["permissions"]["ask"],
+            json!([]),
+            "explicit empty permissions.ask: [] MUST replace disk permissions.ask"
+        );
+        assert_eq!(
+            eff_explicit["permissions"]["allow"],
+            json!([format!("command({})", wrapper.display())]),
+            "explicit non-empty permissions.allow MUST replace (not append) disk's 14 allows"
+        );
+        assert_eq!(eff_explicit["toolPermission"], "request-review");
+        assert_eq!(eff_explicit["allowNonWorkspaceAccess"], false);
+        assert_eq!(eff_explicit["agentMode"], "");
+        assert_eq!(
+            eff_explicit["trustedWorkspaces"],
+            json!([work_dir.to_string_lossy()])
+        );
+        assert_eq!(eff_explicit["statusLine"], json!({"enabled": false}));
+
+        // 3. Verifiable permission decision probe: ONLY wrapper is AutoAllow; all other commands,
+        //    MCP, writes, URLs, and out-of-workspace reads are Deny or Ask!
+        verify_agy_effective_permission_decisions(&eff_explicit, &wrapper, &work_dir).unwrap();
+        assert_eq!(
+            evaluate_agy_permission_decision(
+                &eff_explicit,
+                &AgyAction::Command(wrapper.to_string_lossy().into_owned()),
+                &work_dir
+            ),
+            AgyPermissionDecision::AutoAllow
+        );
+        assert_eq!(
+            evaluate_agy_permission_decision(
+                &eff_explicit,
+                &AgyAction::Command("git checkout main".into()),
+                &work_dir
+            ),
+            AgyPermissionDecision::Deny
+        );
+        assert_eq!(
+            evaluate_agy_permission_decision(
+                &eff_explicit,
+                &AgyAction::Command("patmat who".into()),
+                &work_dir
+            ),
+            AgyPermissionDecision::Ask
+        );
+        assert_eq!(
+            evaluate_agy_permission_decision(
+                &eff_explicit,
+                &AgyAction::Mcp("github:create_issue".into()),
+                &work_dir
+            ),
+            AgyPermissionDecision::Deny
+        );
+        assert_eq!(
+            evaluate_agy_permission_decision(
+                &eff_explicit,
+                &AgyAction::ReadFile(PathBuf::from("/Users/nineofour/other-project/secret.txt")),
+                &work_dir
+            ),
+            AgyPermissionDecision::Deny
+        );
+
+        // 4a. On verified `agy 1.5.30` with CLEAN shared config.json: preflight PASSES and preserves
+        //     the 4 non-conflicting restrictive disk denies + 1 restrictive ask!
+        fs::write(
+            home.join(".gemini/config/config.json"),
+            r#"{"permissionPreset":"AGENT_PERMISSION_PRESET_REVIEW","nonWorkspaceFileAccessPolicy":"AGENT_SETTING_POLICY_DENY"}"#,
+        )
+        .unwrap();
+        let restrictions = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .expect("verified agy 1.5.30 with clean shared config must pass effective check");
+        assert_eq!(restrictions.extra_denies.len(), 4);
+        assert!(
+            restrictions
+                .extra_denies
+                .contains(&"command(sudo)".to_string())
+        );
+        assert_eq!(restrictions.extra_asks, vec!["command(docker)".to_string()]);
+
+        // 4b. Unknown version (`1.5.31`, `1.5.30-mock`, `None`) MUST STILL FAIL CLOSED!
+        for bad_ver in [None, Some("1.5.31"), Some("1.5.30-mock"), Some("0.1.0")] {
+            let err = check_agy_effective_config(
+                Some(&home),
+                Some(&ws_root),
+                bad_ver,
+                Some(&session_settings),
+                Some(&wrapper),
+                Some(&work_dir),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("always-proceed") || err.contains("permissions.allow"),
+                "unknown version {bad_ver:?} must block; err={err}"
+            );
+        }
+
+        // 4c. Shared `~/.gemini/config/config.json` with TURBO or ALLOW MUST BLOCK even on verified 1.5.30!
+        fs::write(
+            home.join(".gemini/config/config.json"),
+            r#"{"permissionPreset":"AGENT_PERMISSION_PRESET_TURBO","nonWorkspaceFileAccessPolicy":"AGENT_SETTING_POLICY_ALLOW","permissionGrantsV2Migrated":true}"#,
+        )
+        .unwrap();
+        let turbo_err = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        assert!(
+            turbo_err.contains("AGENT_PERMISSION_PRESET_TURBO")
+                && turbo_err.contains("AGENT_SETTING_POLICY_ALLOW"),
+            "shared TURBO/ALLOW must block even on 1.5.30; err={turbo_err}"
+        );
+
+        // 4d. Corrupted shared `config.json` -> fail closed!
+        fs::write(home.join(".gemini/config/config.json"), "{ broken").unwrap();
+        let corrupt_err = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        assert!(corrupt_err.contains("invalid JSON"), "err={corrupt_err}");
+
+        // 4e. Clean shared config, but project `.gemini/permission_grants.json` adds grants -> blocked!
+        fs::write(home.join(".gemini/config/config.json"), "{}").unwrap();
+        fs::create_dir_all(ws_root.join(".gemini")).unwrap();
+        fs::write(
+            ws_root.join(".gemini/permission_grants.json"),
+            r#"{"projectPermissionGrants":["command(bash)"]}"#,
+        )
+        .unwrap();
+        let proj_err = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        assert!(
+            proj_err.contains("projectPermissionGrants"),
+            "project grants must block; err={proj_err}"
+        );
+        let _ = fs::remove_file(ws_root.join(".gemini/permission_grants.json"));
+
+        // 4f. Inherited `deny: ["command(*)"]` conflicts with wrapper -> blocked!
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"permissions":{"deny":["command(*)"]}}"#,
+        )
+        .unwrap();
+        let conflict_err = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        assert!(
+            conflict_err.contains("conflicts with selftest wrapper"),
+            "conflicting deny must block; err={conflict_err}"
+        );
+    }
+
+    #[test]
+    fn codex_herdr_s3_a_receipt_wrap_resilient_and_pasted_hold_ack_checks() {
+        let ask_id = "selftest-a-d35d069823fab92b852266f603191c3f";
+        let marker = "PM1-st_940c7b003d642403cd00fbb0c45fb564-s3a-a2r-44a8c6ee0f9e7787";
+
+        // 1. 80-col wrapped 64-char marker and 43-char ask_id across lines with Codex TUI gutter `│ `
+        let wrapped_codex = "\
+› [Pasted Content 312 chars]\n\
+│ HOLD_ACK selftest-a-d35d069823fab92b\n\
+│ 852266f603191c3f PM1-st_940c7b003d642403\n\
+│ cd00fbb0c45fb564-s3a-a2r-44a8c6ee0f9e7787\n";
+        assert!(responder_screen_has_attributed_receipt(
+            wrapped_codex,
+            ask_id,
+            marker
+        ));
+
+        // 2. Indented soft-wrap with ANSI CSI sequences
+        let ansi_wrapped = "\x1b[32mHOLD_ACK selftest-a-d35d069823\n  fab92b852266f603191c3f\x1b[0m\n  PM1-st_940c7b003d642403cd00\r\n  fbb0c45fb564-s3a-a2r-44a8c6ee0f9e7787";
+        assert!(responder_screen_has_attributed_receipt(
+            ansi_wrapped,
+            ask_id,
+            marker
+        ));
+
+        // 3. Negative cases: single-line space splitting token, missing marker, wrong ask_id, truncated token
+        assert!(!contains_token_wrap_resilient(
+            "PM1-st_940c7b003d642403 cd00fbb0c45fb564-s3a-a2r-44a8c6ee0f9e7787",
+            marker
+        ));
+        assert!(!responder_screen_has_attributed_receipt(
+            "› [Pasted Content 312 chars]\nUnderstood, waiting for S3-B.",
+            ask_id,
+            marker
+        ));
+        assert!(!responder_screen_has_attributed_receipt(
+            &format!("HOLD_ACK {ask_id} PM1-wrong-marker"),
+            ask_id,
+            marker
+        ));
+        assert!(!responder_screen_has_attributed_receipt(
+            &format!("HOLD_ACK selftest-a-00000000000000000000000000000000 {marker}"),
+            ask_id,
+            marker
+        ));
+    }
+
+    #[test]
+    fn b4_dsh_event1_and_event2_strict_acp_verification_and_negative_cases() {
+        use crate::daemon::dsh::acp::{AcpDeliveredPromptRecord, AcpToolCallEvent};
+
+        let ask_id = "selftest-a-180063844637d4e813681fd0e5b40dbf";
+        let token = "PM1R-st_11111111-s1-abcdef1234567890";
+        let reply_body = format!("Ack {token}");
+        let rq_nonce = "RQ99887766";
+
+        let base_snap = AcpTranscriptSnapshot {
+            status: "idle".into(),
+            session_id: "acp-req-1".into(),
+            state_change_seq: 1,
+            prompt_count: 1,
+            tool_calls: vec![AcpToolCallEvent {
+                tool_call_id: "tc-hist-get".into(),
+                title: "mcp__patmat__get_result".into(),
+                status: "completed".into(),
+                raw_input: Some(json!({ "id": ask_id, "wait_seconds": 0 })),
+                output_text: Some(format!(
+                    "ask: {ask_id}\ndelivery: delivered  execution: turn_ended  answer: answered  acceptance: unverified  notification: delivered\nreply (answer, by selftest-r@w1:p3):\n{reply_body}"
+                )),
+                event_seq: 5,
+                prompt_id: Some(10),
+                has_update: true,
+            }],
+            assistant_text: "initial".into(),
+            delivered_prompts: vec![format!("[pat&mat reply {ask_id}] from=selftest-r\n{token}")],
+            delivered_prompt_records: vec![AcpDeliveredPromptRecord {
+                prompt_id: 10,
+                text: format!("[pat&mat reply {ask_id}] from=selftest-r (dsh)\n{token}"),
+                admitted_at_ms: 1000,
+                execution: "turn_ended".into(),
+            }],
+            state_transitions: vec![],
+            pending_notifications: 0,
+            last_prompt_id: Some(10),
+            inflight_prompt_id: None,
+            blocked_tool_call_id: None,
+            last_stop_reason: Some("end_turn".into()),
+            last_error: None,
+        };
+
+        // --- Event 1 negative cases ---
+        // 1. Historical envelope (prompt_id <= before_max) MUST fail.
+        assert_eq!(
+            verify_dsh_event1_delivered_reply(
+                &base_snap,
+                &base_snap,
+                "acp-req-1",
+                ask_id,
+                "selftest-r",
+                token
+            ),
+            None
+        );
+        // 2. Assistant text forging `[pat&mat reply ...]` without new `delivered_prompt_records` MUST fail.
+        let mut forged_ev1 = base_snap.clone();
+        forged_ev1.assistant_text.push_str(&format!(
+            "\n[pat&mat reply {ask_id}] from=selftest-r\n{token}"
+        ));
+        assert_eq!(
+            verify_dsh_event1_delivered_reply(
+                &base_snap,
+                &forged_ev1,
+                "acp-req-1",
+                ask_id,
+                "selftest-r",
+                token
+            ),
+            None
+        );
+        // 3. New confirmed delivered prompt in bound session -> PASSES with prompt_id 11!
+        let mut good_ev1 = base_snap.clone();
+        good_ev1
+            .delivered_prompt_records
+            .push(AcpDeliveredPromptRecord {
+                prompt_id: 11,
+                text: format!(
+                    "[pat&mat reply {ask_id}] from=selftest-r (dsh, w1:p3)\n\nAck {token}"
+                ),
+                admitted_at_ms: 2000,
+                execution: "started".into(),
+            });
+        assert_eq!(
+            verify_dsh_event1_delivered_reply(
+                &base_snap,
+                &good_ev1,
+                "acp-req-1",
+                ask_id,
+                "selftest-r",
+                token
+            ),
+            Some(11)
+        );
+        // 4. Wrong ACP session_id -> FAILS!
+        assert_eq!(
+            verify_dsh_event1_delivered_reply(
+                &base_snap,
+                &good_ev1,
+                "acp-other-session",
+                ask_id,
+                "selftest-r",
+                token
+            ),
+            None
+        );
+
+        // --- Event 2 negative & positive cases ---
+        // 1. Forged assistant text (`REQUERY_OK ...`) with ONLY historical Event 1 `get_result` -> FAILS!
+        let mut forged_ev2 = good_ev1.clone();
+        forged_ev2.assistant_text.push_str(&format!(
+            "\nREQUERY_OK {rq_nonce} {ask_id} {token} unverified\n"
+        ));
+        assert!(
+            !verify_dsh_event2_requery(
+                &good_ev1,
+                &forged_ev2,
+                Some(12),
+                rq_nonce,
+                ask_id,
+                token,
+                &reply_body,
+                "unverified"
+            ),
+            "forged REQUERY_OK text or historical Event 1 tool_call MUST NOT pass Event 2"
+        );
+
+        // 2. New tool_call with `has_update=false` or `status="failed"` -> FAILS!
+        let mut failed_tc = forged_ev2.clone();
+        failed_tc.tool_calls.push(AcpToolCallEvent {
+            tool_call_id: "tc-new-fail".into(),
+            title: "mcp__patmat__get_result".into(),
+            status: "failed".into(),
+            raw_input: Some(json!({ "id": ask_id, "wait_seconds": 0 })),
+            output_text: Some(format!(
+                "ask: {ask_id}\nacceptance: unverified\nreply (answer, by selftest-r):\n{reply_body}"
+            )),
+            event_seq: 6,
+            prompt_id: Some(12),
+            has_update: true,
+        });
+        assert!(!verify_dsh_event2_requery(
+            &good_ev1,
+            &failed_tc,
+            Some(12),
+            rq_nonce,
+            ask_id,
+            token,
+            &reply_body,
+            "unverified"
+        ));
+
+        // 3. New completed tool_call + tool_call_update with prompt echo instead of real output -> FAILS!
+        let mut echo_ev2 = good_ev1.clone();
+        echo_ev2.tool_calls.push(AcpToolCallEvent {
+            tool_call_id: "tc-new-ok".into(),
+            title: "mcp__patmat__get_result".into(),
+            status: "completed".into(),
+            raw_input: Some(json!({ "id": ask_id, "wait_seconds": 0 })),
+            output_text: Some(format!(
+                "ask: {ask_id}\ndelivery: delivered  execution: turn_ended  answer: answered  acceptance: unverified  notification: delivered\nreply (answer, by selftest-r@w1:p3):\n{reply_body}"
+            )),
+            event_seq: 6,
+            prompt_id: Some(12),
+            has_update: true,
+        });
+        echo_ev2.assistant_text.push_str(&format!(
+            "\nREQUERY_OK {rq_nonce} {ask_id} <exact PM1R-... token from reply body> unverified\n"
+        ));
+        assert!(!verify_dsh_event2_requery(
+            &good_ev1,
+            &echo_ev2,
+            Some(12),
+            rq_nonce,
+            ask_id,
+            token,
+            &reply_body,
+            "unverified"
+        ));
+
+        // 4. Reply body hash mismatch -> FAILS!
+        let mut good_ev2 = echo_ev2.clone();
+        good_ev2.assistant_text = good_ev1.assistant_text.clone()
+            + &format!("\nREQUERY_OK {rq_nonce} {ask_id} {token} unverified\n");
+        assert!(!verify_dsh_event2_requery(
+            &good_ev1,
+            &good_ev2,
+            Some(12),
+            rq_nonce,
+            ask_id,
+            token,
+            "Different reply body",
+            "unverified"
+        ));
+
+        // 5. Genuine new Event 2 tool_call + completed tool_call_update + matching hash + nonce -> PASSES!
+        assert!(verify_dsh_event2_requery(
+            &good_ev1,
+            &good_ev2,
+            Some(12),
+            rq_nonce,
+            ask_id,
+            token,
+            &reply_body,
+            "unverified"
+        ));
+
+        // 6. `evaluate_round_trip` fails fast with `delivery_failed` when `delivery == "failed"`.
+        let failed_rec = RequestRecord {
+            id: ask_id.into(),
+            operation_id: "op_1".into(),
+            from: patmat_proto::AskFromInfo {
+                from_type: "agent".into(),
+                id: "i_a".into(),
+                connection_id: None,
+                conversation_id: None,
+                address: "selftest-a@w1:p1".into(),
+                pane_id: Some("w1:p1".into()),
+                session_id: Some("ws_1".into()),
+            },
+            to: patmat_proto::AskToInfo {
+                instance_id: "i_r".into(),
+                host: HostKind::Herdr,
+                session_id: "ws_1".into(),
+                pane_id: "w1:p3".into(),
+                address: "selftest-r@w1:p3".into(),
+            },
+            subject: "s2".into(),
+            subject_source: patmat_core::envelope::SubjectSource::Explicit,
+            created_at: 100,
+            delivery: "failed".into(),
+            execution: "unknown".into(),
+            answer: "pending".into(),
+            acceptance: "unverified".into(),
+            reply: None,
+            notification: None,
+            timed_out: false,
+        };
+        let rep = evaluate_round_trip(&RoundTripCheckInput {
+            scenario_name: "round_trip_receive",
+            marker: "PM1-m",
+            expected_reply_token: token,
+            forbidden_tokens: &[],
+            expected_requester_pane: "w1:p1",
+            expected_target_pane: "w1:p3",
+            expected_target_label: "herdr/s/selftest-r@w1:p3",
+            expected_requester_location: "herdr/s/w1:p1",
+            daemon_record: Some(&failed_rec),
+            requery_record: None,
+            requester_screen_delta: None,
+            other_screens: &[],
+            require_client_requery: true,
+            client_requery_observed: false,
+            client_requery_location: None,
+            duration_ms: 10,
+        });
+        assert_eq!(rep.status, SelftestStatus::Fail);
+        assert_eq!(rep.reason_code.as_deref(), Some("delivery_failed"));
     }
 }

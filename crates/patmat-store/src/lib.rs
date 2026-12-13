@@ -524,6 +524,16 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover sending deliveries: {e}")))?;
         tx.execute(
+            "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = 'interrupted_before_notify' WHERE state = 'pending'",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover pending notifications: {e}"),
+            )
+        })?;
+        tx.execute(
             "UPDATE notifications SET state = 'unknown', finished_at = ?1, error_code = 'interrupted_during_notify' WHERE state = 'claimed'",
             params![now_ms],
         )
@@ -2173,6 +2183,43 @@ impl Store {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("skip_notification commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Mark a `pending` notification as `failed` without invoking the host (e.g. bounded async
+    /// reply notification queue full or TTL expired before ACP slot claim; #205 B1).
+    pub fn fail_pending_notification(
+        &mut self,
+        ask_id: &str,
+        error_code: &str,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("fail_pending_notification tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                params![now_ms, error_code, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("fail_pending_notification update: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("fail_pending_notification commit: {e}"),
             )
         })?;
         Ok(changed == 1)
@@ -4648,6 +4695,139 @@ mod tests {
         assert!(
             entries.iter().all(|n| !n.ends_with(".tmp")),
             "no temp backup files should remain: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn startup_recovery_fails_pending_and_marks_claimed_notifications_unknown_without_resend() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        {
+            let mut store = Store::open(dir.path(), t0).unwrap();
+            let sess = store
+                .upsert_workspace_session(HostKind::Herdr, "s", "/tmp/h.sock", "gen1", t0, || {
+                    [1u8; 16]
+                })
+                .unwrap();
+            let inc_a = Incarnation {
+                kind: "dsh_acp".into(),
+                value: "a1".into(),
+                source: "dsh".into(),
+            };
+            let inc_r = Incarnation {
+                kind: "dsh_acp".into(),
+                value: "r1".into(),
+                source: "dsh".into(),
+            };
+            let inst_a = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "dsh",
+                    &inc_a,
+                    Some("a"),
+                    t0,
+                    || [2u8; 16],
+                )
+                .unwrap();
+            let inst_r = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p3",
+                    "dsh",
+                    &inc_r,
+                    Some("r"),
+                    t0,
+                    || [3u8; 16],
+                )
+                .unwrap();
+            let mut ask_ids = Vec::new();
+            for (idx, claim_it) in [(1u8, false), (2u8, true)] {
+                let op_ask = format!("op_{:032x}", (idx as usize) * 10 + 1);
+                let op_rep = format!("op_{:032x}", (idx as usize) * 10 + 2);
+                let adm = store
+                    .admit_ask(
+                        &NewAskParams {
+                            operation_id: &op_ask,
+                            principal_id: &inst_a.instance_id,
+                            canonical_args: b"{}",
+                            from_type: "agent",
+                            from_id: &inst_a.instance_id,
+                            from_connection_id: None,
+                            from_conversation_id: None,
+                            from_address: "a@w1:p1",
+                            from_session_id: Some(&sess.session_id),
+                            from_pane_id: Some("w1:p1"),
+                            to_instance_id: &inst_r.instance_id,
+                            to_session_id: &sess.session_id,
+                            to_pane_id: "w1:p3",
+                            to_address: "r@w1:p3",
+                            subject: "sub",
+                            subject_source: SubjectSource::Explicit,
+                            body: "body",
+                            id_prefix: "a",
+                            now_ms: t0 + 10,
+                        },
+                        || Ok([idx; 16]),
+                    )
+                    .unwrap();
+                let ask_id = match adm {
+                    AskAdmission::Admitted { ask_id } => ask_id,
+                    other => panic!("expected Admitted, got {other:?}"),
+                };
+                store
+                    .commit_reply(&CommitReplyParams {
+                        operation_id: &op_rep,
+                        ask_id: &ask_id,
+                        canonical_args: b"{}",
+                        caller_inst: &inst_r,
+                        caller_by_address: "r@w1:p3",
+                        explicit_target: None,
+                        live_roster: &[],
+                        kind: ReplyKind::Answer,
+                        body: "answer",
+                        now_ms: t0 + 20,
+                    })
+                    .unwrap();
+                if claim_it {
+                    assert!(store.claim_notification(&ask_id, t0 + 25).unwrap());
+                }
+                ask_ids.push(ask_id);
+            }
+            assert_eq!(ask_ids.len(), 2);
+        }
+
+        // Reopen store (simulating daemon restart): pending -> failed (`interrupted_before_notify`),
+        // claimed -> unknown (`interrupted_during_notify`), and neither can be claimed again!
+        let mut reopened = Store::open(dir.path(), t0 + 100).unwrap();
+        let rec_pending = reopened
+            .get_ask_record("a-01010101010101010101010101010101")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_pending.notification_state.as_deref(), Some("failed"));
+        assert_eq!(
+            rec_pending.notification_error.as_deref(),
+            Some("interrupted_before_notify")
+        );
+        assert!(
+            !reopened
+                .claim_notification("a-01010101010101010101010101010101", t0 + 110)
+                .unwrap()
+        );
+
+        let rec_claimed = reopened
+            .get_ask_record("a-02020202020202020202020202020202")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_claimed.notification_state.as_deref(), Some("unknown"));
+        assert_eq!(
+            rec_claimed.notification_error.as_deref(),
+            Some("interrupted_during_notify")
+        );
+        assert!(
+            !reopened
+                .claim_notification("a-02020202020202020202020202020202", t0 + 110)
+                .unwrap()
         );
     }
 }

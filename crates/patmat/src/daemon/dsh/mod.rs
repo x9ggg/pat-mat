@@ -17,6 +17,7 @@ pub mod acp;
 pub mod binding;
 pub mod lifecycle;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
@@ -26,6 +27,7 @@ use patmat_host::{
     HostResult, VerifiedInstance, WorkspaceSession,
 };
 use patmat_proto::{ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code};
+use patmat_store::{InstanceRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,7 +37,7 @@ use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
 use crate::sys::now_utc_ms;
 
-pub use lifecycle::{DshManager, run_dsh_bridge_cli};
+pub use lifecycle::{DshManager, DshReplyNotifyResult, run_dsh_bridge_cli};
 
 /// Merge live re-verified daemon-held `dsh` bindings for `session` into `host_agents`.
 ///
@@ -169,6 +171,34 @@ pub fn deliver_or_host(
         return state.dsh.deliver_acp(state, target, envelope);
     }
     adapter.deliver(target, envelope)
+}
+
+/// If the original requester is a `dsh` instance, deliver immediately when idle+empty OR enqueue
+/// into its bounded per-session FIFO async reply notification queue (#205 B1). Returns `None` for
+/// non-`dsh` targets so standard host adapters handle them synchronously.
+pub fn notify_or_enqueue_reply_if_dsh(
+    state: &Arc<DaemonState>,
+    ask_id: &str,
+    orig_session: &SessionRecord,
+    orig_inst: &InstanceRecord,
+    req_ws: &WorkspaceSession,
+    req_pane: &str,
+    envelope: Envelope,
+) -> Option<DshReplyNotifyResult> {
+    let is_dsh = orig_inst.kind.eq_ignore_ascii_case("dsh")
+        || orig_inst.incarnation_kind == "dsh_acp"
+        || state.dsh.has_binding_for(req_ws, req_pane);
+    if !is_dsh {
+        return None;
+    }
+    Some(state.dsh.notify_or_enqueue_reply(
+        state,
+        ask_id,
+        orig_session,
+        orig_inst,
+        req_pane,
+        envelope,
+    ))
 }
 
 /// If `target` is a bound `dsh` instance, apply the card patch inside `DshManager` without faking
@@ -348,6 +378,7 @@ pub fn handle_selftest_dsh_rpc(
                         "acp_session_id": b.acp_session_id,
                         "dsh_pid": b.dsh_pid,
                         "status": sess.acp.status().roster_status(),
+                        "pending_notifications": sess.reply_queue.pending_count(),
                     }));
                 }
             }

@@ -10,7 +10,7 @@
 //! - NEVER synthesizes `patmat reply` from ACP stdout or `session/prompt` response text.
 //! - Reports `delivery_unknown` (never retries) when EOF or timeout occurs after bytes are written.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,10 +23,14 @@ use patmat_core::evidence::ExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::sys::now_utc_ms;
+
 const MAX_ACP_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
 const MAX_TOOL_CALLS_RETAINED: usize = 256;
 const MAX_DELIVERED_PROMPTS_RETAINED: usize = 128;
+const MAX_COMPLETED_PROMPTS_RETAINED: usize = 64;
+const MAX_STATE_TRANSITIONS_RETAINED: usize = 64;
 
 /// Live state machine of one ACP session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,10 +72,38 @@ pub struct AcpToolCallEvent {
     pub raw_input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_text: Option<String>,
+    /// Monotonic per-session sequence assigned when this tool call was first observed.
+    #[serde(default)]
+    pub event_seq: u64,
+    /// ACP JSON-RPC prompt ID that was in flight when this tool call started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<u64>,
+    /// True ONLY after a correlated `tool_call_update` was observed for this `tool_call_id`.
+    #[serde(default)]
+    pub has_update: bool,
+}
+
+/// Verified ACP-delivered prompt envelope recorded ONLY after ACP admission is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpDeliveredPromptRecord {
+    pub prompt_id: u64,
+    pub text: String,
+    pub admitted_at_ms: i64,
+    pub execution: String,
+}
+
+/// Redacted ACP session state transition recorded for diagnostics and lifecycle verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpStateTransition {
+    pub seq: u64,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<u64>,
+    pub at_ms: i64,
 }
 
 /// Bounded structured transcript snapshot used by selftest/diagnostics to observe real `dsh`
-/// conversation tool calls and messages (ruling #83 §8.5).
+/// conversation tool calls and messages (ruling #83 §8.5, #205 B2/B4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AcpTranscriptSnapshot {
     pub status: String,
@@ -84,6 +116,21 @@ pub struct AcpTranscriptSnapshot {
     /// delivery; never populated on pre-delivery rejection or `delivery_unknown`; MF-17).
     #[serde(default)]
     pub delivered_prompts: Vec<String>,
+    /// Prompt-ID-attributed delivered prompt envelopes for strict Event 1 verification (#205 B4).
+    #[serde(default)]
+    pub delivered_prompt_records: Vec<AcpDeliveredPromptRecord>,
+    /// Bounded redacted ACP state transition log (#205 B2/B4).
+    #[serde(default)]
+    pub state_transitions: Vec<AcpStateTransition>,
+    /// Number of queued + in-progress async reply notifications pending for this session (#205 B1/B3).
+    #[serde(default)]
+    pub pending_notifications: usize,
+    /// Most recently admitted ACP JSON-RPC prompt ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_id: Option<u64>,
+    /// Currently in-flight ACP JSON-RPC prompt ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inflight_prompt_id: Option<u64>,
     pub blocked_tool_call_id: Option<String>,
     pub last_stop_reason: Option<String>,
     pub last_error: Option<String>,
@@ -110,6 +157,7 @@ pub enum AcpPromptDelivery {
     /// Prompt was accepted by the ACP agent (confirmed via `session/update`, `request_permission`,
     /// or `session/prompt` response).
     Delivered {
+        prompt_id: u64,
         execution: ExecutionState,
         stop_reason: Option<String>,
         blocked_tool_call_id: Option<String>,
@@ -125,6 +173,67 @@ pub enum AcpPromptDelivery {
     DeliveryUnknown { host_code: String, message: String },
 }
 
+/// Explicit turn-completion outcome keyed strictly by `prompt_id` (#205 B2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpTurnOutcome {
+    Completed { stop_reason: Option<String> },
+    RpcError { code: i64, message: String },
+    Blocked { tool_call_id: String },
+    Closed { reason: String },
+    TimedOut,
+}
+
+/// Definite pre-write slot reservation refusal (zero bytes written to ACP).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpSlotReject {
+    pub code: ErrorCode,
+    pub host_code: String,
+    pub message: String,
+}
+
+/// RAII atomic prompt-slot reservation shared by async reply notification workers, direct ACP
+/// delivery, and selftest prompt submission (#205 B1/B2). Dropping an uncommitted reservation
+/// cleanly releases the slot back to `Idle`.
+pub struct PromptSlotReservation<'a> {
+    client: &'a AcpClient,
+    prompt_id: u64,
+    committed: bool,
+}
+
+impl PromptSlotReservation<'_> {
+    #[allow(dead_code)]
+    pub fn prompt_id(&self) -> u64 {
+        self.prompt_id
+    }
+}
+
+impl Drop for PromptSlotReservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        {
+            let mut g = self
+                .client
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.inflight_prompt_id == Some(self.prompt_id) {
+                g.inflight_prompt_id = None;
+                g.inflight_saw_progress = false;
+                if !g.state.is_closed() {
+                    g.state = AcpSessionState::Idle;
+                    g.record_transition("idle", None);
+                }
+                g.bump_seq();
+                self.client.shared.cv.notify_all();
+            }
+        }
+        self.client.shared.notify_listeners();
+    }
+}
+
 #[derive(Clone, Debug)]
 enum RpcOutcome {
     Ok(Value),
@@ -137,13 +246,18 @@ struct AcpInner {
     state_change_seq: u64,
     session_id: String,
     prompt_count: u64,
+    last_prompt_id: Option<u64>,
     inflight_prompt_id: Option<u64>,
     inflight_saw_progress: bool,
-    inflight_outcome: Option<(u64, RpcOutcome)>,
+    completed_prompts: HashMap<u64, (RpcOutcome, bool)>,
+    completed_prompt_order: VecDeque<u64>,
     pending_control: HashMap<u64, RpcOutcome>,
+    next_tool_event_seq: u64,
     tool_calls: Vec<AcpToolCallEvent>,
     assistant_text: String,
     delivered_prompts: Vec<String>,
+    delivered_prompt_records: Vec<AcpDeliveredPromptRecord>,
+    state_transitions: Vec<AcpStateTransition>,
     last_stop_reason: Option<String>,
     last_error: Option<String>,
 }
@@ -155,23 +269,70 @@ impl AcpInner {
             state_change_seq: 1,
             session_id: String::new(),
             prompt_count: 0,
+            last_prompt_id: None,
             inflight_prompt_id: None,
             inflight_saw_progress: false,
-            inflight_outcome: None,
+            completed_prompts: HashMap::new(),
+            completed_prompt_order: VecDeque::new(),
             pending_control: HashMap::new(),
+            next_tool_event_seq: 1,
             tool_calls: Vec::new(),
             assistant_text: String::new(),
             delivered_prompts: Vec::new(),
+            delivered_prompt_records: Vec::new(),
+            state_transitions: vec![AcpStateTransition {
+                seq: 1,
+                state: "idle".to_string(),
+                prompt_id: None,
+                at_ms: now_utc_ms(),
+            }],
             last_stop_reason: None,
             last_error: None,
         }
     }
 
-    fn record_delivered_prompt(&mut self, text: &str) {
+    fn record_delivered_prompt(&mut self, prompt_id: u64, text: &str, execution: ExecutionState) {
         if self.delivered_prompts.len() >= MAX_DELIVERED_PROMPTS_RETAINED {
             self.delivered_prompts.remove(0);
         }
         self.delivered_prompts.push(text.to_string());
+        if self.delivered_prompt_records.len() >= MAX_DELIVERED_PROMPTS_RETAINED {
+            self.delivered_prompt_records.remove(0);
+        }
+        self.delivered_prompt_records
+            .push(AcpDeliveredPromptRecord {
+                prompt_id,
+                text: text.to_string(),
+                admitted_at_ms: now_utc_ms(),
+                execution: execution.as_str().to_string(),
+            });
+        self.last_prompt_id = Some(prompt_id);
+    }
+
+    fn record_completed_prompt(&mut self, prompt_id: u64, outcome: RpcOutcome, saw_progress: bool) {
+        if !self.completed_prompts.contains_key(&prompt_id) {
+            if self.completed_prompt_order.len() >= MAX_COMPLETED_PROMPTS_RETAINED {
+                if let Some(oldest) = self.completed_prompt_order.pop_front() {
+                    self.completed_prompts.remove(&oldest);
+                }
+            }
+            self.completed_prompt_order.push_back(prompt_id);
+        }
+        self.completed_prompts
+            .insert(prompt_id, (outcome, saw_progress));
+    }
+
+    fn record_transition(&mut self, state: &str, prompt_id: Option<u64>) {
+        let next_seq = self.state_change_seq.saturating_add(1);
+        if self.state_transitions.len() >= MAX_STATE_TRANSITIONS_RETAINED {
+            self.state_transitions.remove(0);
+        }
+        self.state_transitions.push(AcpStateTransition {
+            seq: next_seq,
+            state: state.to_string(),
+            prompt_id,
+            at_ms: now_utc_ms(),
+        });
     }
 
     fn bump_seq(&mut self) {
@@ -193,20 +354,35 @@ impl AcpInner {
         }
     }
 
-    fn record_tool_call(&mut self, ev: AcpToolCallEvent) {
+    fn record_tool_call(&mut self, mut ev: AcpToolCallEvent) {
         if let Some(existing) = self
             .tool_calls
             .iter_mut()
             .find(|t| t.tool_call_id == ev.tool_call_id)
         {
             existing.status = ev.status;
+            if !ev.title.is_empty() && existing.title.is_empty() {
+                existing.title = ev.title;
+            }
             if ev.raw_input.is_some() {
                 existing.raw_input = ev.raw_input;
             }
             if ev.output_text.is_some() {
                 existing.output_text = ev.output_text;
             }
+            if ev.has_update {
+                existing.has_update = true;
+            }
+            if existing.prompt_id.is_none() {
+                existing.prompt_id = ev.prompt_id.or(self.inflight_prompt_id);
+            }
         } else {
+            let seq = self.next_tool_event_seq;
+            self.next_tool_event_seq = self.next_tool_event_seq.saturating_add(1);
+            ev.event_seq = seq;
+            if ev.prompt_id.is_none() {
+                ev.prompt_id = self.inflight_prompt_id;
+            }
             if self.tool_calls.len() >= MAX_TOOL_CALLS_RETAINED {
                 self.tool_calls.remove(0);
             }
@@ -215,9 +391,25 @@ impl AcpInner {
     }
 }
 
+type StateListener = Arc<dyn Fn() + Send + Sync>;
+
 struct AcpShared {
     inner: Mutex<AcpInner>,
     cv: Condvar,
+    listeners: Mutex<Vec<StateListener>>,
+}
+
+impl AcpShared {
+    fn notify_listeners(&self) {
+        let cbs: Vec<StateListener> = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for cb in cbs {
+            cb();
+        }
+    }
 }
 
 type SharedWriter = Arc<Mutex<Option<BufWriter<Box<dyn Write + Send>>>>>;
@@ -237,6 +429,7 @@ impl AcpClient {
         let shared = Arc::new(AcpShared {
             inner: Mutex::new(AcpInner::new()),
             cv: Condvar::new(),
+            listeners: Mutex::new(Vec::new()),
         });
 
         let r_shared = Arc::clone(&shared);
@@ -275,6 +468,14 @@ impl AcpClient {
             .state_change_seq
     }
 
+    pub fn add_state_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.shared
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(listener);
+    }
+
     pub fn snapshot(&self) -> AcpTranscriptSnapshot {
         let g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         let blocked_tool_call_id = match &g.state {
@@ -289,6 +490,11 @@ impl AcpClient {
             tool_calls: g.tool_calls.clone(),
             assistant_text: g.assistant_text.clone(),
             delivered_prompts: g.delivered_prompts.clone(),
+            delivered_prompt_records: g.delivered_prompt_records.clone(),
+            state_transitions: g.state_transitions.clone(),
+            pending_notifications: 0,
+            last_prompt_id: g.last_prompt_id,
+            inflight_prompt_id: g.inflight_prompt_id,
             blocked_tool_call_id,
             last_stop_reason: g.last_stop_reason.clone(),
             last_error: g.last_error.clone(),
@@ -479,76 +685,89 @@ impl AcpClient {
         )
     }
 
-    /// Deliver one prompt to the bound ACP session.
-    ///
-    /// Enforces single-in-flight prompt (ruling #83 §8.6), never auto-approves permission requests,
-    /// holds ZERO SQLite locks while waiting, and classifies pre-write rejections vs confirmed
-    /// delivery vs `delivery_unknown` (never retrying).
-    pub fn deliver_prompt(
+    /// Atomically reserve the single in-flight prompt slot BEFORE writing anything to ACP
+    /// (#205 B1/B2). Shared by direct delivery, async reply notification workers, and selftest
+    /// prompt submission so checking `Idle` and writing never race.
+    pub fn try_reserve_prompt_slot(
         &self,
         session_id: &str,
-        text: &str,
-        admission_timeout: Duration,
-    ) -> AcpPromptDelivery {
+    ) -> Result<PromptSlotReservation<'_>, AcpSlotReject> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-
-        // 1. Atomically reserve the single in-flight prompt slot BEFORE writing anything.
-        {
-            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match &g.state {
-                AcpSessionState::Closed { reason } => {
-                    return AcpPromptDelivery::RejectedBeforeDelivery {
-                        code: ErrorCode::StaleInstance,
-                        host_code: "acp_closed".into(),
-                        message: format!("dsh ACP session is closed ({reason}); not delivered"),
-                    };
-                }
-                AcpSessionState::BlockedApproval { tool_call_id, .. } => {
-                    return AcpPromptDelivery::RejectedBeforeDelivery {
-                        code: ErrorCode::Blocked,
-                        host_code: "acp_approval_blocked".into(),
-                        message: format!(
-                            "dsh ACP session is blocked waiting for manual approval (toolCallId={tool_call_id}); not delivered"
-                        ),
-                    };
-                }
-                AcpSessionState::Working => {
-                    return AcpPromptDelivery::RejectedBeforeDelivery {
-                        code: ErrorCode::Busy,
-                        host_code: "acp_session_busy".into(),
-                        message: "dsh ACP session already has an in-flight prompt; retry once idle"
-                            .into(),
-                    };
-                }
-                AcpSessionState::Idle => {}
+        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &g.state {
+            AcpSessionState::Closed { reason } => {
+                return Err(AcpSlotReject {
+                    code: ErrorCode::StaleInstance,
+                    host_code: "acp_closed".into(),
+                    message: format!("dsh ACP session is closed ({reason}); not delivered"),
+                });
             }
-            if g.inflight_prompt_id.is_some() {
-                return AcpPromptDelivery::RejectedBeforeDelivery {
+            AcpSessionState::BlockedApproval { tool_call_id, .. } => {
+                return Err(AcpSlotReject {
+                    code: ErrorCode::Blocked,
+                    host_code: "acp_approval_blocked".into(),
+                    message: format!(
+                        "dsh ACP session is blocked waiting for manual approval (toolCallId={tool_call_id}); not delivered"
+                    ),
+                });
+            }
+            AcpSessionState::Working => {
+                return Err(AcpSlotReject {
                     code: ErrorCode::Busy,
                     host_code: "acp_session_busy".into(),
                     message: "dsh ACP session already has an in-flight prompt; retry once idle"
                         .into(),
-                };
+                });
             }
-            if !g.session_id.is_empty() && g.session_id != session_id {
-                return AcpPromptDelivery::RejectedBeforeDelivery {
-                    code: ErrorCode::StaleInstance,
-                    host_code: "acp_session_mismatch".into(),
-                    message: format!(
-                        "ACP sessionId mismatch (expected {}, got {session_id}); not delivered",
-                        g.session_id
-                    ),
-                };
-            }
-            g.state = AcpSessionState::Working;
-            g.inflight_prompt_id = Some(id);
-            g.inflight_saw_progress = false;
-            g.inflight_outcome = None;
-            g.prompt_count = g.prompt_count.saturating_add(1);
-            g.bump_seq();
+            AcpSessionState::Idle => {}
         }
+        if g.inflight_prompt_id.is_some() {
+            return Err(AcpSlotReject {
+                code: ErrorCode::Busy,
+                host_code: "acp_session_busy".into(),
+                message: "dsh ACP session already has an in-flight prompt; retry once idle".into(),
+            });
+        }
+        if !g.session_id.is_empty() && g.session_id != session_id {
+            return Err(AcpSlotReject {
+                code: ErrorCode::StaleInstance,
+                host_code: "acp_session_mismatch".into(),
+                message: format!(
+                    "ACP sessionId mismatch (expected {}, got {session_id}); not delivered",
+                    g.session_id
+                ),
+            });
+        }
+        g.state = AcpSessionState::Working;
+        g.inflight_prompt_id = Some(id);
+        g.inflight_saw_progress = false;
+        g.prompt_count = g.prompt_count.saturating_add(1);
+        g.record_transition("working", Some(id));
+        g.bump_seq();
+        Ok(PromptSlotReservation {
+            client: self,
+            prompt_id: id,
+            committed: false,
+        })
+    }
 
-        // 2. Write the `session/prompt` frame ONCE to the ACP stream.
+    /// Deliver one prompt using a pre-reserved atomic prompt slot (#205 B1/B2).
+    ///
+    /// Writes the `session/prompt` frame ONCE, holds ZERO SQLite locks while waiting, NEVER clears
+    /// in-flight on first `session/update`, and records confirmed delivered prompts ONLY after ACP
+    /// confirms admission.
+    pub fn deliver_reserved_prompt(
+        &self,
+        mut slot: PromptSlotReservation<'_>,
+        session_id: &str,
+        text: &str,
+        admission_timeout: Duration,
+    ) -> AcpPromptDelivery {
+        let id = slot.prompt_id;
+        // Mark committed BEFORE writing so Drop never releases an ambiguous in-flight prompt.
+        slot.committed = true;
+
+        // 1. Write the `session/prompt` frame ONCE to the ACP stream.
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -561,16 +780,22 @@ impl AcpClient {
             }
         });
         if let Err(err) = self.write_json(&req) {
-            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.inflight_prompt_id == Some(id) {
-                g.inflight_prompt_id = None;
-                if !g.state.is_closed() {
-                    g.state = AcpSessionState::Closed {
-                        reason: err.message.clone(),
-                    };
+            {
+                let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.inflight_prompt_id == Some(id) {
+                    g.inflight_prompt_id = None;
+                    g.inflight_saw_progress = false;
+                    if !g.state.is_closed() {
+                        g.state = AcpSessionState::Closed {
+                            reason: err.message.clone(),
+                        };
+                        g.record_transition("closed", Some(id));
+                    }
+                    g.bump_seq();
+                    self.shared.cv.notify_all();
                 }
-                g.bump_seq();
             }
+            self.shared.notify_listeners();
             return AcpPromptDelivery::DeliveryUnknown {
                 host_code: "acp_write_error".into(),
                 message: format!(
@@ -580,65 +805,63 @@ impl AcpClient {
             };
         }
 
-        // 3. Observe admission: wait for first `session/update`, `session/request_permission`,
-        //    `session/prompt` response, EOF, or bounded admission timeout.
+        // 2. Observe admission: wait for first `session/update`, `session/request_permission`,
+        //    `session/prompt` response for `id`, EOF, or bounded admission timeout.
         let deadline = Instant::now() + admission_timeout;
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some((out_id, outcome)) = g.inflight_outcome.as_ref() {
-                if *out_id == id {
-                    let outcome = outcome.clone();
-                    g.inflight_outcome = None;
-                    return match outcome {
-                        RpcOutcome::Ok(val) => {
-                            let stop_reason = val
-                                .get("stopReason")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                            g.record_delivered_prompt(text);
+            if let Some((outcome, saw_progress)) = g.completed_prompts.get(&id).cloned() {
+                return match outcome {
+                    RpcOutcome::Ok(val) => {
+                        let stop_reason = val
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        g.record_delivered_prompt(id, text, ExecutionState::TurnEnded);
+                        AcpPromptDelivery::Delivered {
+                            prompt_id: id,
+                            execution: ExecutionState::TurnEnded,
+                            stop_reason,
+                            blocked_tool_call_id: None,
+                        }
+                    }
+                    RpcOutcome::Err { code, message } => {
+                        // -32602 (invalid params: busy / unknown session / empty prompt) is a
+                        // definite pre-execution rejection by `dsh-acp` (`dsh-acp/lib/index.js:740`).
+                        if code == -32602 && !saw_progress {
+                            let err_code = if message.contains("already in flight") {
+                                ErrorCode::Busy
+                            } else if message.contains("unknown session")
+                                || message.contains("closing")
+                            {
+                                ErrorCode::StaleInstance
+                            } else {
+                                ErrorCode::DeliveryFailed
+                            };
+                            AcpPromptDelivery::RejectedBeforeDelivery {
+                                code: err_code,
+                                host_code: format!("acp_rpc_{code}"),
+                                message: format!("ACP session/prompt rejected: {message}"),
+                            }
+                        } else if saw_progress {
+                            // Turn started and then errored after prompt was delivered.
+                            g.record_delivered_prompt(id, text, ExecutionState::TurnEnded);
                             AcpPromptDelivery::Delivered {
+                                prompt_id: id,
                                 execution: ExecutionState::TurnEnded,
-                                stop_reason,
+                                stop_reason: Some("error".into()),
                                 blocked_tool_call_id: None,
                             }
-                        }
-                        RpcOutcome::Err { code, message } => {
-                            // -32602 (invalid params: busy / unknown session / empty prompt) is a
-                            // definite pre-execution rejection by `dsh-acp` (`dsh-acp/lib/index.js:740`).
-                            if code == -32602 && !g.inflight_saw_progress {
-                                let err_code = if message.contains("already in flight") {
-                                    ErrorCode::Busy
-                                } else if message.contains("unknown session")
-                                    || message.contains("closing")
-                                {
-                                    ErrorCode::StaleInstance
-                                } else {
-                                    ErrorCode::DeliveryFailed
-                                };
-                                AcpPromptDelivery::RejectedBeforeDelivery {
-                                    code: err_code,
-                                    host_code: format!("acp_rpc_{code}"),
-                                    message: format!("ACP session/prompt rejected: {message}"),
-                                }
-                            } else if g.inflight_saw_progress {
-                                // Turn started and then errored after prompt was delivered.
-                                g.record_delivered_prompt(text);
-                                AcpPromptDelivery::Delivered {
-                                    execution: ExecutionState::TurnEnded,
-                                    stop_reason: Some("error".into()),
-                                    blocked_tool_call_id: None,
-                                }
-                            } else {
-                                AcpPromptDelivery::DeliveryUnknown {
-                                    host_code: format!("acp_rpc_{code}"),
-                                    message: format!(
-                                        "ACP session/prompt returned error {code} ({message}); delivery uncertain, NOT retried"
-                                    ),
-                                }
+                        } else {
+                            AcpPromptDelivery::DeliveryUnknown {
+                                host_code: format!("acp_rpc_{code}"),
+                                message: format!(
+                                    "ACP session/prompt returned error {code} ({message}); delivery uncertain, NOT retried"
+                                ),
                             }
                         }
-                    };
-                }
+                    }
+                };
             }
 
             if let AcpSessionState::BlockedApproval {
@@ -646,17 +869,19 @@ impl AcpClient {
             } = g.state
             {
                 let tc_id = tool_call_id.clone();
-                g.record_delivered_prompt(text);
+                g.record_delivered_prompt(id, text, ExecutionState::Blocked);
                 return AcpPromptDelivery::Delivered {
+                    prompt_id: id,
                     execution: ExecutionState::Blocked,
                     stop_reason: None,
                     blocked_tool_call_id: Some(tc_id),
                 };
             }
 
-            if g.inflight_saw_progress {
-                g.record_delivered_prompt(text);
+            if g.inflight_prompt_id == Some(id) && g.inflight_saw_progress {
+                g.record_delivered_prompt(id, text, ExecutionState::Started);
                 return AcpPromptDelivery::Delivered {
+                    prompt_id: id,
                     execution: ExecutionState::Started,
                     stop_reason: None,
                     blocked_tool_call_id: None,
@@ -692,8 +917,86 @@ impl AcpClient {
         }
     }
 
+    /// Deliver one prompt to the bound ACP session.
+    ///
+    /// Enforces single-in-flight prompt (ruling #83 §8.6), never auto-approves permission requests,
+    /// holds ZERO SQLite locks while waiting, and classifies pre-write rejections vs confirmed
+    /// delivery vs `delivery_unknown` (never retrying).
+    pub fn deliver_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        admission_timeout: Duration,
+    ) -> AcpPromptDelivery {
+        let slot = match self.try_reserve_prompt_slot(session_id) {
+            Ok(s) => s,
+            Err(rej) => {
+                return AcpPromptDelivery::RejectedBeforeDelivery {
+                    code: rej.code,
+                    host_code: rej.host_code,
+                    message: rej.message,
+                };
+            }
+        };
+        self.deliver_reserved_prompt(slot, session_id, text, admission_timeout)
+    }
+
+    /// Wait strictly for `prompt_id` to reach a terminal turn outcome (`Completed`, `RpcError`,
+    /// `Blocked`, `Closed`, or `TimedOut`), preventing subsequent turns from overwriting an
+    /// unconsumed result (#205 B2).
+    pub fn wait_for_prompt_completion(&self, prompt_id: u64, timeout: Duration) -> AcpTurnOutcome {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((outcome, _)) = g.completed_prompts.get(&prompt_id) {
+                return match outcome {
+                    RpcOutcome::Ok(val) => AcpTurnOutcome::Completed {
+                        stop_reason: val
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    },
+                    RpcOutcome::Err { code, message } => AcpTurnOutcome::RpcError {
+                        code: *code,
+                        message: message.clone(),
+                    },
+                };
+            }
+            if let AcpSessionState::BlockedApproval {
+                ref tool_call_id, ..
+            } = g.state
+            {
+                if g.inflight_prompt_id == Some(prompt_id) {
+                    return AcpTurnOutcome::Blocked {
+                        tool_call_id: tool_call_id.clone(),
+                    };
+                }
+            }
+            if let AcpSessionState::Closed { ref reason } = g.state {
+                return AcpTurnOutcome::Closed {
+                    reason: reason.clone(),
+                };
+            }
+            if g.inflight_prompt_id != Some(prompt_id) {
+                // Not in flight and not recorded in completed_prompts (e.g. evicted or never ran).
+                return AcpTurnOutcome::TimedOut;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return AcpTurnOutcome::TimedOut;
+            }
+            let (next_g, _) = self
+                .shared
+                .cv
+                .wait_timeout(g, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
+    }
+
     /// Wait until any in-flight prompt finishes (returns to `Idle`), enters `BlockedApproval`, or
     /// the transport closes.
+    #[cfg(test)]
     pub fn wait_until_not_working(&self, timeout: Duration) -> AcpSessionState {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -753,14 +1056,18 @@ impl AcpClient {
         {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.state.is_closed() {
+                let pid = g.inflight_prompt_id;
                 g.state = AcpSessionState::Closed {
                     reason: "closed by daemon".into(),
                 };
+                g.record_transition("closed", pid);
             }
             g.inflight_prompt_id = None;
+            g.inflight_saw_progress = false;
             g.bump_seq();
             self.shared.cv.notify_all();
         }
+        self.shared.notify_listeners();
     }
 }
 
@@ -991,15 +1298,20 @@ fn handle_incoming_message(shared: &Arc<AcpShared>, writer: &SharedWriter, val: 
                     .unwrap_or_default();
 
                 // NEVER auto-approve! Record blocked state and wait for human / cancellation.
-                let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.state = AcpSessionState::BlockedApproval {
-                    request_id: req_id,
-                    tool_call_id,
-                    options,
-                };
-                g.inflight_saw_progress = true;
-                g.bump_seq();
-                shared.cv.notify_all();
+                {
+                    let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_pid = g.inflight_prompt_id;
+                    g.state = AcpSessionState::BlockedApproval {
+                        request_id: req_id,
+                        tool_call_id,
+                        options,
+                    };
+                    g.inflight_saw_progress = true;
+                    g.record_transition("blocked", cur_pid);
+                    g.bump_seq();
+                    shared.cv.notify_all();
+                }
+                shared.notify_listeners();
             } else {
                 // Unknown server-to-client request: return JSON-RPC Method Not Found (never approve).
                 let resp = json!({
@@ -1042,30 +1354,41 @@ fn handle_incoming_message(shared: &Arc<AcpShared>, writer: &SharedWriter, val: 
                 RpcOutcome::Ok(val.get("result").cloned().unwrap_or(Value::Null))
             };
 
-            let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.inflight_prompt_id == Some(num_id) {
-                g.inflight_prompt_id = None;
-                match &outcome {
-                    RpcOutcome::Ok(res) => {
-                        g.last_stop_reason = res
-                            .get("stopReason")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        g.last_error = None;
+            let mut state_changed = false;
+            {
+                let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.inflight_prompt_id == Some(num_id) {
+                    g.inflight_prompt_id = None;
+                    match &outcome {
+                        RpcOutcome::Ok(res) => {
+                            g.last_stop_reason = res
+                                .get("stopReason")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            g.last_error = None;
+                        }
+                        RpcOutcome::Err { message, .. } => {
+                            g.last_error = Some(message.clone());
+                        }
                     }
-                    RpcOutcome::Err { message, .. } => {
-                        g.last_error = Some(message.clone());
+                    let saw_progress = g.inflight_saw_progress;
+                    g.inflight_saw_progress = false;
+                    g.record_completed_prompt(num_id, outcome, saw_progress);
+                    g.record_transition("turn_ended", Some(num_id));
+                    if !g.state.is_closed() {
+                        g.state = AcpSessionState::Idle;
+                        g.record_transition("idle", None);
                     }
+                    g.bump_seq();
+                    state_changed = true;
+                } else {
+                    g.pending_control.insert(num_id, outcome);
                 }
-                g.inflight_outcome = Some((num_id, outcome));
-                if !g.state.is_closed() {
-                    g.state = AcpSessionState::Idle;
-                }
-                g.bump_seq();
-            } else {
-                g.pending_control.insert(num_id, outcome);
+                shared.cv.notify_all();
             }
-            shared.cv.notify_all();
+            if state_changed {
+                shared.notify_listeners();
+            }
         }
         (None, None) => {}
     }
@@ -1119,12 +1442,16 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
                 .to_string();
             let raw_input = update.get("rawInput").cloned();
             if !tool_call_id.is_empty() {
+                let pid = g.inflight_prompt_id;
                 g.record_tool_call(AcpToolCallEvent {
                     tool_call_id,
                     title,
                     status,
                     raw_input,
                     output_text: None,
+                    event_seq: 0,
+                    prompt_id: pid,
+                    has_update: false,
                 });
             }
             true
@@ -1154,12 +1481,16 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
                 Some(text_parts.join("\n"))
             };
             if !tool_call_id.is_empty() {
+                let pid = g.inflight_prompt_id;
                 g.record_tool_call(AcpToolCallEvent {
                     tool_call_id,
                     title: String::new(),
                     status,
                     raw_input: None,
                     output_text,
+                    event_seq: 0,
+                    prompt_id: pid,
+                    has_update: true,
                 });
             }
             true
@@ -1175,15 +1506,21 @@ fn handle_session_update(shared: &Arc<AcpShared>, val: &Value) {
 }
 
 fn mark_closed(shared: &Arc<AcpShared>, reason: &str) {
-    let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if !g.state.is_closed() {
-        g.state = AcpSessionState::Closed {
-            reason: reason.to_string(),
-        };
+    {
+        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.state.is_closed() {
+            let pid = g.inflight_prompt_id;
+            g.state = AcpSessionState::Closed {
+                reason: reason.to_string(),
+            };
+            g.record_transition("closed", pid);
+        }
+        g.inflight_prompt_id = None;
+        g.inflight_saw_progress = false;
+        g.bump_seq();
+        shared.cv.notify_all();
     }
-    g.inflight_prompt_id = None;
-    g.bump_seq();
-    shared.cv.notify_all();
+    shared.notify_listeners();
 }
 
 #[cfg(test)]
@@ -1277,14 +1614,15 @@ mod tests {
         assert_eq!(ns.session_id, "acp-sess-1");
 
         let delivery = client.deliver_prompt("acp-sess-1", "hi", Duration::from_secs(2));
-        assert_eq!(
+        assert!(matches!(
             delivery,
             AcpPromptDelivery::Delivered {
                 execution: ExecutionState::Blocked,
                 stop_reason: None,
-                blocked_tool_call_id: Some("tc-1".into()),
-            }
-        );
+                ref blocked_tool_call_id,
+                ..
+            } if blocked_tool_call_id.as_deref() == Some("tc-1")
+        ));
 
         // Subsequent prompt while blocked MUST be rejected before writing!
         let second = client.deliver_prompt("acp-sess-1", "second", Duration::from_secs(2));
@@ -1591,5 +1929,169 @@ mod tests {
                 .code,
             ErrorCode::HostUnsupported
         );
+    }
+
+    #[test]
+    fn b2_prompt_id_completion_tracking_never_overwritten_and_update_never_clears_inflight() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (client_sock, peer_sock) = UnixStream::pair().unwrap();
+        let client_r = client_sock.try_clone().unwrap();
+        let client = AcpClient::start(Box::new(client_r), Box::new(client_sock));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w_clone = Arc::clone(&wakes);
+        client.add_state_listener(Arc::new(move || {
+            w_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let peer = thread::spawn(move || {
+            let mut br = BufReader::new(peer_sock.try_clone().unwrap());
+            let mut bw = BufWriter::new(peer_sock);
+            let mut read_msg = || -> Option<Value> {
+                let mut line = String::new();
+                if br.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                serde_json::from_str(&line).ok()
+            };
+            let mut send = |v: Value| {
+                let mut b = serde_json::to_vec(&v).unwrap();
+                b.push(b'\n');
+                bw.write_all(&b).unwrap();
+                bw.flush().unwrap();
+            };
+
+            let init = read_msg().unwrap();
+            send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }));
+            let ns = read_msg().unwrap();
+            send(
+                json!({ "jsonrpc": "2.0", "id": ns["id"], "result": { "sessionId": "acp-b2", "configOptions": [] } }),
+            );
+
+            // Turn 1: send a `session/update` (must NOT clear in-flight!), pause 120ms, then end turn with `end_turn`.
+            let p1 = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-b2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "turn1-progress" }
+                    }
+                }
+            }));
+            thread::sleep(Duration::from_millis(120));
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": p1["id"],
+                "result": { "stopReason": "end_turn" }
+            }));
+
+            // Turn 2: immediately return with different stopReason `max_tokens`.
+            let p2 = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": { "stopReason": "max_tokens" }
+            }));
+
+            // Turn 3: hang until peer drops EOF so wait_for_prompt_completion sees Closed.
+            let _p3 = read_msg().unwrap();
+            send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-b2",
+                    "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking" } }
+                }
+            }));
+            thread::sleep(Duration::from_millis(120));
+            drop(bw);
+        });
+
+        client.initialize(Duration::from_secs(2)).unwrap();
+        client
+            .new_session("/tmp", vec![], Duration::from_secs(2))
+            .unwrap();
+
+        // Uncommitted PromptSlotReservation dropped MUST restore Idle and wake listeners!
+        {
+            let slot = client.try_reserve_prompt_slot("acp-b2").unwrap();
+            assert!(slot.prompt_id() > 0);
+            assert_eq!(client.status(), AcpSessionState::Working);
+            // Concurrent reservation while held MUST fail with Busy!
+            let conflict = client.try_reserve_prompt_slot("acp-b2");
+            assert!(matches!(conflict, Err(ref r) if r.code == ErrorCode::Busy));
+        }
+        assert_eq!(client.status(), AcpSessionState::Idle);
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+
+        // Turn 1: `deliver_prompt` returns `Started` on first `session/update`, while session
+        // REMAINS `Working` (in-flight NOT cleared on `session/update`!).
+        let d1 = client.deliver_prompt("acp-b2", "turn-1", Duration::from_secs(2));
+        let p1_id = match d1 {
+            AcpPromptDelivery::Delivered {
+                prompt_id,
+                execution: ExecutionState::Started,
+                ..
+            } => prompt_id,
+            other => panic!("expected Started delivery for turn 1, got {other:?}"),
+        };
+        assert_eq!(client.status(), AcpSessionState::Working);
+        let concurrent = client.deliver_prompt("acp-b2", "concurrent", Duration::from_secs(1));
+        assert!(matches!(
+            concurrent,
+            AcpPromptDelivery::RejectedBeforeDelivery {
+                code: ErrorCode::Busy,
+                ..
+            }
+        ));
+        // Short timeout on wait_for_prompt_completion returns TimedOut while still working!
+        assert_eq!(
+            client.wait_for_prompt_completion(p1_id, Duration::from_millis(10)),
+            AcpTurnOutcome::TimedOut
+        );
+        // Full wait succeeds with Turn 1's stopReason.
+        assert_eq!(
+            client.wait_for_prompt_completion(p1_id, Duration::from_secs(2)),
+            AcpTurnOutcome::Completed {
+                stop_reason: Some("end_turn".into()),
+            }
+        );
+
+        // Turn 2 runs and completes with `max_tokens` — MUST NOT overwrite Turn 1's outcome!
+        let d2 = client.deliver_prompt("acp-b2", "turn-2", Duration::from_secs(2));
+        let p2_id = match d2 {
+            AcpPromptDelivery::Delivered { prompt_id, .. } => prompt_id,
+            other => panic!("expected Delivered for turn 2, got {other:?}"),
+        };
+        assert_ne!(p1_id, p2_id);
+        assert_eq!(
+            client.wait_for_prompt_completion(p2_id, Duration::from_secs(2)),
+            AcpTurnOutcome::Completed {
+                stop_reason: Some("max_tokens".into()),
+            }
+        );
+        assert_eq!(
+            client.wait_for_prompt_completion(p1_id, Duration::from_secs(1)),
+            AcpTurnOutcome::Completed {
+                stop_reason: Some("end_turn".into()),
+            },
+            "Turn 2 completion MUST NOT overwrite Turn 1 completion keyed by prompt_id"
+        );
+
+        // Turn 3 admitted, then EOF -> wait_for_prompt_completion returns Closed (NOT Completed!).
+        let d3 = client.deliver_prompt("acp-b2", "turn-3", Duration::from_secs(2));
+        let p3_id = match d3 {
+            AcpPromptDelivery::Delivered { prompt_id, .. } => prompt_id,
+            other => panic!("expected Delivered for turn 3, got {other:?}"),
+        };
+        assert!(matches!(
+            client.wait_for_prompt_completion(p3_id, Duration::from_secs(2)),
+            AcpTurnOutcome::Closed { .. }
+        ));
+
+        peer.join().unwrap();
     }
 }

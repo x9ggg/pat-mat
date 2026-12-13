@@ -328,6 +328,32 @@ async function handlePrompt(reqId, params) {
       return;
     }
 
+    // Explicit test ask directive with post-ask busy hold:
+    // `DIRECTIVE:ASK_THEN_HOLD ms=<n> to=<t> subject=<s> body=<b>`
+    if (text.includes("DIRECTIVE:ASK_THEN_HOLD")) {
+      const msM = text.match(/ms=(\d+)/);
+      const toM = text.match(/to=([^\s]+)/);
+      const subjM = text.match(/subject=([^\s]+)/);
+      const bodyM = text.match(/body=(.+)$/);
+      const holdMs = msM ? Number(msM[1]) : 1000;
+      if (toM && bodyM) {
+        const { text: out } = await runToolWithUpdates(`tc-ask-${reqId}`, "ask", {
+          to: toM[1],
+          subject: subjM ? subjM[1] : "hold-subject",
+          body: bodyM[1].trim(),
+        });
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `ASK_RESULT:\n${out}\n` },
+        });
+      }
+      // Keep the requester's ACP turn in flight for `holdMs` AFTER `ask` returns!
+      await sleep(holdMs);
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     // Selftest S1 / S2 prompt: real client calls MCP `ask`.
     if (text.includes("Patmat selftest S1") || text.includes("Patmat selftest S2")) {
       const toM = text.match(/to="([^"]+)"/);
@@ -338,37 +364,92 @@ async function handlePrompt(reqId, params) {
           to: toM[1],
           subject: subjM ? subjM[1] : undefined,
           body: bodyM[1],
+          wait_seconds: 0,
         });
         sendUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: `ASK_RESULT:\n${out}\n` },
         });
       }
+      const fakeMode = readMockControl("FAKE_ACP_MODE", "fake_acp_mode");
+      const holdRaw = readMockControl("FAKE_ACP_HOLD_MS", "fake_acp_hold_ms");
+      if (fakeMode === "slow_requester_after_ask" && text.includes("Patmat selftest S1")) {
+        const holdMs = holdRaw ? Number(holdRaw) : 16000;
+        await sleep(holdMs);
+      } else if (fakeMode === "slow_s2_turn" && text.includes("Patmat selftest S2")) {
+        const holdMs = holdRaw ? Number(holdRaw) : 1200;
+        await sleep(holdMs);
+      }
       inflight = false;
       send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
       return;
     }
 
-    // Event 2 independent client re-query prompt (ruling #106 P0): call MCP `get_result`.
+    // Event 2 independent client re-query prompt (ruling #106 P0 & #205 B4): call MCP `get_result`.
     const rqMatch = text.match(/Independent re-query ([A-Za-z0-9_-]+)/);
     if (rqMatch) {
       const rqNonce = rqMatch[1];
       const idM = text.match(/id="([^"]+)"/);
+      const fakeMode = readMockControl("FAKE_ACP_MODE", "fake_acp_mode");
       if (idM) {
         const askId = idM[1];
-        const { text: out } = await runToolWithUpdates(`tc-requery-${reqId}`, "get_result", {
-          id: askId,
-          wait_seconds: 0,
-        });
-        const tokM = out.match(/(PM1R-[A-Za-z0-9_-]+)/);
-        const accM = out.match(/acceptance:\s*([a-z_]+)/);
-        sendUpdate({
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text: `REQUERY_OK ${rqNonce} ${askId} ${tokM ? tokM[1] : ""} ${accM ? accM[1] : ""}\n`,
-          },
-        });
+        if (fakeMode === "forge_event2_text") {
+          // Negative test: print forged REQUERY_OK text WITHOUT calling MCP `get_result`!
+          const forgedTok = readMockControl("FAKE_FORGED_TOKEN", "fake_forged_token") || "PM1R-forged";
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `REQUERY_OK ${rqNonce} ${askId} ${forgedTok} unverified\n`,
+            },
+          });
+        } else if (fakeMode === "echo_event2_prompt") {
+          // Negative test: merely echo the prompt template!
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `ECHO: ${text}\n` },
+          });
+        } else if (fakeMode === "skip_event2_tool") {
+          // Negative test: skip calling `get_result` in Event 2 (only historical Event 1 tool_call exists).
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `SKIPPED_TOOL ${rqNonce} ${askId}\n` },
+          });
+        } else if (fakeMode === "event2_tool_failed") {
+          // Negative test: emit `tool_call` + failed `tool_call_update`.
+          sendUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: `tc-requery-${reqId}`,
+            title: "mcp__patmat__get_result",
+            kind: "other",
+            status: "in_progress",
+            rawInput: { id: askId, wait_seconds: 0 },
+          });
+          sendUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: `tc-requery-${reqId}`,
+            status: "failed",
+            content: [{ type: "content", content: { type: "text", text: "error" } }],
+          });
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `REQUERY_FAILED ${rqNonce} ${askId}\n` },
+          });
+        } else {
+          const { text: out } = await runToolWithUpdates(`tc-requery-${reqId}`, "get_result", {
+            id: askId,
+            wait_seconds: 0,
+          });
+          const tokM = out.match(/(PM1R-[A-Za-z0-9_-]+)/);
+          const accM = out.match(/acceptance:\s*([a-z_]+)/);
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `REQUERY_OK ${rqNonce} ${askId} ${tokM ? tokM[1] : ""} ${accM ? accM[1] : ""}\n`,
+            },
+          });
+        }
       }
       inflight = false;
       send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
@@ -426,6 +507,7 @@ async function handlePrompt(reqId, params) {
       const askId = askHeader[1].trim();
       if (text.includes("Selftest S3-A HOLD")) {
         heldS3AskId = askId;
+        const markerM = text.match(/(PM1-[A-Za-z0-9_-]+)/);
         const fakeMode = readMockControl("FAKE_ACP_MODE", "fake_acp_mode");
         if (fakeMode === "s3_early_reply") {
           const { text: out } = await runToolWithUpdates(`tc-early-${reqId}`, "reply", {
@@ -439,7 +521,10 @@ async function handlePrompt(reqId, params) {
         } else {
           sendUpdate({
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `HELD S3-A ${askId}\n` },
+            content: {
+              type: "text",
+              text: `HOLD_ACK ${askId} ${markerM ? markerM[1] : ""}\n`,
+            },
           });
         }
         inflight = false;
@@ -459,13 +544,13 @@ async function handlePrompt(reqId, params) {
           content: { type: "text", text: `REPLIED ${askId}: ${out}\n` },
         });
       } else {
-        // Yield briefly after emitting the first update so a peer that invoked `ask`
-        // finishes its own ACP turn before receiving the pushed `[pat&mat reply]` prompt.
+        // Emit initial thought update; for S4 delay 260ms so the 80ms waiter cancel always happens
+        // strictly before `reply.saved_at` (#205 B3).
         sendUpdate({
           sessionUpdate: "agent_thought_chunk",
           content: { type: "text", text: `Preparing reply for ${askId}` },
         });
-        await sleep(60);
+        await sleep(text.includes("Selftest S4") ? 260 : 60);
         const { text: out } = await runToolWithUpdates(`tc-reply-${reqId}`, "reply", {
           re: askId,
           body: replyBody,
