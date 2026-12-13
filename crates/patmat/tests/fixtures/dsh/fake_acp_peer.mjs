@@ -477,15 +477,15 @@ async function handlePrompt(reqId, params) {
       return;
     }
 
-    // S3 Stage C explicit release prompt: reply to the previously held S3-A ask ID!
-    if (text.includes("Selftest S3-A RELEASE")) {
+    // S3 Stage C / S4 Stage 2 explicit release prompt: reply to the previously held ask ID!
+    if (text.includes("Selftest S3-A RELEASE") || text.includes("Selftest S4-RELEASE")) {
       const idM = text.match(/ask ID\s+([A-Za-z0-9_-]+)/);
       const tokM = text.match(/(PM1R-[A-Za-z0-9_-]+)/);
       const releaseId = idM ? idM[1] : heldS3AskId;
       if (releaseId && tokM) {
         sendUpdate({
           sessionUpdate: "agent_thought_chunk",
-          content: { type: "text", text: `Releasing held S3-A ${releaseId}` },
+          content: { type: "text", text: `Releasing held ask ${releaseId}` },
         });
         const { text: out } = await runToolWithUpdates(`tc-release-${reqId}`, "reply", {
           re: releaseId,
@@ -501,15 +501,19 @@ async function handlePrompt(reqId, params) {
       return;
     }
 
-    // Incoming `[pat&mat ask <id>]` envelope -> honor S3-A HOLD or call real MCP `reply`!
+    // Incoming `[pat&mat ask <id>]` envelope -> honor S3-A HOLD / S4-HOLD or call real MCP `reply`!
     const askHeader = text.match(/\[pat&mat ask ([^\]]+)\]/);
     if (askHeader) {
       const askId = askHeader[1].trim();
-      if (text.includes("Selftest S3-A HOLD")) {
+      if (text.includes("Selftest S3-A HOLD") || text.includes("Selftest S4-HOLD")) {
         heldS3AskId = askId;
         const markerM = text.match(/(PM1-[A-Za-z0-9_-]+)/);
         const fakeMode = readMockControl("FAKE_ACP_MODE", "fake_acp_mode");
-        if (fakeMode === "s3_early_reply") {
+        const isS4Hold = text.includes("Selftest S4-HOLD");
+        if (
+          (!isS4Hold && fakeMode === "s3_early_reply") ||
+          (isS4Hold && fakeMode === "s4_early_reply")
+        ) {
           const { text: out } = await runToolWithUpdates(`tc-early-${reqId}`, "reply", {
             re: askId,
             body: `Premature early reply ${askId}`,

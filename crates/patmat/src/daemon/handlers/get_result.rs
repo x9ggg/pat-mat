@@ -24,7 +24,7 @@ use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
 
-const WAIT_POLL_SLICE: Duration = Duration::from_millis(100);
+const WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
 
 pub fn handle_get_result(
     state: &DaemonState,
@@ -304,11 +304,10 @@ pub fn handle_get_result(
 
     // 5. Bounded wait (wait_seconds > 0 and ask is still pending with non-failed/non-unknown delivery).
     //    Release all DB/host locks; acquire a waiter slot leaving RESERVED_CONTROL_SLOTS free (Q1).
-    let _waiter_slot = state
-        .try_acquire_waiter_slot()
-        .map_err(|e| RpcError::application(&e))?;
     let ask_id = initial_ask.id.clone();
-    let sub = state.waiters.subscribe(&ask_id);
+    let sub = state
+        .enter_ask_wait(&ask_id)
+        .map_err(|e| RpcError::application(&e))?;
     let deadline = Instant::now() + Duration::from_secs(args.wait_seconds);
 
     loop {

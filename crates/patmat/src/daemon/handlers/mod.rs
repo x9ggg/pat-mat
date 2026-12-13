@@ -93,9 +93,13 @@ pub fn dispatch(
         Method::AskAgent => {
             manage::handle_ask_agent(state, client_kind, ipc_conn_id, peer, req.params)
         }
-        Method::Selftest => {
-            crate::daemon::dsh::handle_selftest_dsh_rpc(state, client_kind, req.params)
-        }
+        Method::Selftest => crate::daemon::dsh::handle_selftest_dsh_rpc(
+            state,
+            client_kind,
+            peer,
+            peer_fd,
+            req.params,
+        ),
     };
 
     match result {
