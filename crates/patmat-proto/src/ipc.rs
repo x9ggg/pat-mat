@@ -738,6 +738,14 @@ pub enum ManageAuthorizeParams {
         client_id: String,
         credential: String,
     },
+    /// Side-effect-free daemon-side re-verification for an already-open desktop MCP session
+    /// (used by `tools/list`, P0-B): re-verifies credential, non-revoked state, active connection
+    /// row, and desktop launch-chain provenance without creating a new connection or waking hosts.
+    DesktopCheck {
+        client_id: String,
+        credential: String,
+        connection_id: String,
+    },
 }
 
 /// Result returned by `manage_authorize`.
