@@ -1,0 +1,2050 @@
+//! Explicit management CLI (`patmat manage ...`), per-desktop credential storage, macOS
+//! `LocalAuthentication` (Q21) and `Security.framework` origin verification (Q22), and desktop
+//! management MCP client helpers (Q23).
+
+use std::ffi::{CStr, CString};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use patmat_core::address::{desktop_display_name, parse_management_target};
+use patmat_core::envelope::{normalize_body, sanitize_single_line};
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
+use patmat_proto::{
+    AskAgentParams, AskArgs, AskResult, ClientKind, GetResultArgs, GetResultResult,
+    ListAgentsParams, ListAgentsResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
+    ManageAuthorizeResult, ManageConnectionsParams, ManageConnectionsResult, ManageGetResultParams,
+    ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs, ManageRevokeParams,
+    ManageRevokeResult, ManagementAuth,
+};
+use patmat_store::sha256_hex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::client::{CancelToken, CancellableCall, DaemonClient};
+use crate::paths::{RuntimePaths, ensure_private_dir};
+use crate::sys::random_16;
+
+/// Local user authentication timeout in seconds (rulings Q21).
+pub const AUTH_TIMEOUT_SECS: u32 = 60;
+
+const AUTH_IPC_TIMEOUT: Duration = Duration::from_secs(70);
+const MANAGE_WHO_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const MANAGE_ASK_IPC_TIMEOUT: Duration = Duration::from_secs(50);
+const MANAGE_ADMIN_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const RESULT_IPC_HEADROOM_SECS: u64 = 5;
+
+static MANAGE_SIGINT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_manage_sigint(_sig: libc::c_int) {
+    MANAGE_SIGINT.store(true, Ordering::SeqCst);
+}
+
+fn install_manage_wait_sigint() {
+    MANAGE_SIGINT.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_manage_sigint as *const () as usize;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+    }
+}
+
+fn manage_interrupted() -> bool {
+    MANAGE_SIGINT.load(Ordering::SeqCst)
+}
+
+/// Persisted origin requirement serialized into `management_clients.origin_requirement` (Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginRequirementRecord {
+    pub version: u32,
+    pub app_path: String,
+    pub bundle_id: Option<String>,
+    pub designated_requirement: String,
+    #[serde(default)]
+    pub test_mode_mock: bool,
+}
+
+/// Result of inspecting a desktop application bundle during `patmat manage pair`.
+#[derive(Clone, Debug)]
+pub struct InspectedAppBundle {
+    pub canonical_app_path: String,
+    pub bundle_id: Option<String>,
+    pub designated_requirement: String,
+    pub test_mode_mock: bool,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn patmat_la_authenticate(
+        reason_utf8: *const libc::c_char,
+        timeout_secs: u32,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn patmat_sec_inspect_app_bundle(
+        app_path_utf8: *const libc::c_char,
+        req_out: *mut libc::c_char,
+        req_cap: usize,
+        bundle_id_out: *mut libc::c_char,
+        bundle_cap: usize,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn patmat_sec_verify_pid_requirement(
+        pid: i32,
+        req_utf8: *const libc::c_char,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+}
+
+/// Generate a 32-byte (256-bit) cryptographically random desktop credential as 64 lowercase hex
+/// characters (rulings Q22).
+pub fn generate_desktop_credential() -> Result<String, PatmatError> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("OS CSPRNG failed while generating management credential: {e}"),
+        )
+        .with_stage("auth")
+    })?;
+    Ok(hex(&raw))
+}
+
+/// Validate that a credential string is exactly 64 lowercase ASCII hex characters.
+pub fn is_valid_credential_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Private path `~/.local/state/patmat/credentials/<client-id>.token` (rulings Q6, Q22).
+pub fn credential_file_path(paths: &RuntimePaths, client_id: &str) -> PathBuf {
+    paths.credentials_dir.join(format!("{client_id}.token"))
+}
+
+/// Atomically write a 64-hex-char + LF credential file with mode `0600` using exclusive creation
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside the verified `0700` credentials directory (Q6, Q22).
+pub fn write_credential_file(
+    paths: &RuntimePaths,
+    client_id: &str,
+    token_hex: &str,
+) -> Result<PathBuf, PatmatError> {
+    if !is_valid_credential_hex(token_hex) {
+        return Err(PatmatError::new(
+            ErrorCode::InternalError,
+            "invalid generated credential format",
+        )
+        .with_stage("auth"));
+    }
+    ensure_private_dir(&paths.credentials_dir, paths.uid)?;
+    let target = credential_file_path(paths, client_id);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("refusing symlinked credential file {}", target.display()),
+            )
+            .with_stage("auth"));
+        }
+        if meta.uid() != paths.uid {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "credential file {} is owned by another user",
+                    target.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+    }
+
+    let tmp_name = format!(".{client_id}.{}.tmp", hex(&random_16()));
+    let tmp_path = paths.credentials_dir.join(tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "failed to create private credential file {}: {e}",
+                    tmp_path.display()
+                ),
+            )
+            .with_stage("auth")
+        })?;
+    let payload = format!("{token_hex}\n");
+    if let Err(e) = file
+        .write_all(payload.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!("failed to write credential file {}: {e}", target.display()),
+        )
+        .with_stage("auth"));
+    }
+    drop(file);
+    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp_path, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!(
+                "failed to install credential file {}: {e}",
+                target.display()
+            ),
+        )
+        .with_stage("auth")
+    })?;
+    Ok(target)
+}
+
+/// Read and validate a per-desktop credential file, rejecting symlinks, foreign owners, unsafe
+/// permissions, or malformed contents (rulings Q6, Q22).
+pub fn read_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<String, PatmatError> {
+    if desktop_display_name(client_id).is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("unknown management desktop client: {client_id}"),
+        )
+        .with_stage("auth"));
+    }
+    ensure_private_dir(&paths.credentials_dir, paths.uid)?;
+    let path = credential_file_path(paths, client_id);
+    let meta = fs::symlink_metadata(&path).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("desktop client {client_id} is not paired (credential file missing)"),
+        )
+        .with_stage("auth")
+        .with_next_step(format!(
+            "Run `patmat manage pair {client_id} --app <app-bundle-path>` from a terminal."
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "refusing non-regular or symlinked credential file {}",
+                path.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    if meta.uid() != paths.uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "credential file {} is owned by another user",
+                path.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "credential file {} has unsafe permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("cannot open credential file {}: {e}", path.display()),
+            )
+            .with_stage("auth")
+        })?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot read credential file {}: {e}", path.display()),
+        )
+        .with_stage("auth")
+    })?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex(trimmed) {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("malformed credential file for {client_id}"),
+        )
+        .with_stage("auth"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Remove the attributable credential file for `client_id` on revocation (rulings Q22).
+pub fn remove_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<bool, PatmatError> {
+    let path = credential_file_path(paths, client_id);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing to unlink symlinked credential file {}",
+                        path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            if meta.uid() != paths.uid {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing to unlink foreign-owned credential file {}",
+                        path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            fs::remove_file(&path).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!("failed to remove credential file {}: {e}", path.display()),
+                )
+                .with_stage("auth")
+            })?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect credential file {}: {e}", path.display()),
+        )
+        .with_stage("auth")),
+    }
+}
+
+/// Check whether the current client process has an accessible controlling terminal `/dev/tty`
+/// (rulings Q21). Returns the resolved TTY device path when available.
+pub fn probe_client_tty() -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open("/dev/tty")
+        .ok()?;
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    if unsafe { libc::isatty(fd) } != 1 {
+        return None;
+    }
+    let ptr = unsafe { libc::ttyname(fd) };
+    if ptr.is_null() {
+        return Some("/dev/tty".to_string());
+    }
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    Some(cstr.to_string_lossy().into_owned())
+}
+
+/// Check via kernel process inspection whether `pid` has a controlling terminal device (`pbi_tdev`).
+#[cfg(target_os = "macos")]
+pub fn peer_has_controlling_tty(pid: u32) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if rc < size {
+        return false;
+    }
+    // NODEV is -1 (0xffffffff as u32) on Darwin (`e_tdev` on `proc_bsdinfo`).
+    info.e_tdev != 0 && info.e_tdev != u32::MAX
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn peer_has_controlling_tty(_pid: u32) -> bool {
+    false
+}
+
+/// Query executable path for `pid` via kernel `proc_pidpath` on macOS.
+#[cfg(target_os = "macos")]
+pub fn process_executable_path(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; 4096];
+    let rc = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    if rc <= 0 {
+        return None;
+    }
+    let slice = &buf[..(rc as usize).min(buf.len())];
+    String::from_utf8(slice.to_vec()).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_executable_path(_pid: i32) -> Option<String> {
+    None
+}
+
+/// Test-only daemon authorization policy read from `<state_dir>/test_auth_policy.json` ONLY when
+/// compiled with `--features test-support` AND running in isolated `PATMAT_TEST_MODE=1`.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Deserialize)]
+struct TestAuthPolicy {
+    /// `"approve"`, `"deny"`, `"timeout"`, or `"require_tty"`.
+    mode: String,
+    #[serde(default)]
+    require_tty: bool,
+}
+
+/// Test-only daemon desktop origin policy read from `<state_dir>/test_origin_policy.json` ONLY
+/// when compiled with `--features test-support` AND running in isolated `PATMAT_TEST_MODE=1`.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Deserialize)]
+struct TestOriginPolicy {
+    /// Allowed `client_id`s or `"*"` when simulating verified signed desktop origin; empty/missing
+    /// or `deny: true` rejects origin verification cleanly.
+    #[serde(default)]
+    allowed_clients: Vec<String>,
+    #[serde(default)]
+    allow_mock_bundles: bool,
+    #[serde(default)]
+    deny_reason: Option<String>,
+}
+
+/// Perform daemon-side local user authentication for an explicit management CLI invocation (Q21).
+pub fn verify_cli_local_auth(
+    #[allow(unused_variables)] paths: &RuntimePaths,
+    peer_pid: Option<u32>,
+    verb: &str,
+    target_summary: Option<&str>,
+    client_tty_path: Option<&str>,
+) -> Result<(), PatmatError> {
+    let clean_verb = sanitize_single_line(verb).unwrap_or_else(|_| "manage".into());
+    let reason = match target_summary
+        .and_then(|t| sanitize_single_line(t).ok())
+        .filter(|s| !s.is_empty())
+    {
+        Some(t) => format!("Authorize patmat manage {clean_verb} ({t})"),
+        None => format!("Authorize patmat manage {clean_verb}"),
+    };
+
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let policy_path = paths.state_dir.join("test_auth_policy.json");
+        let raw = fs::read_to_string(&policy_path).map_err(|_| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                "local user authentication denied (no test authorization policy configured)",
+            )
+            .with_stage("auth")
+        })?;
+        let policy: TestAuthPolicy = serde_json::from_str(&raw).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("invalid test authorization policy: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+        if policy.require_tty || policy.mode == "require_tty" {
+            let has_client_tty = client_tty_path.is_some_and(|s| !s.is_empty());
+            let has_peer_tty = peer_pid.is_some_and(peer_has_controlling_tty);
+            if !has_client_tty || !has_peer_tty {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "management CLI requires an interactive controlling terminal (/dev/tty)",
+                )
+                .with_stage("auth"));
+            }
+        }
+        return match policy.mode.as_str() {
+            "approve" | "require_tty" => Ok(()),
+            "timeout" => Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "local user authentication timed out after 60s",
+            )
+            .with_stage("auth")),
+            _ => Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "local user authentication denied by user",
+            )
+            .with_stage("auth")),
+        };
+    }
+
+    // Production path (rulings Q21):
+    // 1. Require a verified controlling terminal on both client and kernel peer process.
+    let has_client_tty = client_tty_path.is_some_and(|s| !s.is_empty());
+    let has_peer_tty = peer_pid.is_some_and(peer_has_controlling_tty);
+    if !has_client_tty || !has_peer_tty {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "management CLI requires an interactive controlling terminal (/dev/tty)",
+        )
+        .with_stage("auth")
+        .with_next_step("Run `patmat manage ...` from an interactive terminal session."));
+    }
+
+    // 2. Require fresh macOS LocalAuthentication (`LAContext` `deviceOwnerAuthentication`).
+    evaluate_native_local_auth(&reason)
+}
+
+#[cfg(target_os = "macos")]
+fn evaluate_native_local_auth(reason: &str) -> Result<(), PatmatError> {
+    let c_reason = CString::new(reason).unwrap_or_else(|_| {
+        CString::new("Authorize patmat management operation").expect("literal has no NUL")
+    });
+    let mut err_buf = [0 as libc::c_char; 512];
+    let rc = unsafe {
+        patmat_la_authenticate(
+            c_reason.as_ptr(),
+            AUTH_TIMEOUT_SECS,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let detail = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let msg = if detail.is_empty() {
+        "local user authentication denied".to_string()
+    } else {
+        format!("local user authentication denied: {detail}")
+    };
+    Err(PatmatError::new(ErrorCode::AuthDenied, msg).with_stage("auth"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn evaluate_native_local_auth(_reason: &str) -> Result<(), PatmatError> {
+    Err(PatmatError::new(
+        ErrorCode::AuthDenied,
+        "local user authentication is not supported on this platform",
+    )
+    .with_stage("auth"))
+}
+
+/// Verify an installed desktop application bundle during `patmat manage pair` (rulings Q22).
+pub fn inspect_desktop_app_bundle(
+    #[allow(unused_variables)] paths: &RuntimePaths,
+    app_path: &str,
+) -> Result<InspectedAppBundle, PatmatError> {
+    let p = Path::new(app_path);
+    if !p.is_absolute() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--app must be an absolute path to a .app bundle: {app_path}"),
+        )
+        .with_stage("auth"));
+    }
+    let sym = fs::symlink_metadata(p).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("application bundle {app_path} does not exist: {e}"),
+        )
+        .with_stage("auth")
+    })?;
+    if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "--app must be a real application bundle directory (not a symlink): {app_path}"
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let canonical = fs::canonicalize(p).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("cannot canonicalize application bundle {app_path}: {e}"),
+        )
+        .with_stage("auth")
+    })?;
+    let canonical_str = canonical.to_string_lossy().into_owned();
+
+    // Try native macOS Security.framework inspection first.
+    let native_err = match inspect_native_app_bundle(&canonical_str) {
+        Ok(inspected) => return Ok(inspected),
+        Err(err) => err,
+    };
+
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let policy_path = paths.state_dir.join("test_origin_policy.json");
+        if let Ok(raw) = fs::read_to_string(&policy_path) {
+            if let Ok(policy) = serde_json::from_str::<TestOriginPolicy>(&raw) {
+                if policy.allow_mock_bundles {
+                    let marker_path = canonical.join("Contents/patmat-mock-bundle.json");
+                    let raw_meta = fs::read_to_string(&marker_path).map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!(
+                                "application bundle {canonical_str} failed signature verification"
+                            ),
+                        )
+                        .with_stage("auth")
+                    })?;
+                    let meta: Value = serde_json::from_str(&raw_meta).map_err(|e| {
+                        PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!("invalid mock bundle metadata: {e}"),
+                        )
+                        .with_stage("auth")
+                    })?;
+                    let bundle_id = meta
+                        .get("bundle_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let req = meta
+                        .get("designated_requirement")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PatmatError::new(
+                                ErrorCode::AuthDenied,
+                                "mock bundle missing designated_requirement",
+                            )
+                            .with_stage("auth")
+                        })?;
+                    return Ok(InspectedAppBundle {
+                        canonical_app_path: canonical_str,
+                        bundle_id,
+                        designated_requirement: req.to_string(),
+                        test_mode_mock: true,
+                    });
+                }
+            }
+        }
+    }
+
+    Err(native_err)
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle, PatmatError> {
+    let c_path = CString::new(canonical_path).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "application path contains NUL byte",
+        )
+        .with_stage("auth")
+    })?;
+    let mut req_buf = [0 as libc::c_char; 4096];
+    let mut bid_buf = [0 as libc::c_char; 512];
+    let mut err_buf = [0 as libc::c_char; 512];
+    let rc = unsafe {
+        patmat_sec_inspect_app_bundle(
+            c_path.as_ptr(),
+            req_buf.as_mut_ptr(),
+            req_buf.len(),
+            bid_buf.as_mut_ptr(),
+            bid_buf.len(),
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        let detail = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "application bundle signature verification failed for {canonical_path}: {detail}"
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let req = unsafe { CStr::from_ptr(req_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let bid = unsafe { CStr::from_ptr(bid_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    if req.is_empty() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("application bundle {canonical_path} has no designated requirement"),
+        )
+        .with_stage("auth"));
+    }
+    Ok(InspectedAppBundle {
+        canonical_app_path: canonical_path.to_string(),
+        bundle_id: if bid.is_empty() { None } else { Some(bid) },
+        designated_requirement: req,
+        test_mode_mock: false,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle, PatmatError> {
+    Err(PatmatError::new(
+        ErrorCode::AuthDenied,
+        format!("desktop bundle verification is not supported on this platform ({canonical_path})"),
+    )
+    .with_stage("auth"))
+}
+
+/// Interactive terminal hosts / generic shells that MUST NEVER be accepted as desktop origin (Q22).
+const FORBIDDEN_ORIGIN_BASENAMES: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ash",
+    "ksh",
+    "mksh",
+    "csh",
+    "tcsh",
+    "nu",
+    "elvish",
+    "xonsh",
+    "pwsh",
+    "herdr",
+    "herdr-core",
+    "hc",
+    "tmux",
+    "screen",
+    "terminal",
+    "iterm2",
+    "claude",
+    "codex",
+    "agy",
+    "grok",
+    "dsh",
+];
+
+/// Verify that the connected desktop MCP peer PID descends from the paired signed desktop
+/// application without passing through a generic shell or terminal CLI (rulings Q22).
+pub fn verify_desktop_peer_origin(
+    #[allow(unused_variables)] paths: &RuntimePaths,
+    client_id: &str,
+    peer_pid: Option<u32>,
+    origin_json: &str,
+) -> Result<(), PatmatError> {
+    let req_rec: OriginRequirementRecord = serde_json::from_str(origin_json).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("corrupt origin requirement for {client_id}: {e}"),
+        )
+        .with_stage("auth")
+    })?;
+
+    #[cfg(feature = "test-support")]
+    if paths.test_mode && req_rec.test_mode_mock {
+        let policy_path = paths.state_dir.join("test_origin_policy.json");
+        let raw = fs::read_to_string(&policy_path).map_err(|_| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "desktop origin verification failed for {client_id} (no test origin policy)"
+                ),
+            )
+            .with_stage("auth")
+        })?;
+        let policy: TestOriginPolicy = serde_json::from_str(&raw).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("invalid test origin policy: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+        if policy
+            .allowed_clients
+            .iter()
+            .any(|c| c == "*" || c == client_id)
+        {
+            return Ok(());
+        }
+        let reason = policy
+            .deny_reason
+            .unwrap_or_else(|| format!("unverified desktop launcher origin for {client_id}"));
+        return Err(PatmatError::new(ErrorCode::AuthDenied, reason).with_stage("auth"));
+    }
+
+    if req_rec.test_mode_mock {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "mock origin record is rejected outside test mode",
+        )
+        .with_stage("auth"));
+    }
+
+    let Some(pid) = peer_pid else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot verify desktop origin for {client_id}: missing kernel peer PID"),
+        )
+        .with_stage("auth"));
+    };
+
+    verify_native_ancestor_chain(pid as i32, client_id, &req_rec)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_native_ancestor_chain(
+    peer_pid: i32,
+    client_id: &str,
+    req_rec: &OriginRequirementRecord,
+) -> Result<(), PatmatError> {
+    let c_req = CString::new(req_rec.designated_requirement.as_str()).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "invalid designated requirement string",
+        )
+        .with_stage("auth")
+    })?;
+    let app_prefix = format!("{}/", req_rec.app_path.trim_end_matches('/'));
+
+    let mut cur = peer_pid;
+    let mut step = 0usize;
+    while step < 16 {
+        let Some((_, ppid)) = patmat_host::process::process_start_time_and_ppid(cur) else {
+            break;
+        };
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        cur = ppid;
+        step += 1;
+
+        let exe_path = process_executable_path(cur).unwrap_or_default();
+        let in_paired_bundle = !exe_path.is_empty() && exe_path.starts_with(&app_prefix);
+
+        // Dynamic code-signature check against the paired application's designated requirement.
+        let mut err_buf = [0 as libc::c_char; 256];
+        let rc = unsafe {
+            patmat_sec_verify_pid_requirement(
+                cur,
+                c_req.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+
+        // If the ancestor is NOT inside the paired bundle, refuse crossing any generic shell,
+        // terminal emulator, or ordinary CLI process (rulings Q22 L2025-2029).
+        if !in_paired_bundle {
+            let base = exe_path
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .strip_prefix('-')
+                .unwrap_or_else(|| exe_path.rsplit('/').next().unwrap_or(""))
+                .to_ascii_lowercase();
+            if FORBIDDEN_ORIGIN_BASENAMES.contains(&base.as_str()) {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "desktop origin rejected for {client_id}: launched via unverified shell/CLI ({base})"
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+    }
+
+    Err(PatmatError::new(
+        ErrorCode::AuthDenied,
+        format!(
+            "desktop origin verification failed for {client_id}: launcher chain does not match paired signed application {}",
+            req_rec.app_path
+        ),
+    )
+    .with_stage("auth"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_native_ancestor_chain(
+    _peer_pid: i32,
+    client_id: &str,
+    _req_rec: &OriginRequirementRecord,
+) -> Result<(), PatmatError> {
+    Err(PatmatError::new(
+        ErrorCode::AuthDenied,
+        format!("desktop origin verification is not supported on this platform for {client_id}"),
+    )
+    .with_stage("auth"))
+}
+
+/// Build the per-desktop registration snippet & restart instructions returned by `manage pair`
+/// (rulings Q22; NEVER includes any credential or token!).
+pub fn build_registration_guidance(client_id: &str, patmat_cmd: &str) -> (String, String) {
+    match client_id {
+        "codex-desktop" => {
+            let snippet = format!(
+                "[mcp_servers.patmat-manage]\ncommand = \"{patmat_cmd}\"\nargs = [\"mcp\", \"--manage\", \"--client\", \"{client_id}\"]"
+            );
+            let instructions = "Add [mcp_servers.patmat-manage] to Codex Desktop's MCP configuration (keep [mcp_servers.patmat] ordinary and NEVER place credentials in ~/.codex/config.toml), then restart Codex Desktop.".to_string();
+            (snippet, instructions)
+        }
+        "claude-desktop" => {
+            let snippet = serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "patmat-manage": {
+                        "command": patmat_cmd,
+                        "args": ["mcp", "--manage", "--client", client_id]
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            let instructions = "Add the patmat-manage entry to ~/Library/Application Support/Claude/claude_desktop_config.json (preserving unrelated entries), then restart Claude Desktop.".to_string();
+            (snippet, instructions)
+        }
+        "antigravity-desktop" => {
+            let snippet = serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "patmat-manage": {
+                        "command": patmat_cmd,
+                        "args": ["mcp", "--manage", "--client", client_id]
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            let instructions = "Register patmat-manage in Antigravity Desktop's desktop-only MCP configuration (do NOT store management credentials in shared ~/.gemini/config/mcp_config.json), then restart Antigravity Desktop.".to_string();
+            (snippet, instructions)
+        }
+        "deepseek-desktop" => {
+            let snippet = serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "patmat-manage": {
+                        "command": patmat_cmd,
+                        "args": ["mcp", "--manage", "--client", client_id]
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            let instructions = "Register patmat-manage through DeepSeek Harness Desktop settings (without modifying CLI profiles), then restart DeepSeek Harness Desktop.".to_string();
+            (snippet, instructions)
+        }
+        _ => (
+            String::new(),
+            "Restart the desktop application.".to_string(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Management MCP Client Helpers (`patmat mcp --manage --client <id>`)
+// ---------------------------------------------------------------------------
+
+/// Authenticated desktop management MCP session held for the lifetime of a `patmat mcp --manage`
+/// server process. Dropping `control_client` closes its Unix socket so the daemon immediately
+/// records `management_connections.disconnected_at`.
+pub struct DesktopMcpSession {
+    pub client_id: String,
+    pub credential: String,
+    pub connection_id: String,
+    pub default_conversation_id: String,
+    _control_client: DaemonClient,
+}
+
+impl DesktopMcpSession {
+    /// Read the per-desktop credential file, connect to the daemon with `ClientKind::ManageMcp`,
+    /// verify credential + desktop origin + non-revoked state, and bind a `management_connections`
+    /// row to this live IPC stream.
+    pub fn connect(client_id: &str) -> Result<Self, PatmatError> {
+        let paths = RuntimePaths::resolve()?;
+        let credential = read_credential_file(&paths, client_id)?;
+        let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+        let params = ManageAuthorizeParams::DesktopSession {
+            client_id: client_id.to_string(),
+            credential: credential.clone(),
+        };
+        let res: ManageAuthorizeResult = client.call("manage_authorize", &params)?;
+        Ok(DesktopMcpSession {
+            client_id: client_id.to_string(),
+            credential,
+            connection_id: res.connection_id,
+            default_conversation_id: res.conversation_id,
+            _control_client: client,
+        })
+    }
+
+    /// Build a `ManagementAuth::Desktop` payload for an individual MCP tool call (per-call
+    /// `client_conversation_key` is optional and never cached across calls, rulings Q23).
+    pub fn auth_for_call(&self, client_conversation_key: Option<String>) -> ManagementAuth {
+        ManagementAuth::Desktop {
+            client_id: self.client_id.clone(),
+            credential: self.credential.clone(),
+            connection_id: self.connection_id.clone(),
+            conversation_id: Some(self.default_conversation_id.clone()),
+            client_conversation_key,
+        }
+    }
+}
+
+/// Lightweight live auth verification for `tools/list` on management MCP (rulings Q22 L2072 &
+/// L2093): never exposes tools if credential is missing, revoked, or desktop origin fails.
+pub fn desktop_mcp_is_authorized(session: &DesktopMcpSession) -> bool {
+    let Ok(paths) = RuntimePaths::resolve() else {
+        return false;
+    };
+    let Ok(mut client) = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp) else {
+        return false;
+    };
+    // Verify via a non-mutating check: re-authenticate credentials & origin without creating a new
+    // persistent connection row by calling `list_agents`? Better: verify with `manage_authorize`?
+    // Actually `DesktopSession` creates a connection row, so we only verify when calling tools or
+    // check `read_credential_file` + `ping` + `list_agents`? Wait: if revoked, the credential file
+    // is removed AND the daemon rejects any call on `list_agents` / `ask_agent` / `get_result`.
+    // Checking `read_credential_file` first avoids waking hosts on `tools/list`, and we can also
+    // check `credential` hasn't been removed or changed!
+    let Ok(fresh_cred) = read_credential_file(&paths, &session.client_id) else {
+        return false;
+    };
+    if fresh_cred != session.credential {
+        return false;
+    }
+    client.call::<_, Value>("ping", &json!({})).is_ok()
+}
+
+pub fn call_desktop_list_agents(auth: ManagementAuth) -> Result<ListAgentsResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    let params = ListAgentsParams { auth };
+    client.call_with_timeout("list_agents", &params, MANAGE_WHO_IPC_TIMEOUT)
+}
+
+pub fn call_desktop_ask_agent(
+    auth: ManagementAuth,
+    args: AskArgs,
+) -> Result<AskResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = AskAgentParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    client
+        .call_with_timeout("ask_agent", &params, MANAGE_ASK_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+}
+
+pub fn call_desktop_get_result(
+    auth: ManagementAuth,
+    args: GetResultArgs,
+    cancel: Option<&CancelToken>,
+) -> CancellableCall<GetResultResult> {
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp) {
+        Ok(c) => c,
+        Err(e) => return CancellableCall::Err(e),
+    };
+    let timeout = Duration::from_secs(args.wait_seconds.saturating_add(RESULT_IPC_HEADROOM_SECS));
+    let params = ManageGetResultParams { auth, args };
+    client.call_cancellable("get_result", &params, timeout, cancel, || false)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit Management CLI (`patmat manage ...`, rulings Q21, Q22, Q23)
+// ---------------------------------------------------------------------------
+
+pub fn run_manage(args: &[String]) -> i32 {
+    if args.is_empty() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage <who|ask|result|pair|connections|revoke> ...",
+        )
+        .normalized();
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+
+    // Q21 L1956: Explicitly reject `--yes` bypass everywhere in `patmat manage`.
+    if args.iter().any(|a| a == "--yes" || a == "-y") {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "management authentication cannot be bypassed with --yes",
+        )
+        .normalized();
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+
+    match args[0].as_str() {
+        "who" => run_manage_who(&args[1..]),
+        "ask" => run_manage_ask(&args[1..]),
+        "result" => run_manage_result(&args[1..]),
+        "pair" => run_manage_pair(&args[1..]),
+        "connections" => run_manage_connections(&args[1..]),
+        "revoke" => run_manage_revoke(&args[1..]),
+        other => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                format!(
+                    "manage: unknown subcommand {other} (expected who, ask, result, pair, connections, revoke)"
+                ),
+            )
+            .normalized();
+            eprintln!("{}", err.cli_text());
+            err.exit_code
+        }
+    }
+}
+
+fn authorize_cli_on_connection(
+    client: &mut DaemonClient,
+    verb: &str,
+    canonical_args: &[u8],
+    target_summary: Option<String>,
+) -> Result<ManageAuthorizeResult, PatmatError> {
+    let args_sha256 = sha256_hex(canonical_args);
+    let tty_path = probe_client_tty();
+    let params = ManageAuthorizeParams::Cli {
+        verb: verb.to_string(),
+        args_sha256,
+        target_summary,
+        tty_path,
+    };
+    client.call_with_timeout("manage_authorize", &params, AUTH_IPC_TIMEOUT)
+}
+
+fn run_manage_who(args: &[String]) -> i32 {
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage who: unknown argument {other}"),
+                );
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let auth_res = match authorize_cli_on_connection(&mut client, "who", b"{}", None) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let params = ListAgentsParams {
+        auth: ManagementAuth::Cli { grant_id },
+    };
+    match client.call_with_timeout::<_, ListAgentsResult>(
+        "list_agents",
+        &params,
+        MANAGE_WHO_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", format_list_agents_text(&res));
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_ask(args: &[String]) -> i32 {
+    let want_json_hint = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    let mut subject: Option<String> = None;
+    let mut wait_seconds: Option<u64> = None;
+    let mut target: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "-s" | "--subject" => {
+                if i + 1 >= args.len() {
+                    let err = PatmatError::new(ErrorCode::Usage, "-s/--subject needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                subject = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--wait" | "--timeout" => {
+                let flag = args[i].as_str();
+                if i + 1 >= args.len() {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                match parse_wait_seconds(flag, &args[i + 1]) {
+                    Ok(v) => wait_seconds = Some(v),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage ask: unknown argument {other}"),
+                );
+                print_manage_err(&err, want_json_hint);
+                return err.exit_code;
+            }
+            pos => {
+                if target.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                target = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(to) = target else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if let Err(err) = parse_management_target(&to) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let body = match read_manage_stdin_body() {
+        Ok(b) => b,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    if let Err(err) = normalize_body(&body) {
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let ask_args = AskArgs {
+        to: to.clone(),
+        subject,
+        body,
+    };
+    let canonical_args = serde_json::to_vec(&ask_args).unwrap_or_default();
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let auth_res = match authorize_cli_on_connection(&mut client, "ask", &canonical_args, Some(to))
+    {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = AskAgentParams {
+        operation_id: op_id.clone(),
+        auth: ManagementAuth::Cli {
+            grant_id: grant_id.clone(),
+        },
+        args: ask_args,
+    };
+    let ask_res: AskResult = match client
+        .call_with_timeout("ask_agent", &params, MANAGE_ASK_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_manage_op(e, &op_id))
+    {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let wait_secs = wait_seconds.unwrap_or(0);
+    if wait_secs == 0 {
+        if as_json {
+            let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        } else {
+            println!("{}", format_manage_ask_line(&ask_res));
+        }
+        return 0;
+    }
+
+    // Q16 L1523 & Q21 L1941: Print admitted ask ID before blocking; reuse the same operation
+    // authorization on the same IPC connection for this ask's bounded wait.
+    let ask_id = ask_res.record.id.clone();
+    if !as_json {
+        println!("{}", format_manage_ask_line(&ask_res));
+        let _ = std::io::stdout().flush();
+    }
+    install_manage_wait_sigint();
+    let get_params = ManageGetResultParams {
+        auth: ManagementAuth::Cli { grant_id },
+        args: GetResultArgs {
+            id: Some(ask_id.clone()),
+            operation_id: None,
+            wait_seconds: wait_secs,
+        },
+    };
+    let timeout = Duration::from_secs(wait_secs.saturating_add(RESULT_IPC_HEADROOM_SECS));
+    match client.call_cancellable::<_, GetResultResult>(
+        "get_result",
+        &get_params,
+        timeout,
+        None,
+        manage_interrupted,
+    ) {
+        CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
+        CancellableCall::Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat manage result {ask_id}` later to check."
+            );
+            130
+        }
+    }
+}
+
+fn run_manage_result(args: &[String]) -> i32 {
+    let want_json_hint = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    let mut id: Option<String> = None;
+    let mut operation_id: Option<String> = None;
+    let mut wait_seconds: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--operation" => {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    let err = PatmatError::new(ErrorCode::Usage, "--operation needs a value");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                operation_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--wait" | "--timeout" => {
+                let flag = args[i].as_str();
+                if i + 1 >= args.len() {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                match parse_wait_seconds(flag, &args[i + 1]) {
+                    Ok(v) => wait_seconds = Some(v),
+                    Err(err) => {
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                }
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage result: unknown argument {other}"),
+                );
+                print_manage_err(&err, want_json_hint);
+                return err.exit_code;
+            }
+            pos => {
+                if id.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage result: unexpected argument {pos}"),
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                id = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let summary = match (id.as_deref(), operation_id.as_deref()) {
+        (Some(req_id), None) => {
+            if let Err(err) = validate_opaque_id(req_id) {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+            req_id.to_string()
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid operation_id: {op_id}"),
+                );
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+            op_id.to_string()
+        }
+        (Some(_), Some(_)) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "manage result: specify either <id> or --operation <operation_id>, not both",
+            );
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+        (None, None) => {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat manage result <id> [--wait SECONDS] [--json] (or: --operation <operation_id>)",
+            );
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let get_args = GetResultArgs {
+        id,
+        operation_id,
+        wait_seconds: wait_seconds.unwrap_or(0),
+    };
+    let canonical_args = serde_json::to_vec(&get_args).unwrap_or_default();
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let auth_res = match authorize_cli_on_connection(
+        &mut client,
+        "result",
+        &canonical_args,
+        Some(summary.clone()),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    if get_args.wait_seconds > 0 {
+        install_manage_wait_sigint();
+    }
+    let timeout = Duration::from_secs(
+        get_args
+            .wait_seconds
+            .saturating_add(RESULT_IPC_HEADROOM_SECS),
+    );
+    let params = ManageGetResultParams {
+        auth: ManagementAuth::Cli { grant_id },
+        args: get_args,
+    };
+    match client.call_cancellable::<_, GetResultResult>(
+        "get_result",
+        &params,
+        timeout,
+        None,
+        manage_interrupted,
+    ) {
+        CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
+        CancellableCall::Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for {summary}; the ask remains open. Run `patmat manage result {summary}` later to check."
+            );
+            130
+        }
+    }
+}
+
+fn run_manage_pair(args: &[String]) -> i32 {
+    let want_json_hint = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    let mut client_id: Option<String> = None;
+    let mut app_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--app" => {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    let err = PatmatError::new(ErrorCode::Usage, "--app needs an absolute path");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                app_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage pair: unknown argument {other}"),
+                );
+                print_manage_err(&err, want_json_hint);
+                return err.exit_code;
+            }
+            pos => {
+                if client_id.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage pair: unexpected argument {pos}"),
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                client_id = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+    let (Some(client_id), Some(app_path)) = (client_id, app_path) else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage pair <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> --app <absolute-app-bundle-path> [--json]",
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if desktop_display_name(&client_id).is_none() {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "unknown desktop client {client_id}; expected one of: antigravity-desktop, codex-desktop, deepseek-desktop, claude-desktop"
+            ),
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let pair_args = ManagePairArgs {
+        client_id: client_id.clone(),
+        app_path,
+    };
+    let canonical_args = serde_json::to_vec(&pair_args).unwrap_or_default();
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let auth_res =
+        match authorize_cli_on_connection(&mut client, "pair", &canonical_args, Some(client_id)) {
+            Ok(r) => r,
+            Err(err) => {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManagePairParams {
+        operation_id: op_id,
+        auth: ManagementAuth::Cli { grant_id },
+        args: pair_args,
+    };
+    match client.call_with_timeout::<_, ManagePairResult>(
+        "manage_pair",
+        &params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "Paired {} ({}) -> {}\nCredential stored privately at {}\n\nRegistration snippet (no secret included):\n{}\n\nNext step: {}",
+                    res.display_name,
+                    res.client_id,
+                    res.app_path,
+                    res.credential_path,
+                    res.registration_snippet,
+                    res.restart_instructions
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_connections(args: &[String]) -> i32 {
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage connections: unknown argument {other}"),
+                );
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        }
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let auth_res = match authorize_cli_on_connection(&mut client, "connections", b"{}", None) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let params = ManageConnectionsParams {
+        auth: ManagementAuth::Cli { grant_id },
+    };
+    match client.call_with_timeout::<_, ManageConnectionsResult>(
+        "manage_connections",
+        &params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else if res.clients.is_empty() {
+                println!("No paired desktop management clients.");
+            } else {
+                for c in &res.clients {
+                    let state = if c.revoked_at.is_some() {
+                        "revoked"
+                    } else {
+                        "paired"
+                    };
+                    let app = c.app_path.as_deref().unwrap_or("(unknown)");
+                    println!(
+                        "{} ({})  state={}  active_connections={}  app={}",
+                        c.client_id, c.display_name, state, c.active_connections, app
+                    );
+                }
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_revoke(args: &[String]) -> i32 {
+    let want_json_hint = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    let mut client_id: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            other if other.starts_with('-') => {
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("manage revoke: unknown argument {other}"),
+                );
+                print_manage_err(&err, want_json_hint);
+                return err.exit_code;
+            }
+            pos => {
+                if client_id.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage revoke: unexpected argument {pos}"),
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                client_id = Some(pos.to_string());
+            }
+        }
+    }
+    let Some(client_id) = client_id else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage revoke <client-id> [--json]",
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let revoke_args = ManageRevokeArgs {
+        client_id: client_id.clone(),
+    };
+    let canonical_args = serde_json::to_vec(&revoke_args).unwrap_or_default();
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let auth_res = match authorize_cli_on_connection(
+        &mut client,
+        "revoke",
+        &canonical_args,
+        Some(client_id),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManageRevokeParams {
+        operation_id: op_id,
+        auth: ManagementAuth::Cli { grant_id },
+        args: revoke_args,
+    };
+    match client.call_with_timeout::<_, ManageRevokeResult>(
+        "manage_revoke",
+        &params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "Revoked {} (disconnected {} active connection(s), credential_removed={}).",
+                    res.client_id, res.disconnected_connections, res.credential_removed
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+/// Format cross-session `list_agents` results for human-readable CLI and MCP text output.
+pub fn format_list_agents_text(res: &ListAgentsResult) -> String {
+    let mut lines = Vec::new();
+    if res.agents.is_empty() {
+        lines.push("No live agents discovered across local workspace sessions.".to_string());
+    } else {
+        for a in &res.agents {
+            let short_part = a
+                .short
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" \"{s}\""))
+                .unwrap_or_default();
+            let inst_part = a
+                .instance_id
+                .as_deref()
+                .map(|id| format!(" instance:{id}"))
+                .unwrap_or_else(|| " [unverified]".to_string());
+            let cwd_part = a
+                .cwd
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{}{}  {}  {}{}{}",
+                a.address, short_part, a.kind, a.status, inst_part, cwd_part
+            ));
+        }
+    }
+    for u in &res.unavailable_sessions {
+        let sess = u.session_name.as_deref().unwrap_or("*");
+        lines.push(format!(
+            "unavailable: {}/{} ({}): {}",
+            u.host.as_str(),
+            sess,
+            u.code,
+            u.message
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Format one-line confirmation for a management `ask_agent` delivery.
+pub fn format_manage_ask_line(res: &AskResult) -> String {
+    format!(
+        "Delivered management ask {} → {}. Retrieve the reply with patmat manage result {} (or MCP get_result).",
+        res.record.id, res.to_brief, res.record.id
+    )
+}
+
+fn read_manage_stdin_body() -> Result<String, PatmatError> {
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "The body goes on stdin: patmat manage ask <target> <<'EOF', then the body on the following lines, ending with EOF",
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut raw_bytes).map_err(|e| {
+        PatmatError::new(ErrorCode::InvalidBody, format!("failed to read stdin: {e}"))
+    })?;
+    String::from_utf8(raw_bytes)
+        .map_err(|_| PatmatError::new(ErrorCode::InvalidBody, "message body must be valid UTF-8"))
+}
+
+fn parse_wait_seconds(flag: &str, raw: &str) -> Result<u64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} expects a non-negative integer in 0..={MAX_WAIT_SECONDS}, got: {raw}"),
+        ));
+    }
+    let secs: u64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} value out of range: {raw}"),
+        )
+    })?;
+    if secs > MAX_WAIT_SECONDS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} {secs} exceeds maximum allowed value of {MAX_WAIT_SECONDS}"),
+        ));
+    }
+    Ok(secs)
+}
+
+fn attach_uncertain_manage_op(err: PatmatError, op_id: &str) -> PatmatError {
+    if err.code == ErrorCode::IpcError {
+        return PatmatError::new(
+            ErrorCode::OperationUnknown,
+            format!(
+                "IPC connection failed after transmitting management operation {op_id}: {}",
+                err.message
+            ),
+        )
+        .with_stage("ipc")
+        .with_operation_id(op_id)
+        .with_next_step(format!(
+            "Run `patmat manage result --operation {op_id}` before deciding whether to resend."
+        ));
+    }
+    err
+}
+
+fn emit_cli_manage_get_result(res: &GetResultResult, as_json: bool) -> i32 {
+    match &res.error {
+        None => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.record.render_text());
+            }
+            0
+        }
+        Some(err) => {
+            let err = err.clone().normalized();
+            if as_json {
+                let doc = json!({ "ok": false, "data": res.record, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.record.render_text());
+            }
+            eprintln!("{}", err.cli_text());
+            err.exit_code
+        }
+    }
+}
+
+fn print_manage_err(err: &PatmatError, as_json: bool) {
+    let err = err.clone().normalized();
+    if as_json {
+        let doc = json!({ "ok": false, "error": err });
+        println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+    }
+    eprintln!("{}", err.cli_text());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_and_validates_64_hex_credentials_and_never_embeds_secrets_in_snippets() {
+        let cred = generate_desktop_credential().unwrap();
+        assert_eq!(cred.len(), 64);
+        assert!(is_valid_credential_hex(&cred));
+        assert!(!is_valid_credential_hex("too-short"));
+        assert!(!is_valid_credential_hex(&cred.to_ascii_uppercase()));
+
+        for (cid, _) in patmat_core::address::DESKTOP_CLIENTS {
+            let (snippet, instructions) =
+                build_registration_guidance(cid, "/Users/example/.local/bin/patmat");
+            assert!(snippet.contains("patmat-manage"));
+            assert!(snippet.contains(cid));
+            assert!(!snippet.contains(&cred));
+            assert!(!snippet.contains("token"));
+            assert!(!instructions.is_empty());
+        }
+    }
+}

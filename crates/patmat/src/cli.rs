@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, daemon, doctor, mcp, version)",
+            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, manage, daemon, doctor, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -84,6 +84,7 @@ pub fn run(args: &[String]) -> i32 {
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
+        "manage" => crate::manage::run_manage(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
         "doctor" => run_doctor_cli(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
@@ -1301,16 +1302,58 @@ fn emit_cli_get_result(res: &GetResultResult, as_json: bool) -> i32 {
 }
 
 fn run_mcp(args: &[String]) -> i32 {
-    if !args.is_empty() {
+    if args.is_empty() {
+        return run_mcp_stdio(McpMode::Ordinary);
+    }
+
+    let mut manage = false;
+    let mut client_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manage" => {
+                manage = true;
+                i += 1;
+            }
+            "--client" => {
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    let err = PatmatError::new(ErrorCode::Usage, "mcp: --client needs a client id")
+                        .normalized();
+                    eprintln!("{}", err.cli_text());
+                    return err.exit_code;
+                }
+                client_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                let err =
+                    PatmatError::new(ErrorCode::Usage, format!("mcp: unknown argument {other}"))
+                        .normalized();
+                eprintln!("{}", err.cli_text());
+                return err.exit_code;
+            }
+        }
+    }
+
+    if !manage {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            format!("mcp: unknown argument {}", args[0]),
+            "mcp: --client requires --manage (usage: patmat mcp --manage --client <client-id>)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
         return err.exit_code;
     }
-    run_mcp_stdio(McpMode::Ordinary)
+    let Some(client_id) = client_id else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "mcp: --manage requires --client <client-id>",
+        )
+        .normalized();
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    };
+    run_mcp_stdio(McpMode::Management { client_id })
 }
 
 /// Parse all three Q15 CLI reply forms:

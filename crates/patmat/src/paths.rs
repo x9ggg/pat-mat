@@ -22,6 +22,7 @@ pub struct RuntimePaths {
     pub spawn_lock: PathBuf,
     pub log_dir: PathBuf,
     pub backups_dir: PathBuf,
+    pub credentials_dir: PathBuf,
     pub test_mode: bool,
     pub uid: u32,
 }
@@ -81,6 +82,7 @@ impl RuntimePaths {
                 spawn_lock: state_dir.join("spawn.lock"),
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
+                credentials_dir: state_dir.join("credentials"),
                 state_dir,
                 runtime_dir,
                 socket_path,
@@ -96,6 +98,7 @@ impl RuntimePaths {
             spawn_lock: prod_state.join("spawn.lock"),
             log_dir: prod_state.join("logs"),
             backups_dir: prod_state.join("backups"),
+            credentials_dir: prod_state.join("credentials"),
             state_dir: prod_state,
             runtime_dir: prod_runtime,
             socket_path,
@@ -110,6 +113,7 @@ impl RuntimePaths {
         ensure_private_dir(&self.state_dir, self.uid)?;
         ensure_private_dir(&self.log_dir, self.uid)?;
         ensure_private_dir(&self.backups_dir, self.uid)?;
+        ensure_private_dir(&self.credentials_dir, self.uid)?;
         ensure_private_dir(&self.runtime_dir, self.uid)?;
         Ok(())
     }
