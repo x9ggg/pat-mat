@@ -66,6 +66,7 @@ fn agy_cli_standalone_chain(app: &Path, home_dir: &Path, patmat_exe: &Path) -> V
             false,
             VerifiedCodeSignature {
                 valid: true,
+                bundle_id: None,
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,

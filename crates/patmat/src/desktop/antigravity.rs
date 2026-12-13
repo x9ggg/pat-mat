@@ -94,6 +94,7 @@ impl DesktopProfile for AntigravityDesktopProfile {
                 signing_policy: SigningPolicy::AppleGenericDeveloperId,
                 relative_executable_path: LANGUAGE_SERVER_RELATIVE_PATH.to_string(),
             }],
+            allowed_chains: Vec::new(),
         }
     }
 
@@ -508,6 +509,7 @@ mod tests {
     fn make_sig(signing_id: &str, team_id: &str, matches_req: bool) -> VerifiedCodeSignature {
         VerifiedCodeSignature {
             valid: true,
+            bundle_id: None,
             signing_id: Some(signing_id.to_string()),
             team_id: Some(team_id.to_string()),
             signing_policy: SigningPolicy::AppleGenericDeveloperId,
@@ -530,12 +532,14 @@ mod tests {
                 in_paired_bundle: false,
                 signature: VerifiedCodeSignature {
                     valid: true,
+                    bundle_id: None,
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
                     cdhash: None,
                     matches_paired_requirement: false,
                 },
+                argv_role: None,
             },
             intermediates: vec![VerifiedProcessNode {
                 pid: 2000,
@@ -544,6 +548,7 @@ mod tests {
                 canonical_executable: app.join(LANGUAGE_SERVER_RELATIVE_PATH),
                 in_paired_bundle: true,
                 signature: make_sig(LANGUAGE_SERVER_SIGNING_ID, TEAM_ID, false),
+                argv_role: None,
             }],
             anchor: Some(VerifiedProcessNode {
                 pid: 1000,
@@ -552,6 +557,7 @@ mod tests {
                 canonical_executable: app.join(MAIN_EXECUTABLE_RELATIVE_PATH),
                 in_paired_bundle: true,
                 signature: make_sig(BUNDLE_ID, TEAM_ID, true),
+                argv_role: None,
             }),
             truncated: false,
         }
@@ -680,6 +686,7 @@ mod tests {
         let mut unsigned_ls = valid_language_server_chain();
         unsigned_ls.intermediates[0].signature = VerifiedCodeSignature {
             valid: false,
+            bundle_id: None,
             signing_id: None,
             team_id: None,
             signing_policy: SigningPolicy::Unsigned,

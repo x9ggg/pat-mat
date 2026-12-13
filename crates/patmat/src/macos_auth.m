@@ -1,12 +1,15 @@
 // macOS LocalAuthentication (Q21) and Security.framework dynamic/static code validation (Q22, P0-A, P0-B).
 // Compiled only on target_os = "macos" by build.rs using ARC with `-Wall -Wextra -Werror`.
 
+#define __STDC_WANT_LIB_EXT1__ 1
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 static void copy_cstr(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0) {
@@ -69,7 +72,8 @@ static void extract_signing_info_fields(
     size_t team_cap,
     char *cdhash_out,
     size_t cdhash_cap,
-    uint32_t *flags_out
+    uint32_t *flags_out,
+    int fallback_bundle_to_signing
 ) {
     copy_cstr("", bundle_id_out, bundle_cap);
     copy_cstr("", signing_id_out, signing_cap);
@@ -94,7 +98,7 @@ static void extract_signing_info_fields(
             copy_nsstring((__bridge NSString *)bid, bundle_id_out, bundle_cap);
         }
     }
-    if (bundle_id_out && bundle_cap > 0 && bundle_id_out[0] == '\0' && signing_id_out && signing_id_out[0] != '\0') {
+    if (fallback_bundle_to_signing && bundle_id_out && bundle_cap > 0 && bundle_id_out[0] == '\0' && signing_id_out && signing_id_out[0] != '\0') {
         copy_cstr(signing_id_out, bundle_id_out, bundle_cap);
     }
 
@@ -296,7 +300,8 @@ int32_t patmat_sec_inspect_app_bundle(
             team_cap,
             cdhash_out,
             cdhash_cap,
-            flags_out
+            flags_out,
+            1
         );
         CFRelease(signingInfo);
         CFRelease(staticCode);
@@ -305,9 +310,11 @@ int32_t patmat_sec_inspect_app_bundle(
 }
 
 // Dynamically inspect a running process PID via Security.framework (Q22, P0-B):
-// - Verifies the running process's own dynamic code signature (`SecCodeCheckValidity(..., NULL)`).
+// - Verifies both the running process's dynamic code signature (`SecCodeCheckValidity(..., NULL)`)
+//   and its underlying on-disk static code (`SecStaticCodeCheckValidity(..., NULL)`).
 // - Checks whether the running process satisfies `paired_req_utf8` (if provided).
-// - Extracts its verified `signing_id`, `team_id`, `cdhash`, and `flags` (e.g. ad-hoc flag).
+// - Extracts its verified `bundle_id` (strictly from sealed Info.plist), `signing_id`, `team_id`,
+//   `cdhash`, and `flags` (e.g. ad-hoc flag).
 //
 // Returns 0 when inspection completed (check `*valid_out` and `*matches_req_out`), or non-zero if
 // the guest code object could not be obtained (e.g. unsigned or exited process).
@@ -317,6 +324,8 @@ int32_t patmat_sec_inspect_pid(
     int32_t *valid_out,
     int32_t *matches_req_out,
     int32_t *apple_dev_id_out,
+    char *bundle_id_out,
+    size_t bundle_cap,
     char *signing_id_out,
     size_t signing_cap,
     char *team_id_out,
@@ -337,6 +346,7 @@ int32_t patmat_sec_inspect_pid(
         if (apple_dev_id_out) {
             *apple_dev_id_out = 0;
         }
+        copy_cstr("", bundle_id_out, bundle_cap);
         copy_cstr("", signing_id_out, signing_cap);
         copy_cstr("", team_id_out, team_cap);
         copy_cstr("", cdhash_out, cdhash_cap);
@@ -360,26 +370,36 @@ int32_t patmat_sec_inspect_pid(
 
         // 1. Validate the running process's own dynamic code signature.
         OSStatus validSt = SecCodeCheckValidity(guest, kSecCSDefaultFlags, NULL);
-        if (validSt == errSecSuccess && valid_out) {
+
+        // 2. Obtain and statically verify the guest's on-disk code object as well.
+        SecStaticCodeRef staticGuest = NULL;
+        OSStatus staticSt = SecCodeCopyStaticCode(guest, kSecCSDefaultFlags, &staticGuest);
+        OSStatus staticValidSt = errSecCSUnsigned;
+        if (staticSt == errSecSuccess && staticGuest) {
+            staticValidSt = SecStaticCodeCheckValidity(staticGuest, kSecCSDefaultFlags, NULL);
+        }
+
+        if (validSt == errSecSuccess && staticValidSt == errSecSuccess && valid_out) {
             *valid_out = 1;
         }
 
-        // 2. Cryptographically check Apple Generic Developer ID anchor + OIDs.
-        if (validSt == errSecSuccess && apple_dev_id_out) {
+        // 3. Cryptographically check Apple Generic Developer ID anchor + OIDs.
+        if (validSt == errSecSuccess && staticValidSt == errSecSuccess && apple_dev_id_out) {
             SecRequirementRef devIdReq = NULL;
             CFStringRef devIdStr = CFSTR(
                 "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */"
             );
             if (SecRequirementCreateWithString(devIdStr, kSecCSDefaultFlags, &devIdReq) == errSecSuccess && devIdReq) {
-                if (SecCodeCheckValidity(guest, kSecCSDefaultFlags, devIdReq) == errSecSuccess) {
+                if (SecCodeCheckValidity(guest, kSecCSDefaultFlags, devIdReq) == errSecSuccess
+                    && SecStaticCodeCheckValidity(staticGuest, kSecCSDefaultFlags, devIdReq) == errSecSuccess) {
                     *apple_dev_id_out = 1;
                 }
                 CFRelease(devIdReq);
             }
         }
 
-        // 3. Check against the paired designated requirement (when supplied and own signature is valid).
-        if (validSt == errSecSuccess && paired_req_utf8 && paired_req_utf8[0] != '\0') {
+        // 4. Check against the paired designated requirement (when supplied and own signature is valid).
+        if (validSt == errSecSuccess && staticValidSt == errSecSuccess && paired_req_utf8 && paired_req_utf8[0] != '\0') {
             NSString *reqNs = [NSString stringWithUTF8String:paired_req_utf8];
             if (reqNs) {
                 SecRequirementRef req = NULL;
@@ -392,23 +412,22 @@ int32_t patmat_sec_inspect_pid(
             }
         }
 
-        // 4. Extract signing metadata from the guest's static code representation.
-        SecStaticCodeRef staticGuest = NULL;
-        if (SecCodeCopyStaticCode(guest, kSecCSDefaultFlags, &staticGuest) == errSecSuccess && staticGuest) {
+        // 5. Extract signing metadata from the guest's static code representation.
+        if (staticGuest) {
             CFDictionaryRef signingInfo = NULL;
             if (SecCodeCopySigningInformation(staticGuest, kSecCSSigningInformation, &signingInfo) == errSecSuccess && signingInfo) {
-                char unused_bundle[1] = {0};
                 extract_signing_info_fields(
                     signingInfo,
-                    unused_bundle,
-                    sizeof(unused_bundle),
+                    bundle_id_out,
+                    bundle_cap,
                     signing_id_out,
                     signing_cap,
                     team_id_out,
                     team_cap,
                     cdhash_out,
                     cdhash_cap,
-                    flags_out
+                    flags_out,
+                    0
                 );
                 CFRelease(signingInfo);
             }
@@ -418,4 +437,219 @@ int32_t patmat_sec_inspect_pid(
         CFRelease(guest);
         return 0;
     }
+}
+
+// Verify an enclosing on-disk `.app` bundle with strict Apple Developer ID static validation and
+// extract its sealed `CFBundleIdentifier`, `signing_id`, `team_id`, `cdhash`, and signing flags.
+// Returns 0 on full success, non-zero OSStatus on failure.
+int32_t patmat_sec_verify_static_bundle(
+    const char *bundle_path_utf8,
+    char *bundle_id_out,
+    size_t bundle_cap,
+    char *signing_id_out,
+    size_t signing_cap,
+    char *team_id_out,
+    size_t team_cap,
+    char *cdhash_out,
+    size_t cdhash_cap,
+    uint32_t *flags_out,
+    char *err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        copy_cstr("", bundle_id_out, bundle_cap);
+        copy_cstr("", signing_id_out, signing_cap);
+        copy_cstr("", team_id_out, team_cap);
+        copy_cstr("", cdhash_out, cdhash_cap);
+        if (flags_out) {
+            *flags_out = 0;
+        }
+        copy_cstr("", err_buf, err_cap);
+
+        if (!bundle_path_utf8 || bundle_path_utf8[0] == '\0') {
+            copy_cstr("bundle path is empty", err_buf, err_cap);
+            return -1;
+        }
+
+        NSString *pathStr = [NSString stringWithUTF8String:bundle_path_utf8];
+        if (!pathStr) {
+            copy_cstr("bundle path is not valid UTF-8", err_buf, err_cap);
+            return -1;
+        }
+
+        SecRequirementRef devIdReq = NULL;
+        CFStringRef devIdStr = CFSTR(
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */"
+        );
+        OSStatus st = SecRequirementCreateWithString(devIdStr, kSecCSDefaultFlags, &devIdReq);
+        if (st != errSecSuccess || !devIdReq) {
+            copy_nsstring([NSString stringWithFormat:@"SecRequirementCreateWithString failed (OSStatus %d)", (int)st], err_buf, err_cap);
+            return (int32_t)st;
+        }
+
+        NSURL *url = [NSURL fileURLWithPath:pathStr];
+        SecStaticCodeRef staticCode = NULL;
+        st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &staticCode);
+        if (st != errSecSuccess || !staticCode) {
+            CFRelease(devIdReq);
+            copy_nsstring([NSString stringWithFormat:@"SecStaticCodeCreateWithPath failed (OSStatus %d)", (int)st], err_buf, err_cap);
+            return (int32_t)st;
+        }
+
+        st = SecStaticCodeCheckValidity(staticCode, kSecCSDefaultFlags, devIdReq);
+        CFRelease(devIdReq);
+        if (st != errSecSuccess) {
+            CFRelease(staticCode);
+            copy_nsstring([NSString stringWithFormat:@"nested bundle failed static Developer ID validation (OSStatus %d)", (int)st], err_buf, err_cap);
+            return (int32_t)st;
+        }
+
+        CFDictionaryRef signingInfo = NULL;
+        st = SecCodeCopySigningInformation(staticCode, kSecCSSigningInformation, &signingInfo);
+        if (st != errSecSuccess || !signingInfo) {
+            CFRelease(staticCode);
+            copy_nsstring([NSString stringWithFormat:@"SecCodeCopySigningInformation failed (OSStatus %d)", (int)st], err_buf, err_cap);
+            return (int32_t)st;
+        }
+
+        extract_signing_info_fields(
+            signingInfo,
+            bundle_id_out,
+            bundle_cap,
+            signing_id_out,
+            signing_cap,
+            team_id_out,
+            team_cap,
+            cdhash_out,
+            cdhash_cap,
+            flags_out,
+            0
+        );
+        CFRelease(signingInfo);
+        CFRelease(staticCode);
+        return 0;
+    }
+}
+
+// Read bounded argv for a running process PID via Darwin `KERN_PROCARGS2`, strictly parsed by
+// `argc`. Stops immediately after `argc` arguments and NEVER inspects or returns the environment
+// block. Caller must re-verify process start_time/ppid before and after this call and must NEVER
+// log or persist the returned argv bytes.
+//
+// Writes NUL-terminated argv strings sequentially into `out_buf` (capacity `out_cap`), setting
+// `*out_len` to total bytes written and `*out_argc` to argument count.
+// Returns 0 on success, non-zero on error/truncation/invalid layout.
+int32_t patmat_proc_read_argv(
+    int32_t pid,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    uint32_t *out_argc
+) {
+    static const size_t kMaxProcArgsBytes = 1024 * 1024;
+    static const int32_t kMaxProcArgc = 1024;
+
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (out_argc) {
+        *out_argc = 0;
+    }
+    if (pid <= 0 || !out_buf || out_cap == 0 || !out_len || !out_argc) {
+        return -1;
+    }
+
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
+    size_t needed = 0;
+    if (sysctl(mib, 3, NULL, &needed, NULL, 0) != 0 || needed < sizeof(int32_t)) {
+        return -1;
+    }
+
+    size_t raw_cap = needed;
+    if (raw_cap < kMaxProcArgsBytes) {
+        size_t headroom = kMaxProcArgsBytes - raw_cap;
+        raw_cap += (headroom < 4096) ? headroom : 4096;
+    } else {
+        raw_cap = kMaxProcArgsBytes;
+    }
+
+    uint8_t *raw = (uint8_t *)malloc(raw_cap);
+    if (!raw) {
+        return -1;
+    }
+
+    size_t actual = raw_cap;
+    int rc = sysctl(mib, 3, raw, &actual, NULL, 0);
+    if (rc != 0 || actual < sizeof(int32_t)) {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+
+    int32_t argc_val = 0;
+    memcpy(&argc_val, raw, sizeof(int32_t));
+    if (argc_val <= 0 || argc_val > kMaxProcArgc) {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+
+    // Skip exec_path string and trailing NUL alignment padding before argv[0].
+    size_t pos = sizeof(int32_t);
+    while (pos < actual && raw[pos] != '\0') {
+        pos++;
+    }
+    if (pos >= actual) {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+    while (pos < actual && raw[pos] == '\0') {
+        pos++;
+    }
+    if (pos >= actual) {
+        memset_s(raw, raw_cap, 0, raw_cap);
+        free(raw);
+        return -1;
+    }
+
+    // Parse strictly `argc_val` NUL-terminated argv strings; never touch envp.
+    size_t out_pos = 0;
+    for (int32_t i = 0; i < argc_val; i++) {
+        if (pos >= actual) {
+            memset_s(raw, raw_cap, 0, raw_cap);
+            free(raw);
+            memset_s(out_buf, out_cap, 0, out_cap);
+            return -1;
+        }
+        size_t start = pos;
+        while (pos < actual && raw[pos] != '\0') {
+            pos++;
+        }
+        if (pos >= actual) {
+            memset_s(raw, raw_cap, 0, raw_cap);
+            free(raw);
+            memset_s(out_buf, out_cap, 0, out_cap);
+            return -1;
+        }
+        size_t arg_len = pos - start;
+        if (arg_len + 1 > out_cap - out_pos) {
+            memset_s(raw, raw_cap, 0, raw_cap);
+            free(raw);
+            memset_s(out_buf, out_cap, 0, out_cap);
+            return -1;
+        }
+        if (arg_len > 0) {
+            memcpy(out_buf + out_pos, raw + start, arg_len);
+        }
+        out_buf[out_pos + arg_len] = '\0';
+        out_pos += arg_len + 1;
+        pos++; // Advance strictly one NUL byte (preserve empty argv entries).
+    }
+
+    memset_s(raw, raw_cap, 0, raw_cap);
+    free(raw);
+    *out_len = out_pos;
+    *out_argc = (uint32_t)argc_val;
+    return 0;
 }
