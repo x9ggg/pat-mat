@@ -17,11 +17,14 @@ pub mod acp;
 pub mod binding;
 pub mod lifecycle;
 
+use std::os::unix::io::RawFd;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, HostKind};
+use patmat_core::ids::validate_opaque_id;
 use patmat_host::{
     CallerEvidence, CardPatch, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
     HostResult, VerifiedInstance, WorkspaceSession,
@@ -35,7 +38,7 @@ use crate::daemon::dsh::binding::{normalize_endpoint, verify_caller_provenance};
 use crate::daemon::dsh::lifecycle::DshLaunchRequest;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
-use crate::sys::now_utc_ms;
+use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms};
 
 pub use lifecycle::{DshManager, DshReplyNotifyResult, run_dsh_bridge_cli};
 
@@ -272,6 +275,35 @@ pub enum SelftestDshAction {
         #[serde(default)]
         wait_seconds: u64,
     },
+    /// Strictly read-only per-`ask_id` waiter-count observation for selftest S4 verification
+    /// (Codex ruling #221). Enforces Q16 participant authorization (requester or recipient only).
+    AskWaiterCount {
+        ask_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+    },
+    /// Selftest-only participant-authenticated wait observation for an ask whose host delivery
+    /// was `unknown` AFTER attributed receipt was already verified on the responder (Codex ruling
+    /// #221). Ordinary `get_result` retains its immediate-return `delivery=unknown` semantics.
+    ObservePendingWait {
+        ask_id: String,
+        wait_seconds: u64,
+        attributed_receipt_verified: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+    },
 }
 
 fn default_prompt_timeout_secs() -> u64 {
@@ -281,6 +313,8 @@ fn default_prompt_timeout_secs() -> u64 {
 pub fn handle_selftest_dsh_rpc(
     state: &DaemonState,
     client_kind: ClientKind,
+    peer: PeerCreds,
+    peer_fd: RawFd,
     params: Value,
 ) -> Result<Value, RpcError> {
     if client_kind != ClientKind::Selftest {
@@ -405,9 +439,50 @@ pub fn handle_selftest_dsh_rpc(
             pane_id,
             ask_id,
             wait_seconds,
-        } => {
-            handle_dsh_get_result_readonly(state, host, &endpoint, &pane_id, &ask_id, wait_seconds)
-        }
+        } => handle_dsh_get_result_readonly(
+            state,
+            host,
+            &endpoint,
+            &pane_id,
+            &ask_id,
+            wait_seconds,
+            peer_fd,
+        ),
+        SelftestDshAction::AskWaiterCount {
+            ask_id,
+            caller,
+            host,
+            endpoint,
+            pane_id,
+        } => handle_selftest_ask_waiter_count(
+            state,
+            peer,
+            &ask_id,
+            caller.as_ref(),
+            host,
+            endpoint.as_deref(),
+            pane_id.as_deref(),
+        ),
+        SelftestDshAction::ObservePendingWait {
+            ask_id,
+            wait_seconds,
+            attributed_receipt_verified,
+            caller,
+            host,
+            endpoint,
+            pane_id,
+        } => handle_selftest_observe_pending_wait(
+            state,
+            peer,
+            peer_fd,
+            &ask_id,
+            wait_seconds,
+            attributed_receipt_verified,
+            caller.as_ref(),
+            host,
+            endpoint.as_deref(),
+            pane_id.as_deref(),
+        ),
     }
 }
 
@@ -469,7 +544,9 @@ fn handle_dsh_get_result_readonly(
     pane_id: &str,
     ask_id: &str,
     wait_seconds: u64,
+    peer_fd: RawFd,
 ) -> Result<Value, RpcError> {
+    validate_opaque_id(ask_id).map_err(|e| RpcError::application(&e))?;
     let Some(sess) = state.dsh.get_session(host, endpoint, pane_id) else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -539,10 +616,9 @@ fn handle_dsh_get_result_readonly(
             .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
     }
 
-    let _waiter_slot = state
-        .try_acquire_waiter_slot()
+    let sub = state
+        .enter_ask_wait(ask_id)
         .map_err(|e| RpcError::application(&e))?;
-    let sub = state.waiters.subscribe(ask_id);
     let deadline = Instant::now() + Duration::from_secs(capped_wait);
 
     loop {
@@ -589,6 +665,17 @@ fn handle_dsh_get_result_readonly(
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
         }
 
+        if is_peer_disconnected(peer_fd) {
+            // Client disconnected/cancelled: RAII drops `sub` and releases waiter slot cleanly
+            // WITHOUT cancelling or modifying the ask (matching `get_result.rs:356`).
+            return Err(RpcError::application(
+                &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
+                    .with_stage("wait")
+                    .with_host(host.as_str())
+                    .with_request_id(ask_id),
+            ));
+        }
+
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let mut record = persisted_to_request_record(&latest);
@@ -610,7 +697,354 @@ fn handle_dsh_get_result_readonly(
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
         }
 
-        let _ = sub.wait_timeout(seen_epoch, remaining.min(Duration::from_millis(100)));
+        let _ = sub.wait_timeout(seen_epoch, remaining.min(Duration::from_millis(50)));
+    }
+}
+
+/// Resolve an authenticated selftest participant (`instance_id`, `HostKind`) strictly read-only:
+/// either via a live daemon-held `dsh` binding OR via host adapter caller verification.
+fn resolve_selftest_participant_readonly(
+    state: &DaemonState,
+    peer: PeerCreds,
+    caller: Option<&CallerClaims>,
+    host: Option<HostKind>,
+    endpoint: Option<&str>,
+    pane_id: Option<&str>,
+) -> Result<(String, HostKind), RpcError> {
+    if let (Some(h), Some(ep), Some(pane)) = (host, endpoint, pane_id) {
+        let Some(sess) = state.dsh.get_session(h, ep, pane) else {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!("no live bound dsh instance on {} ({pane})", h.as_str()),
+                )
+                .with_stage("identity")
+                .with_host(h.as_str()),
+            ));
+        };
+        let binding = state
+            .dsh
+            .verify_live(state, &sess)
+            .map_err(|e| RpcError::application(&e))?;
+        return Ok((binding.instance_id, h));
+    }
+
+    let Some(claims) = caller else {
+        return Err(RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            "selftest observation requires either caller claims or (host, endpoint, pane_id)",
+        ));
+    };
+    let Some(host_kind) = claims.host else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotInHost,
+                "caller claims missing host for selftest observation",
+            )
+            .with_stage("identity"),
+        ));
+    };
+    let now = now_utc_ms();
+    let adapter = state.adapter(host_kind);
+    let identified = match identify_caller_if_dsh(state, claims, peer.pid, ClientKind::Selftest) {
+        Some(res) => res,
+        None => adapter.identify_caller(claims, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
+    let Some(caller_pane) = identified.pane_id.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                "caller pane could not be verified",
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let Some(caller_agent) = identified.agent.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("no verified agent is running in {caller_pane}"),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("caller in {caller_pane} lacks verified agent incarnation evidence"),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let store = state.store();
+    let Some(inst) = store
+        .find_matching_live_instance(
+            identified.session.host,
+            &identified.session.session_name,
+            &identified.session.endpoint,
+            &identified.session.host_generation,
+            &caller_pane,
+            &caller_agent.kind,
+            &caller_inc,
+            caller_agent.name.as_deref(),
+        )
+        .map_err(|e| RpcError::application(&e))?
+    else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "caller has no live recorded instance for this ask",
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    Ok((inst.instance_id, host_kind))
+}
+
+fn handle_selftest_ask_waiter_count(
+    state: &DaemonState,
+    peer: PeerCreds,
+    ask_id: &str,
+    caller: Option<&CallerClaims>,
+    host: Option<HostKind>,
+    endpoint: Option<&str>,
+    pane_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    validate_opaque_id(ask_id).map_err(|e| RpcError::application(&e))?;
+    let (caller_instance_id, host_kind) =
+        resolve_selftest_participant_readonly(state, peer, caller, host, endpoint, pane_id)?;
+
+    let ask = {
+        let store = state.store();
+        match store
+            .get_ask_record(ask_id)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            Some(rec) => rec,
+            None => {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::UnknownId,
+                        format!("ask {ask_id} has no durable request record."),
+                    )
+                    .with_stage("request")
+                    .with_host(host_kind.as_str())
+                    .with_request_id(ask_id),
+                ));
+            }
+        }
+    };
+
+    let is_requester = ask.from_type == "agent" && ask.from_id == caller_instance_id;
+    let is_recipient = ask.to_instance_id == caller_instance_id;
+    if !is_requester && !is_recipient {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "caller is not authorized to observe waiters for request {}.",
+                    ask.id
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str())
+            .with_request_id(&ask.id),
+        ));
+    }
+
+    let ask_waiters = state.waiters.waiter_count(&ask.id);
+    let active_waiters = state.active_waiters.load(Ordering::SeqCst);
+    let rec = persisted_to_request_record(&ask);
+    Ok(json!({
+        "ask_id": ask.id,
+        "ask_waiters": ask_waiters,
+        "active_waiters": active_waiters,
+        "answer": rec.answer,
+        "delivery": rec.delivery,
+        "has_reply": ask.reply.is_some(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_selftest_observe_pending_wait(
+    state: &DaemonState,
+    peer: PeerCreds,
+    peer_fd: RawFd,
+    ask_id: &str,
+    wait_seconds: u64,
+    attributed_receipt_verified: bool,
+    caller: Option<&CallerClaims>,
+    host: Option<HostKind>,
+    endpoint: Option<&str>,
+    pane_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    validate_opaque_id(ask_id).map_err(|e| RpcError::application(&e))?;
+    if !attributed_receipt_verified {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "observe_pending_wait requires attributed_receipt_verified=true before blocking on an ask",
+            )
+            .with_stage("input")
+            .with_request_id(ask_id),
+        ));
+    }
+    if wait_seconds == 0 {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "observe_pending_wait requires wait_seconds > 0",
+            )
+            .with_stage("input")
+            .with_request_id(ask_id),
+        ));
+    }
+
+    let (caller_instance_id, host_kind) =
+        resolve_selftest_participant_readonly(state, peer, caller, host, endpoint, pane_id)?;
+
+    let initial = {
+        let store = state.store();
+        match store
+            .get_ask_record(ask_id)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            Some(rec) => rec,
+            None => {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::UnknownId,
+                        format!("ask {ask_id} has no durable request record."),
+                    )
+                    .with_stage("request")
+                    .with_host(host_kind.as_str())
+                    .with_request_id(ask_id),
+                ));
+            }
+        }
+    };
+
+    let is_requester = initial.from_type == "agent" && initial.from_id == caller_instance_id;
+    let is_recipient = initial.to_instance_id == caller_instance_id;
+    if !is_requester && !is_recipient {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "caller is not authorized to observe request {}.",
+                    initial.id
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str())
+            .with_request_id(&initial.id),
+        ));
+    }
+
+    if initial.reply.is_some() || initial.delivery == "failed" {
+        let res = GetResultResult {
+            record: persisted_to_request_record(&initial),
+            error: None,
+        };
+        return serde_json::to_value(res)
+            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+    }
+
+    let capped_wait = wait_seconds.min(30);
+    let sub = state
+        .enter_ask_wait(ask_id)
+        .map_err(|e| RpcError::application(&e))?;
+    let deadline = Instant::now() + Duration::from_secs(capped_wait);
+
+    loop {
+        if state.is_stopping() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::DaemonStopping,
+                    format!("patmat daemon is shutting down while waiting for {ask_id}"),
+                )
+                .with_stage("daemon")
+                .with_host(host_kind.as_str())
+                .with_request_id(ask_id),
+            ));
+        }
+
+        let seen_epoch = sub.epoch();
+        let latest = {
+            let store = state.store();
+            match store
+                .get_ask_record(ask_id)
+                .map_err(|e| RpcError::application(&e))?
+            {
+                Some(rec) => rec,
+                None => {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::UnknownId,
+                            format!("ask {ask_id} has no durable request record."),
+                        )
+                        .with_stage("request")
+                        .with_host(host_kind.as_str())
+                        .with_request_id(ask_id),
+                    ));
+                }
+            }
+        };
+
+        if latest.reply.is_some() || latest.delivery == "failed" {
+            let res = GetResultResult {
+                record: persisted_to_request_record(&latest),
+                error: None,
+            };
+            return serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+        }
+
+        if is_peer_disconnected(peer_fd) {
+            return Err(RpcError::application(
+                &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
+                    .with_stage("wait")
+                    .with_host(host_kind.as_str())
+                    .with_request_id(ask_id),
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let mut record = persisted_to_request_record(&latest);
+            record.timed_out = true;
+            let err = PatmatError::new(
+                ErrorCode::WaitTimeout,
+                format!("Timed out after {capped_wait}s waiting for a reply to {ask_id}."),
+            )
+            .with_stage("wait")
+            .with_host(latest.to_host.as_str())
+            .with_request_id(&latest.id)
+            .with_operation_id(&latest.operation_id)
+            .with_delivery(if latest.delivery == "unknown" {
+                DeliveryCertainty::Unknown
+            } else {
+                DeliveryCertainty::Delivered
+            });
+            let res = GetResultResult {
+                record,
+                error: Some(err),
+            };
+            return serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+        }
+
+        let _ = sub.wait_timeout(seen_epoch, remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -655,6 +1089,12 @@ mod tests {
         let err = handle_selftest_dsh_rpc(
             &state,
             ClientKind::Selftest,
+            PeerCreds {
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+                pid: Some(std::process::id()),
+            },
+            -1,
             json!({
                 "action": "dsh_close",
                 "host": "herdr",

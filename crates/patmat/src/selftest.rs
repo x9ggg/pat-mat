@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -324,6 +325,41 @@ pub struct AcpScenarioEvidence {
     pub responder_state_transitions: Vec<AcpStateTransition>,
 }
 
+/// Structured stage evidence attached to Scenario 4 (`stop_waiter_reconnect`) reports
+/// (Codex ruling #221 / `ruling_seq220.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S4ScenarioEvidence {
+    pub hold_receipt_observed: bool,
+    pub hold_pending_verified: bool,
+    pub waiter_observation_mode: String,
+    pub ask_waiter_count_before: usize,
+    pub ask_waiter_count_armed: usize,
+    pub ask_waiter_count_after_cancel: usize,
+    pub global_waiters_before: usize,
+    pub global_waiters_armed: usize,
+    pub global_waiters_after_cancel: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiter_armed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiter_cancelled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_sent_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_saved_at_ms: Option<i64>,
+    pub client_cancelled: bool,
+    pub daemon_released: bool,
+    pub pending_after_cancel: bool,
+    pub release_submitted: bool,
+    pub reconnect_sha256_match: bool,
+    pub cross_check_sha256_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_id_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_id_after: Option<String>,
+}
+
 /// Per-scenario structured evidence report (rulings Q27).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioReport {
@@ -355,6 +391,8 @@ pub struct ScenarioReport {
     pub observation_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_evidence: Option<AcpScenarioEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s4_evidence: Option<S4ScenarioEvidence>,
     pub duration_ms: u64,
 }
 
@@ -1472,6 +1510,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         reply_order: None,
         observation_source: obs.map(str::to_string),
         acp_evidence: None,
+        s4_evidence: None,
         duration_ms: input.duration_ms,
     };
 
@@ -1683,6 +1722,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         reply_order: None,
         observation_source: Some(obs_source.to_string()),
         acp_evidence: None,
+        s4_evidence: None,
         duration_ms: input.duration_ms,
     }
 }
@@ -2171,6 +2211,17 @@ struct AgentSlot {
     location: String,
 }
 
+/// Read-only daemon snapshot of active waiters for one ask ID (Codex ruling #221).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AskWaiterCountSnapshot {
+    ask_id: String,
+    ask_waiters: usize,
+    active_waiters: usize,
+    answer: String,
+    delivery: String,
+    has_reply: bool,
+}
+
 /// Host-specific lifecycle & screen inspection interface implemented for `herdr`, `hc`, and `dsh`.
 trait IsolatedHostEnv: Sync {
     fn setup_three_agents(
@@ -2240,6 +2291,54 @@ trait IsolatedHostEnv: Sync {
         };
         client.call_cancellable(
             "get_result",
+            &params,
+            Duration::from_secs(wait_seconds.saturating_add(5)),
+            Some(cancel),
+            || false,
+        )
+    }
+
+    /// Read-only per-`ask_id` waiter-count observation for S4 (Codex ruling #221).
+    fn observe_ask_waiter_count(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+    ) -> Result<AskWaiterCountSnapshot, PatmatError> {
+        let mut client = DaemonClient::connect_existing(paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "ask_waiter_count",
+            "ask_id": ask_id,
+            "caller": slot.claims,
+        });
+        client.call_with_timeout("selftest", &params, Duration::from_secs(5))
+    }
+
+    /// Selftest-only participant-authenticated cancellable wait observation for an ask whose
+    /// delivery was `unknown` AFTER attributed receipt was verified on the responder (Codex ruling
+    /// #221). Ordinary `get_result` keeps its immediate-return `delivery=unknown` semantics.
+    fn observe_unknown_wait_cancellable(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+        wait_seconds: u64,
+        attributed_receipt_verified: bool,
+        cancel: &CancelToken,
+    ) -> CancellableCall<GetResultResult> {
+        let mut client = match DaemonClient::connect_existing(paths, ClientKind::Selftest) {
+            Ok(c) => c,
+            Err(e) => return CancellableCall::Err(e),
+        };
+        let params = json!({
+            "action": "observe_pending_wait",
+            "ask_id": ask_id,
+            "wait_seconds": wait_seconds,
+            "attributed_receipt_verified": attributed_receipt_verified,
+            "caller": slot.claims,
+        });
+        client.call_cancellable(
+            "selftest",
             &params,
             Duration::from_secs(wait_seconds.saturating_add(5)),
             Some(cancel),
@@ -2381,6 +2480,7 @@ fn run_four_scenarios(
                 "host_idle_barrier".to_string()
             }),
             acp_evidence: None,
+            s4_evidence: None,
             duration_ms: 0,
         }
     };
@@ -2427,6 +2527,7 @@ fn run_four_scenarios(
                 reply_order: None,
                 observation_source: Some("verified_host_screen_runtime_block".to_string()),
                 acp_evidence: None,
+                s4_evidence: None,
                 duration_ms: 0,
             };
         return vec![
@@ -2675,6 +2776,7 @@ fn run_real_bidirectional_scenario(
                 reply_order: None,
                 observation_source: Some("daemon_dsh_acp_idle_barrier".to_string()),
                 acp_evidence: None,
+                s4_evidence: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -2728,6 +2830,7 @@ fn run_real_bidirectional_scenario(
                 "none".to_string()
             }),
             acp_evidence: None,
+            s4_evidence: None,
             duration_ms: started.elapsed().as_millis() as u64,
         };
     }
@@ -2769,6 +2872,7 @@ fn run_real_bidirectional_scenario(
                 reply_order: None,
                 observation_source: Some("verified_host_screen_runtime_block".to_string()),
                 acp_evidence: None,
+                s4_evidence: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -3273,6 +3377,7 @@ fn run_scenario_3_concurrent(
                 "verified_host_screen_and_daemon_record".to_string()
             }),
             acp_evidence: None,
+            s4_evidence: None,
             duration_ms: started.elapsed().as_millis() as u64,
         }
     };
@@ -3814,6 +3919,7 @@ fn run_scenario_3_concurrent(
             "verified_host_screen_and_daemon_record".to_string()
         }),
         acp_evidence,
+        s4_evidence: None,
         duration_ms: started.elapsed().as_millis() as u64,
     }
 }
@@ -3874,6 +3980,50 @@ fn wait_for_responder_receipt(
     check_once()
 }
 
+/// Verify that a bound ACP responder received a fresh HOLD ask prompt (`prompt_id > before_max`)
+/// matching `[pat&mat ask <ask_id>]` and `marker` in the SAME ACP session, that the HOLD turn
+/// ended (`turn_ended`), and that the session returned to `idle` with `pending_notifications == 0`
+/// (Codex ruling #221 / `ruling_seq220.md`).
+pub fn verify_acp_hold_turn_completed(
+    before: &AcpTranscriptSnapshot,
+    now: &AcpTranscriptSnapshot,
+    ask_id: &str,
+    marker: &str,
+) -> bool {
+    if now.session_id != before.session_id {
+        return false;
+    }
+    if now.status != "idle" || now.inflight_prompt_id.is_some() || now.pending_notifications != 0 {
+        return false;
+    }
+    let before_max_prompt_id = before
+        .delivered_prompt_records
+        .iter()
+        .map(|r| r.prompt_id)
+        .max()
+        .unwrap_or(0);
+    let ask_header = format!("[pat&mat ask {ask_id}]");
+    let matching_prompt = now.delivered_prompt_records.iter().find(|r| {
+        r.prompt_id > before_max_prompt_id
+            && r.text.contains(&ask_header)
+            && r.text.contains(marker)
+    });
+    let Some(prompt_rec) = matching_prompt else {
+        return false;
+    };
+    prompt_rec.execution == "turn_ended"
+        || now
+            .state_transitions
+            .iter()
+            .any(|t| t.state == "turn_ended" && t.prompt_id == Some(prompt_rec.prompt_id))
+}
+
+fn current_daemon_id(paths: &RuntimePaths) -> Option<String> {
+    DaemonClient::connect_existing(paths, ClientKind::Selftest)
+        .ok()
+        .map(|c| c.hello().daemon_id.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_scenario_4_stop_waiter(
     run_id: &str,
@@ -3886,79 +4036,605 @@ fn run_scenario_4_stop_waiter(
     timeout: Duration,
 ) -> ScenarioReport {
     let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     let marker = make_marker(run_id, "s4", "a2r", nonce);
     let reply_token = make_reply_token(run_id, "s4", &generate_nonce());
+    let target_label = format!(
+        "{}/{}@{}",
+        agents.session_label, agents.resp.name, agents.resp.pane_id
+    );
 
+    let daemon_id_before = current_daemon_id(paths);
     let acp_a_before = env.acp_snapshot(paths, &agents.init_a);
+    let acp_b_before = env.acp_snapshot(paths, &agents.init_b);
     let acp_resp_before = env.acp_snapshot(paths, &agents.resp);
     let is_acp = acp_a_before.is_some();
 
     let screen_a_before = env.read_screen(&agents.init_a).unwrap_or_default();
     let screen_b_before = env.read_screen(&agents.init_b).unwrap_or_default();
+    let screen_resp_before = env.read_screen(&agents.resp).unwrap_or_default();
     let reply_how = build_reply_instruction(transport, patmat_wrapper);
 
-    let body = format!(
-        "Selftest S4 marker {marker}. Please reply once to this ask with exact token {reply_token} {reply_how}, then END THIS TURN immediately."
+    let mut s4_ev = S4ScenarioEvidence {
+        daemon_id_before: daemon_id_before.clone(),
+        ..S4ScenarioEvidence::default()
+    };
+
+    let build_acp_ev = |ask_id: Option<&str>,
+                        event1_pid: Option<u64>,
+                        notif_state: Option<String>|
+     -> Option<AcpScenarioEvidence> {
+        if !is_acp {
+            return None;
+        }
+        let a_after = env.acp_snapshot(paths, &agents.init_a);
+        let resp_after = env.acp_snapshot(paths, &agents.resp);
+        Some(AcpScenarioEvidence {
+            requester_acp_session_id: a_after
+                .as_ref()
+                .or(acp_a_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            responder_acp_session_id: resp_after
+                .as_ref()
+                .or(acp_resp_before.as_ref())
+                .map(|s| s.session_id.clone()),
+            event1_prompt_id: event1_pid,
+            event2_prompt_id: None,
+            notification_state: notif_state,
+            notification_duration_ms: None,
+            attempted_ask_ids: ask_id.map(|id| vec![id.to_string()]).unwrap_or_default(),
+            requester_state_transitions: a_after.map(|s| s.state_transitions).unwrap_or_default(),
+            responder_state_transitions: resp_after
+                .map(|s| s.state_transitions)
+                .unwrap_or_default(),
+        })
+    };
+
+    let fail_s4 = |reason: &str,
+                   msg: String,
+                   ask_id: Option<String>,
+                   delivery_state: Option<String>,
+                   ev: S4ScenarioEvidence|
+     -> ScenarioReport {
+        let acp_ev = build_acp_ev(ask_id.as_deref(), None, None);
+        ScenarioReport {
+            name: "stop_waiter_reconnect".to_string(),
+            status: SelftestStatus::Fail,
+            reason_code: Some(reason.to_string()),
+            message: Some(msg),
+            marker: marker.clone(),
+            ask_id,
+            secondary_ask_id: None,
+            expected_target: Some(target_label.clone()),
+            observed_target: None,
+            delivery_state,
+            first_reply_location: None,
+            requery_location: None,
+            secondary_first_reply_location: None,
+            secondary_requery_location: None,
+            reply_sha256: None,
+            secondary_reply_sha256: None,
+            reply_order: None,
+            observation_source: Some(if is_acp {
+                "verified_dsh_acp_events_and_daemon_record".to_string()
+            } else {
+                "verified_host_screen_and_daemon_record".to_string()
+            }),
+            acp_evidence: acp_ev,
+            s4_evidence: Some(ev),
+            duration_ms: started.elapsed().as_millis() as u64,
+        }
+    };
+
+    // =========================================================================
+    // Stage 1 (Codex ruling #221 / `ruling_seq220.md`): S4-HOLD -> Arm -> Cancel
+    // - Submit HOLD ask with NO reply token.
+    // - Confirm attributed responder receipt, pending ask identity, and (for ACP)
+    //   HOLD turn ended + same session idle + pending_notifications == 0.
+    // - Start bounded cancellable waiter; confirm daemon per-ask waiter 0 -> 1.
+    // - Explicitly cancel; confirm client cancelled AND daemon released 1 -> 0.
+    // - Record `waiter_cancelled_at` STRICTLY AFTER daemon release confirmation.
+    // - Re-read original ask still pending.
+    // =========================================================================
+    let subj = format!("selftest-s4-{}", &run_id[..run_id.len().min(11)]);
+    let hold_body = format!(
+        "Selftest S4-HOLD. Run {run_id}. Marker {marker}. \
+         Print HOLD_ACK <ask_id> {marker} on its own line (replacing <ask_id> with this ask's ID), \
+         do NOT call reply yet, wait for S4-RELEASE with the same run ID, and END THIS TURN immediately \
+         without replying or calling any tools."
     );
-    let submit_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+    let submit_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
     let ask_id = match env.submit_selftest_ask(
         paths,
         &agents.init_a,
         &agents.resp,
-        format!("selftest-s4-{}", &run_id[..run_id.len().min(11)]),
-        body,
+        subj,
+        hold_body,
         submit_deadline,
     ) {
         Ok(id) => id,
         Err(err) => {
-            return ScenarioReport {
-                name: "stop_waiter_reconnect".to_string(),
-                status: SelftestStatus::Fail,
-                reason_code: Some(err.code.as_str().to_string()),
-                message: Some(format!("Failed to submit S4 ask: {}", err.message)),
-                marker,
-                ask_id: None,
-                secondary_ask_id: None,
-                expected_target: Some(format!(
-                    "{}/{}@{}",
-                    agents.session_label, agents.resp.name, agents.resp.pane_id
-                )),
-                observed_target: None,
-                delivery_state: None,
-                first_reply_location: None,
-                requery_location: None,
-                secondary_first_reply_location: None,
-                secondary_requery_location: None,
-                reply_sha256: None,
-                secondary_reply_sha256: None,
-                reply_order: None,
-                observation_source: Some(if is_acp {
-                    "daemon_dsh_acp".to_string()
-                } else {
-                    "none".to_string()
-                }),
-                acp_evidence: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-            };
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                err.code.as_str(),
+                format!("Failed to submit S4 Stage 1 (HOLD) ask: {}", err.message),
+                None,
+                None,
+                s4_ev,
+            );
         }
     };
 
-    // Stop an active waiter BEFORE the reply arrives (rulings Q27 scenario 4 & #205 B3).
-    let cancel = CancelToken::new();
-    let cancel_bg = cancel.clone();
-    let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
-        cancel_bg.cancel();
-    });
-    let waiter_cancelled = matches!(
-        env.observe_get_result_cancellable(paths, &agents.init_a, &ask_id, 15, &cancel),
-        CancellableCall::Cancelled
-    );
-    let cancel_done_ms = now_utc_ms();
-    let _ = stopper.join();
+    // Fail fast if HOLD delivery deterministically failed.
+    if let Ok(rec_check) = env.observe_get_result(paths, &agents.init_a, &ask_id, 0) {
+        if rec_check.record.delivery == "failed" {
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                "s4_hold_delivery_failed",
+                format!(
+                    "S4 Stage 1 HOLD ({ask_id}) failed deterministic delivery to responder {}",
+                    agents.resp.location
+                ),
+                Some(ask_id),
+                Some(rec_check.record.delivery),
+                s4_ev,
+            );
+        }
+    }
 
-    // Reconnect with a fresh IPC client and wait for the saved reply!
-    let deadline = Instant::now() + timeout;
+    // 1a. Verify attributed receipt of S4-HOLD on responder (reusing S3 wrap-resilient check).
+    let receipt_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
+    let hold_receipt_observed = wait_for_responder_receipt(
+        env,
+        paths,
+        &agents.resp,
+        &screen_resp_before,
+        acp_resp_before.as_ref(),
+        &ask_id,
+        &marker,
+        receipt_deadline,
+    );
+    s4_ev.hold_receipt_observed = hold_receipt_observed;
+    if !hold_receipt_observed {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_hold_receipt_missing",
+            format!(
+                "S4 Stage 1 HOLD ({ask_id}) attributed receipt was not observed on responder {}",
+                agents.resp.location
+            ),
+            Some(ask_id),
+            None,
+            s4_ev,
+        );
+    }
+
+    // 1b. For ACP, confirm HOLD prompt turn ended, same session, idle, pending_notifications==0.
+    let mut acp_hold_turn_completed = !is_acp;
+    if let Some(ref resp_before) = acp_resp_before {
+        let idle_deadline = deadline.min(Instant::now() + Duration::from_secs(25));
+        while Instant::now() < idle_deadline {
+            if let Some(now_snap) = env.acp_snapshot(paths, &agents.resp) {
+                if verify_acp_hold_turn_completed(resp_before, &now_snap, &ask_id, &marker) {
+                    acp_hold_turn_completed = true;
+                    break;
+                }
+                if now_snap.session_id != resp_before.session_id
+                    || now_snap.status == "exited"
+                    || now_snap.status == "blocked"
+                {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        if !acp_hold_turn_completed {
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                "s4_acp_hold_not_idle",
+                format!(
+                    "S4 ACP responder {} did not finish HOLD turn cleanly into idle with 0 pending notifications ({ask_id})",
+                    agents.resp.location
+                ),
+                Some(ask_id),
+                None,
+                s4_ev,
+            );
+        }
+        if let Some(ref a_before) = acp_a_before {
+            let req_idle_dl = deadline.min(Instant::now() + Duration::from_secs(25));
+            let req_ok = env.wait_until_slot_idle(paths, &agents.init_a, req_idle_dl)
+                && env
+                    .acp_snapshot(paths, &agents.init_a)
+                    .is_some_and(|s| s.session_id == a_before.session_id);
+            if !req_ok {
+                s4_ev.daemon_id_after = current_daemon_id(paths);
+                return fail_s4(
+                    "s4_acp_requester_not_idle",
+                    format!(
+                        "S4 ACP requester {} did not remain idle in original session after HOLD ({ask_id})",
+                        agents.init_a.location
+                    ),
+                    Some(ask_id),
+                    None,
+                    s4_ev,
+                );
+            }
+        }
+    }
+
+    // 1c. Verify durable HOLD ask identity and `answer == "pending" && reply.is_none()`.
+    let rec_hold = match env.observe_get_result(paths, &agents.init_a, &ask_id, 0) {
+        Ok(res) => res.record,
+        Err(err) => {
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                "s4_hold_record_missing",
+                format!(
+                    "S4 Stage 1 HOLD ({ask_id}) record read failed: {}",
+                    err.message
+                ),
+                Some(ask_id),
+                None,
+                s4_ev,
+            );
+        }
+    };
+    if rec_hold.id != ask_id
+        || rec_hold.from.pane_id.as_deref() != Some(agents.init_a.pane_id.as_str())
+        || rec_hold.to.pane_id != agents.resp.pane_id
+    {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_hold_identity_mismatch",
+            format!(
+                "S4 HOLD ({ask_id}) identity mismatch: from={:?} to={} expected ({}, {})",
+                rec_hold.from.pane_id,
+                rec_hold.to.pane_id,
+                agents.init_a.pane_id,
+                agents.resp.pane_id
+            ),
+            Some(ask_id),
+            Some(rec_hold.delivery),
+            s4_ev,
+        );
+    }
+    if rec_hold.answer != "pending" || rec_hold.reply.is_some() {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_answered_before_cancel",
+            format!(
+                "S4 Stage 1 HOLD ({ask_id}) was answered prematurely before waiter arming/cancellation (answer={})",
+                rec_hold.answer
+            ),
+            Some(ask_id),
+            Some(rec_hold.delivery),
+            s4_ev,
+        );
+    }
+    s4_ev.hold_pending_verified = true;
+    let expected_from_instance_id = rec_hold.from.id.clone();
+    let expected_to_instance_id = rec_hold.to.instance_id.clone();
+
+    // 1d. Read baseline per-`ask_id` waiter count (MUST be 0 before arming).
+    let baseline_waiters = match env.observe_ask_waiter_count(paths, &agents.init_a, &ask_id) {
+        Ok(snap) => snap,
+        Err(err) => {
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                "s4_waiter_observe_failed",
+                format!(
+                    "S4 failed to observe baseline waiter count for {ask_id}: {}",
+                    err.message
+                ),
+                Some(ask_id),
+                Some(rec_hold.delivery),
+                s4_ev,
+            );
+        }
+    };
+    s4_ev.ask_waiter_count_before = baseline_waiters.ask_waiters;
+    s4_ev.global_waiters_before = baseline_waiters.active_waiters;
+    if baseline_waiters.ask_waiters != 0 {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_unexpected_preexisting_waiter",
+            format!(
+                "S4 expected 0 baseline waiters for {ask_id}, observed {}",
+                baseline_waiters.ask_waiters
+            ),
+            Some(ask_id),
+            Some(rec_hold.delivery),
+            s4_ev,
+        );
+    }
+
+    // 1e. Start bounded cancellable waiter in a scoped background thread, confirm daemon
+    //     subscription 0 -> 1, explicitly cancel, confirm client cancellation + daemon release
+    //     1 -> 0, and record `waiter_cancelled_at` strictly AFTER daemon release!
+    let use_unknown_wait_path = rec_hold.delivery == "unknown";
+    s4_ev.waiter_observation_mode = if use_unknown_wait_path {
+        "selftest_unknown_wait".to_string()
+    } else if is_acp {
+        "dsh_get_result".to_string()
+    } else {
+        "ordinary_get_result".to_string()
+    };
+
+    let cancel = CancelToken::new();
+    let waiter_finished = AtomicBool::new(false);
+    let mut waiter_armed_mono: Option<Instant> = None;
+    let mut cancellation_confirmed_mono: Option<Instant> = None;
+    let mut waiter_outcome: Option<CancellableCall<GetResultResult>> = None;
+
+    thread::scope(|s| {
+        let cancel_ref = &cancel;
+        let finished_ref = &waiter_finished;
+        let ask_id_ref = &ask_id;
+        let waiter_handle = s.spawn(move || {
+            let outcome = if use_unknown_wait_path {
+                env.observe_unknown_wait_cancellable(
+                    paths,
+                    &agents.init_a,
+                    ask_id_ref,
+                    15,
+                    hold_receipt_observed,
+                    cancel_ref,
+                )
+            } else {
+                env.observe_get_result_cancellable(
+                    paths,
+                    &agents.init_a,
+                    ask_id_ref,
+                    15,
+                    cancel_ref,
+                )
+            };
+            finished_ref.store(true, Ordering::SeqCst);
+            outcome
+        });
+
+        // Wait until daemon confirms per-ask waiter count 0 -> 1 (bounded; never sleeps blindly!).
+        let arm_deadline = deadline.min(Instant::now() + Duration::from_secs(6));
+        while Instant::now() < arm_deadline {
+            if let Ok(snap) = env.observe_ask_waiter_count(paths, &agents.init_a, &ask_id) {
+                if snap.ask_waiters >= 1 {
+                    s4_ev.ask_waiter_count_armed = snap.ask_waiters;
+                    s4_ev.global_waiters_armed = snap.active_waiters;
+                    waiter_armed_mono = Some(Instant::now());
+                    s4_ev.waiter_armed_at_ms = Some(now_utc_ms());
+                    break;
+                }
+            }
+            if waiter_finished.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Trigger explicit cancellation ONLY AFTER confirming the daemon armed the waiter (or to
+        // clean up the waiter thread if arming failed).
+        if waiter_armed_mono.is_some() {
+            s4_ev.cancel_requested_at_ms = Some(now_utc_ms());
+        }
+        cancel.cancel();
+
+        if let Ok(out) = waiter_handle.join() {
+            waiter_outcome = Some(out);
+        }
+
+        // Wait for daemon to confirm waiter release 1 -> 0 before recording `waiter_cancelled_at`!
+        if waiter_armed_mono.is_some() {
+            let rel_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+            while Instant::now() < rel_deadline {
+                if let Ok(snap) = env.observe_ask_waiter_count(paths, &agents.init_a, &ask_id) {
+                    s4_ev.ask_waiter_count_after_cancel = snap.ask_waiters;
+                    s4_ev.global_waiters_after_cancel = snap.active_waiters;
+                    if snap.ask_waiters == 0 {
+                        s4_ev.daemon_released = true;
+                        cancellation_confirmed_mono = Some(Instant::now());
+                        s4_ev.waiter_cancelled_at_ms = Some(now_utc_ms());
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+
+    s4_ev.client_cancelled = matches!(waiter_outcome, Some(CancellableCall::Cancelled));
+
+    // Check Stage 1 arming / cancellation / daemon release / post-cancel pending invariants
+    // BEFORE Stage 2 is allowed to send RELEASE!
+    if waiter_armed_mono.is_none() || s4_ev.ask_waiter_count_armed != 1 {
+        let after_early = env
+            .observe_get_result(paths, &agents.init_a, &ask_id, 0)
+            .ok()
+            .map(|r| r.record);
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        if after_early
+            .as_ref()
+            .is_some_and(|r| r.answer != "pending" || r.reply.is_some())
+        {
+            return fail_s4(
+                "s4_answered_before_cancel",
+                format!(
+                    "S4 ask {ask_id} was answered before the waiter could be armed on the daemon"
+                ),
+                Some(ask_id),
+                Some(rec_hold.delivery),
+                s4_ev,
+            );
+        }
+        return fail_s4(
+            "s4_waiter_not_armed",
+            format!(
+                "S4 failed to confirm daemon waiter subscription 0 -> 1 for {ask_id} (mode={}, armed={})",
+                s4_ev.waiter_observation_mode, s4_ev.ask_waiter_count_armed
+            ),
+            Some(ask_id),
+            Some(rec_hold.delivery),
+            s4_ev,
+        );
+    }
+
+    if !s4_ev.client_cancelled {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        let answered = matches!(
+            waiter_outcome,
+            Some(CancellableCall::Ok(ref r)) if r.record.reply.is_some()
+        );
+        return fail_s4(
+            if answered {
+                "s4_answered_before_cancel"
+            } else {
+                "s4_waiter_not_cancelled"
+            },
+            format!(
+                "S4 waiter did not terminate via explicit cancellation for {ask_id} (answered={answered})"
+            ),
+            Some(ask_id),
+            Some(rec_hold.delivery),
+            s4_ev,
+        );
+    }
+
+    if !s4_ev.daemon_released || s4_ev.ask_waiter_count_after_cancel != 0 {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_waiter_not_released",
+            format!(
+                "S4 daemon did not release waiter 1 -> 0 after client cancellation for {ask_id} (remaining={})",
+                s4_ev.ask_waiter_count_after_cancel
+            ),
+            Some(ask_id),
+            Some(rec_hold.delivery),
+            s4_ev,
+        );
+    }
+
+    // 1f. Re-read original ask AFTER daemon waiter release; MUST still be pending!
+    let rec_after_cancel = match env.observe_get_result(paths, &agents.init_a, &ask_id, 0) {
+        Ok(res) => res.record,
+        Err(err) => {
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                "s4_post_cancel_read_failed",
+                format!(
+                    "S4 failed to re-read {ask_id} after waiter cancellation: {}",
+                    err.message
+                ),
+                Some(ask_id),
+                Some(rec_hold.delivery),
+                s4_ev,
+            );
+        }
+    };
+    if rec_after_cancel.answer != "pending"
+        || rec_after_cancel.reply.is_some()
+        || rec_after_cancel.id != ask_id
+        || rec_after_cancel.from.id != expected_from_instance_id
+        || rec_after_cancel.to.instance_id != expected_to_instance_id
+    {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_answered_before_cancel",
+            format!(
+                "S4 ask {ask_id} did not remain pending after waiter release (answer={}, has_reply={})",
+                rec_after_cancel.answer,
+                rec_after_cancel.reply.is_some()
+            ),
+            Some(ask_id),
+            Some(rec_after_cancel.delivery),
+            s4_ev,
+        );
+    }
+    s4_ev.pending_after_cancel = true;
+
+    // Advance past the 1ms UTC millisecond tick of `waiter_cancelled_at_ms` before sending
+    // Stage 2 RELEASE so fast responders cannot tie on the same UTC millisecond.
+    if let Some(cancel_ms) = s4_ev.waiter_cancelled_at_ms {
+        while now_utc_ms() <= cancel_ms {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // =========================================================================
+    // Stage 2 (Codex ruling #221 / `ruling_seq220.md`): S4-RELEASE -> Late Reply -> Reconnect
+    // - Executed ONLY after ALL Stage 1 invariants succeeded!
+    // - Deliver explicit `S4-RELEASE` with original `ask_id`, `marker`, and unique `reply_token`
+    //   to the original responder (bound ACP for `dsh`, zero pane input; retry pre-write `Busy` only).
+    // - Reconnect on a fresh IPC connection to retrieve the saved reply + second fresh zero-wait
+    //   cross-check + Event 1 delivery + zero cross-wire verification.
+    // =========================================================================
+    if env.is_single_inflight() {
+        let idle_dl = deadline.min(Instant::now() + Duration::from_secs(20));
+        if !env.wait_until_slot_idle(paths, &agents.resp, idle_dl) {
+            s4_ev.daemon_id_after = current_daemon_id(paths);
+            return fail_s4(
+                "s4_responder_busy_before_release",
+                format!(
+                    "S4 responder {} was not idle before Stage 2 RELEASE ({ask_id})",
+                    agents.resp.location
+                ),
+                Some(ask_id),
+                Some(rec_after_cancel.delivery),
+                s4_ev,
+            );
+        }
+    }
+
+    let release_prompt = format!(
+        "Selftest S4-RELEASE. Run {run_id}. \
+         Reply once now to the previously held S4 ask ID {ask_id} (marker {marker}) with exact token {reply_token} {reply_how}, \
+         then END THIS TURN immediately. Do not mix tokens."
+    );
+    let release_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+    let mut release_err: Option<PatmatError> = None;
+    let mut release_sent_mono: Option<Instant> = None;
+    while Instant::now() < release_deadline {
+        let attempt_mono = Instant::now();
+        let attempt_ms = now_utc_ms();
+        match env.send_user_prompt(&agents.resp, &release_prompt) {
+            Ok(()) => {
+                release_sent_mono = Some(attempt_mono);
+                s4_ev.release_sent_at_ms = Some(attempt_ms);
+                s4_ev.release_submitted = true;
+                break;
+            }
+            Err(e) if e.code == ErrorCode::Busy => {
+                // Definite pre-write admission rejection (`acp_session_busy`): safe to wait & retry.
+                release_err = Some(e);
+                let _ = env.wait_until_slot_idle(
+                    paths,
+                    &agents.resp,
+                    release_deadline.min(Instant::now() + Duration::from_secs(5)),
+                );
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                release_err = Some(e);
+                break;
+            }
+        }
+    }
+    if !s4_ev.release_submitted {
+        s4_ev.daemon_id_after = current_daemon_id(paths);
+        return fail_s4(
+            "s4_release_failed",
+            format!(
+                "Failed to deliver S4 Stage 2 RELEASE for {ask_id}: {}",
+                release_err
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "timed out waiting for idle responder".to_string())
+            ),
+            Some(ask_id),
+            Some(rec_after_cancel.delivery),
+            s4_ev,
+        );
+    }
+
+    // Reconnect with a fresh IPC connection and wait for the saved reply!
     let record = wait_for_answer(env, paths, &agents.init_a, &ask_id, deadline);
 
     let mut event1_prompt_id: Option<u64> = None;
@@ -4003,10 +4679,66 @@ fn run_scenario_4_stop_waiter(
         &screen_b_before,
         &env.read_screen(&agents.init_b).unwrap_or_default(),
     );
+    let acp_b_cross_wire = match (&acp_b_before, env.acp_snapshot(paths, &agents.init_b)) {
+        (Some(before_b), Some(after_b)) => {
+            let max_before = before_b
+                .delivered_prompt_records
+                .iter()
+                .map(|r| r.prompt_id)
+                .max()
+                .unwrap_or(0);
+            after_b.delivered_prompt_records.iter().any(|r| {
+                r.prompt_id > max_before
+                    && (r.text.contains(&ask_id) || r.text.contains(&reply_token))
+            })
+        }
+        _ => false,
+    };
+    let cross_wire_detected = acp_b_cross_wire
+        || contains_token_wrap_resilient(&screen_b_delta, &ask_id)
+        || contains_token_wrap_resilient(&screen_b_delta, &reply_token);
+    let event1_verified = if is_acp {
+        event1_prompt_id.is_some()
+    } else {
+        screen_contains_delivered_reply(&screen_a_delta, &ask_id, &reply_token)
+    };
+
+    // Second zero-wait cross-check on a separate fresh IPC connection!
     let requery = env
         .observe_get_result(paths, &agents.init_a, &ask_id, 0)
         .ok()
         .map(|r| r.record);
+    let daemon_id_after = current_daemon_id(paths);
+    s4_ev.daemon_id_after = daemon_id_after.clone();
+    s4_ev.reply_saved_at_ms = record
+        .as_ref()
+        .and_then(|r| r.reply.as_ref())
+        .map(|rep| rep.saved_at);
+    let rec_sha = record
+        .as_ref()
+        .and_then(|r| r.reply.as_ref())
+        .map(|rep| sha256_normalized(&rep.body));
+    let req_sha = requery
+        .as_ref()
+        .and_then(|r| r.reply.as_ref())
+        .map(|rep| sha256_normalized(&rep.body));
+    s4_ev.reconnect_sha256_match = rec_sha.is_some();
+    s4_ev.cross_check_sha256_match = rec_sha.is_some() && rec_sha == req_sha;
+
+    let acp_a_after = env.acp_snapshot(paths, &agents.init_a);
+    let acp_resp_after = env.acp_snapshot(paths, &agents.resp);
+    let acp_session_preserved = if is_acp {
+        acp_a_before
+            .as_ref()
+            .zip(acp_a_after.as_ref())
+            .is_some_and(|(b, a)| b.session_id == a.session_id)
+            && acp_resp_before
+                .as_ref()
+                .zip(acp_resp_after.as_ref())
+                .is_some_and(|(b, a)| b.session_id == a.session_id)
+    } else {
+        true
+    };
 
     let mut rep = evaluate_round_trip(&RoundTripCheckInput {
         scenario_name: "stop_waiter_reconnect",
@@ -4015,10 +4747,7 @@ fn run_scenario_4_stop_waiter(
         forbidden_tokens: &[],
         expected_requester_pane: &agents.init_a.pane_id,
         expected_target_pane: &agents.resp.pane_id,
-        expected_target_label: &format!(
-            "{}/{}@{}",
-            agents.session_label, agents.resp.name, agents.resp.pane_id
-        ),
+        expected_target_label: &target_label,
         expected_requester_location: &agents.init_a.location,
         daemon_record: record.as_ref(),
         requery_record: requery.as_ref(),
@@ -4029,20 +4758,15 @@ fn run_scenario_4_stop_waiter(
         client_requery_location: None,
         duration_ms: started.elapsed().as_millis() as u64,
     });
-    let reply_saved_after_cancel = record
-        .as_ref()
-        .and_then(|r| r.reply.as_ref())
-        .is_some_and(|r| r.saved_at >= cancel_done_ms);
+
     if is_acp {
-        let a_after = env.acp_snapshot(paths, &agents.init_a);
-        let resp_after = env.acp_snapshot(paths, &agents.resp);
         rep.observation_source = Some("verified_dsh_acp_events_and_daemon_record".to_string());
         rep.acp_evidence = Some(AcpScenarioEvidence {
-            requester_acp_session_id: a_after
+            requester_acp_session_id: acp_a_after
                 .as_ref()
                 .or(acp_a_before.as_ref())
                 .map(|s| s.session_id.clone()),
-            responder_acp_session_id: resp_after
+            responder_acp_session_id: acp_resp_after
                 .as_ref()
                 .or(acp_resp_before.as_ref())
                 .map(|s| s.session_id.clone()),
@@ -4051,34 +4775,368 @@ fn run_scenario_4_stop_waiter(
             notification_state: requery.as_ref().and_then(|r| r.notification.clone()),
             notification_duration_ms: None,
             attempted_ask_ids: vec![ask_id.clone()],
-            requester_state_transitions: a_after.map(|s| s.state_transitions).unwrap_or_default(),
-            responder_state_transitions: resp_after
+            requester_state_transitions: acp_a_after
+                .map(|s| s.state_transitions)
+                .unwrap_or_default(),
+            responder_state_transitions: acp_resp_after
                 .map(|s| s.state_transitions)
                 .unwrap_or_default(),
         });
     }
+
+    let staging_res = evaluate_s4_staging_invariants(&S4StagingCheckInput {
+        is_acp,
+        expected_ask_id: &ask_id,
+        expected_from_pane: &agents.init_a.pane_id,
+        expected_from_instance_id: &expected_from_instance_id,
+        expected_target_pane: &agents.resp.pane_id,
+        expected_target_instance_id: &expected_to_instance_id,
+        expected_reply_token: &reply_token,
+        hold_receipt_observed: s4_ev.hold_receipt_observed,
+        hold_pending_verified: s4_ev.hold_pending_verified,
+        acp_hold_turn_completed,
+        acp_session_preserved,
+        ask_waiter_count_before: s4_ev.ask_waiter_count_before,
+        ask_waiter_count_armed: s4_ev.ask_waiter_count_armed,
+        ask_waiter_count_after_cancel: s4_ev.ask_waiter_count_after_cancel,
+        client_cancelled: s4_ev.client_cancelled,
+        daemon_released: s4_ev.daemon_released,
+        pending_after_cancel: s4_ev.pending_after_cancel,
+        release_submitted: s4_ev.release_submitted,
+        waiter_armed_mono,
+        cancellation_confirmed_mono,
+        release_sent_mono,
+        waiter_armed_at_ms: s4_ev.waiter_armed_at_ms,
+        waiter_cancelled_at_ms: s4_ev.waiter_cancelled_at_ms,
+        release_sent_at_ms: s4_ev.release_sent_at_ms,
+        reconnect_record: record.as_ref(),
+        cross_check_record: requery.as_ref(),
+        event1_verified,
+        cross_wire_detected,
+        daemon_id_before: daemon_id_before.as_deref(),
+        daemon_id_after: daemon_id_after.as_deref(),
+    });
+
+    rep.s4_evidence = Some(s4_ev);
+
     if rep.status == SelftestStatus::Pass {
-        if is_acp && !waiter_cancelled {
-            rep.status = SelftestStatus::Fail;
-            rep.reason_code = Some("s4_waiter_not_cancelled_before_reply".to_string());
-            rep.message = Some(
-                "S4 reply arrived before waiter cancellation completed; did not prove pre-reply waiter stop and reconnect."
-                    .to_string(),
-            );
-        } else {
-            rep.message = Some(if waiter_cancelled && reply_saved_after_cancel {
-                "Stopped active waiter strictly before reply saved; reconnected client retrieved saved reply."
-                    .to_string()
-            } else if waiter_cancelled {
-                "Stopped active waiter before reply; reconnected client retrieved saved reply."
-                    .to_string()
-            } else {
-                "Reply arrived before 80ms waiter cancellation; reconnected fresh client retrieved saved reply."
-                    .to_string()
-            });
+        match staging_res {
+            Ok(()) => {
+                rep.message = Some(
+                    "HOLD verified; per-ask waiter armed (0->1), explicitly cancelled and released on daemon (1->0) strictly before RELEASE and reply.saved_at; fresh reconnect + zero-wait cross-check matched."
+                        .to_string(),
+                );
+            }
+            Err((err_reason, err_msg)) => {
+                rep.status = SelftestStatus::Fail;
+                rep.reason_code = Some(err_reason.to_string());
+                rep.message = Some(err_msg);
+            }
         }
     }
     rep
+}
+
+/// Pure input for validating all Scenario 4 two-stage `HOLD -> Arm -> Cancel -> RELEASE`
+/// invariants uniformly across ACP and non-ACP clients (Codex ruling #221 / `ruling_seq220.md`).
+pub struct S4StagingCheckInput<'a> {
+    pub is_acp: bool,
+    pub expected_ask_id: &'a str,
+    pub expected_from_pane: &'a str,
+    pub expected_from_instance_id: &'a str,
+    pub expected_target_pane: &'a str,
+    pub expected_target_instance_id: &'a str,
+    pub expected_reply_token: &'a str,
+    pub hold_receipt_observed: bool,
+    pub hold_pending_verified: bool,
+    pub acp_hold_turn_completed: bool,
+    pub acp_session_preserved: bool,
+    pub ask_waiter_count_before: usize,
+    pub ask_waiter_count_armed: usize,
+    pub ask_waiter_count_after_cancel: usize,
+    pub client_cancelled: bool,
+    pub daemon_released: bool,
+    pub pending_after_cancel: bool,
+    pub release_submitted: bool,
+    pub waiter_armed_mono: Option<Instant>,
+    pub cancellation_confirmed_mono: Option<Instant>,
+    pub release_sent_mono: Option<Instant>,
+    pub waiter_armed_at_ms: Option<i64>,
+    pub waiter_cancelled_at_ms: Option<i64>,
+    pub release_sent_at_ms: Option<i64>,
+    pub reconnect_record: Option<&'a RequestRecord>,
+    pub cross_check_record: Option<&'a RequestRecord>,
+    pub event1_verified: bool,
+    pub cross_wire_detected: bool,
+    pub daemon_id_before: Option<&'a str>,
+    pub daemon_id_after: Option<&'a str>,
+}
+
+/// Strictly enforce ALL Codex ruling #221 Scenario 4 invariants identically for ACP and non-ACP:
+/// - No daemon restart or ACP session replacement
+/// - HOLD attributed receipt + pending before arming (+ ACP HOLD turn ended / idle / empty queue)
+/// - Per-ask waiter count strictly `0 -> 1 -> 0` (global `active_waiters` is auxiliary only)
+/// - Explicit client cancellation + daemon release + still pending after cancel
+/// - Strict monotonic stage ordering `waiter_armed < cancellation_confirmed < release_sent`
+/// - Strict UTC ordering `waiter_cancelled_at < reply.saved_at` (`<`, NEVER `>=`)
+/// - Same ask ID, requester/responder identity, reply token, Event 1, zero cross-wire, and
+///   identical SHA-256 across reconnect + zero-wait cross-check
+pub fn evaluate_s4_staging_invariants(
+    input: &S4StagingCheckInput<'_>,
+) -> Result<(), (&'static str, String)> {
+    match (input.daemon_id_before, input.daemon_id_after) {
+        (Some(before), Some(after)) if !before.is_empty() && before == after => {}
+        (before, after) => {
+            return Err((
+                "s4_daemon_restarted",
+                format!(
+                    "S4 daemon continuity broken (before={before:?}, after={after:?}); restart cannot pass S4."
+                ),
+            ));
+        }
+    }
+    if input.is_acp && !input.acp_session_preserved {
+        return Err((
+            "s4_acp_session_replaced",
+            "S4 ACP session changed during the scenario; session replacement cannot pass S4."
+                .to_string(),
+        ));
+    }
+    if !input.hold_receipt_observed {
+        return Err((
+            "s4_hold_receipt_missing",
+            "S4 Stage 1 HOLD attributed receipt on responder was not observed.".to_string(),
+        ));
+    }
+    if input.is_acp && !input.acp_hold_turn_completed {
+        return Err((
+            "s4_acp_hold_not_idle",
+            "S4 ACP responder did not complete HOLD turn into idle with 0 pending notifications."
+                .to_string(),
+        ));
+    }
+    if !input.hold_pending_verified {
+        return Err((
+            "s4_answered_before_cancel",
+            "S4 Stage 1 HOLD ask was not verified pending before waiter arming.".to_string(),
+        ));
+    }
+    if input.ask_waiter_count_before != 0 {
+        return Err((
+            "s4_unexpected_preexisting_waiter",
+            format!(
+                "S4 expected 0 per-ask waiters before arming, observed {}",
+                input.ask_waiter_count_before
+            ),
+        ));
+    }
+    if input.ask_waiter_count_armed != 1 {
+        return Err((
+            "s4_waiter_not_armed",
+            format!(
+                "S4 failed to confirm per-ask waiter count 0 -> 1 before cancel (observed {})",
+                input.ask_waiter_count_armed
+            ),
+        ));
+    }
+    if !input.client_cancelled {
+        return Err((
+            "s4_waiter_not_cancelled",
+            "S4 waiter did not complete explicit client cancellation.".to_string(),
+        ));
+    }
+    if !input.daemon_released || input.ask_waiter_count_after_cancel != 0 {
+        return Err((
+            "s4_waiter_not_released",
+            format!(
+                "S4 daemon did not confirm waiter release 1 -> 0 (released={}, remaining={})",
+                input.daemon_released, input.ask_waiter_count_after_cancel
+            ),
+        ));
+    }
+    if !input.pending_after_cancel {
+        return Err((
+            "s4_answered_before_cancel",
+            "S4 ask was not still pending after waiter cancellation and daemon release."
+                .to_string(),
+        ));
+    }
+    if !input.release_submitted {
+        return Err((
+            "s4_release_failed",
+            "S4 Stage 2 RELEASE was not submitted.".to_string(),
+        ));
+    }
+
+    let (Some(armed_m), Some(cancel_m), Some(rel_m)) = (
+        input.waiter_armed_mono,
+        input.cancellation_confirmed_mono,
+        input.release_sent_mono,
+    ) else {
+        return Err((
+            "s4_stage_timestamps_missing",
+            "S4 missing monotonic stage timestamps (waiter_armed, cancellation_confirmed, release_sent)."
+                .to_string(),
+        ));
+    };
+    if !(armed_m < cancel_m && cancel_m < rel_m) {
+        return Err((
+            "s4_stage_order_invalid",
+            "S4 violated strict monotonic stage ordering (waiter_armed < cancellation_confirmed < release_sent)."
+                .to_string(),
+        ));
+    }
+
+    let (Some(armed_ms), Some(cancel_ms), Some(rel_ms)) = (
+        input.waiter_armed_at_ms,
+        input.waiter_cancelled_at_ms,
+        input.release_sent_at_ms,
+    ) else {
+        return Err((
+            "s4_stage_timestamps_missing",
+            "S4 missing UTC stage timestamps (waiter_armed_at, waiter_cancelled_at, release_sent_at)."
+                .to_string(),
+        ));
+    };
+    if armed_ms > cancel_ms || cancel_ms > rel_ms {
+        return Err((
+            "s4_stage_order_invalid",
+            format!(
+                "S4 violated UTC stage ordering: armed={armed_ms}, cancelled={cancel_ms}, release_sent={rel_ms}"
+            ),
+        ));
+    }
+
+    let Some(rec) = input.reconnect_record else {
+        return Err((
+            "s4_reconnect_record_missing",
+            "S4 missing durable request record on fresh reconnect.".to_string(),
+        ));
+    };
+    let Some(xchk) = input.cross_check_record else {
+        return Err((
+            "s4_crosscheck_record_missing",
+            "S4 missing second zero-wait cross-check record.".to_string(),
+        ));
+    };
+
+    if rec.id != input.expected_ask_id || xchk.id != input.expected_ask_id {
+        return Err((
+            "s4_ask_id_mismatch",
+            format!(
+                "S4 ask ID mismatch: expected {}, reconnect={}, cross_check={}",
+                input.expected_ask_id, rec.id, xchk.id
+            ),
+        ));
+    }
+    if rec.from.id != input.expected_from_instance_id
+        || rec.from.pane_id.as_deref() != Some(input.expected_from_pane)
+    {
+        return Err((
+            "s4_requester_mismatch",
+            format!(
+                "S4 requester identity mismatch: expected ({}, {}), got ({}, {:?})",
+                input.expected_from_instance_id,
+                input.expected_from_pane,
+                rec.from.id,
+                rec.from.pane_id
+            ),
+        ));
+    }
+    if rec.to.pane_id != input.expected_target_pane
+        || rec.to.instance_id != input.expected_target_instance_id
+    {
+        return Err((
+            "s4_target_mismatch",
+            format!(
+                "S4 responder identity mismatch: expected ({}, {}), got ({}, {})",
+                input.expected_target_instance_id,
+                input.expected_target_pane,
+                rec.to.instance_id,
+                rec.to.pane_id
+            ),
+        ));
+    }
+
+    if rec.answer != "answered" {
+        return Err((
+            "reply_missing",
+            format!("S4 expected answer=\"answered\", got {}", rec.answer),
+        ));
+    }
+    let Some(rep) = rec.reply.as_ref() else {
+        return Err((
+            "reply_missing",
+            "S4 reconnect record missing saved reply.".to_string(),
+        ));
+    };
+    if rep.by_instance_id != input.expected_target_instance_id {
+        return Err((
+            "s4_reply_instance_mismatch",
+            format!(
+                "S4 reply saved by unexpected instance {} (expected {})",
+                rep.by_instance_id, input.expected_target_instance_id
+            ),
+        ));
+    }
+    if !rep.body.contains(input.expected_reply_token) {
+        return Err((
+            "s4_reply_token_mismatch",
+            "S4 saved reply body did not match expected unique release token.".to_string(),
+        ));
+    }
+    if rec.created_at > rep.saved_at {
+        return Err((
+            "s4_reply_before_create",
+            format!(
+                "S4 expected created_at ({}) <= reply.saved_at ({})",
+                rec.created_at, rep.saved_at
+            ),
+        ));
+    }
+    // Strict `<` (equality CANNOT prove cancellation preceded reply saving!).
+    if cancel_ms >= rep.saved_at {
+        return Err((
+            "s4_reply_not_strictly_after_cancel",
+            format!(
+                "S4 requires strict waiter_cancelled_at ({cancel_ms}) < reply.saved_at ({})",
+                rep.saved_at
+            ),
+        ));
+    }
+
+    let Some(xrep) = xchk.reply.as_ref() else {
+        return Err((
+            "s4_crosscheck_reply_missing",
+            "S4 second zero-wait cross-check record missing saved reply.".to_string(),
+        ));
+    };
+    if xchk.answer != "answered"
+        || sha256_normalized(&rep.body) != sha256_normalized(&xrep.body)
+        || rep.body != xrep.body
+        || rep.saved_at != xrep.saved_at
+        || rep.by_instance_id != xrep.by_instance_id
+    {
+        return Err((
+            "s4_reply_hash_mismatch",
+            "S4 reconnect reply and zero-wait cross-check reply/SHA-256 did not match.".to_string(),
+        ));
+    }
+
+    if !input.event1_verified {
+        return Err((
+            "s4_event1_missing",
+            "S4 Event 1 reply delivery to original requester was not verified.".to_string(),
+        ));
+    }
+    if input.cross_wire_detected {
+        return Err((
+            "cross_wire_leak",
+            "S4 reply leaked to non-requester peer pane/session.".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Evaluate whether Scenario 3 (`concurrent_reverse_order`) strictly answered `B` before `A`
@@ -5499,27 +6557,44 @@ pub fn check_agy_inherited_config(
     check_agy_effective_config(home_dir, workspace_root, None, None, None, None).map(|_| ())
 }
 
-/// Inspect a shared `config.json` / permission-grant file (e.g. `~/.gemini/config/config.json`)
-/// whose overrides (`permissionPreset`, `nonWorkspaceFileAccessPolicy`, cloud/project grants) are
-/// NOT proven neutralized by CLI `--settings` on `agy 1.5.30` (#205 Issue A §2 & §3).
-fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), String> {
-    let Some(root) = val.as_object() else {
-        return Err(format!(
-            "{}: expected top-level JSON object",
-            path.display()
-        ));
-    };
-    let mut issues: Vec<String> = Vec::new();
-    inspect_agy_settings_scope(root, "", &mut issues);
-    if let Some(sec) = root.get("security") {
-        if let Some(sec_obj) = sec.as_object() {
-            inspect_agy_settings_scope(sec_obj, "security.", &mut issues);
-        } else if !sec.is_null() {
-            issues.push("security must be an object".to_string());
-        }
-    }
+const MAX_AGY_SHARED_SCOPE_DEPTH: usize = 16;
 
-    if let Some(preset) = root.get("permissionPreset") {
+fn json_value_is_non_empty(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
+/// Recursively inspect a shared `agy` configuration scope (`root`, `userSettings`, `security`,
+/// and any cross-nesting between them) for unverified or permissive shared settings (#205 Issue A
+/// & Codex ruling #221 / `ruling_seq220.md`).
+///
+/// Emits full dotted field paths (e.g. `userSettings.permissionPreset`) and never dumps raw config
+/// objects. Fails closed on non-objects, malformed types, unknown enum values, or unverified grants.
+pub fn inspect_agy_shared_scope(
+    obj: &serde_json::Map<String, Value>,
+    prefix: &str,
+    issues: &mut Vec<String>,
+) {
+    inspect_agy_shared_scope_inner(obj, prefix, 0, issues);
+}
+
+fn inspect_agy_shared_scope_inner(
+    obj: &serde_json::Map<String, Value>,
+    prefix: &str,
+    depth: usize,
+    issues: &mut Vec<String>,
+) {
+    // Reuse CLI settings-level checks (`toolPermission`, `agentMode`, `allowNonWorkspaceAccess`,
+    // `dangerouslySkipPermissions`, `autoApprove`, `yolo`, `trustedWorkspaces`, `permissions`).
+    inspect_agy_settings_scope(obj, prefix, issues);
+
+    if let Some(preset) = obj.get("permissionPreset") {
         if !preset.is_null() {
             match preset.as_str() {
                 Some(
@@ -5527,18 +6602,20 @@ fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), Strin
                     | "AGENT_PERMISSION_PRESET_DEFAULT"
                     | "AGENT_PERMISSION_PRESET_REVIEW"
                     | "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+                    | "AGENT_PERMISSION_PRESET_STRICT"
                     | "request-review"
-                    | "default",
+                    | "default"
+                    | "strict",
                 ) => {}
                 Some(other) => issues.push(format!(
-                    "permissionPreset={other:?} widens shared permissions and is not proven neutralized by --settings"
+                    "{prefix}permissionPreset={other:?} widens shared permissions and is not proven neutralized by --settings"
                 )),
-                None => issues.push("permissionPreset has non-string value".to_string()),
+                None => issues.push(format!("{prefix}permissionPreset has non-string value")),
             }
         }
     }
 
-    if let Some(policy) = root.get("nonWorkspaceFileAccessPolicy") {
+    if let Some(policy) = obj.get("nonWorkspaceFileAccessPolicy") {
         if !policy.is_null() {
             match policy.as_str() {
                 Some(
@@ -5548,12 +6625,120 @@ fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), Strin
                     | "AGENT_SETTING_POLICY_ASK"
                     | "AGENT_SETTING_POLICY_REVIEW"
                     | "deny"
-                    | "ask",
+                    | "ask"
+                    | "block",
                 ) => {}
                 Some(other) => issues.push(format!(
-                    "nonWorkspaceFileAccessPolicy={other:?} allows non-workspace access and is not proven neutralized by --settings"
+                    "{prefix}nonWorkspaceFileAccessPolicy={other:?} allows non-workspace access and is not proven neutralized by --settings"
                 )),
-                None => issues.push("nonWorkspaceFileAccessPolicy has non-string value".to_string()),
+                None => issues.push(format!(
+                    "{prefix}nonWorkspaceFileAccessPolicy has non-string value"
+                )),
+            }
+        }
+    }
+
+    if let Some(auto_exec) = obj.get("autoExecutionPolicy") {
+        if !auto_exec.is_null() {
+            match auto_exec.as_str() {
+                Some(
+                    "" | "CASCADE_COMMANDS_AUTO_EXECUTION_UNSPECIFIED"
+                    | "CASCADE_COMMANDS_AUTO_EXECUTION_OFF"
+                    | "CASCADE_COMMANDS_AUTO_EXECUTION_DENY"
+                    | "CASCADE_COMMANDS_AUTO_EXECUTION_NEVER"
+                    | "CASCADE_COMMANDS_AUTO_EXECUTION_ASK"
+                    | "CASCADE_COMMANDS_AUTO_EXECUTION_REVIEW"
+                    | "off"
+                    | "never"
+                    | "ask"
+                    | "deny"
+                    | "review",
+                ) => {}
+                Some(other) => issues.push(format!(
+                    "{prefix}autoExecutionPolicy={other:?} widens automatic command execution and is not proven neutralized by --settings"
+                )),
+                None => issues.push(format!("{prefix}autoExecutionPolicy has non-string value")),
+            }
+        }
+    }
+
+    if let Some(sandbox) = obj.get("enableTerminalSandbox") {
+        if !sandbox.is_null() {
+            match sandbox.as_bool() {
+                Some(true) => {}
+                Some(false) => issues.push(format!(
+                    "{prefix}enableTerminalSandbox=false disables terminal sandboxing and is not proven isolated by --settings"
+                )),
+                None => issues.push(format!(
+                    "{prefix}enableTerminalSandbox has non-boolean value"
+                )),
+            }
+        }
+    }
+
+    // Real shared grant field merged by `CliSettingsStore.GetGlobalPermissionGrantsForModel`
+    // (`UserSettings.globalPermissionGrants`; Codex ruling #221).
+    if let Some(grants) = obj.get("globalPermissionGrants") {
+        if !grants.is_null() {
+            match grants {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        if v.is_null() {
+                            continue;
+                        }
+                        if k == "allow" {
+                            match v.as_array() {
+                                Some(arr) if arr.is_empty() => {}
+                                Some(arr) => issues.push(format!(
+                                    "{prefix}globalPermissionGrants.allow sets {} unverified shared permission grant(s)",
+                                    arr.len()
+                                )),
+                                None => issues.push(format!(
+                                    "{prefix}globalPermissionGrants.allow must be an array"
+                                )),
+                            }
+                        } else if json_value_is_non_empty(v) {
+                            issues.push(format!(
+                                "{prefix}globalPermissionGrants.{k} sets unverified shared permission grants"
+                            ));
+                        }
+                    }
+                }
+                Value::Array(arr) if arr.is_empty() => {}
+                Value::Array(arr) => issues.push(format!(
+                    "{prefix}globalPermissionGrants sets {} unverified shared permission grant(s)",
+                    arr.len()
+                )),
+                _ => issues.push(format!(
+                    "{prefix}globalPermissionGrants must be an object or array"
+                )),
+            }
+        }
+    }
+
+    // Legacy shared permission fields (`allowedCommands`, `allowAgentAccessNonWorkspaceFiles`).
+    if let Some(allowed_cmds) = obj.get("allowedCommands") {
+        if !allowed_cmds.is_null() {
+            match allowed_cmds.as_array() {
+                Some(arr) if arr.is_empty() => {}
+                Some(arr) => issues.push(format!(
+                    "{prefix}allowedCommands sets {} legacy auto-allowed command(s) not proven neutralized by --settings",
+                    arr.len()
+                )),
+                None => issues.push(format!("{prefix}allowedCommands must be an array")),
+            }
+        }
+    }
+    if let Some(legacy_nwa) = obj.get("allowAgentAccessNonWorkspaceFiles") {
+        if !legacy_nwa.is_null() {
+            match legacy_nwa.as_bool() {
+                Some(false) => {}
+                Some(true) => issues.push(format!(
+                    "{prefix}allowAgentAccessNonWorkspaceFiles=true widens legacy non-workspace file access"
+                )),
+                None => issues.push(format!(
+                    "{prefix}allowAgentAccessNonWorkspaceFiles has non-boolean value"
+                )),
             }
         }
     }
@@ -5564,22 +6749,51 @@ fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), Strin
         "permissionGrants",
         "autoRunCommands",
     ] {
-        if let Some(v) = root.get(grant_key) {
-            let non_empty = match v {
-                Value::Null => false,
-                Value::Bool(b) => *b,
-                Value::Array(a) => !a.is_empty(),
-                Value::Object(m) => !m.is_empty(),
-                Value::String(s) => !s.trim().is_empty(),
-                Value::Number(_) => true,
-            };
-            if non_empty {
+        if let Some(v) = obj.get(grant_key) {
+            if json_value_is_non_empty(v) {
                 issues.push(format!(
-                    "{grant_key} sets shared/project/cloud permission overrides not proven neutralized by --settings"
+                    "{prefix}{grant_key} sets shared/project/cloud permission overrides not proven neutralized by --settings"
                 ));
             }
         }
     }
+
+    // Recursively descend into `userSettings` and `security` (including cross-nesting).
+    for container_key in ["userSettings", "security"] {
+        if let Some(sub) = obj.get(container_key) {
+            if sub.is_null() {
+                continue;
+            }
+            if let Some(sub_obj) = sub.as_object() {
+                if depth >= MAX_AGY_SHARED_SCOPE_DEPTH {
+                    issues.push(format!(
+                        "{prefix}{container_key} exceeds maximum nesting depth"
+                    ));
+                } else {
+                    let sub_prefix = format!("{prefix}{container_key}.");
+                    inspect_agy_shared_scope_inner(sub_obj, &sub_prefix, depth + 1, issues);
+                }
+            } else {
+                issues.push(format!("{prefix}{container_key} must be an object"));
+            }
+        }
+    }
+}
+
+/// Inspect a shared `config.json` / permission-grant file (e.g. `~/.gemini/config/config.json`)
+/// whose overrides (`permissionPreset`, `nonWorkspaceFileAccessPolicy`, `autoExecutionPolicy`,
+/// `enableTerminalSandbox`, `globalPermissionGrants`, cloud/project grants, including nested
+/// `userSettings`/`security`) are NOT proven neutralized by CLI `--settings` on `agy 1.5.30`
+/// (#205 Issue A & Codex ruling #221).
+fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), String> {
+    let Some(root) = val.as_object() else {
+        return Err(format!(
+            "{}: expected top-level JSON object",
+            path.display()
+        ));
+    };
+    let mut issues: Vec<String> = Vec::new();
+    inspect_agy_shared_scope(root, "", &mut issues);
 
     if issues.is_empty() {
         Ok(())
@@ -7467,6 +8681,7 @@ fn run_dsh_combination(
                     reply_order: None,
                     observation_source: Some("daemon_dsh_acp_probe".to_string()),
                     acp_evidence: None,
+                    s4_evidence: None,
                     duration_ms: probe_started.elapsed().as_millis() as u64,
                 });
                 for (sc_name, dir) in [
@@ -7496,6 +8711,7 @@ fn run_dsh_combination(
                         reply_order: None,
                         observation_source: Some("none".to_string()),
                         acp_evidence: None,
+                        s4_evidence: None,
                         duration_ms: 0,
                     });
                 }
@@ -8444,6 +9660,56 @@ impl IsolatedHostEnv for DshSelftestEnv {
             "pane_id": slot.pane_id,
             "ask_id": ask_id,
             "wait_seconds": wait_seconds,
+        });
+        client.call_cancellable(
+            "selftest",
+            &params,
+            Duration::from_secs(wait_seconds.saturating_add(5)),
+            Some(cancel),
+            || false,
+        )
+    }
+
+    fn observe_ask_waiter_count(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+    ) -> Result<AskWaiterCountSnapshot, PatmatError> {
+        let endpoint = self.slot_endpoint(slot);
+        let mut client = DaemonClient::connect_existing(paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "ask_waiter_count",
+            "ask_id": ask_id,
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": slot.pane_id,
+        });
+        client.call_with_timeout("selftest", &params, Duration::from_secs(5))
+    }
+
+    fn observe_unknown_wait_cancellable(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        ask_id: &str,
+        wait_seconds: u64,
+        attributed_receipt_verified: bool,
+        cancel: &CancelToken,
+    ) -> CancellableCall<GetResultResult> {
+        let endpoint = self.slot_endpoint(slot);
+        let mut client = match DaemonClient::connect_existing(paths, ClientKind::Selftest) {
+            Ok(c) => c,
+            Err(e) => return CancellableCall::Err(e),
+        };
+        let params = json!({
+            "action": "observe_pending_wait",
+            "ask_id": ask_id,
+            "wait_seconds": wait_seconds,
+            "attributed_receipt_verified": attributed_receipt_verified,
+            "host": self.host,
+            "endpoint": endpoint,
+            "pane_id": slot.pane_id,
         });
         client.call_cancellable(
             "selftest",
@@ -10675,5 +11941,647 @@ mod tests {
         });
         assert_eq!(rep.status, SelftestStatus::Fail);
         assert_eq!(rep.reason_code.as_deref(), Some("delivery_failed"));
+    }
+
+    #[test]
+    fn ruling_221_s4_staging_invariants_unified_acp_and_non_acp_counterexamples() {
+        let ask_id = "selftest-a-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tok = "PM1R-st_11111111-s4-1234567890abcdef";
+        let make_rec = |id: &str,
+                        from_pane: &str,
+                        from_inst: &str,
+                        to_pane: &str,
+                        to_inst: &str,
+                        by_inst: &str,
+                        body: &str,
+                        saved_at: i64| RequestRecord {
+            id: id.into(),
+            operation_id: "op_s4".into(),
+            from: patmat_proto::AskFromInfo {
+                from_type: "agent".into(),
+                id: from_inst.into(),
+                connection_id: None,
+                conversation_id: None,
+                address: format!("selftest-a@{from_pane}"),
+                pane_id: Some(from_pane.into()),
+                session_id: Some("ws_1".into()),
+            },
+            to: patmat_proto::AskToInfo {
+                instance_id: to_inst.into(),
+                host: HostKind::Herdr,
+                session_id: "ws_1".into(),
+                pane_id: to_pane.into(),
+                address: format!("selftest-r@{to_pane}"),
+            },
+            subject: "s4".into(),
+            subject_source: patmat_core::envelope::SubjectSource::Explicit,
+            created_at: 1000,
+            delivery: "delivered".into(),
+            execution: "turn_ended".into(),
+            answer: "answered".into(),
+            acceptance: "unverified".into(),
+            reply: Some(patmat_proto::ReplyInfo {
+                kind: "answer".into(),
+                by_instance_id: by_inst.into(),
+                by_address: format!("selftest-r@{to_pane}"),
+                body: body.into(),
+                saved_at,
+            }),
+            notification: Some("delivered".into()),
+            timed_out: false,
+        };
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let t2 = t1 + Duration::from_millis(20);
+        let good_rec = make_rec(
+            ask_id,
+            "w1:p1",
+            "i_a",
+            "w1:p3",
+            "i_r",
+            "i_r",
+            &format!("Ack {tok}"),
+            1300,
+        );
+
+        let make_good = |is_acp: bool| S4StagingCheckInput {
+            is_acp,
+            expected_ask_id: ask_id,
+            expected_from_pane: "w1:p1",
+            expected_from_instance_id: "i_a",
+            expected_target_pane: "w1:p3",
+            expected_target_instance_id: "i_r",
+            expected_reply_token: tok,
+            hold_receipt_observed: true,
+            hold_pending_verified: true,
+            acp_hold_turn_completed: true,
+            acp_session_preserved: true,
+            ask_waiter_count_before: 0,
+            ask_waiter_count_armed: 1,
+            ask_waiter_count_after_cancel: 0,
+            client_cancelled: true,
+            daemon_released: true,
+            pending_after_cancel: true,
+            release_submitted: true,
+            waiter_armed_mono: Some(t0),
+            cancellation_confirmed_mono: Some(t1),
+            release_sent_mono: Some(t2),
+            waiter_armed_at_ms: Some(1100),
+            waiter_cancelled_at_ms: Some(1200),
+            release_sent_at_ms: Some(1250),
+            reconnect_record: Some(&good_rec),
+            cross_check_record: Some(&good_rec),
+            event1_verified: true,
+            cross_wire_detected: false,
+            daemon_id_before: Some("d_same"),
+            daemon_id_after: Some("d_same"),
+        };
+
+        // Run the EXACT SAME positive & negative assertions for BOTH ACP and non-ACP (no fallback!).
+        for is_acp in [true, false] {
+            assert!(
+                evaluate_s4_staging_invariants(&make_good(is_acp)).is_ok(),
+                "valid S4 must pass for is_acp={is_acp}"
+            );
+
+            // 1. Missing HOLD receipt
+            let mut c = make_good(is_acp);
+            c.hold_receipt_observed = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_hold_receipt_missing"
+            );
+
+            // 2. Answered prematurely during HOLD
+            let mut c = make_good(is_acp);
+            c.hold_pending_verified = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_answered_before_cancel"
+            );
+
+            // 3. Pre-existing waiter or not armed before cancel
+            let mut c = make_good(is_acp);
+            c.ask_waiter_count_before = 1;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_unexpected_preexisting_waiter"
+            );
+            let mut c = make_good(is_acp);
+            c.ask_waiter_count_armed = 0;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_waiter_not_armed"
+            );
+
+            // 4. Not cancelled or daemon did not release 1 -> 0
+            let mut c = make_good(is_acp);
+            c.client_cancelled = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_waiter_not_cancelled"
+            );
+            let mut c = make_good(is_acp);
+            c.daemon_released = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_waiter_not_released"
+            );
+            let mut c = make_good(is_acp);
+            c.ask_waiter_count_after_cancel = 1;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_waiter_not_released"
+            );
+
+            // 5. Answered before cancel completed
+            let mut c = make_good(is_acp);
+            c.pending_after_cancel = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_answered_before_cancel"
+            );
+
+            // 6. Strict `<` UTC check: EQUAL timestamps (`waiter_cancelled_at == reply.saved_at`) MUST FAIL!
+            let eq_rec = make_rec(
+                ask_id,
+                "w1:p1",
+                "i_a",
+                "w1:p3",
+                "i_r",
+                "i_r",
+                &format!("Ack {tok}"),
+                1200,
+            );
+            let mut c = make_good(is_acp);
+            c.reconnect_record = Some(&eq_rec);
+            c.cross_check_record = Some(&eq_rec);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_reply_not_strictly_after_cancel"
+            );
+
+            // 7. Fast reply BEFORE cancel (`reply.saved_at < waiter_cancelled_at`) MUST FAIL!
+            let early_rec = make_rec(
+                ask_id,
+                "w1:p1",
+                "i_a",
+                "w1:p3",
+                "i_r",
+                "i_r",
+                &format!("Ack {tok}"),
+                1150,
+            );
+            let mut c = make_good(is_acp);
+            c.reconnect_record = Some(&early_rec);
+            c.cross_check_record = Some(&early_rec);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_reply_not_strictly_after_cancel"
+            );
+
+            // 8. Out-of-order monotonic stages MUST FAIL!
+            let mut c = make_good(is_acp);
+            c.waiter_armed_mono = Some(t1);
+            c.cancellation_confirmed_mono = Some(t1);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_stage_order_invalid"
+            );
+
+            // 9. Duplicate/mismatched ask ID, wrong target, wrong reply instance, hash mismatch, Event 1 missing, cross-wire, daemon restart
+            let dup_id_rec = make_rec(
+                "selftest-a-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "w1:p1",
+                "i_a",
+                "w1:p3",
+                "i_r",
+                "i_r",
+                &format!("Ack {tok}"),
+                1300,
+            );
+            let mut c = make_good(is_acp);
+            c.reconnect_record = Some(&dup_id_rec);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_ask_id_mismatch"
+            );
+
+            let wrong_target = make_rec(
+                ask_id,
+                "w1:p1",
+                "i_a",
+                "w1:p9",
+                "i_r",
+                "i_r",
+                &format!("Ack {tok}"),
+                1300,
+            );
+            let mut c = make_good(is_acp);
+            c.reconnect_record = Some(&wrong_target);
+            c.cross_check_record = Some(&wrong_target);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_target_mismatch"
+            );
+
+            let wrong_by = make_rec(
+                ask_id,
+                "w1:p1",
+                "i_a",
+                "w1:p3",
+                "i_r",
+                "i_other",
+                &format!("Ack {tok}"),
+                1300,
+            );
+            let mut c = make_good(is_acp);
+            c.reconnect_record = Some(&wrong_by);
+            c.cross_check_record = Some(&wrong_by);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_reply_instance_mismatch"
+            );
+
+            let mutated_xchk = make_rec(
+                ask_id,
+                "w1:p1",
+                "i_a",
+                "w1:p3",
+                "i_r",
+                "i_r",
+                &format!("Different {tok}"),
+                1300,
+            );
+            let mut c = make_good(is_acp);
+            c.cross_check_record = Some(&mutated_xchk);
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_reply_hash_mismatch"
+            );
+
+            let mut c = make_good(is_acp);
+            c.event1_verified = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_event1_missing"
+            );
+
+            let mut c = make_good(is_acp);
+            c.cross_wire_detected = true;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "cross_wire_leak"
+            );
+
+            let mut c = make_good(is_acp);
+            c.daemon_id_after = Some("d_restarted");
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_daemon_restarted"
+            );
+
+            let mut c = make_good(is_acp);
+            c.release_submitted = false;
+            assert_eq!(
+                evaluate_s4_staging_invariants(&c).unwrap_err().0,
+                "s4_release_failed"
+            );
+        }
+
+        // ACP-specific checks: incomplete HOLD turn or replaced ACP session MUST FAIL!
+        let mut c = make_good(true);
+        c.acp_hold_turn_completed = false;
+        assert_eq!(
+            evaluate_s4_staging_invariants(&c).unwrap_err().0,
+            "s4_acp_hold_not_idle"
+        );
+        let mut c = make_good(true);
+        c.acp_session_preserved = false;
+        assert_eq!(
+            evaluate_s4_staging_invariants(&c).unwrap_err().0,
+            "s4_acp_session_replaced"
+        );
+    }
+
+    #[test]
+    fn ruling_221_s4_acp_hold_turn_completed_negative_and_positive_cases() {
+        use crate::daemon::dsh::acp::AcpDeliveredPromptRecord;
+
+        let ask_id = "selftest-a-22222222222222222222222222222222";
+        let marker = "PM1-st_22222222-s4-a2r-abcdef1234567890";
+        let before = AcpTranscriptSnapshot {
+            status: "idle".into(),
+            session_id: "acp-resp-1".into(),
+            state_change_seq: 1,
+            prompt_count: 1,
+            tool_calls: vec![],
+            assistant_text: String::new(),
+            delivered_prompts: vec![format!("[pat&mat ask {ask_id}] old {marker}")],
+            delivered_prompt_records: vec![AcpDeliveredPromptRecord {
+                prompt_id: 5,
+                text: format!("[pat&mat ask {ask_id}] old {marker}"),
+                admitted_at_ms: 1000,
+                execution: "turn_ended".into(),
+            }],
+            state_transitions: vec![AcpStateTransition {
+                seq: 1,
+                state: "turn_ended".into(),
+                prompt_id: Some(5),
+                at_ms: 1005,
+            }],
+            pending_notifications: 0,
+            last_prompt_id: Some(5),
+            inflight_prompt_id: None,
+            blocked_tool_call_id: None,
+            last_stop_reason: Some("end_turn".into()),
+            last_error: None,
+        };
+
+        // 1. Old prompt (`prompt_id <= before_max`) MUST FAIL!
+        assert!(!verify_acp_hold_turn_completed(
+            &before, &before, ask_id, marker
+        ));
+
+        // 2. HOLD echo in assistant_text without new `delivered_prompt_records` MUST FAIL!
+        let mut echo = before.clone();
+        echo.assistant_text = format!("HOLD_ACK [pat&mat ask {ask_id}] {marker}");
+        assert!(!verify_acp_hold_turn_completed(
+            &before, &echo, ask_id, marker
+        ));
+
+        // 3. Valid new HOLD prompt + turn_ended + idle + pending_notifications == 0 -> PASSES!
+        let mut good = before.clone();
+        good.delivered_prompt_records
+            .push(AcpDeliveredPromptRecord {
+                prompt_id: 6,
+                text: format!("[pat&mat ask {ask_id}] Selftest S4-HOLD {marker}"),
+                admitted_at_ms: 2000,
+                execution: "started".into(),
+            });
+        good.state_transitions.push(AcpStateTransition {
+            seq: 2,
+            state: "turn_ended".into(),
+            prompt_id: Some(6),
+            at_ms: 2100,
+        });
+        assert!(verify_acp_hold_turn_completed(
+            &before, &good, ask_id, marker
+        ));
+
+        // 4. Wrong marker -> FAILS!
+        assert!(!verify_acp_hold_turn_completed(
+            &before,
+            &good,
+            ask_id,
+            "PM1-wrong-marker"
+        ));
+
+        // 5. Wrong session -> FAILS!
+        let mut wrong_sess = good.clone();
+        wrong_sess.session_id = "acp-resp-2".into();
+        assert!(!verify_acp_hold_turn_completed(
+            &before,
+            &wrong_sess,
+            ask_id,
+            marker
+        ));
+
+        // 6. Still busy / inflight / missing turn_ended -> FAILS!
+        let mut busy = good.clone();
+        busy.status = "busy".into();
+        assert!(!verify_acp_hold_turn_completed(
+            &before, &busy, ask_id, marker
+        ));
+
+        let mut inflight = good.clone();
+        inflight.inflight_prompt_id = Some(6);
+        assert!(!verify_acp_hold_turn_completed(
+            &before, &inflight, ask_id, marker
+        ));
+
+        let mut no_turn_end = good.clone();
+        no_turn_end
+            .state_transitions
+            .retain(|t| t.prompt_id != Some(6));
+        assert!(!verify_acp_hold_turn_completed(
+            &before,
+            &no_turn_end,
+            ask_id,
+            marker
+        ));
+
+        // 7. Pending notification queue not drained -> FAILS!
+        let mut queued = good.clone();
+        queued.pending_notifications = 1;
+        assert!(!verify_acp_hold_turn_completed(
+            &before, &queued, ask_id, marker
+        ));
+    }
+
+    #[test]
+    fn ruling_221_agy_recursive_shared_scope_user_settings_and_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws_root = tmp.path().join("ws");
+        let work_dir = ws_root.join("work");
+        let wrapper = ws_root.join("bin/patmat");
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // Standard user CLI settings.json (replaced by --settings on verified agy 1.5.30).
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "toolPermission": "always-proceed",
+                "permissions": { "allow": ["command(*)"], "deny": ["command(sudo)"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let session_settings = build_agy_selftest_settings(&work_dir, &wrapper);
+        let shared_cfg = home.join(".gemini/config/config.json");
+
+        // 1. Combined sanitized host fixture under `userSettings` MUST fail closed with ALL 4 dotted paths!
+        fs::write(
+            &shared_cfg,
+            serde_json::to_string_pretty(&json!({
+                "userSettings": {
+                    "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO",
+                    "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW",
+                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+                    "enableTerminalSandbox": false,
+                    "unrelatedSecretLikeKey": "SHOULD_NOT_BE_PRINTED"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let combined_err = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        for expected in [
+            "userSettings.permissionPreset",
+            "userSettings.nonWorkspaceFileAccessPolicy",
+            "userSettings.autoExecutionPolicy",
+            "userSettings.enableTerminalSandbox",
+        ] {
+            assert!(
+                combined_err.contains(expected),
+                "expected dotted path {expected} in err={combined_err}"
+            );
+        }
+        assert!(
+            !combined_err.contains("SHOULD_NOT_BE_PRINTED"),
+            "diagnostic must NEVER dump raw config objects: {combined_err}"
+        );
+
+        // 2. Each of the 4 host fields INDIVIDUALLY under `userSettings` MUST fail closed!
+        for (field_json, expected_path) in [
+            (
+                json!({"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"}}),
+                "userSettings.permissionPreset",
+            ),
+            (
+                json!({"userSettings": {"nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW"}}),
+                "userSettings.nonWorkspaceFileAccessPolicy",
+            ),
+            (
+                json!({"userSettings": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"}}),
+                "userSettings.autoExecutionPolicy",
+            ),
+            (
+                json!({"userSettings": {"enableTerminalSandbox": false}}),
+                "userSettings.enableTerminalSandbox",
+            ),
+        ] {
+            fs::write(&shared_cfg, serde_json::to_string(&field_json).unwrap()).unwrap();
+            let err = check_agy_effective_config(
+                Some(&home),
+                Some(&ws_root),
+                Some("1.5.30"),
+                Some(&session_settings),
+                Some(&wrapper),
+                Some(&work_dir),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(expected_path),
+                "single field {expected_path} must block; err={err}"
+            );
+        }
+
+        // 3. Cross-nesting (`security.userSettings`, `userSettings.security`), wrong types, unknown enums!
+        for (doc, expected_sub) in [
+            (
+                json!({"security": {"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_TURBO"}}}),
+                "security.userSettings.permissionPreset",
+            ),
+            (
+                json!({"userSettings": {"security": {"enableTerminalSandbox": false}}}),
+                "userSettings.security.enableTerminalSandbox",
+            ),
+            (
+                json!({"userSettings": {"security": {"autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_UNKNOWN"}}}),
+                "userSettings.security.autoExecutionPolicy",
+            ),
+            (
+                json!({"userSettings": "bad-type"}),
+                "userSettings must be an object",
+            ),
+            (json!({"security": 42}), "security must be an object"),
+            (
+                json!({"userSettings": {"enableTerminalSandbox": "false"}}),
+                "userSettings.enableTerminalSandbox has non-boolean value",
+            ),
+            (
+                json!({"userSettings": {"permissionPreset": "AGENT_PERMISSION_PRESET_UNVERIFIED_CUSTOM"}}),
+                "userSettings.permissionPreset",
+            ),
+            (
+                json!({"userSettings": {"nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_FUTURE"}}),
+                "userSettings.nonWorkspaceFileAccessPolicy",
+            ),
+            (
+                json!({"userSettings": {"globalPermissionGrants": {"allow": ["command(bash)"]}}}),
+                "userSettings.globalPermissionGrants.allow",
+            ),
+            (
+                json!({"globalPermissionGrants": {"allow": ["command(*)"]}}),
+                "globalPermissionGrants.allow",
+            ),
+            (
+                json!({"userSettings": {"globalPermissionGrants": "malformed"}}),
+                "userSettings.globalPermissionGrants must be an object or array",
+            ),
+            (
+                json!({"userSettings": {"allowedCommands": ["rm"]}}),
+                "userSettings.allowedCommands",
+            ),
+            (
+                json!({"security": {"allowAgentAccessNonWorkspaceFiles": true}}),
+                "security.allowAgentAccessNonWorkspaceFiles=true",
+            ),
+            (
+                json!({"userSettings": {"cloudPermissionOverrides": {"preset": "turbo"}}}),
+                "userSettings.cloudPermissionOverrides",
+            ),
+            (
+                json!({"userSettings": {"projectPermissionGrants": {"/tmp": ["*"]}}}),
+                "userSettings.projectPermissionGrants",
+            ),
+        ] {
+            fs::write(&shared_cfg, serde_json::to_string(&doc).unwrap()).unwrap();
+            let err = check_agy_effective_config(
+                Some(&home),
+                Some(&ws_root),
+                Some("1.5.30"),
+                Some(&session_settings),
+                Some(&wrapper),
+                Some(&work_dir),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(expected_sub),
+                "expected {expected_sub:?} for doc={doc}, got err={err}"
+            );
+        }
+
+        // 4. Safe nested `userSettings` + verified `agy 1.5.30` preserves CLI `settings.json` replacement!
+        fs::write(
+            &shared_cfg,
+            serde_json::to_string(&json!({
+                "userSettings": {
+                    "permissionPreset": "AGENT_PERMISSION_PRESET_REVIEW",
+                    "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_DENY",
+                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+                    "enableTerminalSandbox": true,
+                    "globalPermissionGrants": { "allow": [] },
+                    "allowedCommands": [],
+                    "allowAgentAccessNonWorkspaceFiles": false
+                },
+                "security": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ok = check_agy_effective_config(
+            Some(&home),
+            Some(&ws_root),
+            Some("1.5.30"),
+            Some(&session_settings),
+            Some(&wrapper),
+            Some(&work_dir),
+        )
+        .expect("safe nested userSettings must pass on verified 1.5.30");
+        assert!(ok.extra_denies.contains(&"command(sudo)".to_string()));
     }
 }

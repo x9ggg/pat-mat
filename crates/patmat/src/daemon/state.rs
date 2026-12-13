@@ -132,6 +132,11 @@ impl WaiterRegistry {
         }
     }
 
+    pub fn waiter_count(&self, ask_id: &str) -> usize {
+        let map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(ask_id).map_or(0, Vec::len)
+    }
+
     fn unregister(&self, ask_id: &str, id: u64) {
         let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(list) = map.get_mut(ask_id) {
@@ -175,6 +180,26 @@ pub struct WaiterSlotGuard<'a> {
 impl Drop for WaiterSlotGuard<'_> {
     fn drop(&mut self) {
         self.state.active_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Combined RAII guard for an active ask wait.
+///
+/// Field declaration order ensures `slot` drops (decrementing `active_waiters`) BEFORE `sub`
+/// unregisters the per-`ask_id` subscription, so once `waiter_count(ask_id)` reaches `0`,
+/// `active_waiters` has already been released too.
+pub struct ActiveAskWaiter<'a> {
+    _slot: WaiterSlotGuard<'a>,
+    sub: WaitSubscription<'a>,
+}
+
+impl ActiveAskWaiter<'_> {
+    pub fn epoch(&self) -> u64 {
+        self.sub.epoch()
+    }
+
+    pub fn wait_timeout(&self, seen_epoch: u64, timeout: Duration) -> u64 {
+        self.sub.wait_timeout(seen_epoch, timeout)
     }
 }
 
@@ -294,6 +319,14 @@ impl DaemonState {
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Acquire a waiter capacity slot and register a per-`ask_id` subscription atomically in
+    /// consistent acquire/release order.
+    pub fn enter_ask_wait(&self, ask_id: &str) -> Result<ActiveAskWaiter<'_>, PatmatError> {
+        let slot = self.try_acquire_waiter_slot()?;
+        let sub = self.waiters.subscribe(ask_id);
+        Ok(ActiveAskWaiter { _slot: slot, sub })
     }
 
     /// Race-free mutation admission guard (MF-16 / rulings Q7): increments `active_mutations`

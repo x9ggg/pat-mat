@@ -3045,3 +3045,241 @@ fn b1_queue_full_and_permission_blocked_edge_cases() {
     assert!(!sb.read_acp_log().contains("allow-once"));
     assert_eq!(sb.pane_write_count(), 0);
 }
+
+/// Regression for Codex ruling #221 (`ruling_seq220.md`):
+/// - `dsh_get_result` detects peer socket drop via `peer_fd` and releases its daemon waiter
+///   (`ask_waiters: 1 -> 0` and `active_waiters` decremented) promptly while leaving the ask pending.
+/// - Another concurrent waiter perturbing global `active_waiters` CANNOT cause a false positive on
+///   per-`ask_id` `ask_waiter_count` observation, and Q16 participant auth rejects unauthorized peers.
+/// - Premature S4 reply during `S4-HOLD` fails `stop_waiter_reconnect` with `s4_answered_before_cancel`.
+#[test]
+fn ruling_221_dsh_get_result_socket_drop_waiter_isolation_and_s4_early_reply_fail() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+    // Add a third pane (`pane_b`) so we can test concurrent waiter isolation + Q16 auth!
+    let pane_b = "w1:p3".to_string();
+    {
+        let db_path = sb.mock_state.join("herdr_state.json");
+        let mut db: Value = serde_json::from_str(&fs::read_to_string(&db_path).unwrap()).unwrap();
+        db["panes"][&pane_b] = json!({ "pane_id": pane_b, "fg_name": "zsh", "fg_pid": 0 });
+        fs::write(&db_path, serde_json::to_string_pretty(&db).unwrap()).unwrap();
+    }
+
+    for (pane, name) in [(&pane_a, "dsh-a"), (&pane_b, "dsh-b"), (&pane_r, "dsh-r")] {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    }
+
+    let wait_idle = |pane: &str| {
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            let ev = sb.rpc(
+                "selftest",
+                "selftest",
+                json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane }),
+            );
+            if ev["result"]["status"] == "idle" && ev["result"]["pending_notifications"] == 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        panic!("pane {pane} did not become idle");
+    };
+
+    let submit_held_ask = |pane: &str, prefix: &str, subj: &str| -> String {
+        let p = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_prompt",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane,
+                "prompt": format!("DIRECTIVE:ASK to=dsh-r subject={subj} body=Selftest S4-HOLD Run r1 Marker PM1-r221-{subj}"),
+                "wait_complete": true,
+                "timeout_secs": 15,
+            }),
+        );
+        assert!(p.get("error").is_none(), "held ask {subj} failed: {p}");
+        let txt = p["result"]["assistant_text"].as_str().unwrap_or("");
+        let id = txt
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+            .find(|t| t.starts_with(prefix) && t.len() == prefix.len() + 32)
+            .expect("extract held ask id")
+            .to_string();
+        wait_idle(&pane_r);
+        wait_idle(pane);
+        id
+    };
+
+    let ask_a = submit_held_ask(&pane_a, "dsh-a-", "hold-a");
+    let ask_b = submit_held_ask(&pane_b, "dsh-b-", "hold-b");
+
+    // 1. Q16 auth: `dsh-b` MUST be rejected with `not_authorized` when inspecting `ask_a`'s waiters!
+    let unauth = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "ask_waiter_count",
+            "ask_id": ask_a,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_b,
+        }),
+    );
+    assert_eq!(
+        unauth["error"]["data"]["code"], "not_authorized",
+        "unrelated peer must not observe ask_waiter_count: {unauth}"
+    );
+
+    // Helper to open a raw `dsh_get_result` waiting IPC stream and keep it open until dropped.
+    let open_dsh_waiter = |pane: &str, ask_id: &str| -> UnixStream {
+        let stream = UnixStream::connect(&sb.socket_path).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream.try_clone().unwrap();
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": { "proto": 1, "client_version": "0.1.0", "client_kind": "selftest" }
+        });
+        writeln!(writer, "{hello}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "selftest",
+            "params": {
+                "action": "dsh_get_result",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane,
+                "ask_id": ask_id,
+                "wait_seconds": 25,
+            }
+        });
+        writeln!(writer, "{req}").unwrap();
+        writer.flush().unwrap();
+        stream
+    };
+
+    let poll_waiters = |pane: &str, ask_id: &str, expected_ask_waiters: u64| -> Value {
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut last = Value::Null;
+        while Instant::now() < dl {
+            last = sb.rpc(
+                "selftest",
+                "selftest",
+                json!({
+                    "action": "ask_waiter_count",
+                    "ask_id": ask_id,
+                    "host": "herdr",
+                    "endpoint": sock,
+                    "pane_id": pane,
+                }),
+            );
+            if last["result"]["ask_waiters"].as_u64() == Some(expected_ask_waiters) {
+                return last;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("expected ask_waiters={expected_ask_waiters} for {ask_id}, last={last}");
+    };
+
+    // 2. Concurrent waiter on `ask_b` bumps global `active_waiters` to 1, while `ask_a`'s per-ask
+    //    `ask_waiters` MUST stay 0 (no false positive from global counter)!
+    let waiter_b = open_dsh_waiter(&pane_b, &ask_b);
+    let snap_b = poll_waiters(&pane_b, &ask_b, 1);
+    assert_eq!(snap_b["result"]["active_waiters"], 1);
+    let snap_a_before = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "ask_waiter_count",
+            "ask_id": ask_a,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+        }),
+    );
+    assert_eq!(snap_a_before["result"]["ask_waiters"], 0);
+    assert_eq!(snap_a_before["result"]["active_waiters"], 1);
+
+    // 3. Arm `dsh_get_result` waiter on `ask_a` (0 -> 1, global 1 -> 2), then drop socket abruptly!
+    //    Daemon MUST detect `is_peer_disconnected(peer_fd)` promptly and release 1 -> 0 while
+    //    leaving `ask_a` pending!
+    let waiter_a = open_dsh_waiter(&pane_a, &ask_a);
+    let snap_a_armed = poll_waiters(&pane_a, &ask_a, 1);
+    assert_eq!(snap_a_armed["result"]["active_waiters"], 2);
+
+    let drop_started = Instant::now();
+    let _ = waiter_a.shutdown(std::net::Shutdown::Both);
+    drop(waiter_a);
+    let snap_a_after = poll_waiters(&pane_a, &ask_a, 0);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(2),
+        "dsh_get_result waiter MUST release promptly on socket drop, took {:?}",
+        drop_started.elapsed()
+    );
+    assert_eq!(snap_a_after["result"]["active_waiters"], 1);
+    assert_eq!(snap_a_after["result"]["answer"], "pending");
+    assert_eq!(snap_a_after["result"]["has_reply"], false);
+
+    // Cleanly drop `waiter_b` too and confirm global `active_waiters` returns to 0!
+    let _ = waiter_b.shutdown(std::net::Shutdown::Both);
+    drop(waiter_b);
+    let snap_b_after = poll_waiters(&pane_b, &ask_b, 0);
+    assert_eq!(snap_b_after["result"]["active_waiters"], 0);
+    assert_eq!(snap_b_after["result"]["answer"], "pending");
+
+    // 4. End-to-end `dsh` selftest with `FAKE_ACP_MODE=s4_early_reply` MUST FAIL S4 with
+    //    `s4_answered_before_cancel`!
+    fs::write(sb.mock_state.join("fake_acp_mode"), "s4_early_reply").unwrap();
+    let early_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "dsh", "--yes", "--json",
+        ])
+        .env("DEEPSEEK_API_KEY", "sk-test-fake-offline-key")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        early_out.status.code(),
+        Some(13),
+        "s4_early_reply must fail selftest (exit 13); stdout={} stderr={}",
+        String::from_utf8_lossy(&early_out.stdout),
+        String::from_utf8_lossy(&early_out.stderr)
+    );
+    let ej: Value = serde_json::from_slice(&early_out.stdout).unwrap();
+    let s4_early = ej["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "stop_waiter_reconnect")
+        .unwrap();
+    assert_eq!(s4_early["status"], "fail");
+    assert_eq!(s4_early["reason_code"], "s4_answered_before_cancel");
+    assert_eq!(sb.pane_write_count(), 0);
+}

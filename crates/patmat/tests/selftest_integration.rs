@@ -7,14 +7,16 @@
 #![cfg(feature = "test-support")]
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 struct SelftestSandbox {
@@ -241,7 +243,7 @@ case "${{1:-}}" in
         mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
         # Resolve pane_id if name was given
         pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$agents_file")
-        if [ "$mode" = "s3_pasted_wrapped_stalled" ] && grep -q 'Selftest S3-A HOLD' <<<"$text"; then
+        if [ "$mode" = "s3_pasted_wrapped_stalled" ] && grep -qE 'Selftest (S3-A|S4-)HOLD' <<<"$text"; then
           ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
           marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
           printf '%s' "$ask_id" >"$state/s3_held_id"
@@ -258,6 +260,10 @@ case "${{1:-}}" in
           printf '{{"error":{{"code":"agent_prompt_stalled","message":"agent_prompt_stalled on codex herdr"}}}}\n' >&2
           exit 1
         elif [ "$mode" = "s3_missing_receipt" ] && grep -q 'Selftest S3-A HOLD' <<<"$text"; then
+          printf '› [Pasted Content 312 chars]\nUnderstood, waiting.\n' >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+          printf '{{"error":{{"code":"agent_prompt_stalled","message":"agent_prompt_stalled on codex herdr"}}}}\n' >&2
+          exit 1
+        elif [ "$mode" = "s4_missing_receipt" ] && grep -q 'Selftest S4-HOLD' <<<"$text"; then
           printf '› [Pasted Content 312 chars]\nUnderstood, waiting.\n' >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
           printf '{{"error":{{"code":"agent_prompt_stalled","message":"agent_prompt_stalled on codex herdr"}}}}\n' >&2
           exit 1
@@ -306,8 +312,8 @@ case "${{1:-}}" in
           fi
         fi
 
-        # Stage C explicit S3-A RELEASE prompt: reply to the held ask ID with token A!
-        if grep -q 'Selftest S3-A RELEASE' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+        # Stage C explicit S3-A RELEASE / S4 Stage 2 RELEASE prompt: reply to the held ask ID!
+        if grep -qE 'Selftest (S3-A RELEASE|S4-RELEASE)' <<<"$text" && [ "$mode" != "receipt_only" ]; then
           rel_id=$(printf '%s' "$text" | sed -n 's/.*ask ID \([A-Za-z0-9_-]*\).*/\1/p')
           rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
           if [ -n "$rel_id" ] && [ -n "$rtok" ]; then
@@ -321,7 +327,7 @@ case "${{1:-}}" in
           fi
         fi
 
-        # If this is a `[pat&mat ask <id>]` message, honor S3-A HOLD or simulate the agent replying!
+        # If this is a `[pat&mat ask <id>]` message, honor S3-A HOLD / S4-HOLD or simulate replying!
         if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
           ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
           rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
@@ -329,6 +335,14 @@ case "${{1:-}}" in
             printf '%s' "$ask_id" >"$state/s3_held_id"
             if [ "$mode" = "early_s3_a" ] && [ -n "$ask_id" ]; then
               printf 'Premature early answer %s' "$ask_id" \
+                | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                  HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                  "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+            fi
+          elif grep -q 'Selftest S4-HOLD' <<<"$text"; then
+            printf '%s' "$ask_id" >"$state/s4_held_id"
+            if [ "$mode" = "early_s4" ] && [ -n "$ask_id" ]; then
+              printf 'Premature early S4 answer %s' "$ask_id" \
                 | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
                   HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
                   "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
@@ -544,7 +558,7 @@ case "${{1:-}}" in
       fi
     fi
 
-    if grep -q 'Selftest S3-A RELEASE' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+    if grep -qE 'Selftest (S3-A RELEASE|S4-RELEASE)' <<<"$text" && [ "$mode" != "receipt_only" ]; then
       rel_id=$(printf '%s' "$text" | sed -n 's/.*ask ID \([A-Za-z0-9_-]*\).*/\1/p')
       rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
       if [ -n "$rel_id" ] && [ -n "$rtok" ]; then
@@ -565,6 +579,14 @@ case "${{1:-}}" in
         printf '%s' "$ask_id" >"$state/s3_held_id"
         if [ "$mode" = "early_s3_a" ] && [ -n "$ask_id" ]; then
           printf 'Premature early answer %s' "$ask_id" \
+            | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+              HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
+              "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+        fi
+      elif grep -q 'Selftest S4-HOLD' <<<"$text"; then
+        printf '%s' "$ask_id" >"$state/s4_held_id"
+        if [ "$mode" = "early_s4" ] && [ -n "$ask_id" ]; then
+          printf 'Premature early S4 answer %s' "$ask_id" \
             | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
               HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
               "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
@@ -1962,4 +1984,610 @@ fn codex_herdr_s3_a_stalled_pasted_wrapped_hold_ack_passes_and_missing_receipt_s
         .unwrap();
     assert_eq!(s3_miss["status"], "fail");
     assert_eq!(s3_miss["reason_code"], "s3_a_receipt_missing");
+}
+
+/// Regression test for Codex ruling #221 (`ruling_seq220.md`):
+/// - Normal 2-stage S4 (`HOLD -> Arm (0->1) -> Cancel (1->0) -> RELEASE`) passes on non-ACP (`hc × agy`)
+///   and populates full `s4_evidence` with strict `waiter_cancelled_at_ms < reply_saved_at_ms`.
+/// - `codex × herdr` with `agent_prompt_stalled` (`delivery=unknown`) + wrapped `HOLD_ACK` passes S4
+///   via `selftest_unknown_wait` (`0 -> 1 -> 0`) without resending the ask.
+/// - Premature reply during `S4-HOLD` (`early_s4`) FAILS on non-ACP (`hc × agy` AND `herdr × codex`)
+///   with `s4_answered_before_cancel` (proving deletion of the old non-ACP fallback).
+/// - Missing `S4-HOLD` receipt (`s4_missing_receipt`) FAILS with `s4_hold_receipt_missing`.
+#[test]
+fn ruling_221_s4_two_stage_hold_cancel_release_ordinary_unknown_and_negative_cases() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.install_mock_codex();
+    sb.install_mock_client("agy", "agy 0.1.0-mock");
+
+    // 1. Normal `hc × agy`: strict 2-stage S4 with `ordinary_get_result`, `0 -> 1 -> 0`, `<` timing!
+    let ok_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "hc x agy S4 must pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let s4_ok = ok_json["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "stop_waiter_reconnect")
+        .unwrap();
+    assert_eq!(s4_ok["status"], "pass");
+    let ev = &s4_ok["s4_evidence"];
+    assert_eq!(ev["hold_receipt_observed"], true);
+    assert_eq!(ev["hold_pending_verified"], true);
+    assert_eq!(ev["waiter_observation_mode"], "ordinary_get_result");
+    assert_eq!(ev["ask_waiter_count_before"], 0);
+    assert_eq!(ev["ask_waiter_count_armed"], 1);
+    assert_eq!(ev["ask_waiter_count_after_cancel"], 0);
+    assert_eq!(ev["client_cancelled"], true);
+    assert_eq!(ev["daemon_released"], true);
+    assert_eq!(ev["pending_after_cancel"], true);
+    assert_eq!(ev["release_submitted"], true);
+    assert_eq!(ev["reconnect_sha256_match"], true);
+    assert_eq!(ev["cross_check_sha256_match"], true);
+    assert_eq!(ev["daemon_id_before"], ev["daemon_id_after"]);
+    assert!(
+        ev["waiter_cancelled_at_ms"].as_i64().unwrap() < ev["reply_saved_at_ms"].as_i64().unwrap(),
+        "must satisfy strict waiter_cancelled_at < reply.saved_at: {ev}"
+    );
+
+    // 2. `codex × herdr` with `agent_prompt_stalled` (`delivery=unknown`) + wrapped `HOLD_ACK`:
+    //    uses `selftest_unknown_wait` and proves real `0 -> 1 -> 0` waiter cancellation!
+    fs::write(sb.mock_state.join("mock_mode"), "s3_pasted_wrapped_stalled").unwrap();
+    let unk_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        unk_out.status.code(),
+        Some(0),
+        "codex x herdr delivery=unknown S4 with attributed HOLD_ACK must pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&unk_out.stdout),
+        String::from_utf8_lossy(&unk_out.stderr)
+    );
+    let uj: Value = serde_json::from_slice(&unk_out.stdout).unwrap();
+    let s4_unk = uj["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "stop_waiter_reconnect")
+        .unwrap();
+    assert_eq!(s4_unk["status"], "pass");
+    assert_eq!(
+        s4_unk["s4_evidence"]["waiter_observation_mode"],
+        "selftest_unknown_wait"
+    );
+    assert_eq!(s4_unk["s4_evidence"]["ask_waiter_count_before"], 0);
+    assert_eq!(s4_unk["s4_evidence"]["ask_waiter_count_armed"], 1);
+    assert_eq!(s4_unk["s4_evidence"]["ask_waiter_count_after_cancel"], 0);
+    assert!(
+        s4_unk["s4_evidence"]["waiter_cancelled_at_ms"]
+            .as_i64()
+            .unwrap()
+            < s4_unk["s4_evidence"]["reply_saved_at_ms"].as_i64().unwrap()
+    );
+
+    // 3. Premature early reply during S4-HOLD MUST FAIL on non-ACP (NO fallback!) on BOTH hc and herdr!
+    fs::write(sb.mock_state.join("mock_mode"), "early_s4").unwrap();
+    for (host, client) in [("hc", "agy"), ("herdr", "codex")] {
+        let early_out = sb
+            .cmd(&[
+                "selftest", "--host", host, "--client", client, "--yes", "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            early_out.status.code(),
+            Some(13),
+            "early_s4 on {host} x {client} MUST fail (no fallback); stdout={}",
+            String::from_utf8_lossy(&early_out.stdout)
+        );
+        let ej: Value = serde_json::from_slice(&early_out.stdout).unwrap();
+        let s4_e = ej["scenarios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "stop_waiter_reconnect")
+            .unwrap();
+        assert_eq!(s4_e["status"], "fail");
+        assert_eq!(s4_e["reason_code"], "s4_answered_before_cancel");
+    }
+
+    // 4. Missing S4 HOLD receipt MUST FAIL with `s4_hold_receipt_missing`!
+    fs::write(sb.mock_state.join("mock_mode"), "s4_missing_receipt").unwrap();
+    let miss_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "3")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(miss_out.status.code(), Some(13));
+    let mj: Value = serde_json::from_slice(&miss_out.stdout).unwrap();
+    let s4_m = mj["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "stop_waiter_reconnect")
+        .unwrap();
+    assert_eq!(s4_m["status"], "fail");
+    assert_eq!(s4_m["reason_code"], "s4_hold_receipt_missing");
+}
+
+/// Regression test for Codex ruling #221 (`ruling_seq220.md`):
+/// - Ordinary IPC `get_result` releases its daemon waiter promptly on socket drop while leaving the
+///   ask pending.
+/// - Ordinary IPC `get_result` on `delivery=unknown` returns immediately and CANNOT masquerade as
+///   a blocking wait (`ask_waiters` stays 0).
+/// - Selftest-only `observe_pending_wait` rejects `attributed_receipt_verified=false` and
+///   unauthorized peers, and when authorized with verified receipt arms `0 -> 1` and releases
+///   `1 -> 0` promptly on socket drop.
+#[test]
+fn ruling_221_ordinary_get_result_socket_drop_and_delivery_unknown_semantics() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+
+    // Seed default mock herdr session with 3 agents (`selftest-a`, `selftest-b`, `selftest-r`).
+    let sess_dir = sb.mock_state.join("herdr_sessions");
+    fs::create_dir_all(&sess_dir).unwrap();
+    let sock_path = sess_dir.join("default.sock");
+    fs::write(&sock_path, "").unwrap();
+    fs::write(
+        sess_dir.join("default.json"),
+        json!({
+            "default": true,
+            "name": "default",
+            "running": true,
+            "socket_path": sock_path.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("agents_default.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1",
+                        "name": "selftest-a",
+                        "agent": "codex",
+                        "agent_status": "idle",
+                        "cwd": "/tmp",
+                        "state_change_seq": 1,
+                        "agent_session": { "value": "sess-a" },
+                        "tokens": { "name": "selftest-a" }
+                    },
+                    {
+                        "pane_id": "w1:p2",
+                        "name": "selftest-b",
+                        "agent": "codex",
+                        "agent_status": "idle",
+                        "cwd": "/tmp",
+                        "state_change_seq": 1,
+                        "agent_session": { "value": "sess-b" },
+                        "tokens": { "name": "selftest-b" }
+                    },
+                    {
+                        "pane_id": "w1:p3",
+                        "name": "selftest-r",
+                        "agent": "codex",
+                        "agent_status": "idle",
+                        "cwd": "/tmp",
+                        "state_change_seq": 1,
+                        "agent_session": { "value": "sess-r" },
+                        "tokens": { "name": "selftest-r" }
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Start isolated daemon cleanly.
+    let mut daemon = sb
+        .cmd(&["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dl_start = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_start {
+        if UnixStream::connect(&sb.socket_path).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(UnixStream::connect(&sb.socket_path).is_ok());
+
+    let rpc = |method: &str, params: Value| -> Value {
+        let stream = UnixStream::connect(&sb.socket_path).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": { "proto": 1, "client_version": "0.1.0", "client_kind": "selftest" }
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+
+        writeln!(
+            writer,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let claims_for = |pane: &str| {
+        json!({
+            "host": "herdr",
+            "pane_id": pane,
+            "socket_path": sock_path.to_string_lossy(),
+        })
+    };
+
+    // Upsert `selftest-b` instance into store via `who` so Q16 participant auth tests a live non-participant.
+    let _ = rpc("who", json!({ "caller": claims_for("w1:p2"), "args": {} }));
+
+    // 1. Submit delivered pending ask (`Selftest S4-HOLD` -> mock herdr holds without replying!).
+    let ask_deliv_resp = rpc(
+        "ask",
+        json!({
+            "operation_id": "op_11111111111111111111111111111111",
+            "caller": claims_for("w1:p1"),
+            "args": {
+                "to": "selftest-r",
+                "subject": "s4-deliv",
+                "body": "Selftest S4-HOLD Run r1 Marker PM1-deliv"
+            }
+        }),
+    );
+    let ask_deliv = ask_deliv_resp["result"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected ask id, got {ask_deliv_resp}"))
+        .to_string();
+    assert_eq!(ask_deliv_resp["result"]["delivery"], "delivered");
+
+    // Arm ordinary `get_result(wait_seconds=25)` on raw socket, verify 0 -> 1, drop socket -> 1 -> 0!
+    let wait_stream = UnixStream::connect(&sb.socket_path).unwrap();
+    {
+        let mut reader = BufReader::new(wait_stream.try_clone().unwrap());
+        let mut writer = wait_stream.try_clone().unwrap();
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": { "proto": 1, "client_version": "0.1.0", "client_kind": "selftest" }
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "get_result",
+                "params": {
+                    "caller": claims_for("w1:p1"),
+                    "args": { "id": ask_deliv, "wait_seconds": 25 }
+                }
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+    }
+
+    let poll_ask_waiters = |ask_id: &str, expected: u64| -> Value {
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut last = Value::Null;
+        while Instant::now() < dl {
+            last = rpc(
+                "selftest",
+                json!({
+                    "action": "ask_waiter_count",
+                    "ask_id": ask_id,
+                    "caller": claims_for("w1:p1"),
+                }),
+            );
+            if last["result"]["ask_waiters"].as_u64() == Some(expected) {
+                return last;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("expected ask_waiters={expected} for {ask_id}, last={last}");
+    };
+
+    let armed = poll_ask_waiters(&ask_deliv, 1);
+    assert_eq!(armed["result"]["active_waiters"], 1);
+    let t_drop = Instant::now();
+    let _ = wait_stream.shutdown(std::net::Shutdown::Both);
+    drop(wait_stream);
+    let released = poll_ask_waiters(&ask_deliv, 0);
+    assert!(t_drop.elapsed() < Duration::from_secs(2));
+    assert_eq!(released["result"]["active_waiters"], 0);
+    assert_eq!(released["result"]["answer"], "pending");
+    assert_eq!(released["result"]["has_reply"], false);
+
+    // 2. Submit `delivery=unknown` ask via `s3_pasted_wrapped_stalled` (`agent_prompt_stalled`).
+    fs::write(sb.mock_state.join("mock_mode"), "s3_pasted_wrapped_stalled").unwrap();
+    let ask_unk_resp = rpc(
+        "ask",
+        json!({
+            "operation_id": "op_22222222222222222222222222222222",
+            "caller": claims_for("w1:p1"),
+            "args": {
+                "to": "selftest-r",
+                "subject": "s4-unk",
+                "body": "Selftest S4-HOLD Run r2 Marker PM1-unk"
+            }
+        }),
+    );
+    let ask_unk = ask_unk_resp["error"]["data"]["request_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("delivery_unknown error carries request_id, got {ask_unk_resp}"))
+        .to_string();
+    assert_eq!(ask_unk_resp["error"]["data"]["code"], "delivery_unknown");
+
+    // 2a. Ordinary `get_result(wait_seconds=15)` MUST return IMMEDIATELY without arming a waiter!
+    let t_ord = Instant::now();
+    let ord_unk = rpc(
+        "get_result",
+        json!({
+            "caller": claims_for("w1:p1"),
+            "args": { "id": ask_unk, "wait_seconds": 15 }
+        }),
+    );
+    assert!(
+        t_ord.elapsed() < Duration::from_secs(2),
+        "ordinary get_result on delivery=unknown MUST return immediately, took {:?}",
+        t_ord.elapsed()
+    );
+    assert_eq!(ord_unk["result"]["delivery"], "unknown");
+    assert_eq!(ord_unk["result"]["error"]["code"], "delivery_unknown");
+    let snap_unk_0 = poll_ask_waiters(&ask_unk, 0);
+    assert_eq!(snap_unk_0["result"]["active_waiters"], 0);
+
+    // 2b. `observe_pending_wait` MUST reject `attributed_receipt_verified=false` and unauthorized peer!
+    let no_receipt = rpc(
+        "selftest",
+        json!({
+            "action": "observe_pending_wait",
+            "ask_id": ask_unk,
+            "wait_seconds": 5,
+            "attributed_receipt_verified": false,
+            "caller": claims_for("w1:p1"),
+        }),
+    );
+    assert_eq!(no_receipt["error"]["data"]["code"], "invalid_argument");
+
+    let unauth_obs = rpc(
+        "selftest",
+        json!({
+            "action": "observe_pending_wait",
+            "ask_id": ask_unk,
+            "wait_seconds": 5,
+            "attributed_receipt_verified": true,
+            "caller": claims_for("w1:p2"),
+        }),
+    );
+    assert_eq!(unauth_obs["error"]["data"]["code"], "not_authorized");
+
+    // 2c. Authorized `observe_pending_wait` with `attributed_receipt_verified=true` arms 0 -> 1
+    //     and releases 1 -> 0 promptly on socket drop!
+    let unk_stream = UnixStream::connect(&sb.socket_path).unwrap();
+    {
+        let mut reader = BufReader::new(unk_stream.try_clone().unwrap());
+        let mut writer = unk_stream.try_clone().unwrap();
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": { "proto": 1, "client_version": "0.1.0", "client_kind": "selftest" }
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "selftest",
+                "params": {
+                    "action": "observe_pending_wait",
+                    "ask_id": ask_unk,
+                    "wait_seconds": 25,
+                    "attributed_receipt_verified": true,
+                    "caller": claims_for("w1:p1"),
+                }
+            })
+        )
+        .unwrap();
+        writer.flush().unwrap();
+    }
+    let unk_armed = poll_ask_waiters(&ask_unk, 1);
+    assert_eq!(unk_armed["result"]["active_waiters"], 1);
+    let _ = unk_stream.shutdown(std::net::Shutdown::Both);
+    drop(unk_stream);
+    let unk_rel = poll_ask_waiters(&ask_unk, 0);
+    assert_eq!(unk_rel["result"]["active_waiters"], 0);
+    assert_eq!(unk_rel["result"]["answer"], "pending");
+
+    sb.stop_daemon();
+    let _ = daemon.wait();
+}
+
+/// Regression test for Codex ruling #221 Question 2 (`ruling_seq220.md`):
+/// - Verified `agy 1.5.30` with the host's nested `userSettings` 4-field fixture in
+///   `~/.gemini/config/config.json` MUST fail closed (`status="unverified"`, `reason_code="blocked"`,
+///   exit 13, `cleanup.created=0`, zero workspace/pane/client launch, zero dotfile mutation) EVEN
+///   when `--allow-existing-auth` is passed, and MUST report exact dotted field paths.
+/// - `userSettings.globalPermissionGrants.allow` MUST also block pre-launch (exit 13, 0 resources).
+#[test]
+fn ruling_221_agy_1530_nested_user_settings_blocks_zero_resources_even_with_allow_existing_auth() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_client("agy", "1.5.30");
+
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".gemini/config")).unwrap();
+    let user_settings_path = sb.home_dir.join(".gemini/antigravity-cli/settings.json");
+    let user_settings_raw = serde_json::to_string_pretty(&json!({
+        "toolPermission": "always-proceed",
+        "allowNonWorkspaceAccess": true,
+        "permissions": {
+            "allow": ["command(*)", "command(patmat)"],
+            "deny": ["command(sudo)"]
+        }
+    }))
+    .unwrap();
+    fs::write(&user_settings_path, &user_settings_raw).unwrap();
+
+    let shared_cfg_path = sb.home_dir.join(".gemini/config/config.json");
+    let host_like_raw = serde_json::to_string_pretty(&json!({
+        "userSettings": {
+            "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO",
+            "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW",
+            "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+            "enableTerminalSandbox": false,
+            "permissionGrantsV2Migrated": true
+        }
+    }))
+    .unwrap();
+    fs::write(&shared_cfg_path, &host_like_raw).unwrap();
+
+    let out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "agy",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(13),
+        "nested userSettings MUST fail closed with exit 13; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["status"], "unverified");
+    assert_eq!(doc["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(doc["cleanup"]["created"], 0);
+    let msg = doc["combinations"][0]["message"].as_str().unwrap_or("");
+    for expected in [
+        "userSettings.permissionPreset",
+        "userSettings.nonWorkspaceFileAccessPolicy",
+        "userSettings.autoExecutionPolicy",
+        "userSettings.enableTerminalSandbox",
+    ] {
+        assert!(
+            msg.contains(expected),
+            "expected dotted path {expected} in message={msg}"
+        );
+    }
+    let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log.contains("session new")
+            && !herdr_log.contains("workspace create")
+            && !herdr_log.contains("agent start"),
+        "blocked agy preflight MUST create 0 workspaces/panes/agents; herdr.log={herdr_log}"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_settings_path).unwrap(),
+        user_settings_raw
+    );
+    assert_eq!(fs::read_to_string(&shared_cfg_path).unwrap(), host_like_raw);
+
+    // Also verify `userSettings.globalPermissionGrants.allow` fails closed with exit 13 & 0 resources!
+    let grants_raw = serde_json::to_string_pretty(&json!({
+        "userSettings": {
+            "globalPermissionGrants": {
+                "allow": ["command(bash)"]
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(&shared_cfg_path, &grants_raw).unwrap();
+    let _ = fs::remove_file(sb.mock_state.join("herdr.log"));
+    let grants_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "agy",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(grants_out.status.code(), Some(13));
+    let gj: Value = serde_json::from_slice(&grants_out.stdout).unwrap();
+    assert_eq!(gj["status"], "unverified");
+    assert_eq!(gj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(gj["cleanup"]["created"], 0);
+    assert!(
+        gj["combinations"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("userSettings.globalPermissionGrants.allow"),
+        "expected userSettings.globalPermissionGrants.allow in {gj}"
+    );
+    assert_eq!(fs::read_to_string(&shared_cfg_path).unwrap(), grants_raw);
 }
