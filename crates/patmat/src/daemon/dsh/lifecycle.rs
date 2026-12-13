@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{DeliveryClassification, DeliveryState, ExecutionState};
-use patmat_core::identity::{HostKind, is_shell_name};
+use patmat_core::identity::{HostKind, Incarnation, is_shell_name};
 use patmat_core::ids::hex;
 use patmat_host::process::{
     DELIVERY_TIMEOUT, INSPECT_TIMEOUT, MAX_HOST_SUBPROCESSES, SubprocessLimiter,
@@ -53,6 +53,9 @@ const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_BUSY_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+type PublishBoundSessionResult =
+    Result<(DshHostBinding, Option<Arc<ManagedDshSession>>), Box<(AcpClient, PatmatError)>>;
 
 /// Request to launch/attach a real host-bound `dsh --profile acp` instance under Daemon control.
 #[derive(Clone, Serialize, Deserialize)]
@@ -876,55 +879,48 @@ impl DshManager {
         // Check whether a real `patmat-rs mcp` child process is running under `dsh_pid`.
         let mcp_child_verified = has_live_child_process(dsh_pid);
 
-        // 6. Reconcile workspace session & instance in SQLite (short lock, NO ACP call held).
-        let now = now_utc_ms();
+        // 6. Reconcile workspace session & instance in SQLite AND publish into `self.sessions`
+        //    atomically under `session_reconcile_lock` (MF-10 / rulings Q11; lock hierarchy:
+        //    `session_reconcile_lock -> state.store() / self.sessions`, NO ACP call held).
         let incarnation = DshHostBinding::make_incarnation(
             transport_gen,
             &session_res.session_id,
             dsh_pid,
             dsh_start_us,
         );
-        let (workspace_session_id, instance_id) = {
-            let mut store = state.store();
-            let sess_rec = store.upsert_workspace_session(
-                req.host,
-                &req.session_name,
-                &preliminary_binding.endpoint,
-                &req.host_generation,
-                now,
-                random_16,
-            )?;
-            let inst_rec = store.reconcile_instance(
-                &sess_rec.session_id,
-                &pane_id,
-                "dsh",
-                &incarnation,
-                Some(&req.full_name),
-                now,
-                random_16,
-            )?;
-            (sess_rec.session_id, inst_rec.instance_id)
+        let status_str = acp.status().roster_status().to_string();
+        let (final_binding, old) = match self.publish_bound_session_locked(
+            state,
+            preliminary_binding,
+            session_res.session_id.clone(),
+            incarnation,
+            acp,
+            hc_env,
+        ) {
+            Ok(v) => v,
+            Err(boxed) => {
+                let (acp, err) = *boxed;
+                acp.close("", ACP_CLOSE_TIMEOUT);
+                return Err(err);
+            }
         };
-
-        let mut final_binding = preliminary_binding;
-        final_binding.workspace_session_id = workspace_session_id.clone();
-        final_binding.acp_session_id = session_res.session_id.clone();
-        final_binding.instance_id = instance_id.clone();
-        final_binding.incarnation = incarnation;
+        if let Some(prev) = old {
+            prev.close_and_mark();
+        }
 
         let summary = DshSessionSummary {
-            host: req.host,
-            session_name: req.session_name,
+            host: final_binding.host,
+            session_name: final_binding.session_name.clone(),
             endpoint: final_binding.endpoint.clone(),
             host_generation: final_binding.host_generation.clone(),
-            workspace_session_id,
+            workspace_session_id: final_binding.workspace_session_id.clone(),
             pane_id: final_binding.pane_id.clone(),
             full_name: final_binding.full_name.clone(),
-            instance_id,
-            acp_session_id: session_res.session_id,
+            instance_id: final_binding.instance_id.clone(),
+            acp_session_id: final_binding.acp_session_id.clone(),
             wrapper_pid,
             dsh_pid,
-            status: acp.status().roster_status().to_string(),
+            status: status_str,
             executable: final_binding.executable.clone(),
             mcp_mounted: true,
             mcp_child_verified,
@@ -933,23 +929,77 @@ impl DshManager {
             agent_version: init_res.agent_version,
         };
 
-        let key = final_binding.key();
+        Ok(summary)
+    }
+
+    /// Atomically reconcile the newly bound `dsh` instance in SQLite and insert it into
+    /// `self.sessions` while holding `state.session_reconcile_lock(&ws)` (MF-10 / rulings Q11).
+    /// Returns any replaced previous session so the caller closes it AFTER releasing the lock.
+    fn publish_bound_session_locked(
+        &self,
+        state: &DaemonState,
+        mut binding: DshHostBinding,
+        acp_session_id: String,
+        incarnation: Incarnation,
+        acp: AcpClient,
+        hc_env: Vec<(String, String)>,
+    ) -> PublishBoundSessionResult {
+        let ws = WorkspaceSession {
+            host: binding.host,
+            session_name: binding.session_name.clone(),
+            endpoint: binding.endpoint.clone(),
+            host_generation: binding.host_generation.clone(),
+        };
+        let sess_lock = state.session_reconcile_lock(&ws);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let now = now_utc_ms();
+        let (workspace_session_id, instance_id) = {
+            let mut store = state.store();
+            let sess_rec = match store.upsert_workspace_session(
+                binding.host,
+                &binding.session_name,
+                &binding.endpoint,
+                &binding.host_generation,
+                now,
+                random_16,
+            ) {
+                Ok(r) => r,
+                Err(e) => return Err(Box::new((acp, e))),
+            };
+            let inst_rec = match store.reconcile_instance(
+                &sess_rec.session_id,
+                &binding.pane_id,
+                "dsh",
+                &incarnation,
+                Some(&binding.full_name),
+                now,
+                random_16,
+            ) {
+                Ok(r) => r,
+                Err(e) => return Err(Box::new((acp, e))),
+            };
+            (sess_rec.session_id, inst_rec.instance_id)
+        };
+
+        binding.workspace_session_id = workspace_session_id;
+        binding.acp_session_id = acp_session_id;
+        binding.instance_id = instance_id;
+        binding.incarnation = incarnation;
+
+        let published = binding.clone();
+        let key = binding.key();
         let managed = Arc::new(ManagedDshSession {
-            binding: Mutex::new(final_binding),
+            binding: Mutex::new(binding),
             acp,
             closed_flag: AtomicBool::new(false),
             hc_env,
         });
-
         let old = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(key, managed)
         };
-        if let Some(prev) = old {
-            prev.close_and_mark();
-        }
-
-        Ok(summary)
+        Ok((published, old))
     }
 
     /// Deliver a collaboration envelope EXCLUSIVELY over the Daemon-held ACP stdio channel
@@ -2033,5 +2083,116 @@ mod tests {
         let shared = Arc::new(SubprocessLimiter::new(MAX_HOST_SUBPROCESSES));
         let mgr = DshManager::with_limiter(Arc::clone(&shared));
         assert!(Arc::ptr_eq(&shared, mgr.subprocess_limiter()));
+    }
+
+    #[test]
+    fn mf10_dsh_publish_serializes_with_session_reconcile_lock() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_mode(tmp.path(), true));
+        let ws = WorkspaceSession {
+            host: HostKind::Herdr,
+            session_name: "dev".into(),
+            endpoint: "/tmp/dsh-mf10.sock".into(),
+            host_generation: "gen-1".into(),
+        };
+        let incarnation = DshHostBinding::make_incarnation(1, "acp_sess_1", 4242, 999);
+        let preliminary = DshHostBinding {
+            host: ws.host,
+            endpoint: ws.endpoint.clone(),
+            host_generation: ws.host_generation.clone(),
+            session_name: ws.session_name.clone(),
+            workspace_session_id: String::new(),
+            pane_id: "w1:p2".into(),
+            full_name: "selftest-r".into(),
+            short_label: None,
+            role: None,
+            doing: None,
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            wrapper_pid: 4241,
+            wrapper_start_us: 998,
+            dsh_pid: 4242,
+            dsh_start_us: 999,
+            executable: "/usr/local/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            acp_session_id: String::new(),
+            instance_id: String::new(),
+            incarnation: incarnation.clone(),
+        };
+        let acp = AcpClient::start(Box::new(Cursor::new(Vec::new())), Box::new(Vec::new()));
+
+        // Hold `session_reconcile_lock(&ws)` (simulating a concurrent `who`/`ask`/`reply`).
+        let sess_lock = state.session_reconcile_lock(&ws);
+        let guard = sess_lock.lock().unwrap();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let state_bg = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            started_bg.store(true, Ordering::SeqCst);
+            state_bg.dsh.publish_bound_session_locked(
+                &state_bg,
+                preliminary,
+                "acp_sess_1".into(),
+                incarnation,
+                acp,
+                Vec::new(),
+            )
+        });
+
+        while !started.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // While `session_reconcile_lock` is held, neither SQLite nor `state.dsh.sessions` may
+        // expose a half-published `dsh` instance!
+        thread::sleep(Duration::from_millis(80));
+        {
+            let store = state.store();
+            let count: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM instances WHERE pane_id = 'w1:p2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "MF-10: dsh SQLite reconcile MUST wait for session_reconcile_lock"
+            );
+        }
+        assert!(
+            !state.dsh.has_binding_for(&ws, "w1:p2"),
+            "MF-10: dsh registry insert MUST wait for session_reconcile_lock"
+        );
+
+        drop(guard);
+
+        let (published, old) = handle
+            .join()
+            .unwrap()
+            .unwrap_or_else(|boxed| panic!("publish failed: {}", boxed.1));
+        assert!(old.is_none());
+        assert_eq!(published.pane_id, "w1:p2");
+        assert!(
+            state.dsh.has_binding_for(&ws, "w1:p2"),
+            "dsh binding must be present in sessions registry immediately upon lock release"
+        );
+        let ended_at: Option<i64> = state
+            .store()
+            .connection()
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                [published.instance_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            ended_at.is_none(),
+            "published dsh instance must be live (ended_at IS NULL) in SQLite"
+        );
     }
 }
