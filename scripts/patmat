@@ -44,6 +44,8 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat uninstall                        remove links, card pointers, MCP entry, and cards mod added by patmat install
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
   patmat doctor [--no-start] [--json]     layered diagnosis (install, version, daemon, host, identity, login, management)
+  patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes] [--keep-on-fail] [--timeout S] [--json]
+                                          authorized real-client round-trip selftest in an isolated workspace
   patmat mcp                              serve the collaboration commands as MCP tools over stdio
   patmat version                          print patmat version (also --version / -V)
 
@@ -681,6 +683,14 @@ cmd_doctor() {
   PATMAT_SHIM_PATH="$self" exec "$bin" doctor "$@"
 }
 
+cmd_selftest() {
+  # Delegate real-client selftest harness to `patmat-rs selftest` (Issue #13; rulings Q2, Q27).
+  local self bin
+  self=$(script_path)
+  bin=$(resolve_rust_bin)
+  PATMAT_SHIM_PATH="$self" exec "$bin" selftest "$@"
+}
+
 main() {
   local cmd=${1:-help}
   [ $# -gt 0 ] && shift
@@ -700,6 +710,7 @@ main() {
     uninstall) cmd_uninstall "$@" ;;
     pointer) pointer_text ;;
     doctor) cmd_doctor "$@" ;;
+    selftest) cmd_selftest "$@" ;;
     version | -v | -V | --version) patmat_version ;;
     help | -h | --help) usage ;;
     *) die "Unknown subcommand ${cmd}. Run patmat help for usage." ;;

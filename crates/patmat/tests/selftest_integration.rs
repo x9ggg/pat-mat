@@ -1,0 +1,1044 @@
+//! Offline deterministic integration tests for `patmat selftest` (Issue #13; rulings Q20, Q25, Q27).
+//!
+//! Runs the compiled `patmat-rs selftest` binary against an isolated `patmat-rs` daemon and
+//! stateful mock `herdr` / `hc` / `codex` executables with ZERO paid model calls and ZERO impact
+//! on user sessions or dotfiles.
+
+#![cfg(feature = "test-support")]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+struct SelftestSandbox {
+    _root: TempDir,
+    _sock_dir: TempDir,
+    bin_dir: PathBuf,
+    home_dir: PathBuf,
+    mock_state: PathBuf,
+    state_dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl SelftestSandbox {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pmst13-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let mock_state = root.path().join("mock-state");
+        let state_dir = root.path().join("daemon-state");
+        for d in [&bin_dir, &home_dir, &mock_state, &state_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let socket_path = sock_dir.path().join("d.sock");
+        SelftestSandbox {
+            _root: root,
+            _sock_dir: sock_dir,
+            bin_dir,
+            home_dir,
+            mock_state,
+            state_dir,
+            socket_path,
+        }
+    }
+
+    fn patmat_bin(&self) -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+    }
+
+    fn path_env(&self) -> String {
+        let jq_dir = Command::new("which")
+            .arg("jq")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                Path::new(s.trim())
+                    .parent()
+                    .map(|p| p.display().to_string())
+            })
+            .unwrap_or_else(|| "/opt/homebrew/bin".into());
+        format!(
+            "{}:{jq_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.bin_dir.display()
+        )
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(self.patmat_bin());
+        c.args(args);
+        c.env_clear();
+        c.env("PATH", self.path_env());
+        c.env("HOME", &self.home_dir);
+        c.env("MOCK_STATE", &self.mock_state);
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", &self.state_dir);
+        c.env("PATMAT_SOCKET", &self.socket_path);
+        c
+    }
+
+    fn install_mock_codex(&self) {
+        write_exec(
+            &self.bin_dir.join("codex"),
+            "#!/usr/bin/env bash\necho 'codex-cli 0.177.3-mock'\n",
+        );
+    }
+
+    fn install_mock_herdr(&self) {
+        let patmat_bin = self.patmat_bin().to_string_lossy().into_owned();
+        let state_dir = self.state_dir.to_string_lossy().into_owned();
+        let socket_path = self.socket_path.to_string_lossy().into_owned();
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+mkdir -p "$state/screens" "$state/herdr_sessions"
+printf '%s\n' "$*" >>"$state/herdr.log"
+
+# Always preserve a pre-existing user 'default' session so cleanup safety is tested!
+if [ ! -f "$state/herdr_sessions/default.json" ]; then
+  printf '{{"default":true,"name":"default","running":true,"socket_path":"%s/default.sock"}}\n' "$state/herdr_sessions" >"$state/herdr_sessions/default.json"
+  touch "$state/herdr_sessions/default.sock"
+fi
+
+if [ "${{1:-}}" = "--version" ]; then
+  echo "herdr 0.9.5-mock"
+  exit 0
+fi
+
+# Handle `herdr --session <name> server`
+if [ "${{1:-}}" = "--session" ] && [ "${{3:-}}" = "server" ]; then
+  sess=$2
+  sock="$state/herdr_sessions/${{sess}}.sock"
+  touch "$sock"
+  printf '{{"default":false,"name":"%s","running":true,"socket_path":"%s"}}\n' "$sess" "$sock" >"$state/herdr_sessions/${{sess}}.json"
+  printf '{{"result":{{"agents":[]}}}}\n' >"$state/agents_${{sess}}.json"
+  echo 0 >"$state/pane_seq_${{sess}}"
+  # Stay alive briefly until stopped
+  sleep 60
+  exit 0
+fi
+
+# Resolve which session agents file to use from HERDR_SOCKET_PATH
+cur_sess="default"
+if [ -n "${{HERDR_SOCKET_PATH:-}}" ]; then
+  base=$(basename "$HERDR_SOCKET_PATH" .sock)
+  cur_sess=$base
+fi
+agents_file="$state/agents_${{cur_sess}}.json"
+[ -f "$agents_file" ] || printf '{{"result":{{"agents":[]}}}}\n' >"$agents_file"
+
+case "${{1:-}}" in
+  session)
+    sub=${{2:-}}
+    case "$sub" in
+      list)
+        jq -s '{{sessions:.}}' "$state"/herdr_sessions/*.json
+        ;;
+      stop)
+        sess=$3
+        if [ -f "$state/herdr_sessions/${{sess}}.json" ]; then
+          jq '.running = false' "$state/herdr_sessions/${{sess}}.json" >"$state/herdr_sessions/${{sess}}.tmp"
+          mv "$state/herdr_sessions/${{sess}}.tmp" "$state/herdr_sessions/${{sess}}.json"
+        fi
+        printf 'stopped session %s\n' "$sess"
+        ;;
+      delete)
+        sess=$3
+        rm -f "$state/herdr_sessions/${{sess}}.json" "$state/herdr_sessions/${{sess}}.sock"
+        printf 'deleted session %s\n' "$sess"
+        ;;
+    esac
+    ;;
+  workspace)
+    if [ "${{2:-}}" = "create" ]; then
+      echo 1 >"$state/pane_seq_${{cur_sess}}"
+      printf '{{"result":{{"workspace":{{"workspace_id":"w1"}},"tab":{{"tab_id":"w1:t1"}},"root_pane":{{"pane_id":"w1:p1"}}}}}}\n'
+    fi
+    ;;
+  tab)
+    if [ "${{2:-}}" = "create" ]; then
+      n=$(cat "$state/pane_seq_${{cur_sess}}" 2>/dev/null || echo 1)
+      n=$((n + 1))
+      echo "$n" >"$state/pane_seq_${{cur_sess}}"
+      printf '{{"result":{{"tab":{{"tab_id":"w1:t%d"}},"root_pane":{{"pane_id":"w1:p%d"}}}}}}\n' "$n" "$n"
+    fi
+    ;;
+  pane)
+    sub=${{2:-}}; shift 2
+    case "$sub" in
+      read)
+        pane=$1
+        cat "$state/screens/herdr_${{cur_sess}}_${{pane}}.txt" 2>/dev/null || true
+        ;;
+      get)
+        pane=$1
+        printf '{{"result":{{"pane":{{"pane_id":"%s","workspace_id":"w1"}}}}}}\n' "$pane"
+        ;;
+      report-metadata)
+        printf '{{"result":{{"ok":true}}}}\n'
+        ;;
+    esac
+    ;;
+  agent)
+    sub=${{2:-}}; shift 2
+    case "$sub" in
+      start)
+        name=$1; shift
+        kind="codex"; pane="w1:p1"
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --kind) kind=$2; shift 2 ;;
+            --pane) pane=$2; shift 2 ;;
+            --) break ;;
+            *) shift ;;
+          esac
+        done
+        tmp=$(mktemp)
+        jq --arg p "$pane" --arg n "$name" --arg k "$kind" --arg s "sess-${{cur_sess}}-${{pane}}" \
+          '.result.agents += [{{"pane_id":$p,"name":$n,"agent":$k,"agent_status":"idle","cwd":"/tmp","state_change_seq":1,"agent_session":{{"value":$s}},"tokens":{{"name":$n}}}}]' \
+          "$agents_file" >"$tmp"
+        mv "$tmp" "$agents_file"
+        : >"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+        printf '{{"result":{{"ok":true}}}}\n'
+        ;;
+      list)
+        cat "$agents_file"
+        ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {{result:{{agent:.}}}}' "$agents_file")
+        if [ -z "$out" ]; then
+          printf '{{"error":{{"code":"not_found","message":"no agent %s"}}}}\n' "$target" >&2
+          exit 1
+        fi
+        printf '%s\n' "$out"
+        ;;
+      prompt)
+        target=$1; text=$2
+        mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
+        # Resolve pane_id if name was given
+        pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$agents_file")
+        printf '%s\n' "$text" >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+
+        # If cross_wire mode is enabled and this is a reply to w1:p1, leak it into w1:p2!
+        if [ "$mode" = "cross_wire" ] && [ "$pane" = "w1:p1" ] && grep -q '\[pat&mat reply ' <<<"$text"; then
+          printf '%s\n' "$text" >>"$state/screens/herdr_${{cur_sess}}_w1:p2.txt"
+        fi
+
+        # If this is Scenario 1 prompt to selftest-a, simulate real client calling `patmat ask`!
+        if grep -q 'Patmat selftest S1' <<<"$text"; then
+          marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
+          rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
+          subj=$(printf '%s' "$text" | sed -n 's/.*subject="\([^"]*\)".*/\1/p')
+          (
+            out=$(printf 'Selftest marker %s. Reply with %s' "$marker" "$rtok" \
+              | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                "{patmat_bin}" ask selftest-r -s "$subj" 2>&1 || true)
+            printf '%s\n' "$out" >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+          ) >/dev/null 2>&1 &
+        fi
+
+        # If this is a `[pat&mat ask <id>]` message with a reply token, simulate the agent replying!
+        if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+          ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
+          rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
+          delay=0.05
+          if grep -q 'Selftest S3-A' <<<"$text"; then
+            delay=0.35
+          elif grep -q 'Selftest S4' <<<"$text"; then
+            delay=0.45
+          fi
+          if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
+            (
+              sleep "$delay"
+              printf 'Verified answer %s' "$rtok" \
+                | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                  HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                  "{patmat_bin}" reply "$ask_id" >/dev/null 2>&1 || true
+            ) >/dev/null 2>&1 &
+          fi
+        fi
+
+        printf '{{"result":{{"ok":true,"agent_status":"working"}}}}\n'
+        ;;
+    esac
+    ;;
+esac
+"#
+        );
+        write_exec(&self.bin_dir.join("herdr"), &script);
+    }
+
+    fn install_mock_hc(&self) {
+        let patmat_bin = self.patmat_bin().to_string_lossy().into_owned();
+        let state_dir = self.state_dir.to_string_lossy().into_owned();
+        let socket_path = self.socket_path.to_string_lossy().into_owned();
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+mkdir -p "$state/screens" "$state/hc_cores"
+printf '%s\n' "$*" >>"$state/hc.log"
+
+if [ "${{1:-}}" = "--version" ]; then
+  echo "hc 0.1.23-mock"
+  exit 0
+fi
+
+# Determine isolated core key from HC_SOCKET, HC_TERMINAL_SOCKET, or HC_SESSION
+core_key="default"
+if [ -n "${{HC_SOCKET:-}}" ]; then
+  core_key=$(basename "$HC_SOCKET" .sock)
+elif [ -n "${{HC_TERMINAL_SOCKET:-}}" ]; then
+  core_key=$(basename "$HC_TERMINAL_SOCKET" .sock)
+elif [ -n "${{HC_SESSION:-}}" ]; then
+  core_key=$HC_SESSION
+fi
+terms_file="$state/hc_cores/${{core_key}}_terms.json"
+sock_file="${{XDG_RUNTIME_DIR:-$state/hc_cores}}/herdr-core/${{core_key}}.sock"
+if [ -n "${{HC_SOCKET:-}}" ]; then
+  sock_file=$HC_SOCKET
+elif [ -n "${{HC_TERMINAL_SOCKET:-}}" ]; then
+  sock_file=$HC_TERMINAL_SOCKET
+fi
+core_id="core-${{core_key}}"
+
+case "${{1:-}}" in
+  server)
+    sub=${{2:-}}
+    case "$sub" in
+      start)
+        mkdir -p "$(dirname "$sock_file")"
+        touch "$sock_file"
+        printf '{{"result":{{"terminals":[]}}}}\n' >"$terms_file"
+        echo 0 >"$state/hc_cores/${{core_key}}_seq"
+        printf '{{"core":{{"id":"%s","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n' "$core_id"
+        ;;
+      status)
+        if [ -f "$state/hc_cores/${{core_key}}_override_id" ]; then
+          core_id=$(cat "$state/hc_cores/${{core_key}}_override_id")
+        fi
+        printf '{{"core":{{"id":"%s","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n' "$core_id"
+        ;;
+      stop)
+        rm -f "$sock_file" "$terms_file" "$state/hc_cores/${{core_key}}_seq"
+        printf '{{"stopped":true}}\n'
+        ;;
+    esac
+    ;;
+  run)
+    shift
+    name="agent"; cwd="/tmp"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name=$2; shift 2 ;;
+        --cwd) cwd=$2; shift 2 ;;
+        --label) shift 2 ;;
+        --bg|--json|--no-parent|--no-notify) shift ;;
+        --) shift; break ;;
+        *) shift ;;
+      esac
+    done
+    n=$(cat "$state/hc_cores/${{core_key}}_seq" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" >"$state/hc_cores/${{core_key}}_seq"
+    addr="t${{n}}"
+    tmp=$(mktemp)
+    jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --argjson p "$((40000 + n))" \
+      '.result.terminals += [{{"address":$a,"name":$n,"state":"live","reported":true,"turn":1,"pid":$p,"created_ms":1700000000000,"cwd":$c,"foreground":{{"name":"codex","pid":$p,"cwd":$c}},"status":{{"app":"codex","state":"idle"}},"labels":{{"patmat.name":$n}}}}]' \
+      "$terms_file" >"$tmp"
+    mv "$tmp" "$terms_file"
+    : >"$state/screens/hc_${{core_key}}_${{addr}}.txt"
+    printf '{{"address":"%s","name":"%s","state":"live"}}\n' "$addr" "$name"
+    ;;
+  wait)
+    printf '{{"status":"idle"}}\n'
+    ;;
+  connect)
+    cat >/dev/null
+    cat "$terms_file"
+    ;;
+  get)
+    shift
+    [ "${{1:-}}" = "--json" ] && shift
+    addr=$1
+    out=$(jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a or .name == $a)][0] // empty' "$terms_file")
+    if [ -z "$out" ]; then
+      printf '{{"error":{{"kind":"not_found","message":"no terminal %s"}}}}\n' "$addr" >&2
+      exit 1
+    fi
+    printf '%s\n' "$out"
+    ;;
+  read)
+    shift
+    while [ $# -gt 1 ]; do shift; done
+    addr=$1
+    cat "$state/screens/hc_${{core_key}}_${{addr}}.txt" 2>/dev/null || true
+    ;;
+  kill)
+    addr=$2
+    tmp=$(mktemp)
+    jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "finished" else . end)' "$terms_file" >"$tmp"
+    mv "$tmp" "$terms_file"
+    ;;
+  rm)
+    addr=$2
+    tmp=$(mktemp)
+    jq --arg a "$addr" '.result.terminals |= map(select(.address != $a))' "$terms_file" >"$tmp"
+    mv "$tmp" "$terms_file"
+    ;;
+  send)
+    addr=$2; text=$3
+    mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
+    printf '%s\n' "$text" >>"$state/screens/hc_${{core_key}}_${{addr}}.txt"
+
+    if [ "$mode" = "cross_wire" ] && [ "$addr" = "t1" ] && grep -q '\[pat&mat reply ' <<<"$text"; then
+      printf '%s\n' "$text" >>"$state/screens/hc_${{core_key}}_t2.txt"
+    fi
+
+    if grep -q 'Patmat selftest S1' <<<"$text"; then
+      marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
+      rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
+      subj=$(printf '%s' "$text" | sed -n 's/.*subject="\([^"]*\)".*/\1/p')
+      (
+        out=$(printf 'Selftest marker %s. Reply with %s' "$marker" "$rtok" \
+          | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+            HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
+            "{patmat_bin}" ask selftest-r -s "$subj" 2>&1 || true)
+        printf '%s\n' "$out" >>"$state/screens/hc_${{core_key}}_${{addr}}.txt"
+      ) >/dev/null 2>&1 &
+    fi
+
+    if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+      ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
+      rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
+      delay=0.05
+      if grep -q 'Selftest S3-A' <<<"$text"; then
+        delay=0.35
+      elif grep -q 'Selftest S4' <<<"$text"; then
+        delay=0.45
+      fi
+      if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
+        (
+          sleep "$delay"
+          printf 'Verified answer %s' "$rtok" \
+            | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+              HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
+              "{patmat_bin}" reply "$ask_id" >/dev/null 2>&1 || true
+        ) >/dev/null 2>&1 &
+      fi
+    fi
+
+    printf '{{"started":true}}\n'
+    ;;
+esac
+"#
+        );
+        write_exec(&self.bin_dir.join("hc"), &script);
+    }
+
+    fn stop_daemon(&self) {
+        for _ in 0..15 {
+            let stop_out = self.cmd(&["daemon", "stop"]).output();
+            if matches!(stop_out, Ok(ref o) if o.status.success()) {
+                return;
+            }
+            if !self.socket_path.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+impl Drop for SelftestSandbox {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn selftest_cost_gate_blocks_without_yes_or_tty_and_runs_zero_host_calls() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_codex();
+
+    // Missing selectors -> exit 2 (Usage).
+    let missing = sb
+        .cmd(&["selftest", "--host", "herdr", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+
+    // Out-of-range timeout -> exit 2 (InvalidArgument).
+    let bad_to = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "codex",
+            "--timeout",
+            "10",
+            "--yes",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad_to.status.code(), Some(2));
+
+    // Detach from any controlling `/dev/tty` via `setsid()` to verify non-interactive cost gate.
+    let mut cmd = sb.cmd(&["selftest", "--host", "herdr", "--client", "codex", "--json"]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "selftest without --yes and without /dev/tty must exit 2 before model launch"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("model usage charges"),
+        "must display clear cost notice before exiting; stderr={stderr}"
+    );
+    assert!(
+        !sb.mock_state.join("herdr.log").exists(),
+        "cost gate must abort BEFORE invoking any host command"
+    );
+}
+
+#[test]
+fn selftest_reports_dsh_blocked_and_missing_client_skipped_with_zero_host_mutations() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+
+    let dsh = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "dsh", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(dsh.status.code(), Some(13));
+    let dj: Value = serde_json::from_slice(&dsh.stdout).unwrap();
+    assert_eq!(dj["status"], "skip");
+    assert_eq!(dj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(dj["cleanup"]["created"], 0);
+
+    // Client not installed on PATH (`grok`) -> skip with not_installed.
+    let miss = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "grok", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(13));
+    let mj: Value = serde_json::from_slice(&miss.stdout).unwrap();
+    assert_eq!(mj["status"], "skip");
+    assert_eq!(mj["combinations"][0]["reason_code"], "not_installed");
+}
+
+#[test]
+fn selftest_passes_all_four_scenarios_on_both_herdr_and_hc_and_cleans_only_own_resources() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.install_mock_codex();
+
+    let out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "all",
+            "--client",
+            "codex",
+            "--confirm-paid",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "mock selftest on both hosts must pass; stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["cost_confirmed"], true);
+    assert!(report["run_id"].as_str().unwrap().starts_with("st_"));
+    assert_eq!(report["combinations"].as_array().unwrap().len(), 2);
+
+    for combo in report["combinations"].as_array().unwrap() {
+        assert_eq!(combo["status"], "pass", "combo failed: {combo}");
+        assert_eq!(combo["client"], "codex");
+        assert!(
+            combo["client_version"]
+                .as_str()
+                .unwrap()
+                .contains("0.177.3")
+        );
+        let scs = combo["scenarios"].as_array().unwrap();
+        assert_eq!(scs.len(), 4);
+        for sc in scs {
+            assert_eq!(sc["status"], "pass", "scenario failed: {sc}");
+            assert!(sc["ask_id"].as_str().is_some());
+            assert!(sc["first_reply_location"].as_str().is_some());
+            assert_eq!(sc["first_reply_location"], sc["requery_location"]);
+            assert_eq!(sc["reply_sha256"].as_str().unwrap().len(), 64);
+        }
+        // Scenario 3 concurrent reverse order verified!
+        assert_eq!(scs[2]["name"], "concurrent_reverse_order");
+        assert!(scs[2]["secondary_ask_id"].as_str().is_some());
+        assert_eq!(
+            scs[2]["reply_order"],
+            serde_json::json!(["selftest-b", "selftest-a"])
+        );
+        // Cleanup removed every created resource and retained none.
+        assert!(combo["cleanup"]["created"].as_u64().unwrap() >= 4);
+        assert_eq!(combo["cleanup"]["created"], combo["cleanup"]["removed"]);
+        assert!(combo["cleanup"]["retained"].as_array().unwrap().is_empty());
+        assert!(combo["cleanup"]["errors"].as_array().unwrap().is_empty());
+        assert!(combo["workspace_retained"].is_null());
+    }
+
+    // Pre-existing user `default` herdr session MUST remain untouched!
+    assert!(
+        sb.mock_state.join("herdr_sessions/default.json").exists(),
+        "selftest cleanup must NEVER delete pre-existing user sessions"
+    );
+
+    // Persisted report exists with mode 0600.
+    let report_path = PathBuf::from(report["report_path"].as_str().unwrap());
+    assert!(report_path.is_file());
+    let mode = fs::metadata(&report_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn selftest_rejects_receipt_only_and_cross_wire_and_honors_keep_on_fail() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_codex();
+
+    // 1. Receipt-only mode (host acknowledges delivery, responder never replies) -> MUST FAIL!
+    fs::write(sb.mock_state.join("mock_mode"), "receipt_only").unwrap();
+    let rec_only = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(rec_only.status.code(), Some(13));
+    let rj: Value = serde_json::from_slice(&rec_only.stdout).unwrap();
+    assert_eq!(rj["status"], "fail");
+    // Scenario 2 submits an ask and receives a delivery receipt only -> must fail with receipt_only_not_answered!
+    assert_eq!(rj["scenarios"][1]["status"], "fail");
+    assert_eq!(
+        rj["scenarios"][1]["reason_code"],
+        "receipt_only_not_answered"
+    );
+    // Without --keep-on-fail, cleanup still removed created resources.
+    assert!(rj["workspace_retained"].is_null());
+    assert_eq!(rj["cleanup"]["created"], rj["cleanup"]["removed"]);
+
+    // 2. Cross-wire mode WITH --keep-on-fail -> MUST FAIL with cross_wire_detected AND preserve workspace!
+    fs::write(sb.mock_state.join("mock_mode"), "cross_wire").unwrap();
+    let xwire = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "codex",
+            "--yes",
+            "--keep-on-fail",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(xwire.status.code(), Some(13));
+    let xj: Value = serde_json::from_slice(&xwire.stdout).unwrap();
+    assert_eq!(xj["status"], "fail");
+    assert_eq!(xj["scenarios"][0]["reason_code"], "cross_wire_detected");
+
+    let retained_ws = PathBuf::from(xj["workspace_retained"].as_str().unwrap());
+    assert!(
+        retained_ws.is_dir(),
+        "--keep-on-fail must preserve temp workspace {}",
+        retained_ws.display()
+    );
+    assert!(
+        retained_ws.join("resources.json").is_file(),
+        "--keep-on-fail must preserve resources.json manifest"
+    );
+    assert!(
+        !xj["cleanup"]["retained"].as_array().unwrap().is_empty(),
+        "--keep-on-fail must list retained resources"
+    );
+    // Clean up our retained temp workspace after asserting.
+    let _ = fs::remove_dir_all(&retained_ws);
+}
+
+/// Ruling #82 §④-B & §④-C regressions:
+/// 1. Cold-started Codex on herdr with bare `terminal_id` (no `agent_session`) is listed read-only
+///    in `who` and rejected with `identity_unverified` (exit 9, zero prompt deliveries) on `ask`.
+/// 2. `/new` (session UUID change on same `terminal_id`) AND `terminal_id` change (same UUID)
+///    both reject `reply` to an earlier ask with `stale_instance` (exit 9).
+/// 3. Both `ask -> stalled -> unknown -> reply -> result` AND `ask -> reply -> stalled -> unknown -> result`
+///    (reply committed BEFORE `herdr agent prompt` returns `agent_prompt_stalled`) preserve the saved
+///    reply intact (`delivery="unknown"`, `answer="answered"`, `acceptance="unverified"`, exit 0 on `result`).
+#[test]
+fn ruling_82_cold_codex_replacement_and_both_stalled_reply_orderings() {
+    let sb = SelftestSandbox::new();
+    let patmat_bin = sb.patmat_bin().to_string_lossy().into_owned();
+    let state_dir = sb.state_dir.to_string_lossy().into_owned();
+    let socket_path = sb.socket_path.to_string_lossy().into_owned();
+
+    let herdr_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+printf '%s\n' "$*" >>"$state/herdr.log"
+case "${{1:-}}" in
+  session)
+    if [ "${{2:-}}" = list ]; then
+      printf '{{"sessions":[{{"default":true,"name":"default","running":true,"socket_path":"%s/herdr.sock"}}]}}\n' "$state"
+    fi
+    ;;
+  agent)
+    sub=${{2:-}}; shift 2
+    case "$sub" in
+      list) cat "$state/agents.json" ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {{result:{{agent:.}}}}' "$state/agents.json")
+        [ -n "$out" ] || {{ printf '{{"error":{{"code":"not_found","message":"no agent %s"}}}}\n' "$target" >&2; exit 1; }}
+        printf '%s\n' "$out"
+        ;;
+      prompt)
+        target=$1; text=$2
+        mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
+        printf '%s\n' "$target" >>"$state/prompt_calls"
+        if [ "$mode" = "reply_before_stall" ] && grep -q '\[pat&mat ask ' <<<"$text"; then
+          ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
+          # Commit reply synchronously BEFORE returning agent_prompt_stalled so Tx C runs AFTER reply!
+          printf 'Early reply before stall' \
+            | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+              HERDR_ENV=1 HERDR_PANE_ID="w1:p2" HERDR_SOCKET_PATH="$state/herdr.sock" \
+              CODEX_THREAD_ID="uuid-db-1" \
+              "{patmat_bin}" reply "$ask_id" >/dev/null 2>&1 || true
+          printf '{{"error":{{"code":"agent_prompt_stalled","message":"stalled after early reply"}}}}\n' >&2
+          exit 1
+        elif [ "$mode" = "stalled" ]; then
+          printf '{{"error":{{"code":"agent_prompt_stalled","message":"stalled"}}}}\n' >&2
+          exit 1
+        fi
+        printf '{{"result":{{"ok":true,"agent_status":"working"}}}}\n'
+        ;;
+    esac
+    ;;
+  pane)
+    printf '{{"result":{{"ok":true}}}}\n'
+    ;;
+esac
+"#
+    );
+    write_exec(&sb.bin_dir.join("herdr"), &herdr_script);
+    fs::write(sb.mock_state.join("herdr.sock"), "").unwrap();
+
+    let sock_str = sb
+        .mock_state
+        .join("herdr.sock")
+        .to_string_lossy()
+        .into_owned();
+    let web_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_str.as_str()),
+        ("CODEX_THREAD_ID", "uuid-web-1"),
+    ];
+    let db_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_str.as_str()),
+        ("CODEX_THREAD_ID", "uuid-db-1"),
+    ];
+
+    // 1. Cold-started Codex (`w1:p3`) with bare `terminal_id` and NO `agent_session`:
+    //    listed read-only in `who`, rejected with `identity_unverified` (exit 9, 0 prompt calls) on `ask`.
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        serde_json::json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_1", "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-web-1"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_2", "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-db-1"},
+                        "tokens": {"name": "db"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "cold", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_3", "state_change_seq": 1,
+                        "tokens": {"name": "cold"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // `web` resolves cleanly in `idle` state via verified `herdr:codex` session (ruling #82 §①)!
+    let who = sb
+        .cmd(&["who", "--json"])
+        .envs(web_env)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        who.status.success(),
+        "idle codex with verified agent_session must resolve"
+    );
+    let who_arr: Value = serde_json::from_slice(&who.stdout).unwrap();
+    assert_eq!(who_arr.as_array().unwrap().len(), 3);
+
+    // Asking `cold` (bare terminal_id, no agent_session) -> exit 9 `identity_unverified`, 0 deliveries!
+    let mut cold_cmd = sb.cmd(&["ask", "cold", "--json"]);
+    cold_cmd
+        .envs(web_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cold_cmd.spawn().unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"Hello cold").unwrap();
+    drop(child.stdin.take());
+    let cold_out = child.wait_with_output().unwrap();
+    assert_eq!(cold_out.status.code(), Some(9));
+    let cold_j: Value = serde_json::from_slice(&cold_out.stdout).unwrap();
+    assert_eq!(cold_j["error"]["code"], "identity_unverified");
+    assert!(!sb.mock_state.join("prompt_calls").exists());
+
+    // 2. Ordering A: `ask -> stalled -> unknown -> reply -> result`
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled").unwrap();
+    let mut a1 = sb.cmd(&["ask", "db", "-s", "OrderA", "--json"]);
+    a1.envs(web_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut c1 = a1.spawn().unwrap();
+    std::io::Write::write_all(c1.stdin.as_mut().unwrap(), b"Check A").unwrap();
+    drop(c1.stdin.take());
+    let a1_out = c1.wait_with_output().unwrap();
+    assert_eq!(a1_out.status.code(), Some(7));
+    let id1 = serde_json::from_slice::<Value>(&a1_out.stdout).unwrap()["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(sb.mock_state.join("prompt_mode"), "ok").unwrap();
+    let mut r1 = sb.cmd(&["reply", &id1, "--json"]);
+    r1.envs(db_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut rc1 = r1.spawn().unwrap();
+    std::io::Write::write_all(rc1.stdin.as_mut().unwrap(), b"Answer A").unwrap();
+    drop(rc1.stdin.take());
+    assert!(rc1.wait_with_output().unwrap().status.success());
+
+    let q1 = sb
+        .cmd(&["result", &id1, "--json"])
+        .envs(web_env)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(q1.status.code(), Some(0));
+    let q1j: Value = serde_json::from_slice(&q1.stdout).unwrap();
+    assert_eq!(q1j["data"]["delivery"], "unknown");
+    assert_eq!(q1j["data"]["answer"], "answered");
+    assert_eq!(q1j["data"]["acceptance"], "unverified");
+    assert_eq!(q1j["data"]["reply"]["body"], "Answer A");
+
+    // 3. Ordering B: `ask -> reply -> stalled -> unknown -> result` (Tx C runs AFTER reply committed!)
+    fs::write(sb.mock_state.join("prompt_mode"), "reply_before_stall").unwrap();
+    let mut a2 = sb.cmd(&["ask", "db", "-s", "OrderB", "--json"]);
+    a2.envs(web_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut c2 = a2.spawn().unwrap();
+    std::io::Write::write_all(c2.stdin.as_mut().unwrap(), b"Check B").unwrap();
+    drop(c2.stdin.take());
+    let a2_out = c2.wait_with_output().unwrap();
+    assert_eq!(a2_out.status.code(), Some(7));
+    let id2 = serde_json::from_slice::<Value>(&a2_out.stdout).unwrap()["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let q2 = sb
+        .cmd(&["result", &id2, "--json"])
+        .envs(web_env)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(q2.status.code(), Some(0));
+    let q2j: Value = serde_json::from_slice(&q2.stdout).unwrap();
+    assert_eq!(q2j["data"]["delivery"], "unknown");
+    assert_eq!(q2j["data"]["answer"], "answered");
+    assert_eq!(q2j["data"]["acceptance"], "unverified");
+    assert_eq!(q2j["data"]["reply"]["body"], "Early reply before stall");
+
+    // 4. `/new` (UUID change on same terminal_id) AND terminal_id change (same UUID) -> both `stale_instance` (exit 9)!
+    fs::write(sb.mock_state.join("prompt_mode"), "ok").unwrap();
+    let mut a3 = sb.cmd(&["ask", "db", "-s", "Replacement", "--json"]);
+    a3.envs(web_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut c3 = a3.spawn().unwrap();
+    std::io::Write::write_all(c3.stdin.as_mut().unwrap(), b"Check replacement").unwrap();
+    drop(c3.stdin.take());
+    let a3_out = c3.wait_with_output().unwrap();
+    assert_eq!(a3_out.status.code(), Some(0));
+    let id3 = serde_json::from_slice::<Value>(&a3_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Mutate `db` to simulate `/new` (same terminal_id=term_2, new UUID=uuid-db-NEW).
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        serde_json::json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_1", "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-web-1"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_2", "state_change_seq": 2,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-db-NEW"},
+                        "tokens": {"name": "db"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut r_new = sb.cmd(&["reply", &id3, "--json"]);
+    r_new
+        .envs([
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p2"),
+            ("HERDR_SOCKET_PATH", sock_str.as_str()),
+            ("CODEX_THREAD_ID", "uuid-db-NEW"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut rc_new = r_new.spawn().unwrap();
+    std::io::Write::write_all(rc_new.stdin.as_mut().unwrap(), b"Stolen after /new").unwrap();
+    drop(rc_new.stdin.take());
+    let out_new = rc_new.wait_with_output().unwrap();
+    assert_eq!(out_new.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out_new.stdout).unwrap()["error"]["code"],
+        "stale_instance"
+    );
+
+    // Mutate `db` to simulate terminal change with same original UUID (`term_2` -> `term_99`, UUID `uuid-db-1`).
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        serde_json::json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_1", "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-web-1"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_99", "state_change_seq": 3,
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-db-1"},
+                        "tokens": {"name": "db"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut r_term = sb.cmd(&["reply", &id3, "--json"]);
+    r_term
+        .envs(db_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut rc_term = r_term.spawn().unwrap();
+    std::io::Write::write_all(
+        rc_term.stdin.as_mut().unwrap(),
+        b"Stolen after terminal change",
+    )
+    .unwrap();
+    drop(rc_term.stdin.take());
+    let out_term = rc_term.wait_with_output().unwrap();
+    assert_eq!(out_term.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out_term.stdout).unwrap()["error"]["code"],
+        "stale_instance"
+    );
+}

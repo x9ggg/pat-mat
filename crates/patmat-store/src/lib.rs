@@ -1311,6 +1311,58 @@ impl Store {
             .with_operation_id(req.operation_id));
         }
 
+        // Ruling #82 §②: verify inside Transaction A that recipient (and agent sender) are still
+        // live (`ended_at IS NULL`) before admitting the ask!
+        let to_live: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                params![req.to_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify live recipient in admit_ask: {e}"),
+                )
+            })?;
+        if !matches!(to_live, Some(None)) {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "recipient instance {} is no longer live; ask was not admitted.",
+                    req.to_instance_id
+                ),
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+        if req.from_type == "agent" {
+            let from_live: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                    params![req.from_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify live sender in admit_ask: {e}"),
+                    )
+                })?;
+            if !matches!(from_live, Some(None)) {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "sender instance {} is no longer live; ask was not admitted.",
+                        req.from_id
+                    ),
+                )
+                .with_stage("admission"));
+            }
+        }
+
         // Q14: allocate unique ask ID in the shared message namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
         for _ in 0..3 {
