@@ -121,53 +121,152 @@ mod tests {
         }
     }
 
+    fn make_chain(
+        app: &Path,
+        ident: &ExpectedIdentity,
+        intermediates: Vec<VerifiedProcessNode>,
+    ) -> VerifiedChain {
+        let peer_ppid = intermediates.first().map_or(100, |n| n.pid);
+        VerifiedChain {
+            paired_app_path: app.to_path_buf(),
+            paired_bundle_id: ident.bundle_id.to_string(),
+            paired_team_id: ident.team_id.to_string(),
+            peer: VerifiedProcessNode {
+                pid: 300,
+                ppid: peer_ppid,
+                start_time_us: 3_000,
+                canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+                in_paired_bundle: false,
+                signature: VerifiedCodeSignature {
+                    valid: true,
+                    signing_id: Some("patmat-rs".to_string()),
+                    team_id: None,
+                    signing_policy: SigningPolicy::Adhoc,
+                    cdhash: None,
+                    matches_paired_requirement: false,
+                },
+            },
+            intermediates,
+            anchor: Some(VerifiedProcessNode {
+                pid: 100,
+                ppid: 1,
+                start_time_us: 1_000,
+                canonical_executable: app.join("Contents/MacOS/App"),
+                in_paired_bundle: true,
+                signature: VerifiedCodeSignature {
+                    valid: true,
+                    signing_id: Some(ident.signing_id.to_string()),
+                    team_id: Some(ident.team_id.to_string()),
+                    signing_policy: ident.signing_policy,
+                    cdhash: None,
+                    matches_paired_requirement: true,
+                },
+            }),
+            truncated: false,
+        }
+    }
+
     #[test]
-    fn stub_profiles_deny_origin_by_default() {
+    fn deny_all_stub_and_profile_invariants_reject_invalid_intermediates() {
+        let deny_stub = AllowedLaunchChain::deny_all_stub();
+
         for profile in all_profiles() {
             let ident = profile.expected_identity();
             let app = PathBuf::from(format!("/Applications/{}.app", profile.display_name()));
-            let chain = VerifiedChain {
-                paired_app_path: app.clone(),
-                paired_bundle_id: ident.bundle_id.to_string(),
-                paired_team_id: ident.team_id.to_string(),
-                peer: VerifiedProcessNode {
+
+            // (a) `AllowedLaunchChain::deny_all_stub()` itself always denies direct launch.
+            let direct_chain = make_chain(&app, &ident, Vec::new());
+            assert!(
+                matches!(
+                    evaluate_against_allowed_chain(&direct_chain, &deny_stub),
+                    OriginDecision::Deny { .. }
+                ),
+                "AllowedLaunchChain::deny_all_stub() must deny direct launch for {}",
+                profile.client_id()
+            );
+
+            let inspected = InspectedBundle {
+                canonical_app_path: app.clone(),
+                bundle_id: Some(ident.bundle_id.to_string()),
+                signing_id: Some(ident.signing_id.to_string()),
+                team_id: Some(ident.team_id.to_string()),
+                signing_policy: ident.signing_policy,
+                designated_requirement: ident
+                    .security_requirement()
+                    .expect("production security requirement"),
+                signature_valid: true,
+                cdhash: None,
+                test_mode_mock: false,
+            };
+            let record = verify_inspected_bundle(*profile, &inspected)
+                .expect("valid inspected bundle must pair");
+
+            // (b1) Every profile must deny an unsigned intermediate helper inside the app bundle.
+            let unsigned_chain = make_chain(
+                &app,
+                &ident,
+                vec![VerifiedProcessNode {
                     pid: 200,
                     ppid: 100,
                     start_time_us: 2_000,
-                    canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
-                    in_paired_bundle: false,
+                    canonical_executable: app
+                        .join("Contents/Frameworks/Helper.app/Contents/MacOS/Helper"),
+                    in_paired_bundle: true,
                     signature: VerifiedCodeSignature {
-                        valid: true,
-                        signing_id: Some("patmat-rs".to_string()),
+                        valid: false,
+                        signing_id: None,
                         team_id: None,
-                        signing_policy: SigningPolicy::Adhoc,
+                        signing_policy: SigningPolicy::Unsigned,
                         cdhash: None,
                         matches_paired_requirement: false,
                     },
-                },
-                intermediates: Vec::new(),
-                anchor: Some(VerifiedProcessNode {
-                    pid: 100,
-                    ppid: 1,
-                    start_time_us: 1_000,
-                    canonical_executable: app.join("Contents/MacOS/App"),
-                    in_paired_bundle: true,
-                    signature: VerifiedCodeSignature {
-                        valid: true,
-                        signing_id: Some(ident.signing_id.to_string()),
-                        team_id: Some(ident.team_id.to_string()),
-                        signing_policy: ident.signing_policy,
-                        cdhash: None,
-                        matches_paired_requirement: true,
-                    },
-                }),
-                truncated: false,
-            };
+                }],
+            );
             assert!(
-                matches!(profile.evaluate_origin(&chain), OriginDecision::Deny { .. }),
-                "stub profile {} must deny by default",
+                matches!(
+                    profile.evaluate_origin(&unsigned_chain),
+                    OriginDecision::Deny { .. }
+                ),
+                "profile {} must deny unsigned intermediate",
                 profile.client_id()
             );
+            let unsigned_err = evaluate_origin_with_invariants(*profile, &record, &unsigned_chain)
+                .expect_err("unsigned intermediate must fail full provenance evaluation");
+            assert_eq!(unsigned_err.code, patmat_core::error::ErrorCode::AuthDenied);
+
+            // (b2) Every profile must deny forbidden CLI intermediates (even if signed inside `.app`).
+            for cli in ["claude", "codex", "agy", "dsh"] {
+                let cli_chain = make_chain(
+                    &app,
+                    &ident,
+                    vec![VerifiedProcessNode {
+                        pid: 200,
+                        ppid: 100,
+                        start_time_us: 2_000,
+                        canonical_executable: app.join("Contents/Resources/cli").join(cli),
+                        in_paired_bundle: true,
+                        signature: VerifiedCodeSignature {
+                            valid: true,
+                            signing_id: Some(ident.signing_id.to_string()),
+                            team_id: Some(ident.team_id.to_string()),
+                            signing_policy: ident.signing_policy,
+                            cdhash: None,
+                            matches_paired_requirement: false,
+                        },
+                    }],
+                );
+                assert!(
+                    matches!(
+                        profile.evaluate_origin(&cli_chain),
+                        OriginDecision::Deny { .. }
+                    ),
+                    "profile {} must deny forbidden CLI intermediate `{cli}`",
+                    profile.client_id()
+                );
+                let cli_err = evaluate_origin_with_invariants(*profile, &record, &cli_chain)
+                    .expect_err("forbidden CLI intermediate must fail full provenance evaluation");
+                assert_eq!(cli_err.code, patmat_core::error::ErrorCode::AuthDenied);
+            }
         }
     }
 }
