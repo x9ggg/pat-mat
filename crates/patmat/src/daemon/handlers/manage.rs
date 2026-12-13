@@ -14,7 +14,7 @@ use patmat_core::address::{
     format_management_address, parse_management_target, parse_target, resolve_management_target,
 };
 use patmat_core::envelope::{
-    derive_stored_subject, normalize_body, render_management_ask_envelope,
+    derive_stored_subject, normalize_body, render_management_ask_envelope, sanitize_single_line,
 };
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{
@@ -31,10 +31,10 @@ use patmat_host::{
 use patmat_proto::{
     AskAgentParams, AskFromInfo, AskResult, AskToInfo, ClientKind, GetResultResult,
     ListAgentsParams, ListAgentsResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
-    ManageAuthorizeResult, ManageConnectionInfo, ManageConnectionsParams, ManageConnectionsResult,
-    ManageGetResultParams, ManagePairParams, ManagePairResult, ManageRevokeParams,
-    ManageRevokeResult, ManagementAgentEntry, ManagementAuth, RequestRecord, RpcError,
-    UnavailableSessionInfo, rpc_code,
+    ManageAuthorizeResult, ManageCliOperation, ManageConnectionInfo, ManageConnectionsParams,
+    ManageConnectionsResult, ManageGetResultParams, ManagePairParams, ManagePairResult,
+    ManageRevokeParams, ManageRevokeResult, ManagementAgentEntry, ManagementAuth, RequestRecord,
+    RpcError, UnavailableSessionInfo, rpc_code,
 };
 use patmat_store::{
     AskAdmission, InstanceRecord, ManagementClientRecord, NewAskParams, PersistedAskRecord,
@@ -55,14 +55,28 @@ use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(100);
 
 struct MutationGuard<'a>(&'a DaemonState);
+impl<'a> MutationGuard<'a> {
+    /// Race-free Dekker/SeqCst admission guard (MF-16, Q7): increment `active_mutations` BEFORE
+    /// reading `state.is_stopping()` so shutdown drain (`stopping.store(true, SeqCst)` then
+    /// `active_mutations.load(SeqCst)`) can never miss an in-flight mutation.
+    fn enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
+        state.active_mutations.fetch_add(1, Ordering::SeqCst);
+        if state.is_stopping() {
+            state.active_mutations.fetch_sub(1, Ordering::SeqCst);
+            return Err(PatmatError::new(
+                ErrorCode::DaemonStopping,
+                "patmat daemon is shutting down; retry after restart",
+            )
+            .with_stage("daemon"));
+        }
+        Ok(MutationGuard(state))
+    }
+}
 impl Drop for MutationGuard<'_> {
     fn drop(&mut self) {
         self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
     }
 }
-
-/// Allowed CLI management verbs in Phase 1 (rulings Q21).
-const ALLOWED_CLI_VERBS: &[&str] = &["who", "ask", "result", "pair", "connections", "revoke"];
 
 struct CliGrant {
     ipc_conn_id: u64,
@@ -71,6 +85,7 @@ struct CliGrant {
     conversation_id: String,
     verb: String,
     args_sha256: String,
+    target_summary: Option<String>,
     expires_at: Instant,
     consumed: bool,
     /// Q21 L1941: An authorized `ask` may reuse the SAME operation authorization once on the SAME
@@ -101,6 +116,7 @@ impl ManagementRuntime {
         grant_id: &str,
         verb: &str,
         args_sha256: &str,
+        expected_target_summary: Option<&str>,
         wait_ask_id: Option<&str>,
     ) -> Result<(String, String, String), PatmatError> {
         let mut map = self.cli_grants.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,7 +182,9 @@ impl ManagementRuntime {
             )
             .with_stage("auth"));
         }
-        if grant.args_sha256 != args_sha256 {
+        if grant.args_sha256 != args_sha256
+            || grant.target_summary.as_deref() != expected_target_summary
+        {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
                 "management authorization arguments do not match the authorized operation",
@@ -196,6 +214,15 @@ impl ManagementRuntime {
         map.insert(ipc_conn_id, connection_id);
     }
 
+    /// Returns true if `ipc_conn_id` is an active registered Desktop MCP control connection.
+    pub fn is_desktop_control_conn(&self, ipc_conn_id: u64) -> bool {
+        let conns = self
+            .desktop_ipc_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        conns.contains_key(&ipc_conn_id)
+    }
+
     /// Purge all grants and return any desktop `connection_id` owned by a closing IPC connection.
     pub fn on_ipc_disconnect(&self, ipc_conn_id: u64) -> Option<String> {
         {
@@ -221,6 +248,78 @@ struct VerifiedManagementCaller {
     desktop_client: Option<(String, String)>,
 }
 
+/// Derive the canonical `(verb, args_sha256, target_summary)` tuple directly daemon-side from
+/// the structured CLI operation (MF-02, Q21). Prevents any client from spoofing the Touch ID /
+/// LocalAuthentication prompt text independently of the authorized arguments.
+fn derive_cli_auth_binding(
+    op: &ManageCliOperation,
+) -> Result<(&'static str, String, Option<String>), PatmatError> {
+    let sanitize_non_empty = |raw: &str, label: &str| -> Result<String, PatmatError> {
+        let cleaned = sanitize_single_line(raw).map_err(|e| e.with_stage("auth"))?;
+        if cleaned.is_empty() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("management authorization requires a non-empty {label}"),
+            )
+            .with_stage("auth"));
+        }
+        Ok(cleaned)
+    };
+
+    match op {
+        ManageCliOperation::Who => Ok(("who", sha256_hex(b"{}"), None)),
+        ManageCliOperation::Connections => Ok(("connections", sha256_hex(b"{}"), None)),
+        ManageCliOperation::Ask { args } => {
+            let summary = sanitize_non_empty(&args.to, "target")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("ask", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::Result { args } => {
+            let id = args.id.as_deref().filter(|s| !s.is_empty());
+            let op_id = args.operation_id.as_deref().filter(|s| !s.is_empty());
+            let summary = match (id, op_id) {
+                (Some(req_id), None) => sanitize_non_empty(req_id, "id")?,
+                (None, Some(oid)) => sanitize_non_empty(oid, "operation_id")?,
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "result authorization accepts either id or operation_id, not both",
+                    )
+                    .with_stage("auth"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "result authorization requires either id or operation_id",
+                    )
+                    .with_stage("auth"));
+                }
+            };
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("result", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::Pair { args } => {
+            let summary = sanitize_non_empty(&args.client_id, "client_id")?;
+            let _ = sanitize_non_empty(&args.app_path, "app_path")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("pair", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::Revoke { args } => {
+            let summary = sanitize_non_empty(&args.client_id, "client_id")?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("revoke", sha256_hex(&canonical), Some(summary)))
+        }
+    }
+}
+
 /// Handle `manage_authorize` for both explicit CLI (`ManageCli`) and Desktop MCP (`ManageMcp`).
 pub fn handle_manage_authorize(
     state: &DaemonState,
@@ -238,9 +337,7 @@ pub fn handle_manage_authorize(
 
     match parsed {
         ManageAuthorizeParams::Cli {
-            verb,
-            args_sha256,
-            target_summary,
+            operation,
             tty_path,
         } => {
             if client_kind != ClientKind::ManageCli {
@@ -252,29 +349,13 @@ pub fn handle_manage_authorize(
                     .with_stage("auth"),
                 ));
             }
-            if !ALLOWED_CLI_VERBS.contains(&verb.as_str()) {
-                return Err(RpcError::application(
-                    &PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("unsupported management CLI verb: {verb}"),
-                    )
-                    .with_stage("auth"),
-                ));
-            }
-            if !is_valid_credential_hex(&args_sha256) {
-                return Err(RpcError::application(
-                    &PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "args_sha256 must be a 64-character lowercase hex digest",
-                    )
-                    .with_stage("auth"),
-                ));
-            }
+            let (verb, args_sha256, target_summary) =
+                derive_cli_auth_binding(&operation).map_err(|e| RpcError::application(&e))?;
 
             verify_cli_local_auth(
                 &state.paths,
                 peer.pid,
-                &verb,
+                verb,
                 target_summary.as_deref(),
                 tty_path.as_deref(),
             )
@@ -292,8 +373,9 @@ pub fn handle_manage_authorize(
                     principal_id: principal_id.clone(),
                     connection_id: connection_id.clone(),
                     conversation_id: conversation_id.clone(),
-                    verb,
+                    verb: verb.to_string(),
                     args_sha256,
+                    target_summary,
                     expires_at: Instant::now() + Duration::from_secs(u64::from(AUTH_TIMEOUT_SECS)),
                     consumed: false,
                     allowed_wait_ask_id: None,
@@ -493,6 +575,7 @@ fn verify_management_caller(
     cli_only: bool,
     verb: &str,
     canonical_args: &[u8],
+    expected_target_summary: Option<&str>,
     wait_ask_id: Option<&str>,
 ) -> Result<VerifiedManagementCaller, PatmatError> {
     match auth {
@@ -505,9 +588,15 @@ fn verify_management_caller(
                 .with_stage("auth"));
             }
             let digest = sha256_hex(canonical_args);
-            let (principal_id, connection_id, conversation_id) = state
-                .management
-                .consume_cli_grant(ipc_conn_id, grant_id, verb, &digest, wait_ask_id)?;
+            let (principal_id, connection_id, conversation_id) =
+                state.management.consume_cli_grant(
+                    ipc_conn_id,
+                    grant_id,
+                    verb,
+                    &digest,
+                    expected_target_summary,
+                    wait_ask_id,
+                )?;
             let address = format!("{principal_id}#{connection_id}");
             Ok(VerifiedManagementCaller {
                 principal_id,
@@ -662,14 +751,13 @@ pub fn handle_manage_pair(
                 .with_stage("admission"),
         ));
     }
-    state
-        .check_accepting_mutations()
-        .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
+    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let expected_summary = sanitize_single_line(&parsed.args.client_id)
+        .ok()
+        .filter(|s| !s.is_empty());
     let _caller = verify_management_caller(
         state,
         client_kind,
@@ -679,6 +767,7 @@ pub fn handle_manage_pair(
         true,
         "pair",
         &canonical_args,
+        expected_summary.as_deref(),
         None,
     )
     .map_err(|e| RpcError::application(&e))?;
@@ -776,6 +865,7 @@ pub fn handle_manage_connections(
         "connections",
         b"{}",
         None,
+        None,
     )
     .map_err(|e| RpcError::application(&e))?;
 
@@ -832,14 +922,13 @@ pub fn handle_manage_revoke(
                 .with_stage("admission"),
         ));
     }
-    state
-        .check_accepting_mutations()
-        .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
+    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let expected_summary = sanitize_single_line(&parsed.args.client_id)
+        .ok()
+        .filter(|s| !s.is_empty());
     let _caller = verify_management_caller(
         state,
         client_kind,
@@ -849,6 +938,7 @@ pub fn handle_manage_revoke(
         true,
         "revoke",
         &canonical_args,
+        expected_summary.as_deref(),
         None,
     )
     .map_err(|e| RpcError::application(&e))?;
@@ -987,6 +1077,17 @@ fn collect_session_agents(
     out_agents: &mut Vec<DiscoveredAgent>,
     out_unavailable: &mut Vec<UnavailableSessionInfo>,
 ) {
+    // MF-10: Serialize per-session roster refresh + reconciliation across all ordinary and
+    // management handlers so a stale snapshot can never end a newly-spawned or restarted instance.
+    let session_lock_key = format!(
+        "session_reconcile:{}:{}:{}",
+        session.host.as_str(),
+        session.endpoint,
+        session.host_generation
+    );
+    let session_lock = state.instance_locks.lock_for(&session_lock_key);
+    let _session_guard = session_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let host_roster = match adapter.roster(&session, now_ms) {
         Ok(r) => r,
         Err(err) => {
@@ -1146,6 +1247,7 @@ pub fn handle_list_agents(
         "who",
         b"{}",
         None,
+        None,
     )
     .map_err(|e| RpcError::application(&e))?;
 
@@ -1171,11 +1273,7 @@ pub fn handle_ask_agent(
         )
     })?;
 
-    state
-        .check_accepting_mutations()
-        .map_err(|e| RpcError::application(&e))?;
-    state.active_mutations.fetch_add(1, Ordering::SeqCst);
-    let _mut_guard = MutationGuard(state);
+    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
 
     if !is_id(IdKind::Operation, &parsed.operation_id) {
         return Err(RpcError::application(
@@ -1189,6 +1287,9 @@ pub fn handle_ask_agent(
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let expected_summary = sanitize_single_line(&parsed.args.to)
+        .ok()
+        .filter(|s| !s.is_empty());
     let caller = verify_management_caller(
         state,
         client_kind,
@@ -1198,9 +1299,86 @@ pub fn handle_ask_agent(
         false,
         "ask",
         &canonical_args,
+        expected_summary.as_deref(),
         None,
     )
     .map_err(|e| RpcError::application(&e))?;
+
+    // 0. MF-15 (Q5 L509): Check existing `operation_id` replay / conflict BEFORE target discovery,
+    //    inspection, or blocked checks so replaying an already-admitted operation_id returns its
+    //    recorded outcome even if the target later became blocked or disappeared, and altered
+    //    arguments return `operation_conflict` (exit 11).
+    let op_id = &parsed.operation_id;
+    let args_digest = sha256_hex(&canonical_args);
+    let existing_replay = {
+        let store = state.store();
+        match store
+            .get_operation(op_id)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            None => None,
+            Some(op) => {
+                let stored_digest: String = store
+                    .connection()
+                    .query_row(
+                        "SELECT args_sha256 FROM operations WHERE operation_id = ?1",
+                        [op_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| {
+                        RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::StoreFailure,
+                                format!("load operation args_sha256: {e}"),
+                            )
+                            .with_stage("store")
+                            .with_operation_id(op_id),
+                        )
+                    })?;
+                if op.principal_id == caller.principal_id
+                    && op.method == "ask"
+                    && stored_digest == args_digest
+                {
+                    let ask_meta = store
+                        .get_ask_by_operation(op_id)
+                        .ok()
+                        .flatten()
+                        .map(|a| (a.to_host, a.to_address));
+                    Some((op.state, op.request_id, op.outcome_json, ask_meta))
+                } else {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::OperationConflict,
+                            format!(
+                                "operation_id {op_id} was already used for a different request"
+                            ),
+                        )
+                        .with_stage("admission")
+                        .with_operation_id(op_id),
+                    ));
+                }
+            }
+        }
+    };
+    if let Some((op_state, request_id, outcome_json, ask_meta)) = existing_replay {
+        if let Some(ref gid) = caller.cli_grant_id {
+            if let Some(ref rid) = request_id {
+                state.management.bind_ask_wait_to_grant(gid, rid);
+            }
+        }
+        let (fallback_host, fallback_target) = match ask_meta {
+            Some((h, addr)) => (Some(h), addr),
+            None => (None, parsed.args.to.clone()),
+        };
+        return replay_manage_ask_outcome(
+            op_id,
+            &op_state,
+            request_id.as_deref(),
+            outcome_json.as_deref(),
+            fallback_host,
+            &fallback_target,
+        );
+    }
 
     // 1. Validate target syntax, normalize body, derive unescaped stored subject (Q19).
     let parsed_query =
@@ -1445,7 +1623,7 @@ pub fn handle_ask_agent(
                 &op_state,
                 request_id.as_deref(),
                 outcome_json.as_deref(),
-                host_kind,
+                Some(host_kind),
                 &target_qualified,
             );
         }
@@ -1510,29 +1688,67 @@ pub fn handle_ask_agent(
     {
         Ok(ev) => ev,
         Err(err) => {
+            // MF-09: Preserve `DeliveryState::Unknown` unless the error explicitly proves a
+            // pre-dispatch refusal, handle Tx C store failures explicitly (`store_failure`, exit
+            // 10), and always notify waiting readers.
+            let delivery_state = classify_delivery_error_state(&err);
+            let op_state = match delivery_state {
+                DeliveryState::Failed => "failed",
+                _ => "unknown",
+            };
             let err = err
                 .with_request_id(&ask_id)
                 .with_operation_id(op_id)
-                .with_delivery(DeliveryState::Failed);
+                .with_delivery(delivery_state);
             let err_json = serde_json::to_string(&err).ok();
-            let ev_json = serde_json::json!({
-                "host": host_kind.as_str(),
-                "receipt": false,
-                "pre_dispatch_error": err.code.as_str(),
-            })
+            let ev_json = if delivery_state == DeliveryState::Failed {
+                serde_json::json!({
+                    "host": host_kind.as_str(),
+                    "receipt": false,
+                    "pre_dispatch_error": err.code.as_str(),
+                })
+            } else {
+                serde_json::json!({
+                    "host": host_kind.as_str(),
+                    "receipt": false,
+                    "uncertain_error": err.code.as_str(),
+                })
+            }
             .to_string();
-            let mut store = state.store();
-            let _ = store.record_ask_delivery_outcome(
-                &ask_id,
-                op_id,
-                DeliveryState::Failed,
-                ExecutionState::Unknown,
-                Some(err.code.as_str()),
-                &ev_json,
-                "failed",
-                err_json.as_deref(),
-                now_utc_ms(),
-            );
+            let tx_c_res = {
+                let mut store = state.store();
+                store.record_ask_delivery_outcome(
+                    &ask_id,
+                    op_id,
+                    delivery_state,
+                    ExecutionState::Unknown,
+                    Some(err.code.as_str()),
+                    &ev_json,
+                    op_state,
+                    err_json.as_deref(),
+                    now_utc_ms(),
+                )
+            };
+            state.waiters.notify_ask(&ask_id);
+            if let Err(store_e) = tx_c_res {
+                let store_err = PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "failed to persist delivery outcome for ask {ask_id}: {}; host delivery may already have occurred",
+                        store_e.message
+                    ),
+                )
+                .with_stage("store")
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_request_id(&ask_id)
+                .with_operation_id(op_id)
+                .with_delivery(delivery_state)
+                .with_next_step(
+                    "Check the original target and request ID before deciding whether to resend.",
+                );
+                return Err(RpcError::application(&store_err));
+            }
             return Err(RpcError::application(&err));
         }
     };
@@ -1600,9 +1816,9 @@ pub fn handle_ask_agent(
     };
 
     // 9. Transaction C: persist observed delivery & execution evidence.
-    {
+    let tx_c_res = {
         let mut store = state.store();
-        if let Err(e) = store.record_ask_delivery_outcome(
+        store.record_ask_delivery_outcome(
             &ask_id,
             op_id,
             class.delivery,
@@ -1612,26 +1828,26 @@ pub fn handle_ask_agent(
             op_state,
             outcome_json.as_deref(),
             now_utc_ms(),
-        ) {
-            let store_err = PatmatError::new(
-                ErrorCode::StoreFailure,
-                format!(
-                    "failed to persist delivery outcome for ask {ask_id}: {}; host delivery may already have occurred",
-                    e.message
-                ),
-            )
-            .with_stage("store")
-            .with_host(host_kind.as_str())
-            .with_target(&target_qualified)
-            .with_request_id(&ask_id)
-            .with_operation_id(op_id)
-            .with_delivery(class.delivery)
-            .with_next_step("Check the original target and request ID before deciding whether to resend.");
-            return Err(RpcError::application(&store_err));
-        }
-    }
-
+        )
+    };
     state.waiters.notify_ask(&ask_id);
+    if let Err(e) = tx_c_res {
+        let store_err = PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!(
+                "failed to persist delivery outcome for ask {ask_id}: {}; host delivery may already have occurred",
+                e.message
+            ),
+        )
+        .with_stage("store")
+        .with_host(host_kind.as_str())
+        .with_target(&target_qualified)
+        .with_request_id(&ask_id)
+        .with_operation_id(op_id)
+        .with_delivery(class.delivery)
+        .with_next_step("Check the original target and request ID before deciding whether to resend.");
+        return Err(RpcError::application(&store_err));
+    }
 
     match response_result {
         Ok(res) => serde_json::to_value(res)
@@ -1640,12 +1856,35 @@ pub fn handle_ask_agent(
     }
 }
 
+/// Classify a `deliver_or_host` error into `DeliveryState::Failed` (proven pre-dispatch refusal)
+/// vs `DeliveryState::Unknown` (uncertain / post-dispatch failure; MF-09, Q17, Q20).
+fn classify_delivery_error_state(err: &PatmatError) -> DeliveryState {
+    if err.delivery == Some(DeliveryCertainty::Unknown) || err.code == ErrorCode::DeliveryUnknown {
+        return DeliveryState::Unknown;
+    }
+    if err.delivery == Some(DeliveryCertainty::Failed) {
+        return DeliveryState::Failed;
+    }
+    match err.code {
+        ErrorCode::MessageTooLarge
+        | ErrorCode::Busy
+        | ErrorCode::HostUnavailable
+        | ErrorCode::Blocked
+        | ErrorCode::DeliveryFailed
+        | ErrorCode::TargetNotFound
+        | ErrorCode::TargetGone
+        | ErrorCode::StaleInstance
+        | ErrorCode::CapabilityUnverified => DeliveryState::Failed,
+        _ => DeliveryState::Unknown,
+    }
+}
+
 fn replay_manage_ask_outcome(
     op_id: &str,
     op_state: &str,
     request_id: Option<&str>,
     outcome_json: Option<&str>,
-    host_kind: HostKind,
+    host_kind: Option<HostKind>,
     target: &str,
 ) -> Result<Value, RpcError> {
     if op_state == "completed" {
@@ -1668,11 +1907,13 @@ fn replay_manage_ask_outcome(
         format!("ask operation {op_id} is in {op_state} state; delivery outcome is unknown"),
     )
     .with_stage("delivery")
-    .with_host(host_kind.as_str())
     .with_target(target)
     .with_operation_id(op_id)
     .with_delivery(DeliveryState::Unknown)
     .with_next_step("Check the original target and request ID before deciding whether to resend.");
+    if let Some(h) = host_kind {
+        err = err.with_host(h.as_str());
+    }
     if let Some(rid) = request_id {
         err = err.with_request_id(rid);
     }
@@ -1751,6 +1992,10 @@ pub fn handle_manage_get_result(
 
     let canonical_args = serde_json::to_vec(&parsed.args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let expected_summary = lookup_id
+        .or(lookup_op)
+        .and_then(|s| sanitize_single_line(s).ok())
+        .filter(|s| !s.is_empty());
     let caller = verify_management_caller(
         state,
         client_kind,
@@ -1760,6 +2005,7 @@ pub fn handle_manage_get_result(
         false,
         "result",
         &canonical_args,
+        expected_summary.as_deref(),
         lookup_id,
     )
     .map_err(|e| RpcError::application(&e))?;
@@ -2080,4 +2326,147 @@ fn parse_delivery_cert(s: &str) -> Option<DeliveryCertainty> {
 
 fn serialize_manage_result(res: GetResultResult) -> Result<Value, RpcError> {
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patmat_proto::{AskArgs, GetResultArgs, ManagePairArgs, ManageRevokeArgs};
+
+    #[test]
+    fn derive_cli_auth_binding_derives_summary_and_rejects_invalid_inputs() {
+        let (verb, digest, summary) = derive_cli_auth_binding(&ManageCliOperation::Who).unwrap();
+        assert_eq!(verb, "who");
+        assert_eq!(digest, sha256_hex(b"{}"));
+        assert_eq!(summary, None);
+
+        let ask_args = AskArgs {
+            to: "herdr/alpha/db@w1:p2".into(),
+            subject: Some("Check".into()),
+            body: "hello".into(),
+        };
+        let (verb, digest, summary) = derive_cli_auth_binding(&ManageCliOperation::Ask {
+            args: ask_args.clone(),
+        })
+        .unwrap();
+        assert_eq!(verb, "ask");
+        assert_eq!(digest, sha256_hex(&serde_json::to_vec(&ask_args).unwrap()));
+        assert_eq!(summary.as_deref(), Some("herdr/alpha/db@w1:p2"));
+
+        // Empty or control-char targets fail closed before LocalAuthentication.
+        let empty_to = ManageCliOperation::Ask {
+            args: AskArgs {
+                to: "   ".into(),
+                subject: None,
+                body: "x".into(),
+            },
+        };
+        assert_eq!(
+            derive_cli_auth_binding(&empty_to).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        let pair_ok = ManageCliOperation::Pair {
+            args: ManagePairArgs {
+                client_id: "claude-desktop".into(),
+                app_path: "/Applications/Claude.app".into(),
+            },
+        };
+        let (verb, _, summary) = derive_cli_auth_binding(&pair_ok).unwrap();
+        assert_eq!(verb, "pair");
+        assert_eq!(summary.as_deref(), Some("claude-desktop"));
+
+        let revoke_ok = ManageCliOperation::Revoke {
+            args: ManageRevokeArgs {
+                client_id: "codex-desktop".into(),
+            },
+        };
+        let (verb, _, summary) = derive_cli_auth_binding(&revoke_ok).unwrap();
+        assert_eq!(verb, "revoke");
+        assert_eq!(summary.as_deref(), Some("codex-desktop"));
+
+        let result_both = ManageCliOperation::Result {
+            args: GetResultArgs {
+                id: Some("mgr-123".into()),
+                operation_id: Some("op_0123456789abcdef0123456789abcdef".into()),
+                wait_seconds: 0,
+            },
+        };
+        assert_eq!(
+            derive_cli_auth_binding(&result_both).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn classify_delivery_error_state_preserves_unknown_and_proven_failures() {
+        let unknown_code = PatmatError::new(ErrorCode::DeliveryUnknown, "stalled");
+        assert_eq!(
+            classify_delivery_error_state(&unknown_code),
+            DeliveryState::Unknown
+        );
+
+        let unknown_cert = PatmatError::new(ErrorCode::HostUnavailable, "post-spawn wait error")
+            .with_delivery(DeliveryCertainty::Unknown);
+        assert_eq!(
+            classify_delivery_error_state(&unknown_cert),
+            DeliveryState::Unknown
+        );
+
+        let ipc_err = PatmatError::new(ErrorCode::IpcError, "broken pipe mid-call");
+        assert_eq!(
+            classify_delivery_error_state(&ipc_err),
+            DeliveryState::Unknown
+        );
+
+        for pre_dispatch in [
+            ErrorCode::MessageTooLarge,
+            ErrorCode::Busy,
+            ErrorCode::HostUnavailable,
+            ErrorCode::Blocked,
+            ErrorCode::DeliveryFailed,
+        ] {
+            let err = PatmatError::new(pre_dispatch, "refused before dispatch");
+            assert_eq!(
+                classify_delivery_error_state(&err),
+                DeliveryState::Failed,
+                "expected Failed for {pre_dispatch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_guard_enter_enforces_dekker_seqcst_protocol() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let paths = crate::paths::RuntimePaths {
+            state_dir: state_dir.clone(),
+            backups_dir: state_dir.join("backups"),
+            log_dir: state_dir.join("logs"),
+            credentials_dir: state_dir.join("credentials"),
+            runtime_dir: tmp.path().join("run"),
+            socket_path: tmp.path().join("run/d.sock"),
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            uid: unsafe { libc::geteuid() },
+            test_mode: true,
+        };
+        let store = patmat_store::Store::open(&state_dir, 1_000).unwrap();
+        let exec_env = patmat_host::process::HostExecEnv::resolve("", None, None, false);
+        let state = DaemonState::new("d_test".into(), 1_000, paths, store, exec_env);
+
+        {
+            let _g = MutationGuard::enter(&state).unwrap();
+            assert_eq!(state.active_mutations.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+
+        state.request_stop();
+        let Err(err) = MutationGuard::enter(&state) else {
+            panic!("expected DaemonStopping after request_stop");
+        };
+        assert_eq!(err.code, ErrorCode::DaemonStopping);
+        assert_eq!(state.active_mutations.load(Ordering::SeqCst), 0);
+    }
 }

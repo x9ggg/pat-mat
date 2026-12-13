@@ -29,7 +29,8 @@ use patmat::desktop::antigravity::{
     remove_antigravity_registration,
 };
 use patmat::desktop::{
-    DesktopProfile, SigningPolicy, VerifiedChain, VerifiedCodeSignature, validate_registration_plan,
+    ConfigIsolation, DesktopProfile, SigningPolicy, VerifiedChain, VerifiedCodeSignature,
+    validate_registration_plan,
 };
 use serde_json::{Value, json};
 
@@ -274,8 +275,10 @@ fn antigravity_paired_cross_session_roundtrip_herdr_and_hc_and_requery() {
         .to_string();
     assert_eq!(hdata["from"]["type"], "management");
     assert_eq!(hdata["from"]["id"], "mgr:antigravity-desktop");
-    assert!(hdata["from"]["pane_id"].is_null());
-    assert!(hdata["from"]["session_id"].is_null());
+    // MF-18: `pane_id` and `session_id` MUST be explicitly present as JSON `null`, never omitted.
+    let from_obj = hdata["from"].as_object().expect("from JSON object");
+    assert_eq!(from_obj.get("pane_id"), Some(&Value::Null));
+    assert_eq!(from_obj.get("session_id"), Some(&Value::Null));
     assert!(orig_conv_id.starts_with("v_"));
 
     let deliveries = sb.deliveries();
@@ -983,6 +986,20 @@ fn antigravity_temp_home_symlink_preserving_registration_preview_merge_remove() 
     let exe = Path::new("/Users/example/.local/bin/patmat");
     let plan = PROFILE.registration(exe);
     validate_registration_plan(&plan).unwrap();
+    // MF-07: Shared `~/.gemini/config/mcp_config.json` must NOT be suggested for direct write
+    // until live `Antigravity.app` + `agy` CLI provenance rejection is observed and recorded.
+    assert_eq!(
+        plan.isolation,
+        ConfigIsolation::SharedWithCli {
+            shared_config_path: "~/.gemini/config/mcp_config.json".to_string(),
+            shared_cli_name: "agy".to_string(),
+            safe_to_suggest_shared_write: false,
+        }
+    );
+    assert!(
+        plan.reload_instructions
+            .contains("after confirming desktop-only `language_server` launch provenance")
+    );
 
     // 1. Preview performs zero writes and reports symlink + preserved servers.
     let preview = preview_antigravity_registration(home, exe).unwrap();

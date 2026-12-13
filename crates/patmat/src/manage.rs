@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use patmat::desktop::{
@@ -26,11 +28,10 @@ use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
 use patmat_proto::{
     AskAgentParams, AskArgs, AskResult, ClientKind, GetResultArgs, GetResultResult,
     ListAgentsParams, ListAgentsResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
-    ManageAuthorizeResult, ManageConnectionsParams, ManageConnectionsResult, ManageGetResultParams,
-    ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs, ManageRevokeParams,
-    ManageRevokeResult, ManagementAuth,
+    ManageAuthorizeResult, ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult,
+    ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs,
+    ManageRevokeParams, ManageRevokeResult, ManagementAuth,
 };
-use patmat_store::sha256_hex;
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
 #[cfg(feature = "test-support")]
@@ -49,6 +50,8 @@ const MANAGE_WHO_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const MANAGE_ASK_IPC_TIMEOUT: Duration = Duration::from_secs(50);
 const MANAGE_ADMIN_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
+const DESKTOP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const DESKTOP_KEEPALIVE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 static MANAGE_SIGINT: AtomicBool = AtomicBool::new(false);
 
@@ -483,6 +486,7 @@ pub fn verify_cli_local_auth(
 
     #[cfg(feature = "test-support")]
     if paths.test_mode {
+        let _ = fs::write(paths.state_dir.join("test_last_auth_reason.txt"), &reason);
         let policy_path = paths.state_dir.join("test_auth_policy.json");
         let raw = fs::read_to_string(&policy_path).map_err(|_| {
             PatmatError::new(
@@ -1128,21 +1132,56 @@ pub fn build_registration_guidance(client_id: &str, patmat_cmd: &str) -> (String
 // Desktop Management MCP Client Helpers (`patmat mcp --manage --client <id>`)
 // ---------------------------------------------------------------------------
 
+fn effective_desktop_keepalive_interval(
+    #[allow(unused_variables)] paths: &RuntimePaths,
+) -> Duration {
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let cfg_path = paths.state_dir.join("test_ipc_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(ms) = v.get("desktop_keepalive_ms").and_then(|x| x.as_u64()) {
+                    return Duration::from_millis(ms.max(25));
+                }
+            }
+        }
+    }
+    DESKTOP_KEEPALIVE_INTERVAL
+}
+
 /// Authenticated desktop management MCP session held for the lifetime of a `patmat mcp --manage`
-/// server process. Dropping `control_client` closes its Unix socket so the daemon immediately
-/// records `management_connections.disconnected_at`.
+/// server process. A lightweight background keepalive loop sends periodic `ping` frames over the
+/// control socket; dropping `DesktopMcpSession` stops the loop and closes the Unix socket so the
+/// daemon immediately records `management_connections.disconnected_at`.
 pub struct DesktopMcpSession {
     pub client_id: String,
     pub credential: String,
     pub connection_id: String,
     pub default_conversation_id: String,
-    _control_client: DaemonClient,
+    keepalive_stop: Arc<(Mutex<bool>, Condvar)>,
+    keepalive_cancel: CancelToken,
+    keepalive_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for DesktopMcpSession {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.keepalive_stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        self.keepalive_cancel.cancel();
+        if let Some(handle) = self.keepalive_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl DesktopMcpSession {
     /// Read the per-desktop credential file, connect to the daemon with `ClientKind::ManageMcp`,
     /// verify credential + desktop origin + non-revoked state, and bind a `management_connections`
-    /// row to this live IPC stream.
+    /// row to this live IPC stream with background keepalive.
     pub fn connect(client_id: &str) -> Result<Self, PatmatError> {
         let paths = RuntimePaths::resolve()?;
         let credential = read_credential_file(&paths, client_id)?;
@@ -1152,12 +1191,59 @@ impl DesktopMcpSession {
             credential: credential.clone(),
         };
         let res: ManageAuthorizeResult = client.call("manage_authorize", &params)?;
+
+        let keepalive_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let keepalive_cancel = CancelToken::new();
+        let interval = effective_desktop_keepalive_interval(&paths);
+
+        let stop_bg = Arc::clone(&keepalive_stop);
+        let cancel_bg = keepalive_cancel.clone();
+        let keepalive_thread = thread::Builder::new()
+            .name("desktop-keepalive".into())
+            .spawn(move || {
+                let (lock, cv) = &*stop_bg;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if *stopped {
+                        break;
+                    }
+                    let (guard, _) = cv
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    drop(stopped);
+                    match client.call_cancellable::<_, serde_json::Value>(
+                        "ping",
+                        &json!({}),
+                        DESKTOP_KEEPALIVE_RPC_TIMEOUT,
+                        Some(&cancel_bg),
+                        || false,
+                    ) {
+                        CancellableCall::Ok(_) => {}
+                        CancellableCall::Err(_) | CancellableCall::Cancelled => break,
+                    }
+                    stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::InternalError,
+                    format!("failed to start desktop session keepalive thread: {e}"),
+                )
+                .with_stage("ipc")
+            })?;
+
         Ok(DesktopMcpSession {
             client_id: client_id.to_string(),
             credential,
             connection_id: res.connection_id,
             default_conversation_id: res.conversation_id,
-            _control_client: client,
+            keepalive_stop,
+            keepalive_cancel,
+            keepalive_thread: Some(keepalive_thread),
         })
     }
 
@@ -1296,16 +1382,11 @@ pub fn run_manage(args: &[String]) -> i32 {
 
 fn authorize_cli_on_connection(
     client: &mut DaemonClient,
-    verb: &str,
-    canonical_args: &[u8],
-    target_summary: Option<String>,
+    operation: ManageCliOperation,
 ) -> Result<ManageAuthorizeResult, PatmatError> {
-    let args_sha256 = sha256_hex(canonical_args);
     let tty_path = probe_client_tty();
     let params = ManageAuthorizeParams::Cli {
-        verb: verb.to_string(),
-        args_sha256,
-        target_summary,
+        operation,
         tty_path,
     };
     client.call_with_timeout("manage_authorize", &params, AUTH_IPC_TIMEOUT)
@@ -1341,7 +1422,7 @@ fn run_manage_who(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let auth_res = match authorize_cli_on_connection(&mut client, "who", b"{}", None) {
+    let auth_res = match authorize_cli_on_connection(&mut client, ManageCliOperation::Who) {
         Ok(r) => r,
         Err(err) => {
             print_manage_err(&err, as_json);
@@ -1465,12 +1546,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
         return err.exit_code;
     }
 
-    let ask_args = AskArgs {
-        to: to.clone(),
-        subject,
-        body,
-    };
-    let canonical_args = serde_json::to_vec(&ask_args).unwrap_or_default();
+    let ask_args = AskArgs { to, subject, body };
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
@@ -1487,8 +1563,12 @@ fn run_manage_ask(args: &[String]) -> i32 {
         }
     };
 
-    let auth_res = match authorize_cli_on_connection(&mut client, "ask", &canonical_args, Some(to))
-    {
+    let auth_res = match authorize_cli_on_connection(
+        &mut client,
+        ManageCliOperation::Ask {
+            args: ask_args.clone(),
+        },
+    ) {
         Ok(r) => r,
         Err(err) => {
             print_manage_err(&err, as_json);
@@ -1673,7 +1753,6 @@ fn run_manage_result(args: &[String]) -> i32 {
         operation_id,
         wait_seconds: wait_seconds.unwrap_or(0),
     };
-    let canonical_args = serde_json::to_vec(&get_args).unwrap_or_default();
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
@@ -1691,9 +1770,9 @@ fn run_manage_result(args: &[String]) -> i32 {
     };
     let auth_res = match authorize_cli_on_connection(
         &mut client,
-        "result",
-        &canonical_args,
-        Some(summary.clone()),
+        ManageCliOperation::Result {
+            args: get_args.clone(),
+        },
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -1803,10 +1882,9 @@ fn run_manage_pair(args: &[String]) -> i32 {
     }
 
     let pair_args = ManagePairArgs {
-        client_id: client_id.clone(),
+        client_id,
         app_path,
     };
-    let canonical_args = serde_json::to_vec(&pair_args).unwrap_or_default();
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
@@ -1822,14 +1900,18 @@ fn run_manage_pair(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let auth_res =
-        match authorize_cli_on_connection(&mut client, "pair", &canonical_args, Some(client_id)) {
-            Ok(r) => r,
-            Err(err) => {
-                print_manage_err(&err, as_json);
-                return err.exit_code;
-            }
-        };
+    let auth_res = match authorize_cli_on_connection(
+        &mut client,
+        ManageCliOperation::Pair {
+            args: pair_args.clone(),
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
     let Some(grant_id) = auth_res.grant_id else {
         let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
         print_manage_err(&err, as_json);
@@ -1901,7 +1983,7 @@ fn run_manage_connections(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let auth_res = match authorize_cli_on_connection(&mut client, "connections", b"{}", None) {
+    let auth_res = match authorize_cli_on_connection(&mut client, ManageCliOperation::Connections) {
         Ok(r) => r,
         Err(err) => {
             print_manage_err(&err, as_json);
@@ -1988,10 +2070,7 @@ fn run_manage_revoke(args: &[String]) -> i32 {
         return err.exit_code;
     };
 
-    let revoke_args = ManageRevokeArgs {
-        client_id: client_id.clone(),
-    };
-    let canonical_args = serde_json::to_vec(&revoke_args).unwrap_or_default();
+    let revoke_args = ManageRevokeArgs { client_id };
 
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
@@ -2009,9 +2088,9 @@ fn run_manage_revoke(args: &[String]) -> i32 {
     };
     let auth_res = match authorize_cli_on_connection(
         &mut client,
-        "revoke",
-        &canonical_args,
-        Some(client_id),
+        ManageCliOperation::Revoke {
+            args: revoke_args.clone(),
+        },
     ) {
         Ok(r) => r,
         Err(err) => {
