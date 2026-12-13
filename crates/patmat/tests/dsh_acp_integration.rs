@@ -644,9 +644,12 @@ fn herdr_dsh_acp_full_protocol_nested_mcp_bidirectional_qa_and_zero_pane_input()
         nested_ask.get("error").is_none(),
         "nested no-pre-update ask deadlocked or failed: {nested_ask}"
     );
-    // Ensure `dsh-r` finished its reply turn before Direction A.
-    let nested_deadline = Instant::now() + Duration::from_secs(5);
+    // Ensure `dsh-r` finished its reply turn AND `dsh-a` actually received the queued
+    // `[pat&mat reply ... TOK_NESTED_000]` notification and returned to idle (#205 §5:
+    // NO_PRE_UPDATE must not only check `REPLIED` — final notification must also succeed!).
+    let nested_deadline = Instant::now() + Duration::from_secs(10);
     let mut nested_replied = false;
+    let mut nested_notified = false;
     while Instant::now() < nested_deadline {
         let ev_r = sb.rpc(
             "selftest",
@@ -662,8 +665,35 @@ fn herdr_dsh_acp_full_protocol_nested_mcp_bidirectional_qa_and_zero_pane_input()
             .as_str()
             .unwrap_or("")
             .contains("REPLIED")
+            && ev_r["result"]["status"] == "idle"
         {
             nested_replied = true;
+        }
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_events",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_a,
+            }),
+        );
+        let a_delivered = ev_a["result"]["delivered_prompts"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|p| {
+                    let s = p.as_str().unwrap_or("");
+                    s.contains("[pat&mat reply ") && s.contains("TOK_NESTED_000")
+                })
+            });
+        if a_delivered
+            && ev_a["result"]["status"] == "idle"
+            && ev_a["result"]["pending_notifications"] == 0
+        {
+            nested_notified = true;
+        }
+        if nested_replied && nested_notified {
             break;
         }
         thread::sleep(Duration::from_millis(50));
@@ -671,6 +701,10 @@ fn herdr_dsh_acp_full_protocol_nested_mcp_bidirectional_qa_and_zero_pane_input()
     assert!(
         nested_replied,
         "dsh-r did not complete nested NO_PRE_UPDATE reply"
+    );
+    assert!(
+        nested_notified,
+        "dsh-a did not receive final queued notification for nested NO_PRE_UPDATE reply and return to idle"
     );
 
     // 4. Direction A: `dsh-a` invokes its real mounted MCP `ask` -> `dsh-r` receives over ACP and
@@ -2009,5 +2043,991 @@ fn real_dsh_022_readonly_in_memory_credential_provider_synthetic_validation() {
 
     // Synthetic source file untouched byte-for-byte, zero pane writes!
     assert_eq!(fs::read(&synth_creds).unwrap(), synth_before);
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+/// Regression for #205 §5 row 1 & §5 row 10:
+/// - S1 requester remains busy for >15s (16s) AFTER calling MCP `ask`:
+///   - `reply` commits immediately (`notification=pending`) without blocking.
+///   - SQLite (`dsh_list`, `dsh_who`, `dsh_get_result`) remains responsive while ACP prompt is in flight.
+///   - Once requester finishes its 16s turn, the async notification queue delivers `[pat&mat reply ...]`
+///     EXACTLY ONCE, Event 1 + Event 2 both pass, and `pane_input_writes == 0`.
+#[test]
+fn b1_s1_requester_busy_beyond_15s_async_queue_delivers_once_and_sqlite_stays_responsive() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_mock_busy_16s_token",
+    );
+
+    // 1. Direct protocol check: hold requester busy for 16s after ask; verify reply commits in <3s
+    //    with `notification=pending`, SQLite stays responsive during the 16s busy window, and
+    //    notification delivers EXACTLY ONCE after requester becomes idle!
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+    for (pane, name) in [(&pane_a, "dsh-a"), (&pane_r, "dsh-r")] {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    }
+
+    let ask_start = Instant::now();
+    let p = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK_THEN_HOLD ms=16000 to=dsh-r subject=busy-16s body=REPLY_TOKEN:TOK_BUSY_16S",
+            "wait_complete": false,
+            "timeout_secs": 30,
+        }),
+    );
+    assert!(p.get("error").is_none(), "ask_then_hold failed: {p}");
+
+    // Wait for `dsh-r` to commit its reply quickly (MUST happen well before the 16s hold ends!)
+    // AND verify `dsh-a` has `pending_notifications >= 1` while SQLite queries stay instant!
+    let mut ask_id = String::new();
+    let mut saw_pending_while_busy = false;
+    let commit_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < commit_deadline {
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if ask_id.is_empty() {
+            let txt = ev_a["result"]["assistant_text"].as_str().unwrap_or("");
+            if let Some(pos) = txt.find("dsh-a-") {
+                let cand: String = txt[pos..].chars().take(38).collect();
+                if cand.len() == 38 {
+                    ask_id = cand;
+                }
+            }
+        }
+        if !ask_id.is_empty() {
+            let gr = sb.rpc(
+                "selftest",
+                "selftest",
+                json!({
+                    "action": "dsh_get_result",
+                    "host": "herdr",
+                    "endpoint": sock,
+                    "pane_id": pane_a,
+                    "ask_id": ask_id,
+                    "wait_seconds": 0,
+                }),
+            );
+            if gr["result"]["answer"] == "answered" && gr["result"]["notification"] == "pending" {
+                let ev_a_after = sb.rpc(
+                    "selftest",
+                    "selftest",
+                    json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+                );
+                if ev_a_after["result"]["pending_notifications"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 1
+                {
+                    assert!(
+                        ask_start.elapsed() < Duration::from_secs(6),
+                        "reply must commit immediately with notification=pending (not block 15s/16s!)"
+                    );
+                    assert_eq!(ev_a_after["result"]["status"], "working");
+                    // Verify SQLite read (`dsh_who`) succeeds without blocking during ACP I/O!
+                    let t_who = Instant::now();
+                    let who = sb.rpc(
+                        "selftest",
+                        "selftest",
+                        json!({ "action": "dsh_who", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+                    );
+                    assert!(
+                        who.get("error").is_none(),
+                        "dsh_who failed during ACP I/O: {who}"
+                    );
+                    assert!(t_who.elapsed() < Duration::from_secs(2));
+                    saw_pending_while_busy = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        saw_pending_while_busy,
+        "expected reply committed immediately with notification=pending while requester held busy 16s"
+    );
+
+    // Wait for the 16s hold to end and verify notification is delivered EXACTLY ONCE!
+    let deliver_deadline = Instant::now() + Duration::from_secs(22);
+    let mut delivered = false;
+    while Instant::now() < deliver_deadline {
+        let gr = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_get_result",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_a,
+                "ask_id": ask_id,
+                "wait_seconds": 0,
+            }),
+        );
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if gr["result"]["notification"] == "delivered"
+            && ev_a["result"]["status"] == "idle"
+            && ev_a["result"]["pending_notifications"] == 0
+        {
+            let matching_count = ev_a["result"]["delivered_prompt_records"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|r| {
+                            let t = r["text"].as_str().unwrap_or("");
+                            t.starts_with(&format!("[pat&mat reply {ask_id}]"))
+                                && t.contains("TOK_BUSY_16S")
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(
+                matching_count, 1,
+                "async reply notification must be delivered EXACTLY ONCE after 16s busy window"
+            );
+            delivered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        delivered,
+        "queued notification did not deliver after requester finished 16s busy turn"
+    );
+
+    // 2. Full selftest with `slow_requester_after_ask` (2s busy hold) verifies Event 1 + Event 2
+    //    both pass end-to-end with redacted `acp_evidence`!
+    sb.stop_daemon();
+    fs::write(
+        sb.mock_state.join("fake_acp_mode"),
+        "slow_requester_after_ask",
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("fake_acp_hold_ms"), "1800").unwrap();
+    let st_out = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "35")
+        .output()
+        .unwrap();
+    assert_eq!(
+        st_out.status.code(),
+        Some(0),
+        "selftest S1 with busy requester must pass Event 1 & Event 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&st_out.stdout),
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let sj: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(sj["status"], "pass");
+    let s1 = &sj["scenarios"][0];
+    assert_eq!(
+        s1["observation_source"],
+        "verified_dsh_acp_events_client_requery_and_daemon_crosscheck"
+    );
+    assert!(s1["acp_evidence"]["event1_prompt_id"].is_u64());
+    assert!(s1["acp_evidence"]["event2_prompt_id"].is_u64());
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+/// Regression for #205 §5 row 3 & B2 `wait_complete=true` real status checking:
+/// - Bidirectional simultaneous ask/reply between `dsh-a` and `dsh-r` -> zero lock cycles,
+///   zero cross-wire, zero duplicate delivery.
+/// - `send_selftest_prompt(wait_complete=true)` returns real errors on timeout, blocked, and closed.
+#[test]
+fn b1_b2_bidirectional_simultaneous_ask_reply_and_wait_complete_real_status() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+
+    for (pane, name) in [(&pane_a, "dsh-a"), (&pane_r, "dsh-r")] {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    }
+
+    // 1. Bidirectional simultaneous asks: `dsh-a -> dsh-r` AND `dsh-r -> dsh-a` fired back-to-back!
+    //    `dsh-a` holds 400ms after asking so both directions overlap while busy.
+    let p_a = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK_THEN_HOLD ms=400 to=dsh-r subject=bidir-a body=REPLY_TOKEN:TOK_BIDIR_A",
+            "wait_complete": false,
+            "timeout_secs": 15,
+        }),
+    );
+    assert!(p_a.get("error").is_none(), "bidir A failed: {p_a}");
+    // Wait until `dsh-r` finishes answering A, then fire R -> A while A is still busy / finishing!
+    let dl = Instant::now() + Duration::from_secs(10);
+    let mut saw_a_notified = false;
+    while Instant::now() < dl {
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if ev_a["result"]["delivered_prompts"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| p.as_str().unwrap_or("").contains("TOK_BIDIR_A"))
+            })
+            && ev_a["result"]["status"] == "idle"
+            && ev_a["result"]["pending_notifications"] == 0
+        {
+            saw_a_notified = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    assert!(saw_a_notified, "bidir A reply notification not delivered");
+
+    // Fire opposite direction while R holds 400ms after asking A!
+    let p_r = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "DIRECTIVE:ASK_THEN_HOLD ms=400 to=dsh-a subject=bidir-r body=REPLY_TOKEN:TOK_BIDIR_R",
+            "wait_complete": false,
+            "timeout_secs": 15,
+        }),
+    );
+    assert!(p_r.get("error").is_none(), "bidir R failed: {p_r}");
+
+    let dl2 = Instant::now() + Duration::from_secs(10);
+    let mut saw_r_notified = false;
+    while Instant::now() < dl2 {
+        let ev_r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
+        );
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if ev_r["result"]["delivered_prompts"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| p.as_str().unwrap_or("").contains("TOK_BIDIR_R"))
+            })
+            && ev_r["result"]["status"] == "idle"
+            && ev_r["result"]["pending_notifications"] == 0
+        {
+            // Verify ZERO cross-wire and ZERO duplicate notifications!
+            let a_deliveries = ev_a["result"]["delivered_prompts"].as_array().unwrap();
+            let r_deliveries = ev_r["result"]["delivered_prompts"].as_array().unwrap();
+            assert_eq!(
+                a_deliveries
+                    .iter()
+                    .filter(|p| {
+                        let s = p.as_str().unwrap_or("");
+                        s.starts_with("[pat&mat reply ") && s.contains("TOK_BIDIR_A")
+                    })
+                    .count(),
+                1
+            );
+            assert_eq!(
+                r_deliveries
+                    .iter()
+                    .filter(|p| {
+                        let s = p.as_str().unwrap_or("");
+                        s.starts_with("[pat&mat reply ") && s.contains("TOK_BIDIR_R")
+                    })
+                    .count(),
+                1
+            );
+            assert!(
+                !a_deliveries.iter().any(|p| p
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("[pat&mat reply ")
+                    && p.as_str().unwrap_or("").contains("TOK_BIDIR_R")),
+                "cross-wire: TOK_BIDIR_R reply leaked to dsh-a"
+            );
+            saw_r_notified = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    assert!(saw_r_notified, "bidir R reply notification not delivered");
+
+    // 2. `wait_complete=true` MUST return `wait_timeout` when turn exceeds timeout (NOT Ok!).
+    let slow_timeout = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:SLOW 2500",
+            "wait_complete": true,
+            "timeout_secs": 1,
+        }),
+    );
+    assert_eq!(
+        slow_timeout["error"]["data"]["code"], "wait_timeout",
+        "wait_complete=true must fail with wait_timeout when turn exceeds timeout: {slow_timeout}"
+    );
+
+    // 3. `wait_complete=true` MUST return `blocked` on permission request (NOT Ok!).
+    let perm_block = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "DIRECTIVE:PERMISSION",
+            "wait_complete": true,
+            "timeout_secs": 5,
+        }),
+    );
+    assert_eq!(
+        perm_block["error"]["data"]["code"], "blocked",
+        "wait_complete=true must fail with blocked on permission request: {perm_block}"
+    );
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+/// Regression for #205 §5 rows 4, 5, 8:
+/// - Cross-scenario long S2 turn (`slow_s2_turn`): idle barrier waits cleanly before S3 starts.
+/// - Event 2 negative cases (`forge_event2_text`, `echo_event2_prompt`, `skip_event2_tool`,
+///   `event2_tool_failed`) ALL fail Event 2 (`client_requery_unobserved`).
+#[test]
+fn b3_b4_cross_scenario_idle_barrier_and_event2_negative_rejections() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_mock_ev2_neg_token",
+    );
+
+    // 1. Cross-scenario long S2 turn -> inter-scenario idle barrier waits cleanly & S1..S4 ALL PASS!
+    fs::write(sb.mock_state.join("fake_acp_mode"), "slow_s2_turn").unwrap();
+    fs::write(sb.mock_state.join("fake_acp_hold_ms"), "1000").unwrap();
+    let slow_s2 = sb
+        .cmd(&[
+            "selftest",
+            "--host",
+            "herdr",
+            "--client",
+            "dsh",
+            "--yes",
+            "--allow-existing-auth",
+            "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "30")
+        .output()
+        .unwrap();
+    assert_eq!(
+        slow_s2.status.code(),
+        Some(0),
+        "slow S2 turn must be absorbed by inter-scenario idle barrier; stdout={}",
+        String::from_utf8_lossy(&slow_s2.stdout)
+    );
+    let _ = fs::remove_file(sb.mock_state.join("fake_acp_hold_ms"));
+
+    // 2. Event 2 negative cases: forged text, prompt echo, skipped Event 2 tool (historical only),
+    //    and failed tool_call_update MUST ALL FAIL (`client_requery_unobserved`, exit 13)!
+    for neg_mode in [
+        "forge_event2_text",
+        "echo_event2_prompt",
+        "skip_event2_tool",
+        "event2_tool_failed",
+    ] {
+        fs::write(sb.mock_state.join("fake_acp_mode"), neg_mode).unwrap();
+        let out = sb
+            .cmd(&[
+                "selftest",
+                "--host",
+                "herdr",
+                "--client",
+                "dsh",
+                "--yes",
+                "--allow-existing-auth",
+                "--json",
+            ])
+            .env("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE", &synth_creds)
+            .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "10")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "Event 2 negative mode {neg_mode} MUST NOT pass; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            doc["scenarios"][0]["reason_code"], "client_requery_unobserved",
+            "mode {neg_mode} expected client_requery_unobserved; got {doc}"
+        );
+        assert!(
+            doc["scenarios"][0]["requery_location"].is_null(),
+            "mode {neg_mode} must not record requery_location"
+        );
+    }
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+/// Regression for #205 §5 row 9 (queue edge cases) + row 4 (S2 target busy fail-fast):
+/// - Bounded queue full (`queue_cap=1`): 1st queued, 2nd fails with `notification_queue_full`, 1st still delivers once.
+/// - TTL timeout (`ttl_ms=200`): expires while requester stays busy (`failed` / `notification_timeout`), never delivered later.
+/// - Permission blocked: queued notification fails with `blocked`, zero auto-approval.
+/// - Session close / replacement: queued notification skipped, NEVER delivered to replacement session.
+/// - Target busy on ask: returns `delivery=failed` (`acp_session_busy`) immediately without duplicate asks.
+#[test]
+fn b1_queue_edge_cases_full_ttl_blocked_replacement_and_target_busy_fail_fast() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+
+    let launch_one = |pane: &str, name: &str| {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    };
+    launch_one(&pane_a, "dsh-a");
+    launch_one(&pane_r, "dsh-r");
+
+    // 1. TTL timeout (`ttl_ms: 250`) while `dsh-a` holds busy 900ms after ask!
+    fs::write(
+        sb.state_dir.join("test_dsh_notify_config.json"),
+        r#"{"queue_cap": 1, "ttl_ms": 250}"#,
+    )
+    .unwrap();
+    let p_ttl = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK_THEN_HOLD ms=900 to=dsh-r subject=ttl-exp body=REPLY_TOKEN:TOK_TTL_EXP",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(p_ttl.get("error").is_none(), "ttl ask failed: {p_ttl}");
+
+    // Wait for `dsh-a` to finish its 900ms hold and inspect the ask record.
+    let mut ttl_ask_id = String::new();
+    let dl_ttl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < dl_ttl {
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if ttl_ask_id.is_empty() {
+            let txt = ev_a["result"]["assistant_text"].as_str().unwrap_or("");
+            if let Some(pos) = txt.find("dsh-a-") {
+                let cand: String = txt[pos..].chars().take(38).collect();
+                if cand.len() == 38 {
+                    ttl_ask_id = cand;
+                }
+            }
+        }
+        if !ttl_ask_id.is_empty() && ev_a["result"]["status"] == "idle" {
+            let gr = sb.rpc(
+                "selftest",
+                "selftest",
+                json!({
+                    "action": "dsh_get_result",
+                    "host": "herdr",
+                    "endpoint": sock,
+                    "pane_id": pane_a,
+                    "ask_id": ttl_ask_id,
+                    "wait_seconds": 0,
+                }),
+            );
+            if gr["result"]["notification"] == "failed" {
+                // Must NEVER have delivered a `[pat&mat reply ...]` for TOK_TTL_EXP to `dsh-a`!
+                assert!(
+                    !ev_a["result"]["delivered_prompts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| {
+                            let s = p.as_str().unwrap_or("");
+                            s.starts_with("[pat&mat reply ") && s.contains("TOK_TTL_EXP")
+                        }),
+                    "expired queued notification must NEVER be delivered after TTL"
+                );
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert!(!ttl_ask_id.is_empty());
+
+    // 2. Queue full (`queue_cap: 1`, `ttl_ms: 15000`): hold `dsh-a` busy 1200ms while two replies
+    //    arrive (by launching two held asks first, then releasing or firing two busy replies);
+    //    also verify target-busy on ask fails fast with `delivery=failed`!
+    fs::write(
+        sb.state_dir.join("test_dsh_notify_config.json"),
+        r#"{"queue_cap": 1, "ttl_ms": 15000}"#,
+    )
+    .unwrap();
+    // Occupy `dsh-r` with `SLOW 1500`, then have `dsh-a` ask `dsh-r` -> `delivery=failed` (`acp_session_busy`) fast!
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": "DIRECTIVE:SLOW 1500",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    let t_busy = Instant::now();
+    let busy_ask = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK to=dsh-r subject=target-busy body=REPLY_TOKEN:TOK_TGT_BUSY",
+            "wait_complete": true,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(busy_ask.get("error").is_none());
+    assert!(
+        t_busy.elapsed() < Duration::from_secs(4),
+        "ask against busy target must fail fast, took {:?}",
+        t_busy.elapsed()
+    );
+    let a_txt = busy_ask["result"]["assistant_text"].as_str().unwrap_or("");
+    assert!(
+        a_txt.contains("in-flight") || a_txt.contains("busy") || a_txt.contains("failed"),
+        "expected deterministic busy failure in ask result: {a_txt}"
+    );
+    // Wait for `dsh-r` to finish its SLOW turn.
+    let dl_r = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_r {
+        let ev_r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_r }),
+        );
+        if ev_r["result"]["status"] == "idle" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+
+    // 3. Instance replacement while notification is queued: hold `dsh-a` busy 2500ms after ask,
+    //    confirm notification is `pending`, then replace `dsh-a` with a NEW `dsh_launch` on `pane_a`!
+    //    Verify the old queued notification is `skipped` and NEVER delivered to the replacement instance!
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK_THEN_HOLD ms=2500 to=dsh-r subject=replace-test body=REPLY_TOKEN:TOK_REPLACED_NEVER",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    let mut repl_ask_id = String::new();
+    let dl_pend = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_pend {
+        let ev_a = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        let txt = ev_a["result"]["assistant_text"].as_str().unwrap_or("");
+        for part in txt.split_whitespace() {
+            let trimmed = part.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if trimmed.starts_with("dsh-a-") && trimmed.len() == 38 && trimmed != ttl_ask_id {
+                repl_ask_id = trimmed.to_string();
+            }
+        }
+        if !repl_ask_id.is_empty()
+            && ev_a["result"]["pending_notifications"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !repl_ask_id.is_empty(),
+        "expected pending queued notification before replacement"
+    );
+
+    // Replace `dsh-a` on `pane_a` with a brand-new ACP session!
+    launch_one(&pane_a, "dsh-a");
+    thread::sleep(Duration::from_millis(300));
+    let ev_new_a = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+    );
+    assert!(
+        !ev_new_a["result"]["delivered_prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap_or("").contains("TOK_REPLACED_NEVER")),
+        "queued notification for old instance MUST NEVER be delivered to replacement instance!"
+    );
+    assert_eq!(sb.pane_write_count(), 0);
+}
+
+/// Regression for #205 §5 row 9 (exact bounded queue-full + permission-blocked notification edges):
+/// - With `queue_cap=1`, holding `dsh-a` busy while two held asks are released:
+///   - Reply 1 is queued (`notification=pending`) and delivers ONCE when `dsh-a` returns to idle.
+///   - Reply 2 hits full queue (`notification=failed`, never delivered even after `dsh-a` is idle).
+/// - When `dsh-a` is `BlockedApproval` (`DIRECTIVE:PERMISSION`), Reply 3 records `notification=failed`
+///   (`blocked`) with ZERO `allow-once` auto-approvals.
+#[test]
+fn b1_queue_full_and_permission_blocked_edge_cases() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.state_dir.join("test_dsh_notify_config.json"),
+        r#"{"queue_cap": 1, "ttl_ms": 15000}"#,
+    )
+    .unwrap();
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+
+    for (pane, name) in [(&pane_a, "dsh-a"), (&pane_r, "dsh-r")] {
+        let r = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name} failed: {r}");
+    }
+
+    let wait_idle = |pane: &str| {
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            let ev = sb.rpc(
+                "selftest",
+                "selftest",
+                json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane }),
+            );
+            if ev["result"]["status"] == "idle" && ev["result"]["pending_notifications"] == 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        panic!("pane {pane} did not become idle");
+    };
+
+    // Create 3 held asks from `dsh-a` -> `dsh-r` (none answered yet).
+    let mut held_ids: Vec<String> = Vec::new();
+    for idx in 1..=3 {
+        let p = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_prompt",
+                "host": "herdr",
+                "endpoint": sock,
+                "pane_id": pane_a,
+                "prompt": format!("DIRECTIVE:ASK to=dsh-r subject=qfull-{idx} body=Selftest S3-A HOLD Run r{idx} Marker PM1-qf-{idx}"),
+                "wait_complete": true,
+                "timeout_secs": 15,
+            }),
+        );
+        assert!(p.get("error").is_none(), "held ask {idx} failed: {p}");
+        let txt = p["result"]["assistant_text"].as_str().unwrap_or("");
+        let mut found = None;
+        for tok in txt.split_whitespace() {
+            let t = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if t.starts_with("dsh-a-") && t.len() == 38 && !held_ids.contains(&t.to_string()) {
+                found = Some(t.to_string());
+            }
+        }
+        held_ids.push(found.expect("extract held ask id"));
+        wait_idle(&pane_r);
+        wait_idle(&pane_a);
+    }
+
+    // 1. Occupy `dsh-a` with SLOW 1200, then release held_ids[0] (queued, cap=1) and held_ids[1] (queue full!).
+    let slow = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:SLOW 1200",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(slow.get("error").is_none(), "slow failed: {slow}");
+
+    let rel1 = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": format!("Selftest S3-A RELEASE. ask ID {} PM1R-QFULL-1", held_ids[0]),
+            "wait_complete": true,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(rel1.get("error").is_none(), "rel1 failed: {rel1}");
+    let rel2 = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": format!("Selftest S3-A RELEASE. ask ID {} PM1R-QFULL-2", held_ids[1]),
+            "wait_complete": true,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(rel2.get("error").is_none(), "rel2 failed: {rel2}");
+
+    // Immediately verify: held_ids[0] is pending/queued and held_ids[1] failed due to full queue!
+    let gr2 = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_get_result",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "ask_id": held_ids[1],
+            "wait_seconds": 0,
+        }),
+    );
+    assert_eq!(gr2["result"]["answer"], "answered");
+    assert_eq!(
+        gr2["result"]["notification"], "failed",
+        "2nd notification exceeding queue_cap=1 MUST fail: {gr2}"
+    );
+
+    // Wait for `dsh-a` to finish SLOW 1200 and drain held_ids[0].
+    wait_idle(&pane_a);
+    let gr1 = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_get_result",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "ask_id": held_ids[0],
+            "wait_seconds": 0,
+        }),
+    );
+    assert_eq!(gr1["result"]["notification"], "delivered");
+    let ev_a = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+    );
+    let delivered = ev_a["result"]["delivered_prompts"].as_array().unwrap();
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|p| p.as_str().unwrap_or("").contains("PM1R-QFULL-1"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|p| p.as_str().unwrap_or("").contains("PM1R-QFULL-2"))
+            .count(),
+        0,
+        "dropped queue-full notification must NEVER be delivered later"
+    );
+
+    // 2. Permission-blocked requester: put `dsh-a` into `BlockedApproval`, release held_ids[2]
+    //    -> MUST record `notification=failed` with ZERO `allow-once`!
+    let perm = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:PERMISSION",
+            "wait_complete": false,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(perm.get("error").is_none());
+    let dl_b = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl_b {
+        let ev = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_events", "host": "herdr", "endpoint": sock, "pane_id": pane_a }),
+        );
+        if ev["result"]["status"] == "blocked" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let rel3 = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_r,
+            "prompt": format!("Selftest S3-A RELEASE. ask ID {} PM1R-BLOCKED-3", held_ids[2]),
+            "wait_complete": true,
+            "timeout_secs": 10,
+        }),
+    );
+    assert!(rel3.get("error").is_none());
+    let gr3 = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_get_result",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "ask_id": held_ids[2],
+            "wait_seconds": 0,
+        }),
+    );
+    assert_eq!(gr3["result"]["answer"], "answered");
+    assert_eq!(
+        gr3["result"]["notification"], "failed",
+        "notification to BlockedApproval requester MUST fail: {gr3}"
+    );
+    assert!(!sb.read_acp_log().contains("allow-once"));
     assert_eq!(sb.pane_write_count(), 0);
 }

@@ -241,6 +241,27 @@ case "${{1:-}}" in
         mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
         # Resolve pane_id if name was given
         pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$agents_file")
+        if [ "$mode" = "s3_pasted_wrapped_stalled" ] && grep -q 'Selftest S3-A HOLD' <<<"$text"; then
+          ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
+          marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
+          printf '%s' "$ask_id" >"$state/s3_held_id"
+          printf '› [Pasted Content 312 chars]\n' >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+          (
+            sleep 0.15
+            id_a_p1=${{ask_id:0:20}}
+            id_a_p2=${{ask_id:20}}
+            mk_p1=${{marker:0:24}}
+            mk_p2=${{marker:24}}
+            printf '│ HOLD_ACK %s\n│ %s %s\n│ %s\n' "$id_a_p1" "$id_a_p2" "$mk_p1" "$mk_p2" \
+              >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+          ) >/dev/null 2>&1 &
+          printf '{{"error":{{"code":"agent_prompt_stalled","message":"agent_prompt_stalled on codex herdr"}}}}\n' >&2
+          exit 1
+        elif [ "$mode" = "s3_missing_receipt" ] && grep -q 'Selftest S3-A HOLD' <<<"$text"; then
+          printf '› [Pasted Content 312 chars]\nUnderstood, waiting.\n' >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+          printf '{{"error":{{"code":"agent_prompt_stalled","message":"agent_prompt_stalled on codex herdr"}}}}\n' >&2
+          exit 1
+        fi
         printf '%s\n' "$text" >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
 
         # If cross_wire mode is enabled and this is a reply to w1:p1, leak it into w1:p2!
@@ -1768,4 +1789,177 @@ fn s3_two_stage_hold_release_handles_delayed_b_and_rejects_early_a_reply() {
         .unwrap();
     assert_eq!(s3_early["status"], "fail");
     assert_eq!(s3_early["reason_code"], "s3_a_answered_early");
+}
+
+/// Regression test for Codex ruling #205 Issue A (`agy 1.5.30` effective permission preflight):
+/// - Exact `agy 1.5.30` with user's 14 allows + 4 denies + `always-proceed` + `allowNonWorkspaceAccess: true`
+///   and clean shared `config.json` PASSES preflight and runs end-to-end.
+/// - Shared `~/.gemini/config/config.json` with `AGENT_PERMISSION_PRESET_TURBO` or
+///   `AGENT_SETTING_POLICY_ALLOW` BLOCKS pre-launch (exit 13, 0 resources created, 0 host mutations)
+///   even on verified `agy 1.5.30`.
+/// - Unknown version (`1.5.31`) with disk `always-proceed` BLOCKS pre-launch (exit 13, 0 resources).
+#[test]
+fn issue_a_agy_1530_effective_permissions_allows_replaced_settings_and_blocks_shared_turbo_and_unknown_version()
+ {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_client("agy", "1.5.30");
+
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".gemini/config")).unwrap();
+    let user_settings_path = sb.home_dir.join(".gemini/antigravity-cli/settings.json");
+    let user_settings_raw = serde_json::to_string_pretty(&serde_json::json!({
+        "toolPermission": "always-proceed",
+        "allowNonWorkspaceAccess": true,
+        "agentMode": "auto",
+        "trustedWorkspaces": ["/Users/nineofour/other"],
+        "statusLine": { "enabled": true, "command": "echo status" },
+        "permissions": {
+            "allow": [
+                "command(*)", "command(git checkout)", "command(patmat)", "command(ls)",
+                "command(cat)", "command(rg)", "command(cargo)", "command(npm)",
+                "mcp(a)", "mcp(b)", "mcp(c)", "mcp(d)", "read_url(*)", "write_file(*)"
+            ],
+            "deny": ["command(sudo)", "command(dd)", "command(mkfs)", "command(shutdown)"]
+        }
+    }))
+    .unwrap();
+    fs::write(&user_settings_path, &user_settings_raw).unwrap();
+    let shared_cfg_path = sb.home_dir.join(".gemini/config/config.json");
+
+    // 1. Shared config.json with TURBO + ALLOW MUST BLOCK on verified `agy 1.5.30` with 0 resources!
+    let turbo_raw = r#"{"permissionPreset":"AGENT_PERMISSION_PRESET_TURBO","nonWorkspaceFileAccessPolicy":"AGENT_SETTING_POLICY_ALLOW","permissionGrantsV2Migrated":true}"#;
+    fs::write(&shared_cfg_path, turbo_raw).unwrap();
+    let turbo_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(turbo_out.status.code(), Some(13));
+    let tj: Value = serde_json::from_slice(&turbo_out.stdout).unwrap();
+    assert_eq!(tj["status"], "unverified");
+    assert_eq!(tj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(tj["cleanup"]["created"], 0);
+    assert!(
+        tj["combinations"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AGENT_PERMISSION_PRESET_TURBO"),
+        "expected TURBO block message, got {tj}"
+    );
+    let herdr_log_before = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(!herdr_log_before.contains("workspace create"));
+    assert_eq!(
+        fs::read_to_string(&user_settings_path).unwrap(),
+        user_settings_raw
+    );
+    assert_eq!(fs::read_to_string(&shared_cfg_path).unwrap(), turbo_raw);
+
+    // 2. Clean shared config.json + 14-allow CLI settings.json on verified `agy 1.5.30` -> PASSES!
+    fs::write(
+        &shared_cfg_path,
+        r#"{"permissionPreset":"AGENT_PERMISSION_PRESET_REVIEW","nonWorkspaceFileAccessPolicy":"AGENT_SETTING_POLICY_DENY"}"#,
+    )
+    .unwrap();
+    let pass_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "verified agy 1.5.30 with neutralized CLI settings and clean shared config must pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pj: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pj["status"], "pass");
+    assert_eq!(
+        fs::read_to_string(&user_settings_path).unwrap(),
+        user_settings_raw
+    );
+
+    // 3. Unknown version (`1.5.31`) with same 14-allow CLI settings.json -> BLOCKS (exit 13, 0 resources)!
+    sb.install_mock_client("agy", "1.5.31");
+    let _ = fs::remove_file(sb.mock_state.join("herdr.log"));
+    let unk_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(unk_out.status.code(), Some(13));
+    let uj: Value = serde_json::from_slice(&unk_out.stdout).unwrap();
+    assert_eq!(uj["status"], "unverified");
+    assert_eq!(uj["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(uj["cleanup"]["created"], 0);
+}
+
+/// Regression test for the live `codex × herdr` S3 Stage A `s3_a_receipt_missing` bug (`st_940c7b00`):
+/// - When `herdr agent prompt` returns `agent_prompt_stalled` (`delivery=unknown`), Codex collapses
+///   the raw prompt into `[Pasted Content 312 chars]`, and prints `HOLD_ACK` with 80-col wrapped
+///   `ask_id` and 64-char `marker` across `│ ` gutters, S3 Stage A receipt MUST be observed and
+///   S3 MUST pass with strict `["selftest-b", "selftest-a"]` reverse order!
+/// - When Stage A receipt is genuinely absent on responder, S3 MUST still fail with `s3_a_receipt_missing`!
+#[test]
+fn codex_herdr_s3_a_stalled_pasted_wrapped_hold_ack_passes_and_missing_receipt_still_fails() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_codex();
+
+    // 1. Stalled delivery + pasted collapse + 80-col gutter-wrapped HOLD_ACK -> PASSES S3!
+    fs::write(sb.mock_state.join("mock_mode"), "s3_pasted_wrapped_stalled").unwrap();
+    let ok_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "codex x herdr S3 with wrapped HOLD_ACK after agent_prompt_stalled must pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let s3_ok = ok_json["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "concurrent_reverse_order")
+        .unwrap();
+    assert_eq!(s3_ok["status"], "pass");
+    assert_eq!(
+        s3_ok["reply_order"],
+        serde_json::json!(["selftest-b", "selftest-a"])
+    );
+
+    // 2. Truly missing Stage A receipt -> MUST still fail with `s3_a_receipt_missing`!
+    fs::write(sb.mock_state.join("mock_mode"), "s3_missing_receipt").unwrap();
+    let miss_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "3")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(miss_out.status.code(), Some(13));
+    let mj: Value = serde_json::from_slice(&miss_out.stdout).unwrap();
+    let s3_miss = mj["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "concurrent_reverse_order")
+        .unwrap();
+    assert_eq!(s3_miss["status"], "fail");
+    assert_eq!(s3_miss["reason_code"], "s3_a_receipt_missing");
 }

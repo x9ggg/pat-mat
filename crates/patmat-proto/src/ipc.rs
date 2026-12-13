@@ -493,6 +493,14 @@ impl ReplyResult {
                     .as_deref()
                     .unwrap_or(&self.record.from.address)
             )
+        } else if self.record.notification.as_deref() == Some("pending") {
+            format!(
+                "Saved reply {}. Notification pending; will deliver once {} is idle.",
+                self.record.id,
+                self.to_brief
+                    .as_deref()
+                    .unwrap_or(&self.record.from.address)
+            )
         } else if self.record.from.from_type == "management" {
             format!(
                 "Saved reply {}. The management requester can retrieve it with patmat result {}.",

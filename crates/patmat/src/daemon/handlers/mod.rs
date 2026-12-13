@@ -17,6 +17,7 @@ pub mod tell;
 pub mod who;
 
 use std::os::unix::io::RawFd;
+use std::sync::Arc;
 
 use patmat_proto::{ClientKind, Method, RpcError, RpcRequest, RpcResponse, rpc_code};
 
@@ -25,7 +26,7 @@ use crate::sys::PeerCreds;
 
 /// Dispatch a post-`hello` RPC request to the owning handler module.
 pub fn dispatch(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,

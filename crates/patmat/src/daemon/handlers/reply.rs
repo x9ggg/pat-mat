@@ -6,6 +6,7 @@
 //! when notification fails, and strictly preserves delivery/execution/answer/acceptance separation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use patmat_core::address::{RosterCandidate, auto_name_candidates, parse_target};
 use patmat_core::envelope::{format_sender_desc, normalize_body, render_reply_envelope};
@@ -27,7 +28,7 @@ use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_reply(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
@@ -346,23 +347,30 @@ pub fn handle_reply(
             request_id,
             outcome_json,
         } => {
+            // Replay NEVER re-enqueues or re-sends notifications, and refreshes `record` from
+            // SQLite so any async notification completion (`pending` -> `delivered`/`failed`/...)
+            // is accurately reflected (#205 B1).
+            let latest_rec = request_id.as_deref().and_then(|rid| {
+                let store = state.store();
+                store.get_ask_record(rid).ok().flatten()
+            });
             if let Some(json) = outcome_json.as_deref() {
-                if let Ok(res) = serde_json::from_str::<ReplyResult>(json) {
+                if let Ok(mut res) = serde_json::from_str::<ReplyResult>(json) {
+                    if let Some(latest) = latest_rec {
+                        res.record = persisted_to_request_record(&latest);
+                    }
                     return serde_json::to_value(res)
                         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
                 }
             }
-            if let Some(rid) = request_id.as_deref() {
-                let store = state.store();
-                if let Ok(Some(rec)) = store.get_ask_record(rid) {
-                    let res = ReplyResult {
-                        record: persisted_to_request_record(&rec),
-                        to_brief: None,
-                        warnings: Vec::new(),
-                    };
-                    return serde_json::to_value(res)
-                        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
-                }
+            if let Some(rec) = latest_rec {
+                let res = ReplyResult {
+                    record: persisted_to_request_record(&rec),
+                    to_brief: None,
+                    warnings: Vec::new(),
+                };
+                return serde_json::to_value(res)
+                    .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
             }
             return Err(RpcError::application(
                 &PatmatError::new(
@@ -418,6 +426,10 @@ pub fn handle_reply(
                 persisted.notification_state = Some(NotificationState::Delivered.as_str().into());
                 to_brief = Some(brief);
             }
+            NotifyOutcome::Pending { brief } => {
+                persisted.notification_state = Some(NotificationState::Pending.as_str().into());
+                to_brief = Some(brief);
+            }
             NotifyOutcome::NotDelivered {
                 state: nstate,
                 detail,
@@ -463,6 +475,9 @@ enum NotifyOutcome {
     Delivered {
         brief: String,
     },
+    Pending {
+        brief: String,
+    },
     NotDelivered {
         state: NotificationState,
         detail: Option<String>,
@@ -471,7 +486,7 @@ enum NotifyOutcome {
 }
 
 fn attempt_agent_notification(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     ask: &PersistedAskRecord,
     caller_addr: &str,
     from_desc: Result<String, PatmatError>,
@@ -557,16 +572,47 @@ fn attempt_agent_notification(
         };
     };
 
-    // Serialize delivery to the original requester instance (no SQLite tx held across host calls).
-    let target_lock = state.instance_locks.lock_for(&orig_inst.instance_id);
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
-
     let req_ws = WorkspaceSession {
         host: orig_session.host,
         session_name: orig_session.session_name.clone(),
         endpoint: orig_session.endpoint.clone(),
         host_generation: orig_session.host_generation.clone(),
     };
+
+    // #205 B1: Bound `dsh` ACP sessions use a non-blocking per-session bounded FIFO async reply
+    // notification queue — holding ZERO cross-instance delivery locks or SQLite tx across ACP I/O.
+    let dsh_envelope = Envelope {
+        marker: rendered.marker.clone(),
+        text: rendered.text.clone(),
+        seq_before: None,
+        target_label: orig_inst
+            .current_name
+            .clone()
+            .unwrap_or_else(|| req_pane.to_string()),
+    };
+    if let Some(dsh_res) = dsh::notify_or_enqueue_reply_if_dsh(
+        state,
+        &ask.id,
+        &orig_session,
+        &orig_inst,
+        &req_ws,
+        req_pane,
+        dsh_envelope,
+    ) {
+        return match dsh_res {
+            dsh::DshReplyNotifyResult::Delivered { brief } => NotifyOutcome::Delivered { brief },
+            dsh::DshReplyNotifyResult::Pending { brief } => NotifyOutcome::Pending { brief },
+            dsh::DshReplyNotifyResult::NotDelivered { state, detail } => {
+                NotifyOutcome::NotDelivered { state, detail }
+            }
+            dsh::DshReplyNotifyResult::AlreadyClaimed => NotifyOutcome::AlreadyClaimed,
+        };
+    }
+
+    // Serialize delivery to the original non-dsh requester instance (no SQLite tx held across host calls).
+    let target_lock = state.instance_locks.lock_for(&orig_inst.instance_id);
+    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let req_adapter = state.adapter(orig_session.host);
 
     // Revalidate the recorded original requester instance BEFORE claiming/delivering (Q18).

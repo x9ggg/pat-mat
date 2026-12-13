@@ -12,7 +12,7 @@
 //!    ordinary `patmat-rs mcp` via ACP `session/new`, re-verifies bindings before every operation
 //!    and delivery, and tears down cleanly on close/exit/shutdown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -21,13 +21,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::{DeliveryClassification, DeliveryState, ExecutionState};
+use patmat_core::evidence::{
+    DeliveryClassification, DeliveryState, ExecutionState, NotificationState,
+};
 use patmat_core::identity::{HostKind, Incarnation, is_shell_name};
 use patmat_core::ids::hex;
 use patmat_host::process::{
@@ -35,11 +37,12 @@ use patmat_host::process::{
     endpoint_generation, process_start_time_and_ppid, run_host_command,
 };
 use patmat_host::{DeliveryEvidence, Envelope, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_store::{InstanceRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::daemon::dsh::acp::{
-    AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot,
+    AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot, AcpTurnOutcome,
     select_deepseek_account_model_value, verify_selected_model_current_value,
 };
 use crate::daemon::dsh::binding::{
@@ -54,7 +57,9 @@ const ATTACH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const REPLY_BUSY_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_REPLY_NOTIFY_QUEUE_CAP: usize = 32;
+const DEFAULT_REPLY_NOTIFY_TTL: Duration = Duration::from_secs(300);
+const WORKER_IDLE_GRACE: Duration = Duration::from_secs(2);
 const OFFICIAL_DEEPSEEK_ISSUER: &str = "https://platform.deepseek.com";
 const MAX_CREDENTIALS_FILE_BYTES: u64 = 256 * 1024;
 const MAX_CRED_PIPE_BYTES: usize = 4096;
@@ -236,11 +241,113 @@ pub struct DshSessionSummary {
     pub agent_version: Option<String>,
 }
 
+/// One pending async reply notification queued for a busy bound `dsh` ACP session (#205 B1).
+#[derive(Clone, Debug)]
+struct QueuedDshReplyNotification {
+    ask_id: String,
+    expected_instance_id: String,
+    expected_incarnation: Incarnation,
+    expected_acp_session_id: String,
+    envelope: Envelope,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+struct ReplyQueueInner {
+    queue: VecDeque<QueuedDshReplyNotification>,
+    in_progress: bool,
+    worker_running: bool,
+    closed: bool,
+}
+
+/// Bounded per-session FIFO reply notification queue (#205 B1).
+pub struct DshReplyQueue {
+    inner: Mutex<ReplyQueueInner>,
+    cv: Condvar,
+}
+
+impl DshReplyQueue {
+    fn new() -> Self {
+        DshReplyQueue {
+            inner: Mutex::new(ReplyQueueInner {
+                queue: VecDeque::new(),
+                in_progress: false,
+                worker_running: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn notify_all(&self) {
+        let _g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    pub fn pending_count(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.len() + usize::from(g.in_progress)
+    }
+
+    fn is_empty_and_idle(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.is_empty() && !g.in_progress
+    }
+
+    fn close_and_drain(&self) -> Vec<QueuedDshReplyNotification> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        let drained: Vec<QueuedDshReplyNotification> = g.queue.drain(..).collect();
+        self.cv.notify_all();
+        drained
+    }
+}
+
+/// Outcome of delivering or queueing a `dsh` reply notification (#205 B1).
+pub enum DshReplyNotifyResult {
+    Delivered {
+        brief: String,
+    },
+    Pending {
+        brief: String,
+    },
+    NotDelivered {
+        state: NotificationState,
+        detail: Option<String>,
+    },
+    AlreadyClaimed,
+}
+
+fn effective_reply_queue_limits(state: &DaemonState) -> (usize, Duration) {
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let cfg_path = state.paths.state_dir.join("test_dsh_notify_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let cap = v
+                    .get("queue_cap")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, 64))
+                    .unwrap_or(DEFAULT_REPLY_NOTIFY_QUEUE_CAP);
+                let ttl = v
+                    .get("ttl_ms")
+                    .and_then(Value::as_u64)
+                    .map(|ms| Duration::from_millis(ms.clamp(50, 300_000)))
+                    .unwrap_or(DEFAULT_REPLY_NOTIFY_TTL);
+                return (cap, ttl);
+            }
+        }
+    }
+    let _ = state;
+    (DEFAULT_REPLY_NOTIFY_QUEUE_CAP, DEFAULT_REPLY_NOTIFY_TTL)
+}
+
 /// One live Daemon-held `dsh --profile acp` session bound to a verified host terminal.
 pub struct ManagedDshSession {
     pub binding: Mutex<DshHostBinding>,
     pub acp: AcpClient,
     pub closed_flag: AtomicBool,
+    pub reply_queue: Arc<DshReplyQueue>,
     /// Optional isolated `hc` XDG overrides remembered so re-verification probes hit the same core.
     pub hc_env: Vec<(String, String)>,
 }
@@ -253,6 +360,12 @@ impl ManagedDshSession {
             .clone()
     }
 
+    pub fn snapshot_with_queue(&self) -> AcpTranscriptSnapshot {
+        let mut snap = self.acp.snapshot();
+        snap.pending_notifications = self.reply_queue.pending_count();
+        snap
+    }
+
     pub fn is_open(&self) -> bool {
         !self.closed_flag.load(Ordering::SeqCst) && self.acp.is_alive()
     }
@@ -261,8 +374,21 @@ impl ManagedDshSession {
         if self.closed_flag.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _ = self.reply_queue.close_and_drain();
         let b = self.snapshot_binding();
         self.acp.close(&b.acp_session_id, ACP_CLOSE_TIMEOUT);
+    }
+
+    pub fn close_and_drain_notifications(&self, state: &DaemonState, reason: &str) {
+        let drained = self.reply_queue.close_and_drain();
+        if !drained.is_empty() {
+            let now = now_utc_ms();
+            let mut store = state.store();
+            for item in drained {
+                let _ = store.skip_notification(&item.ask_id, reason, now);
+            }
+        }
+        self.close_and_mark();
     }
 }
 
@@ -272,9 +398,6 @@ pub struct DshManager {
     next_transport_gen: AtomicU64,
     /// Shared host subprocess concurrency limiter (Q1 cap 16; MF-17).
     subprocess_limiter: Arc<SubprocessLimiter>,
-    /// Tracks in-flight ACP prompt admission waits so busy reply notifications never deadlock
-    /// against a nested `NO_PRE_UPDATE` call (MF-17).
-    unconfirmed_admissions: AtomicUsize,
     /// Real delivery-path proof counters (Codex ruling #184 §1B).
     acp_deliveries: AtomicU64,
     pane_input_writes: AtomicU64,
@@ -296,7 +419,6 @@ impl DshManager {
             sessions: Mutex::new(HashMap::new()),
             next_transport_gen: AtomicU64::new(1),
             subprocess_limiter,
-            unconfirmed_admissions: AtomicUsize::new(0),
             acp_deliveries: AtomicU64::new(0),
             pane_input_writes: AtomicU64::new(0),
         }
@@ -356,7 +478,7 @@ impl DshManager {
     /// Evict a dead/stale session from the live registry and mark its SQLite instance ended.
     pub fn evict_session(&self, state: &DaemonState, session: &Arc<ManagedDshSession>) {
         let b = session.snapshot_binding();
-        session.close_and_mark();
+        session.close_and_drain_notifications(state, "acp_closed");
         {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cur) = map.get(&b.key()) {
@@ -372,14 +494,14 @@ impl DshManager {
         );
     }
 
-    /// Gracefully close all daemon-held ACP sessions on daemon shutdown (ruling #83 §8.6).
-    pub fn shutdown_all(&self) {
+    /// Gracefully close all daemon-held ACP sessions on daemon shutdown (ruling #83 §8.6, #205 B1).
+    pub fn shutdown_all(&self, state: &DaemonState) {
         let all: Vec<Arc<ManagedDshSession>> = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
         };
         for sess in all {
-            sess.close_and_mark();
+            sess.close_and_drain_notifications(state, "daemon_stopping");
         }
     }
 
@@ -851,6 +973,8 @@ impl DshManager {
             for key in [
                 "FAKE_ACP_LOG",
                 "FAKE_ACP_MODE",
+                "FAKE_ACP_HOLD_MS",
+                "FAKE_FORGED_TOKEN",
                 "FAKE_ACP_CONFIG_OPTIONS",
                 "FAKE_ACP_SET_CONFIG_MODE",
                 "MOCK_STATE",
@@ -1121,7 +1245,7 @@ impl DshManager {
             }
         };
         if let Some(prev) = old {
-            prev.close_and_mark();
+            prev.close_and_drain_notifications(state, "instance_replaced");
         }
 
         let summary = DshSessionSummary {
@@ -1206,12 +1330,20 @@ impl DshManager {
         binding.instance_id = instance_id;
         binding.incarnation = incarnation;
 
+        let reply_queue = Arc::new(DshReplyQueue::new());
+        {
+            let q_wake = Arc::clone(&reply_queue);
+            acp.add_state_listener(Arc::new(move || {
+                q_wake.notify_all();
+            }));
+        }
         let published = binding.clone();
         let key = binding.key();
         let managed = Arc::new(ManagedDshSession {
             binding: Mutex::new(binding),
             acp,
             closed_flag: AtomicBool::new(false),
+            reply_queue,
             hc_env,
         });
         let old = {
@@ -1264,41 +1396,15 @@ impl DshManager {
             .with_target(&envelope.target_label));
         }
 
-        // MF-17: For one-shot reply notifications (`[pat&mat reply ...]`), if the requester's `dsh`
-        // session is still finishing its `ask` turn (`Working`), wait cleanly until it returns to
-        // `Idle` (holding ZERO SQLite locks!) rather than dropping Event 1 with `acp_session_busy`.
-        // Skip the busy wait if another ACP session is currently blocked in an unconfirmed admission
-        // wait (prevents any cycle on nested `NO_PRE_UPDATE` calls).
-        let is_reply_notification = envelope.text.starts_with("[pat&mat reply ");
-        let binding = if is_reply_notification
-            && matches!(sess.acp.status(), AcpSessionState::Working)
-            && self.unconfirmed_admissions.load(Ordering::SeqCst) == 0
-        {
-            let _ = sess.acp.wait_until_not_working(REPLY_BUSY_WAIT_TIMEOUT);
-            self.verify_live(state, &sess)?
-        } else {
-            binding
-        };
-
-        // Track unconfirmed admission wait with an RAII guard so any concurrent reply notification
-        // can detect a potential nested `NO_PRE_UPDATE` dependency without deadlocking.
-        struct AdmissionGuard<'a>(&'a AtomicUsize);
-        impl Drop for AdmissionGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.unconfirmed_admissions.fetch_add(1, Ordering::SeqCst);
-        let _adm_guard = AdmissionGuard(&self.unconfirmed_admissions);
-
-        // Send via ACP `session/prompt` (NO SQLite lock held; never retries!).
+        // Send via ACP `session/prompt` (NO SQLite lock held; single-inflight enforced atomically;
+        // never retries on delivery_unknown; reply notifications use the bounded async queue path).
         self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
         let outcome =
             sess.acp
                 .deliver_prompt(&binding.acp_session_id, &envelope.text, DELIVERY_TIMEOUT);
-        drop(_adm_guard);
         let classification = match outcome {
             AcpPromptDelivery::Delivered {
+                prompt_id,
                 execution,
                 stop_reason,
                 blocked_tool_call_id,
@@ -1317,6 +1423,7 @@ impl DshManager {
                     "host": target.session.host.as_str(),
                     "pane_id": binding.pane_id,
                     "acp_session_id": binding.acp_session_id,
+                    "acp_prompt_id": prompt_id,
                     "dsh_pid": binding.dsh_pid,
                     "stop_reason": stop_reason,
                     "blocked_tool_call_id": blocked_tool_call_id,
@@ -1371,7 +1478,256 @@ impl DshManager {
         Ok(DeliveryEvidence { classification })
     }
 
-    /// Send an initial user prompt to a bound `dsh` session (selftest Scenario 1 only).
+    /// Deliver a reply notification to a bound `dsh` ACP requester if immediately idle and FIFO
+    /// queue is empty, OR enqueue it into the session's bounded FIFO async notification queue so
+    /// nested MCP `reply` calls return immediately with `notification=pending` (#205 B1).
+    ///
+    /// Guarantees:
+    /// - Holds ZERO SQLite transactions, store guards, or cross-instance delivery locks during
+    ///   idle waits or ACP I/O.
+    /// - Re-verifies `instance_id`, incarnation, ACP `sessionId`, and live process identity before
+    ///   claiming and writing.
+    /// - Atomically reserves the ACP prompt slot + claims SQLite `notifications` row, writes ONCE,
+    ///   and records `delivered` + Event 1 only on confirmed ACP admission.
+    /// - Never auto-retries on `unknown`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_or_enqueue_reply(
+        &self,
+        state: &Arc<DaemonState>,
+        ask_id: &str,
+        orig_session: &SessionRecord,
+        orig_inst: &InstanceRecord,
+        req_pane: &str,
+        envelope: Envelope,
+    ) -> DshReplyNotifyResult {
+        let Some(sess) = self.get_session(orig_session.host, &orig_session.endpoint, req_pane)
+        else {
+            let mut store = state.store();
+            let _ = store.skip_notification(ask_id, "requester_gone", now_utc_ms());
+            return DshReplyNotifyResult::NotDelivered {
+                state: NotificationState::Skipped,
+                detail: Some(format!(
+                    "Original dsh requester on {req_pane} is no longer live; notification skipped."
+                )),
+            };
+        };
+
+        let binding = match self.verify_live(state, &sess) {
+            Ok(b) => b,
+            Err(e) => {
+                let reason = if e.code == ErrorCode::TargetNotFound {
+                    "requester_gone"
+                } else {
+                    e.code.as_str()
+                };
+                let mut store = state.store();
+                let _ = store.skip_notification(ask_id, reason, now_utc_ms());
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Skipped,
+                    detail: Some(e.message),
+                };
+            }
+        };
+
+        let same_inc = binding.incarnation.kind == orig_inst.incarnation_kind
+            && binding.incarnation.value == orig_inst.incarnation_value;
+        if binding.instance_id != orig_inst.instance_id || !same_inc {
+            let mut store = state.store();
+            let _ = store.skip_notification(ask_id, "stale_instance", now_utc_ms());
+            return DshReplyNotifyResult::NotDelivered {
+                state: NotificationState::Skipped,
+                detail: Some(
+                    "Original dsh requester is no longer the same live instance; notification skipped."
+                        .into(),
+                ),
+            };
+        }
+
+        let display_name = if binding.full_name.is_empty() {
+            binding.pane_id.as_str()
+        } else {
+            binding.full_name.as_str()
+        };
+        let brief = format!(
+            "{display_name} (dsh, {})",
+            sess.acp.status().roster_status()
+        );
+
+        // Fast path: when FIFO queue is completely empty and idle, atomically reserve the ACP slot.
+        if sess.reply_queue.is_empty_and_idle() {
+            match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
+                Ok(slot) => {
+                    let claimed = {
+                        let mut store = state.store();
+                        match store.claim_notification(ask_id, now_utc_ms()) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                drop(slot);
+                                return DshReplyNotifyResult::NotDelivered {
+                                    state: NotificationState::Unknown,
+                                    detail: Some(e.message),
+                                };
+                            }
+                        }
+                    };
+                    if !claimed {
+                        drop(slot);
+                        return DshReplyNotifyResult::AlreadyClaimed;
+                    }
+
+                    self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
+                    let outcome = sess.acp.deliver_reserved_prompt(
+                        slot,
+                        &binding.acp_session_id,
+                        &envelope.text,
+                        DELIVERY_TIMEOUT,
+                    );
+                    let (nstate, err_code, detail) = classify_acp_notification_outcome(outcome);
+                    {
+                        let mut store = state.store();
+                        let _ = store.finish_notification(
+                            ask_id,
+                            nstate,
+                            err_code.as_deref(),
+                            now_utc_ms(),
+                        );
+                    }
+                    return if nstate == NotificationState::Delivered {
+                        DshReplyNotifyResult::Delivered { brief }
+                    } else {
+                        DshReplyNotifyResult::NotDelivered {
+                            state: nstate,
+                            detail,
+                        }
+                    };
+                }
+                Err(rej) if rej.code == ErrorCode::Blocked => {
+                    let mut store = state.store();
+                    let claimed = store
+                        .claim_notification(ask_id, now_utc_ms())
+                        .unwrap_or(false);
+                    if claimed {
+                        let _ = store.finish_notification(
+                            ask_id,
+                            NotificationState::Failed,
+                            Some("blocked"),
+                            now_utc_ms(),
+                        );
+                    }
+                    return DshReplyNotifyResult::NotDelivered {
+                        state: NotificationState::Failed,
+                        detail: Some(rej.message),
+                    };
+                }
+                Err(rej) if rej.code == ErrorCode::StaleInstance => {
+                    let mut store = state.store();
+                    let _ = store.skip_notification(ask_id, &rej.host_code, now_utc_ms());
+                    return DshReplyNotifyResult::NotDelivered {
+                        state: NotificationState::Skipped,
+                        detail: Some(rej.message),
+                    };
+                }
+                Err(_) => {
+                    // Busy -> enqueue below!
+                }
+            }
+        }
+
+        // Enqueue into bounded per-session FIFO async queue and return immediately (`pending`).
+        let (queue_cap, ttl) = effective_reply_queue_limits(state);
+        let expected_inc = Incarnation {
+            kind: orig_inst.incarnation_kind.clone(),
+            value: orig_inst.incarnation_value.clone(),
+            source: binding.incarnation.source.clone(),
+        };
+        let item = QueuedDshReplyNotification {
+            ask_id: ask_id.to_string(),
+            expected_instance_id: orig_inst.instance_id.clone(),
+            expected_incarnation: expected_inc,
+            expected_acp_session_id: binding.acp_session_id.clone(),
+            envelope,
+            expires_at: Instant::now() + ttl,
+        };
+
+        let need_spawn = {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.closed || state.is_stopping() {
+                drop(q);
+                let mut store = state.store();
+                let _ = store.skip_notification(ask_id, "acp_closed", now_utc_ms());
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Skipped,
+                    detail: Some("dsh ACP session is closing; notification skipped.".into()),
+                };
+            }
+            if q.queue.iter().any(|existing| existing.ask_id == ask_id) {
+                return DshReplyNotifyResult::Pending { brief };
+            }
+            if q.queue.len() >= queue_cap {
+                drop(q);
+                let mut store = state.store();
+                let _ = store.fail_pending_notification(
+                    ask_id,
+                    "notification_queue_full",
+                    now_utc_ms(),
+                );
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Failed,
+                    detail: Some(format!(
+                        "dsh ACP reply notification queue is full (cap={queue_cap}); requester can retrieve via patmat result {ask_id}."
+                    )),
+                };
+            }
+            q.queue.push_back(item);
+            let spawn = !q.worker_running;
+            if spawn {
+                q.worker_running = true;
+            }
+            sess.reply_queue.cv.notify_all();
+            spawn
+        };
+
+        if need_spawn {
+            let st = Arc::clone(state);
+            let s_arc = Arc::clone(&sess);
+            if thread::Builder::new()
+                .name("dsh-reply-notify".into())
+                .spawn(move || run_reply_notification_worker(st, s_arc))
+                .is_err()
+            {
+                let drained = sess.reply_queue.close_and_drain();
+                let mut q = sess
+                    .reply_queue
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                q.worker_running = false;
+                q.closed = false;
+                drop(q);
+                let mut store = state.store();
+                for dropped in drained {
+                    let _ = store.fail_pending_notification(
+                        &dropped.ask_id,
+                        "notify_worker_spawn_failed",
+                        now_utc_ms(),
+                    );
+                }
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Failed,
+                    detail: Some("failed to start dsh async notification worker".into()),
+                };
+            }
+        }
+
+        DshReplyNotifyResult::Pending { brief }
+    }
+
+    /// Send an initial user prompt to a bound `dsh` session (selftest only).
+    /// Checks actual `prompt_id`-keyed turn completion when `wait_complete=true` (#205 B2).
     #[allow(clippy::too_many_arguments)]
     pub fn send_selftest_prompt(
         &self,
@@ -1397,11 +1753,61 @@ impl DshManager {
             prompt,
             timeout.min(DELIVERY_TIMEOUT),
         ) {
-            AcpPromptDelivery::Delivered { .. } => {
+            AcpPromptDelivery::Delivered {
+                prompt_id,
+                execution,
+                blocked_tool_call_id,
+                ..
+            } => {
                 if wait_complete {
-                    let _ = sess.acp.wait_until_not_working(timeout);
+                    if execution == ExecutionState::Blocked {
+                        return Err(PatmatError::new(
+                            ErrorCode::Blocked,
+                            format!(
+                                "dsh ACP prompt {prompt_id} blocked awaiting manual approval (toolCallId={})",
+                                blocked_tool_call_id.as_deref().unwrap_or("unknown")
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str()));
+                    }
+                    match sess.acp.wait_for_prompt_completion(prompt_id, timeout) {
+                        AcpTurnOutcome::Completed { .. } => Ok(sess.snapshot_with_queue()),
+                        AcpTurnOutcome::RpcError { code, message } => Err(PatmatError::new(
+                            ErrorCode::HostUnsupported,
+                            format!("dsh ACP prompt {prompt_id} failed (code {code}): {message}"),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                        AcpTurnOutcome::Blocked { tool_call_id } => Err(PatmatError::new(
+                            ErrorCode::Blocked,
+                            format!(
+                                "dsh ACP prompt {prompt_id} blocked awaiting manual approval (toolCallId={tool_call_id})"
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                        AcpTurnOutcome::Closed { reason } => Err(PatmatError::new(
+                            ErrorCode::StaleInstance,
+                            format!(
+                                "dsh ACP session closed before prompt {prompt_id} completed: {reason}"
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                        AcpTurnOutcome::TimedOut => Err(PatmatError::new(
+                            ErrorCode::WaitTimeout,
+                            format!(
+                                "dsh ACP prompt {prompt_id} did not finish within {}ms",
+                                timeout.as_millis()
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                    }
+                } else {
+                    Ok(sess.snapshot_with_queue())
                 }
-                Ok(sess.acp.snapshot())
             }
             AcpPromptDelivery::RejectedBeforeDelivery { code, message, .. } => {
                 Err(PatmatError::new(code, message)
@@ -1446,7 +1852,7 @@ impl DshManager {
             .with_stage("dsh")
             .with_host(host.as_str()));
         };
-        Ok(sess.acp.snapshot())
+        Ok(sess.snapshot_with_queue())
     }
 
     /// Update card metadata on a bound `dsh` session (never fakes host `reported=true`).
@@ -1504,6 +1910,325 @@ impl DshManager {
             sess.acp.status().roster_status(),
             sess.acp.state_change_seq(),
         ))
+    }
+}
+
+fn classify_acp_notification_outcome(
+    outcome: AcpPromptDelivery,
+) -> (NotificationState, Option<String>, Option<String>) {
+    match outcome {
+        AcpPromptDelivery::Delivered { .. } => (NotificationState::Delivered, None, None),
+        AcpPromptDelivery::RejectedBeforeDelivery {
+            code,
+            host_code,
+            message,
+        } => (
+            NotificationState::Failed,
+            Some(if code == ErrorCode::DeliveryFailed {
+                host_code
+            } else {
+                code.as_str().to_string()
+            }),
+            Some(message),
+        ),
+        AcpPromptDelivery::DeliveryUnknown { host_code, message } => {
+            (NotificationState::Unknown, Some(host_code), Some(message))
+        }
+    }
+}
+
+/// Per-session background drain worker for queued `dsh` ACP reply notifications (#205 B1).
+/// Holds ZERO SQLite locks or cross-instance delivery locks during idle waits or ACP I/O.
+fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSession>) {
+    let mut empty_since: Option<Instant> = None;
+
+    loop {
+        // 1. Inspect queue head under short queue lock (NO SQLite lock, NO host subprocesses).
+        let front = {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if q.closed || state.is_stopping() {
+                    let drained: Vec<QueuedDshReplyNotification> = q.queue.drain(..).collect();
+                    q.worker_running = false;
+                    drop(q);
+                    if !drained.is_empty() {
+                        let reason = if state.is_stopping() {
+                            "daemon_stopping"
+                        } else {
+                            "acp_closed"
+                        };
+                        let now = now_utc_ms();
+                        let mut store = state.store();
+                        for item in drained {
+                            let _ = store.skip_notification(&item.ask_id, reason, now);
+                        }
+                    }
+                    return;
+                }
+
+                if let Some(head) = q.queue.front() {
+                    empty_since = None;
+                    let now_inst = Instant::now();
+                    if now_inst >= head.expires_at {
+                        let expired = q.queue.pop_front().expect("front checked");
+                        drop(q);
+                        let mut store = state.store();
+                        let _ = store.fail_pending_notification(
+                            &expired.ask_id,
+                            "notification_timeout",
+                            now_utc_ms(),
+                        );
+                        break None;
+                    }
+
+                    // If ACP is currently Working, sleep on the queue condvar (woken immediately
+                    // by ACP state listener on Idle/Blocked/Closed, or on TTL expiry).
+                    if matches!(sess.acp.status(), AcpSessionState::Working) {
+                        let wait_dur = head
+                            .expires_at
+                            .saturating_duration_since(now_inst)
+                            .min(Duration::from_millis(250));
+                        let (next_q, _) = sess
+                            .reply_queue
+                            .cv
+                            .wait_timeout(q, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        q = next_q;
+                        continue;
+                    }
+
+                    break Some(head.clone());
+                }
+
+                // Queue is empty: wait briefly for burst notifications before exiting worker cleanly.
+                let start = *empty_since.get_or_insert_with(Instant::now);
+                let rem = WORKER_IDLE_GRACE.saturating_sub(start.elapsed());
+                if rem.is_zero() || !sess.is_open() {
+                    q.worker_running = false;
+                    return;
+                }
+                let (next_q, _) = sess
+                    .reply_queue
+                    .cv
+                    .wait_timeout(q, rem.min(Duration::from_millis(250)))
+                    .unwrap_or_else(|e| e.into_inner());
+                q = next_q;
+            }
+        };
+
+        let Some(front) = front else {
+            continue;
+        };
+
+        // 2. Verify session has not been replaced in DshManager registry.
+        let cur_binding = sess.snapshot_binding();
+        let still_registered = state
+            .dsh
+            .get_session(
+                cur_binding.host,
+                &cur_binding.endpoint,
+                &cur_binding.pane_id,
+            )
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &sess));
+        if !still_registered {
+            let drained = sess.reply_queue.close_and_drain();
+            let now = now_utc_ms();
+            let mut store = state.store();
+            for item in drained {
+                let _ = store.skip_notification(&item.ask_id, "instance_replaced", now);
+            }
+            continue;
+        }
+
+        // 3. Handle terminal ACP states (`BlockedApproval`, `Closed`) without unnecessary probes.
+        match sess.acp.status() {
+            AcpSessionState::BlockedApproval { .. } => {
+                let popped = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                        q.queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(item) = popped {
+                    let mut store = state.store();
+                    let _ = store.fail_pending_notification(&item.ask_id, "blocked", now_utc_ms());
+                }
+                continue;
+            }
+            AcpSessionState::Closed { .. } => {
+                let drained = sess.reply_queue.close_and_drain();
+                let now = now_utc_ms();
+                let mut store = state.store();
+                for item in drained {
+                    let _ = store.skip_notification(&item.ask_id, "acp_closed", now);
+                }
+                continue;
+            }
+            AcpSessionState::Working => continue,
+            AcpSessionState::Idle => {}
+        }
+
+        // 4. Re-verify live process identity, ACP stream, and host terminal binding.
+        let binding = match state.dsh.verify_live(&state, &sess) {
+            Ok(b) => b,
+            Err(_) => {
+                let drained = sess.reply_queue.close_and_drain();
+                let now = now_utc_ms();
+                let mut store = state.store();
+                for item in drained {
+                    let _ = store.skip_notification(&item.ask_id, "requester_gone", now);
+                }
+                continue;
+            }
+        };
+
+        let same_inc = binding.incarnation.kind == front.expected_incarnation.kind
+            && binding.incarnation.value == front.expected_incarnation.value;
+        if binding.instance_id != front.expected_instance_id
+            || !same_inc
+            || binding.acp_session_id != front.expected_acp_session_id
+        {
+            let popped = {
+                let mut q = sess
+                    .reply_queue
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                    q.queue.pop_front()
+                } else {
+                    None
+                }
+            };
+            if let Some(item) = popped {
+                let mut store = state.store();
+                let _ = store.skip_notification(&item.ask_id, "stale_instance", now_utc_ms());
+            }
+            continue;
+        }
+
+        // 5. Atomically reserve the ACP prompt slot (shared with selftest prompts — zero race!).
+        let slot = match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
+            Ok(s) => s,
+            Err(rej) if rej.code == ErrorCode::Busy => {
+                // Another prompt atomically claimed the slot first; wait for Idle again.
+                continue;
+            }
+            Err(rej) if rej.code == ErrorCode::Blocked => {
+                let popped = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                        q.queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(item) = popped {
+                    let mut store = state.store();
+                    let _ = store.fail_pending_notification(&item.ask_id, "blocked", now_utc_ms());
+                }
+                continue;
+            }
+            Err(rej) => {
+                let popped = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                        q.queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(item) = popped {
+                    let mut store = state.store();
+                    let _ = store.skip_notification(&item.ask_id, &rej.host_code, now_utc_ms());
+                }
+                continue;
+            }
+        };
+
+        // Pop item and mark `in_progress = true` before claiming in SQLite.
+        let popped = {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.closed || state.is_stopping() {
+                None
+            } else if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                let item = q.queue.pop_front();
+                q.in_progress = item.is_some();
+                item
+            } else {
+                None
+            }
+        };
+        let Some(item) = popped else {
+            drop(slot);
+            continue;
+        };
+
+        // 6. Atomically claim the SQLite notification row (short tx; released BEFORE ACP write!).
+        let claimed = {
+            let mut store = state.store();
+            store
+                .claim_notification(&item.ask_id, now_utc_ms())
+                .unwrap_or(false)
+        };
+        if !claimed {
+            drop(slot);
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.in_progress = false;
+            sess.reply_queue.cv.notify_all();
+            continue;
+        }
+
+        // 7. Write ONCE to ACP with ZERO SQLite locks held; NEVER auto-retry on `unknown`!
+        state.dsh.acp_deliveries.fetch_add(1, Ordering::SeqCst);
+        let outcome = sess.acp.deliver_reserved_prompt(
+            slot,
+            &binding.acp_session_id,
+            &item.envelope.text,
+            DELIVERY_TIMEOUT,
+        );
+        let (nstate, err_code, _detail) = classify_acp_notification_outcome(outcome);
+        {
+            let mut store = state.store();
+            let _ =
+                store.finish_notification(&item.ask_id, nstate, err_code.as_deref(), now_utc_ms());
+        }
+
+        {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.in_progress = false;
+            sess.reply_queue.cv.notify_all();
+        }
     }
 }
 
