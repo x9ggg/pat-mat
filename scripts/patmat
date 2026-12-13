@@ -45,7 +45,7 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
   patmat doctor [--no-start] [--json]     layered diagnosis (install, version, daemon, host, identity, login, management)
   patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout S] [--workspace-root DIR] [--json]
-                                          authorized real-client round-trip selftest (`dsh`: temporary_home; other live CLIs: isolated_workdir_with_existing_auth)
+                                          authorized real-client round-trip selftest (`dsh`: temporary_home, or isolated_workdir_with_existing_auth with --allow-existing-auth; other live CLIs: isolated_workdir_with_existing_auth)
   patmat mcp                              serve the collaboration commands as MCP tools over stdio
   patmat version                          print patmat version (also --version / -V)
 

@@ -20,8 +20,22 @@
  */
 
 import { spawn } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
+
+function readMockControl(envName, fileName) {
+  if (process.env[envName]) return process.env[envName];
+  const ms = process.env.MOCK_STATE;
+  if (!ms) return "";
+  const p = join(ms, fileName);
+  if (!existsSync(p)) return "";
+  try {
+    return readFileSync(p, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
@@ -40,6 +54,36 @@ function logEvent(ev) {
     appendFileSync(logFile, JSON.stringify({ pid: process.pid, ...ev }) + "\n");
   } catch {}
 }
+
+// Consume in-memory credential pipe FD if passed by `dsh-bridge` (never logs token values!).
+let inMemoryCredKeys = [];
+let inMemoryCredFdUsed = false;
+if (process.env.PATMAT_DSH_CRED_FD) {
+  const fd = Number.parseInt(process.env.PATMAT_DSH_CRED_FD, 10);
+  delete process.env.PATMAT_DSH_CRED_FD;
+  if (Number.isInteger(fd) && fd >= 3) {
+    try {
+      const raw = readFileSync(fd, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.records && typeof parsed.records === "object") {
+        inMemoryCredKeys = Object.keys(parsed.records).sort();
+      }
+      inMemoryCredFdUsed = true;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+logEvent({
+  event: "startup",
+  dsh_home: process.env.DSH_HOME || "",
+  home: process.env.HOME || "",
+  in_memory_cred_fd_used: inMemoryCredFdUsed,
+  in_memory_cred_keys: inMemoryCredKeys,
+  env_keys: Object.keys(process.env).sort(),
+});
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -151,6 +195,8 @@ let sessionId = null;
 let mcpClient = null;
 let inflight = false;
 let pendingPermResolve = null;
+let currentModelValue = JSON.stringify(["deepseek-official", "deepseek-v4-flash"]);
+let heldS3AskId = null;
 
 function sendUpdate(update) {
   send({
@@ -350,10 +396,57 @@ async function handlePrompt(reqId, params) {
       return;
     }
 
-    // Incoming `[pat&mat ask <id>]` envelope -> call real MCP `reply`!
+    // S3 Stage C explicit release prompt: reply to the previously held S3-A ask ID!
+    if (text.includes("Selftest S3-A RELEASE")) {
+      const idM = text.match(/ask ID\s+([A-Za-z0-9_-]+)/);
+      const tokM = text.match(/(PM1R-[A-Za-z0-9_-]+)/);
+      const releaseId = idM ? idM[1] : heldS3AskId;
+      if (releaseId && tokM) {
+        sendUpdate({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: `Releasing held S3-A ${releaseId}` },
+        });
+        const { text: out } = await runToolWithUpdates(`tc-release-${reqId}`, "reply", {
+          re: releaseId,
+          body: `Ack ${tokM[1]}`,
+        });
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `RELEASED ${releaseId}: ${out}\n` },
+        });
+      }
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    // Incoming `[pat&mat ask <id>]` envelope -> honor S3-A HOLD or call real MCP `reply`!
     const askHeader = text.match(/\[pat&mat ask ([^\]]+)\]/);
     if (askHeader) {
       const askId = askHeader[1].trim();
+      if (text.includes("Selftest S3-A HOLD")) {
+        heldS3AskId = askId;
+        const fakeMode = readMockControl("FAKE_ACP_MODE", "fake_acp_mode");
+        if (fakeMode === "s3_early_reply") {
+          const { text: out } = await runToolWithUpdates(`tc-early-${reqId}`, "reply", {
+            re: askId,
+            body: `Premature early reply ${askId}`,
+          });
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `EARLY_REPLIED ${askId}: ${out}\n` },
+          });
+        } else {
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `HELD S3-A ${askId}\n` },
+          });
+        }
+        inflight = false;
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+        return;
+      }
+
       const tokM = text.match(/(PM1R-[A-Za-z0-9_-]+|REPLY_TOKEN:[A-Za-z0-9_-]+)/);
       const replyBody = tokM ? `Ack ${tokM[1]}` : `Ack ${askId}`;
       const isNestedNoPreUpdate = text.includes("NO_PRE_UPDATE");
@@ -381,6 +474,12 @@ async function handlePrompt(reqId, params) {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: `REPLIED ${askId}: ${out}\n` },
         });
+        if (
+          text.includes("Selftest S3-B") &&
+          readMockControl("FAKE_ACP_MODE", "fake_acp_mode") === "s3_busy_release"
+        ) {
+          await sleep(250);
+        }
       }
       inflight = false;
       send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
@@ -472,12 +571,60 @@ rl.on("line", async (line) => {
       mcpClient = new McpChildClient(servers[0], msg.params.cwd);
       await mcpClient.init();
       sessionId = `fake-acp-sess-${process.pid}`;
+      let configOptions = [];
+      const cfgOverride = readMockControl(
+        "FAKE_ACP_CONFIG_OPTIONS",
+        "fake_acp_config_options.json"
+      );
+      if (cfgOverride) {
+        configOptions = JSON.parse(cfgOverride);
+      } else if (inMemoryCredKeys.includes("deepseek-account-platform/default")) {
+        configOptions = [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: currentModelValue,
+            options: [
+              {
+                group: "deepseek-official",
+                name: "DeepSeek",
+                options: [
+                  {
+                    value: JSON.stringify(["deepseek-official", "deepseek-v4-flash"]),
+                    name: "deepseek-v4-flash",
+                  },
+                ],
+              },
+              {
+                group: "deepseek-account",
+                name: "DeepSeek Account",
+                options: [
+                  {
+                    value: JSON.stringify(["deepseek-account", "deepseek-pro"]),
+                    name: "DeepSeek Pro",
+                  },
+                  {
+                    value: JSON.stringify(["deepseek-account", "deepseek-v4-flash"]),
+                    name: "DeepSeek V4 Flash",
+                  },
+                  {
+                    value: JSON.stringify(["deepseek-account", "deepseek-flash"]),
+                    name: "DeepSeek Flash",
+                  },
+                ],
+              },
+            ],
+          },
+        ];
+      }
       send({
         jsonrpc: "2.0",
         id: msg.id,
         result: {
           sessionId,
-          configOptions: [],
+          configOptions,
         },
       });
     } catch (err) {
@@ -487,6 +634,45 @@ rl.on("line", async (line) => {
         error: { code: -32602, message: String(err) },
       });
     }
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    const { configId, value } = msg.params || {};
+    logEvent({ event: "set_config_option", sessionId, configId, value });
+    const setMode = readMockControl(
+      "FAKE_ACP_SET_CONFIG_MODE",
+      "fake_acp_set_config_mode"
+    );
+    if (setMode === "error") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32602, message: "simulated set_config_option rejection" },
+      });
+      return;
+    }
+    const returnedValue =
+      setMode === "wrong_current_value"
+        ? JSON.stringify(["deepseek-official", "deepseek-v4-flash"])
+        : value;
+    currentModelValue = returnedValue;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        configOptions: [
+          {
+            id: configId || "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: returnedValue,
+            options: [],
+          },
+        ],
+      },
+    });
     return;
   }
 

@@ -229,6 +229,9 @@ pub enum SelftestDshAction {
         endpoint: String,
         pane_id: String,
     },
+    /// Strictly read-only delivery audit returning real ACP delivery & pane-input write counters
+    /// (Codex ruling #184 §1B: `pane_input_writes == 0` proven by delivery path counter).
+    DshAudit {},
     /// Strictly read-only request result observation for a bound `dsh` test pane enforcing Q16
     /// participant authorization (MF-01).
     DshGetResult {
@@ -348,7 +351,17 @@ pub fn handle_selftest_dsh_rpc(
                     }));
                 }
             }
-            Ok(json!({ "bindings": live }))
+            let audit = state.dsh.delivery_audit();
+            Ok(json!({
+                "bindings": live,
+                "acp_deliveries": audit.acp_deliveries,
+                "pane_input_writes": audit.pane_input_writes,
+            }))
+        }
+        SelftestDshAction::DshAudit {} => {
+            let audit = state.dsh.delivery_audit();
+            serde_json::to_value(audit)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
         SelftestDshAction::DshWho {
             host,

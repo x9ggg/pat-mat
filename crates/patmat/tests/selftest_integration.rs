@@ -285,34 +285,65 @@ case "${{1:-}}" in
           fi
         fi
 
-        # If this is a `[pat&mat ask <id>]` message with a reply token, simulate the agent replying!
+        # Stage C explicit S3-A RELEASE prompt: reply to the held ask ID with token A!
+        if grep -q 'Selftest S3-A RELEASE' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+          rel_id=$(printf '%s' "$text" | sed -n 's/.*ask ID \([A-Za-z0-9_-]*\).*/\1/p')
+          rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
+          if [ -n "$rel_id" ] && [ -n "$rtok" ]; then
+            (
+              sleep 0.05
+              printf 'Verified answer %s' "$rtok" \
+                | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                  HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                  "$pm_cmd" reply "$rel_id" >/dev/null 2>&1 || true
+            ) >/dev/null 2>&1 &
+          fi
+        fi
+
+        # If this is a `[pat&mat ask <id>]` message, honor S3-A HOLD or simulate the agent replying!
         if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
           ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
           rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
-          delay=0.05
-          if [ "$mode" = "forward_s3" ]; then
-            if grep -q 'Selftest S3-B' <<<"$text"; then
+          if grep -q 'Selftest S3-A HOLD' <<<"$text"; then
+            printf '%s' "$ask_id" >"$state/s3_held_id"
+            if [ "$mode" = "early_s3_a" ] && [ -n "$ask_id" ]; then
+              printf 'Premature early answer %s' "$ask_id" \
+                | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                  HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                  "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+            fi
+          else
+            delay=0.05
+            if [ "$mode" = "forward_s3" ] && grep -q 'Selftest S3-B' <<<"$text"; then
+              held_id=$(cat "$state/s3_held_id" 2>/dev/null || true)
+              if [ -n "$held_id" ]; then
+                (
+                  sleep 0.02
+                  printf 'Out-of-order early answer %s' "$held_id" \
+                    | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                      HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                      "$pm_cmd" reply "$held_id" >/dev/null 2>&1 || true
+                ) >/dev/null 2>&1 &
+              fi
+              delay=0.35
+            elif [ "$mode" = "delayed_b_s3" ] && grep -q 'Selftest S3-B' <<<"$text"; then
               delay=0.35
             elif grep -q 'Selftest S4' <<<"$text"; then
               delay=0.45
             fi
-          elif grep -q 'Selftest S3-A' <<<"$text"; then
-            delay=0.35
-          elif grep -q 'Selftest S4' <<<"$text"; then
-            delay=0.45
-          fi
-          if [ -f "$state/dirty_repo_target" ]; then
-            dirty_file=$(cat "$state/dirty_repo_target")
-            printf 'unintended write\n' >"$dirty_file"
-          fi
-          if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
-            (
-              sleep "$delay"
-              printf 'Verified answer %s' "$rtok" \
-                | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
-                  HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
-                  "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
-            ) >/dev/null 2>&1 &
+            if [ -f "$state/dirty_repo_target" ]; then
+              dirty_file=$(cat "$state/dirty_repo_target")
+              printf 'unintended write\n' >"$dirty_file"
+            fi
+            if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
+              (
+                sleep "$delay"
+                printf 'Verified answer %s' "$rtok" \
+                  | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                    HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                    "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+              ) >/dev/null 2>&1 &
+            fi
           fi
         fi
 
@@ -492,23 +523,47 @@ case "${{1:-}}" in
       fi
     fi
 
-    if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
-      ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
+    if grep -q 'Selftest S3-A RELEASE' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+      rel_id=$(printf '%s' "$text" | sed -n 's/.*ask ID \([A-Za-z0-9_-]*\).*/\1/p')
       rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
-      delay=0.05
-      if grep -q 'Selftest S3-A' <<<"$text"; then
-        delay=0.35
-      elif grep -q 'Selftest S4' <<<"$text"; then
-        delay=0.45
-      fi
-      if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
+      if [ -n "$rel_id" ] && [ -n "$rtok" ]; then
         (
-          sleep "$delay"
+          sleep 0.05
           printf 'Verified answer %s' "$rtok" \
             | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
               HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
-              "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+              "$pm_cmd" reply "$rel_id" >/dev/null 2>&1 || true
         ) >/dev/null 2>&1 &
+      fi
+    fi
+
+    if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
+      ask_id=$(printf '%s\n' "$text" | sed -n 's/^\[pat&mat ask \([^]]*\)\].*/\1/p' | head -1)
+      rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
+      if grep -q 'Selftest S3-A HOLD' <<<"$text"; then
+        printf '%s' "$ask_id" >"$state/s3_held_id"
+        if [ "$mode" = "early_s3_a" ] && [ -n "$ask_id" ]; then
+          printf 'Premature early answer %s' "$ask_id" \
+            | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+              HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
+              "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+        fi
+      else
+        delay=0.05
+        if [ "$mode" = "delayed_b_s3" ] && grep -q 'Selftest S3-B' <<<"$text"; then
+          delay=0.35
+        elif grep -q 'Selftest S4' <<<"$text"; then
+          delay=0.45
+        fi
+        if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
+          (
+            sleep "$delay"
+            printf 'Verified answer %s' "$rtok" \
+              | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
+                "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
+          ) >/dev/null 2>&1 &
+        fi
       fi
     fi
 
@@ -1647,4 +1702,70 @@ fn mf21_ruling_147_agy_inherited_config_blocked_and_auth_matrix_offline() {
         !sb.mock_state.join("herdr.log").exists(),
         "auth-gate rejections MUST execute ZERO host commands"
     );
+}
+
+/// Regression test for Codex ruling #184 §3 (2-stage HOLD + explicit RELEASE S3):
+/// - Delayed Stage B still passes cleanly with strict `["selftest-b", "selftest-a"]` order.
+/// - Immediate premature reply during Stage A HOLD fails fast with `s3_a_answered_early`.
+#[test]
+fn s3_two_stage_hold_release_handles_delayed_b_and_rejects_early_a_reply() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.install_mock_client("agy", "agy 0.1.0-mock");
+
+    // 1. Delayed B on `hc` MUST pass with strict reverse order `["selftest-b", "selftest-a"]`!
+    fs::write(sb.mock_state.join("mock_mode"), "delayed_b_s3").unwrap();
+    let ok_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "delayed B S3 MUST pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let s3_ok = ok_json["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "concurrent_reverse_order")
+        .unwrap();
+    assert_eq!(s3_ok["status"], "pass");
+    assert_eq!(
+        s3_ok["reply_order"],
+        serde_json::json!(["selftest-b", "selftest-a"])
+    );
+
+    // 2. Premature reply during Stage A HOLD MUST fail with `s3_a_answered_early`!
+    fs::write(sb.mock_state.join("mock_mode"), "early_s3_a").unwrap();
+    let early_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        early_out.status.code(),
+        Some(13),
+        "early A reply during HOLD MUST fail (exit 13); stdout={}",
+        String::from_utf8_lossy(&early_out.stdout)
+    );
+    let ej: Value = serde_json::from_slice(&early_out.stdout).unwrap();
+    assert_eq!(ej["status"], "fail");
+    let s3_early = ej["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "concurrent_reverse_order")
+        .unwrap();
+    assert_eq!(s3_early["status"], "fail");
+    assert_eq!(s3_early["reason_code"], "s3_a_answered_early");
 }

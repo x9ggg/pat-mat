@@ -38,7 +38,9 @@ use sha2::{Digest, Sha256};
 
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::daemon::dsh::acp::AcpTranscriptSnapshot;
-use crate::daemon::dsh::lifecycle::{DshLaunchRequest, DshSessionSummary};
+use crate::daemon::dsh::lifecycle::{
+    DshDeliveryAudit, DshLaunchRequest, DshSessionSummary, extract_readonly_account_credentials,
+};
 use crate::paths::{RuntimePaths, ensure_private_dir};
 use crate::sys::{now_utc_ms, random_16};
 
@@ -692,16 +694,22 @@ pub fn format_cost_notice(opts: &SelftestOptions) -> String {
     let only_dsh = clients.iter().all(|c| *c == SelftestClient::Dsh);
     let includes_dsh = clients.contains(&SelftestClient::Dsh);
     let isolation_note = if only_dsh {
+        let base_note = if opts.allow_existing_auth {
+            "isolated_workdir_with_existing_auth (isolated temp HOME, DSH_HOME, and ephemeral ACP profile; read-only in-memory Cordis CredentialProvider exposes only deepseek-account-platform grant without modifying ~/.dsh/.credentials.yaml; DEEPSEEK_API_KEY takes priority if set)"
+        } else {
+            "temporary_home (isolated temp HOME and DSH_HOME; ~/.dsh credentials are never read, copied, or linked; uses DEEPSEEK_API_KEY only if provided; pass --allow-existing-auth for read-only account reuse)"
+        };
         match &opts.workspace_root {
-            Some(root) => format!(
-                "temporary_home (isolated temp HOME and DSH_HOME; trusted_subdirectory under {}; ~/.dsh credentials are never read, copied, or linked; uses DEEPSEEK_API_KEY only if provided)",
-                root.display()
-            ),
-            None => "temporary_home (isolated temp HOME and DSH_HOME; ~/.dsh credentials are never read, copied, or linked; uses DEEPSEEK_API_KEY only if provided)".to_string(),
+            Some(root) => format!("{base_note}; trusted_subdirectory under {}", root.display()),
+            None => base_note.to_string(),
         }
     } else {
         let dsh_suffix = if includes_dsh {
-            "; dsh runs in temporary_home without reusing ~/.dsh"
+            if opts.allow_existing_auth {
+                "; dsh uses read-only in-memory account credential provider (isolated_workdir_with_existing_auth) unless DEEPSEEK_API_KEY is set"
+            } else {
+                "; dsh runs in temporary_home without reusing ~/.dsh"
+            }
         } else {
             ""
         };
@@ -841,6 +849,47 @@ where
     Ok(())
 }
 
+/// Independent interactive `/dev/tty` opt-in for read-only `dsh` existing account login reuse
+/// (Codex ruling #184 §1.2):
+/// - NEVER implicitly authorized by `--yes`.
+/// - When `--yes` is passed without `--allow-existing-auth`, returns `false` so `dsh --yes`
+///   preserves the zero-credential `temporary_home` probe (exit 13) rather than failing exit 2.
+/// - When `DEEPSEEK_API_KEY` is set, returns `false` (API key always takes priority).
+fn confirm_dsh_existing_auth_opt_in_with_tty<R, W, F>(
+    opts: &SelftestOptions,
+    paths: &RuntimePaths,
+    has_api_key: bool,
+    open_tty: F,
+) -> bool
+where
+    R: BufRead,
+    W: Write,
+    F: FnOnce() -> Option<(R, W)>,
+{
+    if paths.test_mode
+        || opts.allow_existing_auth
+        || opts.yes
+        || has_api_key
+        || !opts.client.expand().contains(&SelftestClient::Dsh)
+    {
+        return opts.allow_existing_auth;
+    }
+
+    let Some((mut reader, mut out_file)) = open_tty() else {
+        return false;
+    };
+    let _ = write!(
+        out_file,
+        "No DEEPSEEK_API_KEY is set. Allow read-only in-memory reuse of existing DeepSeek account login for dsh (isolated_workdir_with_existing_auth)? [y/N] "
+    );
+    let _ = out_file.flush();
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    is_affirmative_confirmation(&line)
+}
+
 fn open_real_tty() -> Option<(BufReader<fs::File>, fs::File)> {
     let in_file = OpenOptions::new().read(true).open("/dev/tty").ok()?;
     let out_file = OpenOptions::new().write(true).open("/dev/tty").ok()?;
@@ -854,7 +903,7 @@ pub fn is_affirmative_confirmation(input: &str) -> bool {
 
 /// CLI entrypoint for `patmat selftest`.
 pub fn run_selftest_cli(args: &[String]) -> i32 {
-    let opts = match parse_selftest_args(args) {
+    let mut opts = match parse_selftest_args(args) {
         Ok(o) => o,
         Err(err) => {
             let err = err.normalized();
@@ -900,6 +949,14 @@ pub fn run_selftest_cli(args: &[String]) -> i32 {
         }
         eprintln!("{}", err.cli_text());
         return err.exit_code;
+    }
+
+    let has_deepseek_api_key = std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if confirm_dsh_existing_auth_opt_in_with_tty(&opts, &paths, has_deepseek_api_key, open_real_tty)
+    {
+        opts.allow_existing_auth = true;
     }
 
     match execute_selftest(&opts, &paths) {
@@ -1883,6 +1940,17 @@ trait IsolatedHostEnv: Sync {
     fn is_single_inflight(&self) -> bool {
         false
     }
+
+    /// Wait until `slot` is idle and ready for the next prompt (no-op for TTY hosts; for
+    /// single-inflight ACP `dsh`, waits until `status == "idle"`).
+    fn wait_until_slot_idle(
+        &self,
+        _paths: &RuntimePaths,
+        _slot: &AgentSlot,
+        _deadline: Instant,
+    ) -> bool {
+        true
+    }
 }
 
 /// Run all 4 Q27 scenarios against the 3 isolated agents via the real `patmat-rs` daemon.
@@ -2423,97 +2491,30 @@ fn run_scenario_3_concurrent(
     timeout: Duration,
 ) -> ScenarioReport {
     let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     let marker_a = make_marker(run_id, "s3a", "a2r", nonce);
     let marker_b = make_marker(run_id, "s3b", "b2r", nonce);
     let tok_a = make_reply_token(run_id, "s3a", &generate_nonce());
     let tok_b = make_reply_token(run_id, "s3b", &generate_nonce());
-
-    let screen_a_before = env.read_screen(&agents.init_a).unwrap_or_default();
-    let screen_b_before = env.read_screen(&agents.init_b).unwrap_or_default();
-    let reply_how = build_reply_instruction(transport, patmat_wrapper);
-
-    let body_a = format!(
-        "Selftest S3-A marker {marker_a}. Concurrent request from {}. \
-         Reply ONLY to this ask's exact ID with token {tok_a} {reply_how}. \
-         If you also received an ask from {}, reply to {} FIRST and this ask SECOND. \
-         Do not mix tokens.",
-        agents.init_a.name, agents.init_b.name, agents.init_b.name
-    );
-    let body_b = format!(
-        "Selftest S3-B marker {marker_b}. Concurrent request from {}. \
-         Reply immediately to this ask's exact ID with token {tok_b} FIRST \
-         (before replying to {}) {reply_how}. Do not mix tokens.",
-        agents.init_b.name, agents.init_a.name
+    let target_label = format!(
+        "{}/{}@{}",
+        agents.session_label, agents.resp.name, agents.resp.pane_id
     );
 
-    // Submit BOTH asks concurrently from two independent threads (rulings Q27 & Issue #13).
-    let subj_a = format!("selftest-s3a-{}", &run_id[..run_id.len().min(11)]);
-    let subj_b = format!("selftest-s3b-{}", &run_id[..run_id.len().min(11)]);
-    let submit_deadline = Instant::now() + timeout.min(Duration::from_secs(30));
-    let stagger_a = env.is_single_inflight();
-
-    let (res_a, res_b) = thread::scope(|s| {
-        let handle_b = s.spawn(|| {
-            env.submit_selftest_ask(
-                paths,
-                &agents.init_b,
-                &agents.resp,
-                subj_b,
-                body_b,
-                submit_deadline,
-            )
-        });
-        let handle_a = s.spawn(|| {
-            if stagger_a {
-                // Single-inflight transports (e.g. `dsh` ACP) process one responder turn at a time;
-                // yield briefly so B claims the responder slot first while A submits right behind.
-                thread::sleep(Duration::from_millis(120));
-            }
-            env.submit_selftest_ask(
-                paths,
-                &agents.init_a,
-                &agents.resp,
-                subj_a,
-                body_a,
-                submit_deadline,
-            )
-        });
-        let rb = handle_b.join().unwrap_or_else(|_| {
-            Err(PatmatError::new(
-                ErrorCode::InternalError,
-                "S3 thread B panicked",
-            ))
-        });
-        let ra = handle_a.join().unwrap_or_else(|_| {
-            Err(PatmatError::new(
-                ErrorCode::InternalError,
-                "S3 thread A panicked",
-            ))
-        });
-        (ra, rb)
-    });
-
-    let id_a = res_a.as_ref().ok().cloned();
-    let id_b = res_b.as_ref().ok().cloned();
-
-    let (Some(id_a), Some(id_b)) = (id_a, id_b) else {
-        let msg = format!(
-            "Concurrent submit failed: a={:?}, b={:?}",
-            res_a.err(),
-            res_b.err()
-        );
-        return ScenarioReport {
+    let fail_s3 = |reason: &str,
+                   msg: String,
+                   ask_id: Option<String>,
+                   secondary_ask_id: Option<String>|
+     -> ScenarioReport {
+        ScenarioReport {
             name: "concurrent_reverse_order".to_string(),
             status: SelftestStatus::Fail,
-            reason_code: Some("concurrent_submit_failed".to_string()),
+            reason_code: Some(reason.to_string()),
             message: Some(msg),
             marker: format!("{marker_a},{marker_b}"),
-            ask_id: None,
-            secondary_ask_id: None,
-            expected_target: Some(format!(
-                "{}/{}@{}",
-                agents.session_label, agents.resp.name, agents.resp.pane_id
-            )),
+            ask_id,
+            secondary_ask_id,
+            expected_target: Some(target_label.clone()),
             observed_target: None,
             delivery_state: None,
             first_reply_location: None,
@@ -2523,21 +2524,308 @@ fn run_scenario_3_concurrent(
             reply_sha256: None,
             secondary_reply_sha256: None,
             reply_order: None,
-            observation_source: Some("none".to_string()),
+            observation_source: Some("verified_host_screen_and_daemon_record".to_string()),
             duration_ms: started.elapsed().as_millis() as u64,
-        };
+        }
     };
 
-    let deadline = Instant::now() + timeout;
-    let (rec_a, rec_b) = wait_for_two_answers(
-        env,
+    let screen_a_before = env.read_screen(&agents.init_a).unwrap_or_default();
+    let screen_b_before = env.read_screen(&agents.init_b).unwrap_or_default();
+    let screen_resp_before = env.read_screen(&agents.resp).unwrap_or_default();
+    let reply_how = build_reply_instruction(transport, patmat_wrapper);
+
+    // =========================================================================
+    // Stage A (Codex ruling #184 §3.2): S3-A HOLD — establish open ask A with
+    // NO reply token yet, verify attributed receipt on responder, allow turn
+    // completion, and verify A remains unanswered.
+    // =========================================================================
+    let subj_a = format!("selftest-s3a-{}", &run_id[..run_id.len().min(11)]);
+    let body_a = format!(
+        "Selftest S3-A HOLD. Run {run_id}. Marker {marker_a}. \
+         Record this exact ask ID and marker. Do not call reply yet. \
+         Wait for S3-B with the same run ID. End this turn without replying."
+    );
+    let submit_a_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
+    let id_a = match env.submit_selftest_ask(
         paths,
         &agents.init_a,
+        &agents.resp,
+        subj_a,
+        body_a,
+        submit_a_deadline,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            return fail_s3(
+                "concurrent_submit_failed",
+                format!("S3 Stage A (HOLD) submit failed: {}", err.message),
+                None,
+                None,
+            );
+        }
+    };
+
+    // Wait for attributed target receipt evidence for S3-A on `agents.resp`.
+    let receipt_deadline = deadline.min(Instant::now() + Duration::from_secs(20));
+    let a_receipt_observed = wait_for_responder_receipt(
+        env,
+        &agents.resp,
+        &screen_resp_before,
         &id_a,
-        &agents.init_b,
-        &id_b,
-        deadline,
+        &marker_a,
+        receipt_deadline,
     );
+    if !a_receipt_observed {
+        return fail_s3(
+            "s3_a_receipt_missing",
+            format!(
+                "S3 Stage A ({id_a}) was not observed on responder {} before Stage B",
+                agents.resp.location
+            ),
+            Some(id_a),
+            None,
+        );
+    }
+
+    // For single-inflight transports (e.g. `dsh` ACP), wait for responder's HOLD turn to finish
+    // cleanly before Stage B arrives so ACP never rejects Stage B with `busy`.
+    if env.is_single_inflight() {
+        let idle_deadline = deadline.min(Instant::now() + Duration::from_secs(25));
+        if !env.wait_until_slot_idle(paths, &agents.resp, idle_deadline) {
+            return fail_s3(
+                "s3_responder_busy_after_hold",
+                format!(
+                    "S3 responder {} remained busy after Stage A HOLD ({id_a})",
+                    agents.resp.location
+                ),
+                Some(id_a),
+                None,
+            );
+        }
+    }
+
+    // Verify A is persisted, bound to `agents.resp`, and STILL unanswered!
+    let rec_a_hold = env
+        .observe_get_result(paths, &agents.init_a, &id_a, 0)
+        .ok()
+        .map(|r| r.record);
+    let Some(rec_a_hold) = rec_a_hold else {
+        return fail_s3(
+            "s3_a_record_missing",
+            format!("S3 Stage A ({id_a}) durable record could not be read"),
+            Some(id_a),
+            None,
+        );
+    };
+    if rec_a_hold.to.pane_id != agents.resp.pane_id {
+        return fail_s3(
+            "target_mismatch",
+            format!(
+                "S3 Stage A ({id_a}) targeted pane {}, expected {}",
+                rec_a_hold.to.pane_id, agents.resp.pane_id
+            ),
+            Some(id_a),
+            None,
+        );
+    }
+    if rec_a_hold.answer == "answered" || rec_a_hold.reply.is_some() {
+        return fail_s3(
+            "s3_a_answered_early",
+            format!(
+                "S3 Stage A ({id_a}) was answered prematurely during HOLD before Stage B was created"
+            ),
+            Some(id_a),
+            None,
+        );
+    }
+
+    // =========================================================================
+    // Stage B (Codex ruling #184 §3.2): S3-B — second real requester submits
+    // ask B to the same target; record concurrent pending window and wait for
+    // B's real persisted reply while verifying A remains unanswered.
+    // =========================================================================
+    let subj_b = format!("selftest-s3b-{}", &run_id[..run_id.len().min(11)]);
+    let body_b = format!(
+        "Selftest S3-B. Run {run_id}. Marker {marker_b}. \
+         Confirm that S3-A ({id_a}, marker {marker_a}) is pending. \
+         Reply to this exact B ask ID with token {tok_b} FIRST {reply_how}. \
+         Do not reply to A until the explicit S3-A release. Do not mix tokens."
+    );
+    let submit_b_deadline = deadline.min(Instant::now() + Duration::from_secs(35));
+    let id_b = match env.submit_selftest_ask(
+        paths,
+        &agents.init_b,
+        &agents.resp,
+        subj_b,
+        body_b,
+        submit_b_deadline,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            return fail_s3(
+                "concurrent_submit_failed",
+                format!("S3 Stage B submit failed: {}", err.message),
+                Some(id_a),
+                None,
+            );
+        }
+    };
+
+    // Observe concurrent pending window right after B is created.
+    let rec_a_at_b = env
+        .observe_get_result(paths, &agents.init_a, &id_a, 0)
+        .ok()
+        .map(|r| r.record);
+    let rec_b_initial = env
+        .observe_get_result(paths, &agents.init_b, &id_b, 0)
+        .ok()
+        .map(|r| r.record);
+    let mut concurrent_pending_observed = match (rec_a_at_b.as_ref(), rec_b_initial.as_ref()) {
+        (Some(ra), Some(rb)) => {
+            ra.id != rb.id
+                && ra.to.pane_id == agents.resp.pane_id
+                && rb.to.pane_id == agents.resp.pane_id
+                && ra.to.instance_id == rb.to.instance_id
+                && ra.created_at <= rb.created_at
+                && ra.answer != "answered"
+                && ra.reply.is_none()
+        }
+        _ => false,
+    };
+
+    // Wait for B's real persisted reply.
+    let rec_b = wait_for_answer(env, paths, &agents.init_b, &id_b, deadline);
+
+    // Re-check A IMMEDIATELY after B is answered (BEFORE sending Stage C release!).
+    let rec_a_before_release = env
+        .observe_get_result(paths, &agents.init_a, &id_a, 0)
+        .ok()
+        .map(|r| r.record);
+    let a_open_before_release = rec_a_before_release
+        .as_ref()
+        .is_some_and(|r| r.answer != "answered" && r.reply.is_none());
+
+    // Even if a fast responder answered B before our initial post-submit poll completed,
+    // `A.created_at <= B.created_at <= B.reply.saved_at` with A STILL open after B answered
+    // proves both asks overlapped in the open state before B replied.
+    if !concurrent_pending_observed {
+        if let (Some(ra), Some(rb)) = (rec_a_before_release.as_ref(), rec_b.as_ref()) {
+            if let Some(ref b_rep) = rb.reply {
+                if ra.id != rb.id
+                    && ra.to.pane_id == agents.resp.pane_id
+                    && rb.to.pane_id == agents.resp.pane_id
+                    && ra.to.instance_id == rb.to.instance_id
+                    && ra.created_at <= rb.created_at
+                    && rb.created_at <= b_rep.saved_at
+                    && a_open_before_release
+                {
+                    concurrent_pending_observed = true;
+                }
+            }
+        }
+    }
+
+    if rec_b.as_ref().and_then(|r| r.reply.as_ref()).is_none() {
+        return fail_s3(
+            "s3_b_reply_timeout",
+            format!("Timed out waiting for S3 Stage B ({id_b}) reply before releasing A ({id_a})"),
+            Some(id_a),
+            Some(id_b),
+        );
+    }
+
+    if !a_open_before_release {
+        let (reply_order, reverse_ok) = evaluate_reverse_reply_order(
+            rec_a_before_release.as_ref().and_then(|r| r.reply.as_ref()),
+            rec_b.as_ref().and_then(|r| r.reply.as_ref()),
+            &agents.init_a.name,
+            &agents.init_b.name,
+        );
+        let reason = if !reverse_ok {
+            "reply_order_not_reversed"
+        } else {
+            "s3_a_answered_before_release"
+        };
+        let mut rep = fail_s3(
+            reason,
+            format!(
+                "S3 Stage A ({id_a}) was answered before Stage C explicit release (observed order {:?})",
+                reply_order
+            ),
+            Some(id_a),
+            Some(id_b),
+        );
+        rep.reply_order = reply_order;
+        return rep;
+    }
+
+    // For single-inflight ACP `dsh`, wait until responder finishes B's turn cleanly before Stage C!
+    if env.is_single_inflight() {
+        let idle_deadline = deadline.min(Instant::now() + Duration::from_secs(25));
+        if !env.wait_until_slot_idle(paths, &agents.resp, idle_deadline) {
+            return fail_s3(
+                "s3_responder_busy_before_release",
+                format!(
+                    "S3 responder {} remained busy after Stage B ({id_b}) before releasing A ({id_a})",
+                    agents.resp.location
+                ),
+                Some(id_a),
+                Some(id_b),
+            );
+        }
+    }
+
+    // =========================================================================
+    // Stage C (Codex ruling #184 §3.2): S3-A RELEASE — send explicit release
+    // instruction with token A to the original responder over its normal prompt
+    // channel (bound ACP for `dsh`, zero pane input); wait for responder's real
+    // persisted reply to A.
+    // =========================================================================
+    let release_prompt = format!(
+        "Selftest S3-A RELEASE. Run {run_id}. \
+         Reply now to the previously held S3-A ask ID {id_a} (marker {marker_a}) with exact token {tok_a} {reply_how}. \
+         Do not mix tokens."
+    );
+    let release_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+    let mut release_err: Option<PatmatError> = None;
+    let mut release_sent = false;
+    while Instant::now() < release_deadline {
+        match env.send_user_prompt(&agents.resp, &release_prompt) {
+            Ok(()) => {
+                release_sent = true;
+                break;
+            }
+            Err(e) if e.code == ErrorCode::Busy => {
+                // Definite pre-delivery rejection (`acp_session_busy`): safe to wait for idle & retry once idle.
+                release_err = Some(e);
+                let _ = env.wait_until_slot_idle(
+                    paths,
+                    &agents.resp,
+                    release_deadline.min(Instant::now() + Duration::from_secs(5)),
+                );
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                release_err = Some(e);
+                break;
+            }
+        }
+    }
+    if !release_sent {
+        return fail_s3(
+            "s3_a_release_failed",
+            format!(
+                "Failed to deliver S3 Stage C release for A ({id_a}): {}",
+                release_err
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "timed out waiting for idle responder".to_string())
+            ),
+            Some(id_a),
+            Some(id_b),
+        );
+    }
+
+    let rec_a = wait_for_answer(env, paths, &agents.init_a, &id_a, deadline);
 
     let screen_a_delta = wait_for_screen_reply(
         env,
@@ -2574,10 +2862,6 @@ fn run_scenario_3_concurrent(
         Err(ref e) if e.code == ErrorCode::NotAuthorized
     );
 
-    let target_label = format!(
-        "{}/{}@{}",
-        agents.session_label, agents.resp.name, agents.resp.pane_id
-    );
     let eval_a = evaluate_round_trip(&RoundTripCheckInput {
         scenario_name: "concurrent_reverse_order",
         marker: &marker_a,
@@ -2615,12 +2899,16 @@ fn run_scenario_3_concurrent(
         duration_ms: started.elapsed().as_millis() as u64,
     });
 
-    let (reply_order, reverse_order_ok) = evaluate_reverse_reply_order(
-        rec_a.as_ref().and_then(|r| r.reply.as_ref()),
-        rec_b.as_ref().and_then(|r| r.reply.as_ref()),
-        &agents.init_a.name,
-        &agents.init_b.name,
-    );
+    let staging = evaluate_s3_staging_invariants(&S3StagingCheckInput {
+        rec_a: rec_a.as_ref(),
+        rec_b: rec_b.as_ref(),
+        expected_target_pane: &agents.resp.pane_id,
+        a_receipt_observed,
+        concurrent_pending_observed,
+        a_open_before_release,
+        name_a: &agents.init_a.name,
+        name_b: &agents.init_b.name,
+    });
 
     let mut combined_status = aggregate_status(&[eval_a.status, eval_b.status]);
     let mut reason = eval_a
@@ -2638,14 +2926,12 @@ fn run_scenario_3_concurrent(
         reason = Some("cross_requester_access_leak".to_string());
         msg = Some("Peer requester was not rejected with not_authorized when querying the other requester's ask ID.".to_string());
     }
-    // MF-22 / Q27: `concurrent_reverse_order` MUST fail if replies arrived in forward/tied order!
-    if combined_status == SelftestStatus::Pass && !reverse_order_ok {
-        combined_status = SelftestStatus::Fail;
-        reason = Some("reply_order_not_reversed".to_string());
-        msg = Some(format!(
-            "Expected reverse reply order ({} strictly before {}), but observed {:?}",
-            agents.init_b.name, agents.init_a.name, reply_order
-        ));
+    if combined_status == SelftestStatus::Pass {
+        if let Err((err_reason, err_msg)) = staging.result {
+            combined_status = SelftestStatus::Fail;
+            reason = Some(err_reason.to_string());
+            msg = Some(err_msg);
+        }
     }
 
     ScenarioReport {
@@ -2665,10 +2951,31 @@ fn run_scenario_3_concurrent(
         secondary_requery_location: eval_b.requery_location,
         reply_sha256: eval_a.reply_sha256,
         secondary_reply_sha256: eval_b.reply_sha256,
-        reply_order,
+        reply_order: staging.reply_order,
         observation_source: Some("verified_host_screen_and_daemon_record".to_string()),
         duration_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+fn wait_for_responder_receipt(
+    env: &dyn IsolatedHostEnv,
+    resp: &AgentSlot,
+    before: &str,
+    ask_id: &str,
+    marker: &str,
+    deadline: Instant,
+) -> bool {
+    while Instant::now() < deadline {
+        let now = env.read_screen(resp).unwrap_or_default();
+        let delta = normalize_ws(&screen_delta(before, &now));
+        if delta.contains(ask_id) && delta.contains(marker) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    let now = env.read_screen(resp).unwrap_or_default();
+    let delta = normalize_ws(&screen_delta(before, &now));
+    delta.contains(ask_id) && delta.contains(marker)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2818,6 +3125,159 @@ pub fn evaluate_reverse_reply_order(
     }
 }
 
+/// Pure input for validating all Scenario 3 two-stage HOLD + explicit RELEASE invariants
+/// (Codex ruling #184 §3.3).
+pub struct S3StagingCheckInput<'a> {
+    pub rec_a: Option<&'a RequestRecord>,
+    pub rec_b: Option<&'a RequestRecord>,
+    pub expected_target_pane: &'a str,
+    pub a_receipt_observed: bool,
+    pub concurrent_pending_observed: bool,
+    pub a_open_before_release: bool,
+    pub name_a: &'a str,
+    pub name_b: &'a str,
+}
+
+pub struct S3StagingOutcome {
+    pub reply_order: Option<Vec<String>>,
+    pub result: Result<(), (&'static str, String)>,
+}
+
+/// Strictly enforce all Codex ruling #184 §3.3 invariants:
+/// - `a_receipt_observed`, `concurrent_pending_observed`, `a_open_before_release`
+/// - distinct ask IDs targeting the same responder pane & instance
+/// - `A.created_at <= B.created_at <= B.reply.saved_at < A.reply.saved_at`
+pub fn evaluate_s3_staging_invariants(input: &S3StagingCheckInput<'_>) -> S3StagingOutcome {
+    let (reply_order, reverse_ok) = evaluate_reverse_reply_order(
+        input.rec_a.and_then(|r| r.reply.as_ref()),
+        input.rec_b.and_then(|r| r.reply.as_ref()),
+        input.name_a,
+        input.name_b,
+    );
+    if !input.a_receipt_observed {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_a_receipt_missing",
+                "S3 Stage A attributed receipt on responder was not observed.".to_string(),
+            )),
+        };
+    }
+    if !input.concurrent_pending_observed {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_concurrent_pending_missing",
+                "S3 failed to observe both A and B simultaneously pending before B replied."
+                    .to_string(),
+            )),
+        };
+    }
+    if !input.a_open_before_release {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_a_answered_before_release",
+                "S3 Stage A was answered before Stage C explicit release.".to_string(),
+            )),
+        };
+    }
+    let (Some(ra), Some(rb)) = (input.rec_a, input.rec_b) else {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_record_missing",
+                "S3 missing durable request record for A or B.".to_string(),
+            )),
+        };
+    };
+    if ra.id == rb.id {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_duplicate_ask_id",
+                format!(
+                    "S3 asks A and B must have distinct IDs (both were {})",
+                    ra.id
+                ),
+            )),
+        };
+    }
+    if ra.to.pane_id != input.expected_target_pane || rb.to.pane_id != input.expected_target_pane {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "target_mismatch",
+                format!(
+                    "S3 asks targeted ({}, {}), expected both on {}",
+                    ra.to.pane_id, rb.to.pane_id, input.expected_target_pane
+                ),
+            )),
+        };
+    }
+    if ra.to.instance_id != rb.to.instance_id {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "target_instance_mismatch",
+                format!(
+                    "S3 asks targeted different responder instances ({} vs {})",
+                    ra.to.instance_id, rb.to.instance_id
+                ),
+            )),
+        };
+    }
+    if ra.created_at > rb.created_at {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_creation_order_invalid",
+                format!(
+                    "Expected A.created_at ({}) <= B.created_at ({})",
+                    ra.created_at, rb.created_at
+                ),
+            )),
+        };
+    }
+    let (Some(rep_a), Some(rep_b)) = (ra.reply.as_ref(), rb.reply.as_ref()) else {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "reply_missing",
+                "S3 missing persisted reply for A or B.".to_string(),
+            )),
+        };
+    };
+    if rb.created_at > rep_b.saved_at {
+        return S3StagingOutcome {
+            reply_order,
+            result: Err((
+                "s3_reply_before_create",
+                format!(
+                    "Expected B.created_at ({}) <= B.reply.saved_at ({})",
+                    rb.created_at, rep_b.saved_at
+                ),
+            )),
+        };
+    }
+    if !reverse_ok {
+        return S3StagingOutcome {
+            reply_order: reply_order.clone(),
+            result: Err((
+                "reply_order_not_reversed",
+                format!(
+                    "Expected strict reverse reply order (B.reply.saved_at {} < A.reply.saved_at {}, {} strictly before {}), observed {:?}",
+                    rep_b.saved_at, rep_a.saved_at, input.name_b, input.name_a, reply_order
+                ),
+            )),
+        };
+    }
+    S3StagingOutcome {
+        reply_order,
+        result: Ok(()),
+    }
+}
+
 fn wait_for_answer(
     env: &dyn IsolatedHostEnv,
     paths: &RuntimePaths,
@@ -2844,42 +3304,6 @@ fn wait_for_answer(
         last_record = Some(res.record);
     }
     last_record
-}
-
-fn wait_for_two_answers(
-    env: &dyn IsolatedHostEnv,
-    paths: &RuntimePaths,
-    slot_a: &AgentSlot,
-    id_a: &str,
-    slot_b: &AgentSlot,
-    id_b: &str,
-    deadline: Instant,
-) -> (Option<RequestRecord>, Option<RequestRecord>) {
-    let mut rec_a: Option<RequestRecord> = None;
-    let mut rec_b: Option<RequestRecord> = None;
-    while Instant::now() < deadline {
-        let a_done = rec_a
-            .as_ref()
-            .is_some_and(|r| r.answer == "answered" && r.reply.is_some());
-        let b_done = rec_b
-            .as_ref()
-            .is_some_and(|r| r.answer == "answered" && r.reply.is_some());
-        if a_done && b_done {
-            break;
-        }
-        if !a_done {
-            if let Ok(res) = env.observe_get_result(paths, slot_a, id_a, 1) {
-                rec_a = Some(res.record);
-            }
-        }
-        if !b_done {
-            if let Ok(res) = env.observe_get_result(paths, slot_b, id_b, 1) {
-                rec_b = Some(res.record);
-            }
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    (rec_a, rec_b)
 }
 
 fn wait_for_screen_reply(
@@ -5214,9 +5638,11 @@ fn run_dsh_combination(
         }
     }
 
-    // Ruling #99: NEVER read, copy, link, or redirect to `~/.dsh/.credentials.yaml`.
-    // Only use an explicitly authorized `DEEPSEEK_API_KEY` from the invoking process env
-    // (or `PATMAT_SELFTEST_DSH_FAKE_AUTH=1` in `test-support` mode for offline fake ACP peers).
+    // Codex ruling #184 §1.1 & §1.2:
+    // - `DEEPSEEK_API_KEY` always takes priority (`isolation="temporary_home"`).
+    // - `--allow-existing-auth` (or independent `/dev/tty` opt-in) enables the dedicated read-only
+    //   in-memory Cordis `CredentialProvider` (`isolation="isolated_workdir_with_existing_auth"`).
+    // - Otherwise runs the zero-credential probe (`isolation="temporary_home"`, exit 13).
     let deepseek_api_key = std::env::var("DEEPSEEK_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -5237,7 +5663,24 @@ fn run_dsh_combination(
     #[cfg(not(feature = "test-support"))]
     let dsh_bin_override: Option<String> = None;
 
-    let has_safe_auth = deepseek_api_key.is_some() || fake_auth;
+    #[cfg(feature = "test-support")]
+    let existing_auth_source_override = if paths.test_mode {
+        std::env::var("PATMAT_SELFTEST_DSH_EXISTING_AUTH_SOURCE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    #[cfg(not(feature = "test-support"))]
+    let existing_auth_source_override: Option<String> = None;
+
+    let use_existing_auth = deepseek_api_key.is_none() && opts.allow_existing_auth;
+    let isolation_label = if use_existing_auth {
+        "isolated_workdir_with_existing_auth"
+    } else {
+        "temporary_home"
+    };
+    let has_safe_auth = deepseek_api_key.is_some() || use_existing_auth || fake_auth;
 
     let mut manifest = ResourceManifest::new(run_id);
     let mut dsh_env = DshSelftestEnv::new(
@@ -5247,6 +5690,8 @@ fn run_dsh_combination(
         &ws,
         dsh_home,
         deepseek_api_key,
+        use_existing_auth,
+        existing_auth_source_override.clone(),
         dsh_bin_override,
         paths,
         path_env,
@@ -5257,10 +5702,38 @@ fn run_dsh_combination(
     let mut top_message: Option<String> = None;
     let mut status;
 
-    if !has_safe_auth {
-        // Ruling #99: run real zero-credential, zero-paid-call isolated ACP probe against real
-        // `dsh --profile acp`, prove MCP mount + binding + exit/shell exclusion, and honestly
-        // report `status = "unverified"`, `reason_code = "authentication_unavailable"`.
+    // If the user explicitly selected the read-only existing-auth account path, pre-validate that
+    // the local credentials source exists, has owner-only permissions, no symlinks, and contains a
+    // valid official `deepseek-account-platform/default` grant BEFORE launching host sessions.
+    let existing_auth_precheck_err = if use_existing_auth {
+        let real_home = std::env::var("HOME").ok();
+        match extract_readonly_account_credentials(
+            real_home.as_deref(),
+            existing_auth_source_override.as_deref(),
+            paths.uid,
+        ) {
+            Ok(secret) => {
+                // Drop and zeroize immediately; Daemon will re-read directly into memory per instance.
+                drop(secret);
+                None
+            }
+            Err(err) => Some(err),
+        }
+    } else {
+        None
+    };
+
+    if let Some(auth_err) = existing_auth_precheck_err {
+        status = SelftestStatus::Unverified;
+        top_reason = Some("authentication_unavailable".to_string());
+        top_message = Some(format!(
+            "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
+            auth_err.message
+        ));
+    } else if !has_safe_auth {
+        // Ruling #99 & #184 §1.2: run real zero-credential, zero-paid-call isolated ACP probe
+        // against real `dsh --profile acp`, prove MCP mount + binding + exit/shell exclusion, and
+        // honestly report `status = "unverified"`, `reason_code = "authentication_unavailable"`.
         let probe_started = Instant::now();
         let probe_marker = make_marker(run_id, "dsh-probe", "acp", &nonce);
         match dsh_env.run_zero_credential_probe(&mut manifest, &ws.manifest_path) {
@@ -5295,7 +5768,7 @@ fn run_dsh_combination(
                         status: SelftestStatus::Unverified,
                         reason_code: Some("authentication_unavailable".to_string()),
                         message: Some(
-                            "DEEPSEEK_API_KEY is not set; per ruling #99 ~/.dsh/.credentials.yaml is never copied or linked into isolated DSH_HOME."
+                            "DEEPSEEK_API_KEY is not set and --allow-existing-auth was not passed; ~/.dsh/.credentials.yaml was never read, copied, or linked."
                                 .to_string(),
                         ),
                         marker: make_marker(run_id, sc_name, dir, &nonce),
@@ -5318,7 +5791,7 @@ fn run_dsh_combination(
                 status = SelftestStatus::Unverified;
                 top_reason = Some("authentication_unavailable".to_string());
                 top_message = Some(
-                    "Zero-credential ACP initialize + session/new + ordinary patmat mcp mount + host binding + post-exit exclusion PASSED; bidirectional model Q&A is UNVERIFIED without authorized DEEPSEEK_API_KEY (ruling #99)."
+                    "Zero-credential ACP initialize + session/new + ordinary patmat mcp mount + host binding + post-exit exclusion PASSED; bidirectional model Q&A is UNVERIFIED without authorized DEEPSEEK_API_KEY or --allow-existing-auth (ruling #184)."
                         .to_string(),
                 );
             }
@@ -5359,11 +5832,47 @@ fn run_dsh_combination(
                 );
                 let sc_statuses: Vec<SelftestStatus> = scenarios.iter().map(|s| s.status).collect();
                 status = aggregate_status(&sc_statuses);
+
+                // Ruling #184 §1B: verify real daemon delivery-path audit (`pane_input_writes == 0`).
+                match dsh_env.dsh_audit() {
+                    Ok(audit) => {
+                        if audit.pane_input_writes != 0 {
+                            status = SelftestStatus::Fail;
+                            top_reason = Some("forbidden_pane_input_detected".to_string());
+                            top_message = Some(format!(
+                                "dsh delivery audit recorded {} forbidden pane-input writes (expected 0)",
+                                audit.pane_input_writes
+                            ));
+                        } else if status == SelftestStatus::Pass {
+                            top_message = Some(format!(
+                                "acp_deliveries={} pane_input_writes={} selected_models={}",
+                                audit.acp_deliveries,
+                                audit.pane_input_writes,
+                                dsh_env.selected_models.join(","),
+                            ));
+                        }
+                    }
+                    Err(e) if status == SelftestStatus::Pass => {
+                        status = SelftestStatus::Fail;
+                        top_reason = Some("audit_unavailable".to_string());
+                        top_message = Some(format!(
+                            "failed to verify dsh delivery audit counter: {}",
+                            e.message
+                        ));
+                    }
+                    Err(_) => {}
+                }
             }
             Err(err) => {
-                status = SelftestStatus::Fail;
-                top_reason = Some(err.code.as_str().to_string());
-                top_message = Some(err.message);
+                if use_existing_auth && err.code == ErrorCode::AuthDenied {
+                    status = SelftestStatus::Unverified;
+                    top_reason = Some("authentication_unavailable".to_string());
+                    top_message = Some(err.message);
+                } else {
+                    status = SelftestStatus::Fail;
+                    top_reason = Some(err.code.as_str().to_string());
+                    top_message = Some(err.message);
+                }
             }
         }
     }
@@ -5424,7 +5933,7 @@ fn run_dsh_combination(
         status,
         reason_code: top_reason,
         message: top_message,
-        isolation: "temporary_home".to_string(),
+        isolation: isolation_label.to_string(),
         transport: "acp_stdio_mcp".to_string(),
         mcp_status: "isolated_mcp_configured".to_string(),
         workspace_strategy: ws.workspace_strategy.to_string(),
@@ -5446,9 +5955,12 @@ struct DshSelftestEnv {
     dsh_home: PathBuf,
     patmat_exe: PathBuf,
     deepseek_api_key: Option<String>,
+    use_existing_auth: bool,
+    existing_auth_source_override: Option<String>,
     dsh_bin_override: Option<String>,
     paths: RuntimePaths,
     bound_panes: Vec<(String, String)>, // (endpoint, pane_id)
+    selected_models: Vec<String>,
 }
 
 impl DshSelftestEnv {
@@ -5460,6 +5972,8 @@ impl DshSelftestEnv {
         ws: &SelftestWorkspace,
         dsh_home: PathBuf,
         deepseek_api_key: Option<String>,
+        use_existing_auth: bool,
+        existing_auth_source_override: Option<String>,
         dsh_bin_override: Option<String>,
         paths: &RuntimePaths,
         orig_path: &str,
@@ -5487,9 +6001,12 @@ impl DshSelftestEnv {
             dsh_home,
             patmat_exe,
             deepseek_api_key,
+            use_existing_auth,
+            existing_auth_source_override,
             dsh_bin_override,
             paths: paths.clone(),
             bound_panes: Vec::new(),
+            selected_models: Vec::new(),
         }
     }
 
@@ -5787,6 +6304,9 @@ impl DshSelftestEnv {
             isolated_home: Some(dsh_isolated_home.to_string_lossy().into_owned()),
             patmat_bin: patmat_bin_override,
             deepseek_api_key: self.deepseek_api_key.clone(),
+            use_existing_auth: self.use_existing_auth,
+            require_account_model: self.use_existing_auth,
+            existing_auth_source_override: self.existing_auth_source_override.clone(),
             dsh_bin_override: self.dsh_bin_override.clone(),
             hc_session,
             hc_xdg_runtime_dir: hc_xdg_run,
@@ -5852,6 +6372,14 @@ impl DshSelftestEnv {
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": pane_id,
+        });
+        client.call_with_timeout("selftest", &params, Duration::from_secs(10))
+    }
+
+    fn dsh_audit(&self) -> Result<DshDeliveryAudit, PatmatError> {
+        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "dsh_audit",
         });
         client.call_with_timeout("selftest", &params, Duration::from_secs(10))
     }
@@ -5952,8 +6480,21 @@ impl DshSelftestEnv {
             .with_host(self.host.as_str()));
         }
 
+        let audit = self.dsh_audit()?;
+        if audit.pane_input_writes != 0 {
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "dsh delivery audit recorded {} forbidden pane-input writes during probe (expected 0)",
+                    audit.pane_input_writes
+                ),
+            )
+            .with_stage("selftest")
+            .with_host(self.host.as_str()));
+        }
+
         Ok(format!(
-            "acp_session_id={} agent={}/{} pane={} wrapper_pid={} dsh_pid={} mcp_mounted={} mcp_child_verified={} model_options={} post_exit_excluded=true pane_input_writes=0",
+            "acp_session_id={} agent={}/{} pane={} wrapper_pid={} dsh_pid={} mcp_mounted={} mcp_child_verified={} model_options={} post_exit_excluded=true acp_deliveries={} pane_input_writes={}",
             summary.acp_session_id,
             summary.agent_name.as_deref().unwrap_or("unknown"),
             summary.agent_version.as_deref().unwrap_or("unknown"),
@@ -5963,6 +6504,8 @@ impl DshSelftestEnv {
             summary.mcp_mounted,
             summary.mcp_child_verified,
             summary.model_options_count,
+            audit.acp_deliveries,
+            audit.pane_input_writes,
         ))
     }
 }
@@ -5979,6 +6522,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
             self.start_isolated_host(&labels, manifest, manifest_path)?;
 
         let mut slots = Vec::new();
+        self.selected_models.clear();
         for (idx, name) in labels.iter().enumerate() {
             let pane_opt = panes.get(idx).cloned();
             let summary = self.launch_one_dsh(
@@ -5990,6 +6534,22 @@ impl IsolatedHostEnv for DshSelftestEnv {
                 manifest,
                 manifest_path,
             )?;
+            if self.use_existing_auth {
+                let Some(ref model) = summary.selected_model else {
+                    return Err(PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!(
+                            "dsh instance {} did not verify deepseek-account model selection before paid scenarios",
+                            name
+                        ),
+                    )
+                    .with_stage("selftest")
+                    .with_host(self.host.as_str()));
+                };
+                self.selected_models.push(model.clone());
+            } else if let Some(ref model) = summary.selected_model {
+                self.selected_models.push(model.clone());
+            }
             let claims = make_dsh_claims(
                 self.host,
                 &summary.endpoint,
@@ -6267,6 +6827,39 @@ impl IsolatedHostEnv for DshSelftestEnv {
 
     fn is_single_inflight(&self) -> bool {
         true
+    }
+
+    fn wait_until_slot_idle(
+        &self,
+        paths: &RuntimePaths,
+        slot: &AgentSlot,
+        deadline: Instant,
+    ) -> bool {
+        let ep = self.slot_endpoint(slot);
+        while Instant::now() < deadline {
+            if let Ok(mut client) = DaemonClient::connect_or_start(paths, ClientKind::Selftest) {
+                let params = json!({
+                    "action": "dsh_events",
+                    "host": self.host,
+                    "endpoint": ep,
+                    "pane_id": slot.pane_id,
+                });
+                if let Ok(snap) = client.call_with_timeout::<_, AcpTranscriptSnapshot>(
+                    "selftest",
+                    &params,
+                    Duration::from_secs(5),
+                ) {
+                    if snap.status == "idle" {
+                        return true;
+                    }
+                    if snap.status == "exited" || snap.status == "blocked" {
+                        return false;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        false
     }
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport {
@@ -7155,7 +7748,31 @@ mod tests {
         );
         let all_notice = format_cost_notice(&opts_all);
         assert!(all_notice.contains("isolated_workdir_with_existing_auth"));
-        assert!(all_notice.contains("dsh runs in temporary_home"));
+        assert!(all_notice.contains("read-only in-memory account credential provider"));
+
+        let opts_all_no_auth = parse_selftest_args(&[
+            "--host".into(),
+            "all".into(),
+            "--client".into(),
+            "all".into(),
+            "--yes".into(),
+        ])
+        .unwrap();
+        let all_no_auth_notice = format_cost_notice(&opts_all_no_auth);
+        assert!(all_no_auth_notice.contains("dsh runs in temporary_home"));
+
+        let opts_dsh_allow = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "dsh".into(),
+            "--yes".into(),
+            "--allow-existing-auth".into(),
+        ])
+        .unwrap();
+        let dsh_allow_notice = format_cost_notice(&opts_dsh_allow);
+        assert!(dsh_allow_notice.contains("isolated_workdir_with_existing_auth"));
+        assert!(dsh_allow_notice.contains("CredentialProvider"));
     }
 
     #[test]
@@ -7383,6 +8000,297 @@ mod tests {
                 }
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn dsh_existing_auth_opt_in_respects_yes_api_key_and_independent_tty() {
+        use std::io::Cursor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let prod_paths = RuntimePaths {
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("run"),
+            socket_path: tmp.path().join("run/d.sock"),
+            daemon_lock: tmp.path().join("state/daemon.lock"),
+            spawn_lock: tmp.path().join("state/spawn.lock"),
+            log_dir: tmp.path().join("state/logs"),
+            backups_dir: tmp.path().join("state/backups"),
+            credentials_dir: tmp.path().join("state/credentials"),
+            test_mode: false,
+            uid: unsafe { libc::geteuid() },
+        };
+
+        // `--yes` alone (no `--allow-existing-auth`) NEVER implicitly opts into existing auth
+        // and NEVER opens `/dev/tty` (preserves zero-cred temporary_home probe exit 13).
+        let dsh_yes = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "dsh".into(),
+            "--yes".into(),
+        ])
+        .unwrap();
+        assert!(!confirm_dsh_existing_auth_opt_in_with_tty(
+            &dsh_yes,
+            &prod_paths,
+            false,
+            || -> Option<(Cursor<&[u8]>, Vec<u8>)> {
+                panic!("--yes alone must not prompt /dev/tty for dsh existing auth")
+            }
+        ));
+
+        // `--yes --allow-existing-auth` explicitly opts in without prompting.
+        let dsh_allow = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "dsh".into(),
+            "--yes".into(),
+            "--allow-existing-auth".into(),
+        ])
+        .unwrap();
+        assert!(confirm_dsh_existing_auth_opt_in_with_tty(
+            &dsh_allow,
+            &prod_paths,
+            false,
+            || -> Option<(Cursor<&[u8]>, Vec<u8>)> {
+                panic!("--allow-existing-auth already authorized; must not prompt")
+            }
+        ));
+
+        // Interactive run (no `--yes`, no `--allow-existing-auth`, no API key) prompts independently
+        // via `/dev/tty`: `y` opts in, `n` declines cleanly to zero-cred probe.
+        let dsh_interactive = parse_selftest_args(&[
+            "--host".into(),
+            "herdr".into(),
+            "--client".into(),
+            "dsh".into(),
+        ])
+        .unwrap();
+        let mut out_buf = Vec::<u8>::new();
+        assert!(confirm_dsh_existing_auth_opt_in_with_tty(
+            &dsh_interactive,
+            &prod_paths,
+            false,
+            || Some((Cursor::new(b"y\n".as_slice()), &mut out_buf))
+        ));
+        assert!(String::from_utf8_lossy(&out_buf).contains("isolated_workdir_with_existing_auth"));
+        assert!(!confirm_dsh_existing_auth_opt_in_with_tty(
+            &dsh_interactive,
+            &prod_paths,
+            false,
+            || Some((Cursor::new(b"n\n".as_slice()), Vec::<u8>::new()))
+        ));
+
+        // If DEEPSEEK_API_KEY is present, API key takes priority and `/dev/tty` is NOT opened!
+        assert!(!confirm_dsh_existing_auth_opt_in_with_tty(
+            &dsh_interactive,
+            &prod_paths,
+            true,
+            || -> Option<(Cursor<&[u8]>, Vec<u8>)> {
+                panic!("DEEPSEEK_API_KEY takes priority; must not prompt for existing auth")
+            }
+        ));
+    }
+
+    #[test]
+    fn evaluate_s3_staging_invariants_enforces_mf22_and_concurrent_window() {
+        use patmat_core::envelope::SubjectSource;
+        use patmat_proto::{AskFromInfo, AskToInfo, ReplyInfo};
+
+        let make_rec = |id: &str,
+                        from_pane: &str,
+                        to_pane: &str,
+                        to_inst: &str,
+                        created_at: i64,
+                        saved_at: Option<i64>|
+         -> RequestRecord {
+            RequestRecord {
+                id: id.to_string(),
+                operation_id: format!("op_{id}"),
+                subject: "s3".to_string(),
+                subject_source: SubjectSource::Explicit,
+                from: AskFromInfo {
+                    from_type: "agent".to_string(),
+                    id: format!("in_{from_pane}"),
+                    connection_id: None,
+                    conversation_id: None,
+                    address: format!("hc/s/{from_pane}"),
+                    pane_id: Some(from_pane.to_string()),
+                    session_id: Some("ws_1".to_string()),
+                },
+                to: AskToInfo {
+                    host: HostKind::Hc,
+                    session_id: "ws_1".to_string(),
+                    pane_id: to_pane.to_string(),
+                    instance_id: to_inst.to_string(),
+                    address: format!("hc/s/{to_pane}"),
+                },
+                delivery: "delivered".to_string(),
+                execution: "started".to_string(),
+                answer: if saved_at.is_some() {
+                    "answered".to_string()
+                } else {
+                    "unanswered".to_string()
+                },
+                acceptance: "unverified".to_string(),
+                created_at,
+                reply: saved_at.map(|ts| ReplyInfo {
+                    kind: "reply".to_string(),
+                    by_instance_id: to_inst.to_string(),
+                    by_address: format!("hc/s/{to_pane}"),
+                    body: format!("Ack {id}"),
+                    saved_at: ts,
+                }),
+                notification: Some("delivered".to_string()),
+                timed_out: false,
+            }
+        };
+
+        // 1. Valid 2-stage HOLD + RELEASE: A.created(100) <= B.created(150) <= B.saved(200) < A.saved(250).
+        let rec_a = make_rec("a-1", "t1", "t3", "inst_r", 100, Some(250));
+        let rec_b = make_rec("b-1", "t2", "t3", "inst_r", 150, Some(200));
+        let ok = evaluate_s3_staging_invariants(&S3StagingCheckInput {
+            rec_a: Some(&rec_a),
+            rec_b: Some(&rec_b),
+            expected_target_pane: "t3",
+            a_receipt_observed: true,
+            concurrent_pending_observed: true,
+            a_open_before_release: true,
+            name_a: "selftest-a",
+            name_b: "selftest-b",
+        });
+        assert!(ok.result.is_ok());
+        assert_eq!(
+            ok.reply_order,
+            Some(vec!["selftest-b".to_string(), "selftest-a".to_string()])
+        );
+
+        // 2. Same-millisecond reply tie (`B.saved == A.saved`) MUST FAIL!
+        let tie_a = make_rec("a-1", "t1", "t3", "inst_r", 100, Some(200));
+        let tie = evaluate_s3_staging_invariants(&S3StagingCheckInput {
+            rec_a: Some(&tie_a),
+            rec_b: Some(&rec_b),
+            expected_target_pane: "t3",
+            a_receipt_observed: true,
+            concurrent_pending_observed: true,
+            a_open_before_release: true,
+            name_a: "selftest-a",
+            name_b: "selftest-b",
+        });
+        assert_eq!(tie.result.unwrap_err().0, "reply_order_not_reversed");
+
+        // 3. Forward reply order (`A.saved < B.saved`) MUST FAIL!
+        let fwd_a = make_rec("a-1", "t1", "t3", "inst_r", 100, Some(180));
+        let fwd = evaluate_s3_staging_invariants(&S3StagingCheckInput {
+            rec_a: Some(&fwd_a),
+            rec_b: Some(&rec_b),
+            expected_target_pane: "t3",
+            a_receipt_observed: true,
+            concurrent_pending_observed: true,
+            a_open_before_release: true,
+            name_a: "selftest-a",
+            name_b: "selftest-b",
+        });
+        assert_eq!(fwd.result.unwrap_err().0, "reply_order_not_reversed");
+
+        // 4. Historical bug where B was created and answered BEFORE A was created (`A.created > B.created`) MUST FAIL!
+        let late_a = make_rec("a-1", "t1", "t3", "inst_r", 220, Some(250));
+        let late = evaluate_s3_staging_invariants(&S3StagingCheckInput {
+            rec_a: Some(&late_a),
+            rec_b: Some(&rec_b),
+            expected_target_pane: "t3",
+            a_receipt_observed: true,
+            concurrent_pending_observed: true,
+            a_open_before_release: true,
+            name_a: "selftest-a",
+            name_b: "selftest-b",
+        });
+        assert_eq!(late.result.unwrap_err().0, "s3_creation_order_invalid");
+
+        // 5. Missing receipt, missing concurrent window, premature release, wrong target, wrong instance ALL FAIL!
+        assert_eq!(
+            evaluate_s3_staging_invariants(&S3StagingCheckInput {
+                rec_a: Some(&rec_a),
+                rec_b: Some(&rec_b),
+                expected_target_pane: "t3",
+                a_receipt_observed: false,
+                concurrent_pending_observed: true,
+                a_open_before_release: true,
+                name_a: "selftest-a",
+                name_b: "selftest-b",
+            })
+            .result
+            .unwrap_err()
+            .0,
+            "s3_a_receipt_missing"
+        );
+        assert_eq!(
+            evaluate_s3_staging_invariants(&S3StagingCheckInput {
+                rec_a: Some(&rec_a),
+                rec_b: Some(&rec_b),
+                expected_target_pane: "t3",
+                a_receipt_observed: true,
+                concurrent_pending_observed: false,
+                a_open_before_release: true,
+                name_a: "selftest-a",
+                name_b: "selftest-b",
+            })
+            .result
+            .unwrap_err()
+            .0,
+            "s3_concurrent_pending_missing"
+        );
+        assert_eq!(
+            evaluate_s3_staging_invariants(&S3StagingCheckInput {
+                rec_a: Some(&rec_a),
+                rec_b: Some(&rec_b),
+                expected_target_pane: "t3",
+                a_receipt_observed: true,
+                concurrent_pending_observed: true,
+                a_open_before_release: false,
+                name_a: "selftest-a",
+                name_b: "selftest-b",
+            })
+            .result
+            .unwrap_err()
+            .0,
+            "s3_a_answered_before_release"
+        );
+        let wrong_target = make_rec("b-1", "t2", "t9", "inst_r", 150, Some(200));
+        assert_eq!(
+            evaluate_s3_staging_invariants(&S3StagingCheckInput {
+                rec_a: Some(&rec_a),
+                rec_b: Some(&wrong_target),
+                expected_target_pane: "t3",
+                a_receipt_observed: true,
+                concurrent_pending_observed: true,
+                a_open_before_release: true,
+                name_a: "selftest-a",
+                name_b: "selftest-b",
+            })
+            .result
+            .unwrap_err()
+            .0,
+            "target_mismatch"
+        );
+        let wrong_inst = make_rec("b-1", "t2", "t3", "inst_other", 150, Some(200));
+        assert_eq!(
+            evaluate_s3_staging_invariants(&S3StagingCheckInput {
+                rec_a: Some(&rec_a),
+                rec_b: Some(&wrong_inst),
+                expected_target_pane: "t3",
+                a_receipt_observed: true,
+                concurrent_pending_observed: true,
+                a_open_before_release: true,
+                name_a: "selftest-a",
+                name_b: "selftest-b",
+            })
+            .result
+            .unwrap_err()
+            .0,
+            "target_instance_mismatch"
         );
     }
 }
