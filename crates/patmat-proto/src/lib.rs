@@ -6,4 +6,6 @@ pub mod tools;
 
 pub use frame::{FrameError, MAX_FRAME_BYTES, read_frame, read_frame_cancellable, write_frame};
 pub use ipc::*;
-pub use tools::{FULL_NAME_PATTERN, MAX_DISPLAY_COLS, ordinary_mcp_tools, spawn_kind_enum};
+pub use tools::{
+    FULL_NAME_PATTERN, MAX_DISPLAY_COLS, management_mcp_tools, ordinary_mcp_tools, spawn_kind_enum,
+};

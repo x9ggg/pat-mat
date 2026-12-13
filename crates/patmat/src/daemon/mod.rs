@@ -293,15 +293,26 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     Ok(())
 }
 
-struct ConnGuard(Arc<DaemonState>);
+struct ConnGuard {
+    state: Arc<DaemonState>,
+    ipc_conn_id: u64,
+}
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.active_connections.fetch_sub(1, Ordering::SeqCst);
+        if let Some(mgmt_conn_id) = self.state.management.on_ipc_disconnect(self.ipc_conn_id) {
+            let mut store = self.state.store();
+            let _ = store.close_management_connection(&mgmt_conn_id, now_utc_ms());
+        }
+        self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &std::path::Path) {
-    let _guard = ConnGuard(Arc::clone(&state));
+    let ipc_conn_id = state.next_ipc_conn_id.fetch_add(1, Ordering::Relaxed);
+    let _guard = ConnGuard {
+        state: Arc::clone(&state),
+        ipc_conn_id,
+    };
     let _ = stream.set_nonblocking(false);
 
     // 1. Authenticate peer UID BEFORE exchanging application data (rulings Q5).
@@ -458,7 +469,14 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
         };
         let method_name = req.method.clone();
         let peer_fd = reader.get_ref().as_raw_fd();
-        let resp = handlers::dispatch(&state, peer, peer_fd, req);
+        let resp = handlers::dispatch(
+            &state,
+            hello_params.client_kind,
+            ipc_conn_id,
+            peer,
+            peer_fd,
+            req,
+        );
         let err_code = resp
             .error
             .as_ref()

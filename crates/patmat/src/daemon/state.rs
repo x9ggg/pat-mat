@@ -15,6 +15,7 @@ use patmat_host::herdr::HerdrAdapter;
 use patmat_host::process::{HostExecEnv, MAX_HOST_SUBPROCESSES, SubprocessLimiter};
 use patmat_store::Store;
 
+use crate::daemon::handlers::manage::ManagementRuntime;
 use crate::paths::RuntimePaths;
 
 /// Maximum simultaneous IPC connections (rulings Q1).
@@ -190,6 +191,8 @@ pub struct DaemonState {
     pub hc: HcAdapter,
     pub instance_locks: InstanceLockTable,
     pub waiters: WaiterRegistry,
+    pub management: ManagementRuntime,
+    pub next_ipc_conn_id: AtomicU64,
     pub active_connections: AtomicUsize,
     pub active_waiters: AtomicUsize,
     pub active_mutations: AtomicUsize,
@@ -217,6 +220,8 @@ impl DaemonState {
             exec_env,
             instance_locks: InstanceLockTable::default(),
             waiters: WaiterRegistry::default(),
+            management: ManagementRuntime::default(),
+            next_ipc_conn_id: AtomicU64::new(1),
             active_connections: AtomicUsize::new(0),
             active_waiters: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),

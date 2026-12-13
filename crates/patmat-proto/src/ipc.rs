@@ -700,6 +700,201 @@ pub struct DoctorDaemonResult {
     pub management_clients: Vec<DoctorManagementClientInfo>,
 }
 
+/// Management authorization payload attached to management IPC requests (rulings Q21, Q22, Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManagementAuth {
+    /// Short-lived single-operation grant issued by `manage_authorize` on the SAME IPC connection.
+    Cli { grant_id: String },
+    /// Per-desktop paired credential verified on EVERY call against `management_clients` + kernel origin.
+    Desktop {
+        client_id: String,
+        credential: String,
+        connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        /// Optional client-supplied conversation/thread key scoped by the daemon to `client_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_conversation_key: Option<String>,
+    },
+}
+
+/// Parameters for `manage_authorize` (rulings Q21, Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManageAuthorizeParams {
+    /// Interactive local user authentication for one explicit `patmat manage <verb>` CLI operation.
+    Cli {
+        verb: String,
+        args_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+    },
+    /// Authenticate a desktop MCP server process (`patmat mcp --manage --client <id>`) and bind a
+    /// persistent connection record to this IPC stream.
+    DesktopSession {
+        client_id: String,
+        credential: String,
+    },
+}
+
+/// Result returned by `manage_authorize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageAuthorizeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    pub principal_id: String,
+    pub connection_id: String,
+    pub conversation_id: String,
+}
+
+/// Arguments for `manage_pair` (rulings Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagePairArgs {
+    pub client_id: String,
+    pub app_path: String,
+}
+
+/// Parameters for `manage_pair`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagePairParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ManagePairArgs,
+}
+
+/// Result returned by `manage_pair` (NEVER contains the raw credential token, rulings Q22).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagePairResult {
+    pub operation_id: String,
+    pub client_id: String,
+    pub display_name: String,
+    pub app_path: String,
+    pub origin_requirement: String,
+    pub credential_path: String,
+    pub paired_at: i64,
+    pub registration_snippet: String,
+    pub restart_instructions: String,
+}
+
+/// Parameters for `manage_connections` (rulings Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageConnectionsParams {
+    pub auth: ManagementAuth,
+}
+
+/// One desktop client entry returned by `manage_connections` (never includes credential material).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageConnectionInfo {
+    pub client_id: String,
+    pub client_type: String,
+    pub display_name: String,
+    pub app_path: Option<String>,
+    pub paired_at: i64,
+    pub revoked_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub active_connections: usize,
+}
+
+/// Result returned by `manage_connections`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageConnectionsResult {
+    pub clients: Vec<ManageConnectionInfo>,
+}
+
+/// Arguments for `manage_revoke` (rulings Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageRevokeArgs {
+    pub client_id: String,
+}
+
+/// Parameters for `manage_revoke`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageRevokeParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ManageRevokeArgs,
+}
+
+/// Result returned by `manage_revoke`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageRevokeResult {
+    pub operation_id: String,
+    pub client_id: String,
+    pub revoked_at: i64,
+    pub disconnected_connections: usize,
+    pub credential_removed: bool,
+}
+
+/// Parameters for `list_agents` (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAgentsParams {
+    pub auth: ManagementAuth,
+}
+
+/// One live agent in the cross-session management discovery response (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementAgentEntry {
+    pub host: HostKind,
+    pub session_id: String,
+    pub session_name: String,
+    pub instance_id: Option<String>,
+    pub address: String,
+    pub name: Option<String>,
+    pub short: Option<String>,
+    pub pane_id: String,
+    pub kind: String,
+    pub cwd: Option<String>,
+    pub status: String,
+    pub identity_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+}
+
+/// An unreachable workspace session reported alongside reachable agents (Spec L100, rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableSessionInfo {
+    pub host: HostKind,
+    pub session_name: Option<String>,
+    pub endpoint: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Cross-session management discovery response (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentsResult {
+    pub agents: Vec<ManagementAgentEntry>,
+    pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+}
+
+/// Parameters for `ask_agent` (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: AskArgs,
+}
+
+/// Parameters for management `get_result` (rulings Q5, Q16, Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageGetResultParams {
+    pub auth: ManagementAuth,
+    pub args: GetResultArgs,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
