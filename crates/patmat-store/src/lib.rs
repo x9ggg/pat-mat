@@ -220,6 +220,29 @@ pub struct SpawnRelationRecord {
     pub ended_at: Option<i64>,
 }
 
+/// A persisted paired desktop management client (rulings Q8, Q22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagementClientRecord {
+    pub client_id: String,
+    pub client_type: String,
+    pub display_name: String,
+    pub origin_requirement: String,
+    pub credential_hash: Vec<u8>,
+    pub paired_at: i64,
+    pub revoked_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+}
+
+/// A persisted management connection session (rulings Q8, Q22, Q23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagementConnectionRecord {
+    pub connection_id: String,
+    pub client_id: String,
+    pub conversation_id: Option<String>,
+    pub connected_at: i64,
+    pub disconnected_at: Option<i64>,
+}
+
 /// Summary returned by [`Store::run_cleanup`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -228,6 +251,8 @@ pub struct CleanupReport {
     pub expired_tombstones: usize,
     pub expired_instances: usize,
     pub expired_operations: usize,
+    pub expired_management_connections: usize,
+    pub expired_management_clients: usize,
     pub pruned_backups: usize,
 }
 
@@ -421,6 +446,16 @@ impl Store {
             params![now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover claimed notifications: {e}")))?;
+        tx.execute(
+            "UPDATE management_connections SET disconnected_at = ?1 WHERE disconnected_at IS NULL",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover management connections: {e}"),
+            )
+        })?;
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -2053,6 +2088,328 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone: {e}")))
     }
 
+    /// Pair or re-pair a desktop management client atomically (rulings Q8, Q22).
+    /// Re-pairing replaces the credential hash and invalidates any previously active connections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_management_client(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("pair client tx: {e}")))?;
+
+        let disconnected = tx
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE client_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("disconnect old management connections: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "INSERT INTO management_clients (
+                client_id, client_type, display_name, origin_requirement,
+                credential_hash, paired_at, revoked_at, last_used_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)
+             ON CONFLICT(client_id) DO UPDATE SET
+                client_type = excluded.client_type,
+                display_name = excluded.display_name,
+                origin_requirement = excluded.origin_requirement,
+                credential_hash = excluded.credential_hash,
+                paired_at = excluded.paired_at,
+                revoked_at = NULL,
+                last_used_at = NULL",
+            params![
+                client_id,
+                client_type,
+                display_name,
+                origin_requirement,
+                credential_hash,
+                now_ms
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("upsert management client: {e}"),
+            )
+        })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit management client: {e}"),
+            )
+        })?;
+
+        Ok((
+            ManagementClientRecord {
+                client_id: client_id.to_string(),
+                client_type: client_type.to_string(),
+                display_name: display_name.to_string(),
+                origin_requirement: origin_requirement.to_string(),
+                credential_hash: credential_hash.to_vec(),
+                paired_at: now_ms,
+                revoked_at: None,
+                last_used_at: None,
+            },
+            disconnected,
+        ))
+    }
+
+    /// Fetch a paired management client by `client_id`.
+    pub fn get_management_client(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ManagementClientRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT client_id, client_type, display_name, origin_requirement,
+                        credential_hash, paired_at, revoked_at, last_used_at
+                 FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| {
+                    Ok(ManagementClientRecord {
+                        client_id: row.get(0)?,
+                        client_type: row.get(1)?,
+                        display_name: row.get(2)?,
+                        origin_requirement: row.get(3)?,
+                        credential_hash: row.get(4)?,
+                        paired_at: row.get(5)?,
+                        revoked_at: row.get(6)?,
+                        last_used_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("get management client: {e}"),
+                )
+            })
+    }
+
+    /// List all paired desktop management clients along with their active connection counts (Q22).
+    pub fn list_management_clients_with_active_counts(
+        &self,
+    ) -> Result<Vec<(ManagementClientRecord, usize)>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.client_id, c.client_type, c.display_name, c.origin_requirement,
+                        c.credential_hash, c.paired_at, c.revoked_at, c.last_used_at,
+                        (SELECT COUNT(*) FROM management_connections mc
+                         WHERE mc.client_id = c.client_id AND mc.disconnected_at IS NULL)
+                 FROM management_clients c
+                 ORDER BY c.client_id",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("list management clients: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let rec = ManagementClientRecord {
+                    client_id: row.get(0)?,
+                    client_type: row.get(1)?,
+                    display_name: row.get(2)?,
+                    origin_requirement: row.get(3)?,
+                    credential_hash: row.get(4)?,
+                    paired_at: row.get(5)?,
+                    revoked_at: row.get(6)?,
+                    last_used_at: row.get(7)?,
+                };
+                let count = row.get::<_, i64>(8).unwrap_or(0).max(0) as usize;
+                Ok((rec, count))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query management clients: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read management clients: {e}"),
+            )
+        })
+    }
+
+    /// Update `last_used_at` on a verified management client.
+    pub fn touch_management_client_last_used(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE management_clients SET last_used_at = ?1 WHERE client_id = ?2",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("touch management client: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Revoke a paired management client atomically: commit `revoked_at` and mark all active
+    /// connections for `client_id` as disconnected (rulings Q22).
+    pub fn revoke_management_client(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+    ) -> Result<(i64, usize), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("revoke client tx: {e}")))?;
+
+        let existing: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT revoked_at FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select revoke client: {e}"),
+                )
+            })?;
+
+        let Some(prev_revoked) = existing else {
+            return Err(PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("management client {client_id} is not paired"),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        };
+
+        let effective_revoked = prev_revoked.unwrap_or(now_ms);
+        if prev_revoked.is_none() {
+            tx.execute(
+                "UPDATE management_clients SET revoked_at = ?1 WHERE client_id = ?2",
+                params![effective_revoked, client_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update revoked_at: {e}")))?;
+        }
+
+        let disconnected = tx
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE client_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("disconnect revoked connections: {e}"),
+                )
+            })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit revoke client: {e}"),
+            )
+        })?;
+
+        Ok((effective_revoked, disconnected))
+    }
+
+    /// Record a new active desktop management connection.
+    pub fn open_management_connection(
+        &mut self,
+        connection_id: &str,
+        client_id: &str,
+        conversation_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("open mgmt conn tx: {e}")))?;
+        tx.execute(
+            "INSERT INTO management_connections (connection_id, client_id, conversation_id, connected_at, disconnected_at)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![connection_id, client_id, conversation_id, now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert mgmt conn: {e}")))?;
+        tx.execute(
+            "UPDATE management_clients SET last_used_at = ?1 WHERE client_id = ?2",
+            params![now_ms, client_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("touch mgmt client: {e}")))?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit open mgmt conn: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Mark an active management connection disconnected.
+    pub fn close_management_connection(
+        &mut self,
+        connection_id: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE connection_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, connection_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("close mgmt conn: {e}")))?;
+        Ok(())
+    }
+
+    /// Look up a management connection record by `connection_id`.
+    pub fn get_management_connection(
+        &self,
+        connection_id: &str,
+    ) -> Result<Option<ManagementConnectionRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 FROM management_connections WHERE connection_id = ?1",
+                params![connection_id],
+                |row| {
+                    Ok(ManagementConnectionRecord {
+                        connection_id: row.get(0)?,
+                        client_id: row.get(1)?,
+                        conversation_id: row.get(2)?,
+                        connected_at: row.get(3)?,
+                        disconnected_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get mgmt conn: {e}")))
+    }
+
     /// Run retention cleanup per rulings Q10. Preserves rows referenced by foreign keys.
     pub fn run_cleanup(&mut self, now_ms: i64) -> Result<CleanupReport, PatmatError> {
         let mut report = CleanupReport::default();
@@ -2166,6 +2523,37 @@ impl Store {
                 params![op_cutoff],
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup operations: {e}")))?;
+
+        // Q10: Disconnected management connections and revoked client metadata expire after 30 days
+        // unless still referenced by live asks or connections.
+        report.expired_management_connections = tx
+            .execute(
+                "DELETE FROM management_connections
+                 WHERE disconnected_at IS NOT NULL AND disconnected_at <= ?1
+                   AND connection_id NOT IN (SELECT from_connection_id FROM asks WHERE from_connection_id IS NOT NULL)",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup management connections: {e}"),
+                )
+            })?;
+
+        report.expired_management_clients = tx
+            .execute(
+                "DELETE FROM management_clients
+                 WHERE revoked_at IS NOT NULL AND revoked_at <= ?1
+                   AND client_id NOT IN (SELECT client_id FROM management_connections)
+                   AND ('mgr:' || client_id) NOT IN (SELECT from_id FROM asks WHERE from_type = 'management')",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup management clients: {e}"),
+                )
+            })?;
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup commit: {e}")))?;
@@ -2398,9 +2786,29 @@ fn prune_backups(backup_dir: &Path, now_ms: i64) -> usize {
     removed
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// Compute the raw 32-byte SHA-256 digest.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(bytes);
-    patmat_core::ids::hex(&digest)
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Compute the lowercase hexadecimal SHA-256 digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    patmat_core::ids::hex(&sha256_bytes(bytes))
+}
+
+/// Constant-time byte-slice comparison for credential hash verification.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn store_err(code: ErrorCode, msg: impl Into<String>) -> PatmatError {
@@ -3431,6 +3839,94 @@ mod tests {
                 .unwrap()
                 .state,
             "unknown"
+        );
+    }
+
+    #[test]
+    fn management_client_pairing_revocation_and_retention_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let hash1 = sha256_bytes(b"token-gen-1");
+        let (c1, disc0) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":1,"app_path":"/Applications/Claude.app"}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(disc0, 0);
+        assert_eq!(c1.revoked_at, None);
+
+        store
+            .open_management_connection(
+                "c_11111111111111111111111111111111",
+                "claude-desktop",
+                Some("v_11111111111111111111111111111111"),
+                2_000,
+            )
+            .unwrap();
+        let listed = store.list_management_clients_with_active_counts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, 1);
+
+        // Re-pairing invalidates active connections and rotates credential hash.
+        let hash2 = sha256_bytes(b"token-gen-2");
+        let (c2, disc1) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":1,"app_path":"/Applications/Claude.app"}"#,
+                &hash2,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(disc1, 1);
+        assert_eq!(c2.credential_hash, hash2);
+
+        store
+            .open_management_connection(
+                "c_22222222222222222222222222222222",
+                "claude-desktop",
+                Some("v_22222222222222222222222222222222"),
+                4_000,
+            )
+            .unwrap();
+        let (rev_at, rev_disc) = store
+            .revoke_management_client("claude-desktop", 5_000)
+            .unwrap();
+        assert_eq!(rev_at, 5_000);
+        assert_eq!(rev_disc, 1);
+
+        // Before conn 1's 30-day retention cutoff (disconnected at 3_000) -> 0 rows expire.
+        let r_early = store
+            .run_cleanup(3_000 + RETENTION_ENDED_INSTANCE_MS - 1)
+            .unwrap();
+        assert_eq!(r_early.expired_management_connections, 0);
+        assert_eq!(r_early.expired_management_clients, 0);
+
+        // Between conn 1 (3_000) and conn 2/client (5_000) -> only conn 1 expires; client stays.
+        let r_mid = store
+            .run_cleanup(5_000 + RETENTION_ENDED_INSTANCE_MS - 1)
+            .unwrap();
+        assert_eq!(r_mid.expired_management_connections, 1);
+        assert_eq!(r_mid.expired_management_clients, 0);
+
+        // After conn 2 & client 30-day cutoff -> remaining connection and revoked client expire.
+        let r_late = store
+            .run_cleanup(5_000 + RETENTION_ENDED_INSTANCE_MS + 1)
+            .unwrap();
+        assert_eq!(r_late.expired_management_connections, 1);
+        assert_eq!(r_late.expired_management_clients, 1);
+        assert!(
+            store
+                .get_management_client("claude-desktop")
+                .unwrap()
+                .is_none()
         );
     }
 }

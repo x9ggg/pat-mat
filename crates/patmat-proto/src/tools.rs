@@ -257,6 +257,82 @@ pub fn ordinary_mcp_tools() -> Value {
     ])
 }
 
+/// Phase 1 management MCP tools (rulings Q23, Issue #11 AC3):
+/// Strictly exposes ONLY `list_agents`, `ask_agent`, and `get_result`.
+/// Phase 3 controls (tell, read_screen, send_message, spawn_main, interrupt, answer_dialog,
+/// rename, dismiss/kill) are deliberately omitted.
+pub fn management_mcp_tools() -> Value {
+    json!([
+        {
+            "name": "list_agents",
+            "description": "Discover live agents across local workspace sessions (herdr sessions and the Herdr app) with session-qualified addresses and instance selectors.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        },
+        {
+            "name": "ask_agent",
+            "description": "Ask a disambiguated live agent across local workspace sessions. Async by default (returns ask id) or optionally waits up to wait_seconds for the final reply.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject (auto-summarized from body when omitted)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Self-contained Markdown request in the user's language."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the final reply (0 = async default, max 3600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "get_result",
+            "description": "Query the current or historical status and final reply of an ask by id or operation_id across sessions, with optional bounded waiting.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original ask id returned by ask_agent."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Client operation_id when the ask id was not received due to an interrupted request."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the final reply (0 = immediate read, max 3600)."
+                    }
+                }
+            }
+        }
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +394,23 @@ mod tests {
             "boolean"
         );
         assert_eq!(reply["inputSchema"]["properties"]["to"]["type"], "string");
+    }
+
+    #[test]
+    fn management_tools_are_strictly_phase_1_three_tool_surface() {
+        let tools = management_mcp_tools();
+        let arr = tools.as_array().unwrap();
+        let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["list_agents", "ask_agent", "get_result"]);
+        for t in arr {
+            assert_eq!(t["inputSchema"]["type"], "object");
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        }
+        let ask = arr.iter().find(|t| t["name"] == "ask_agent").unwrap();
+        assert_eq!(ask["inputSchema"]["required"], json!(["to", "body"]));
+        assert_eq!(
+            ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
     }
 }

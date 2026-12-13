@@ -27,8 +27,8 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_proto::{
-    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ReplyArgs,
-    SpawnArgs, TellArgs, ordinary_mcp_tools, rpc_code,
+    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
+    ReplyArgs, SpawnArgs, TellArgs, management_mcp_tools, ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
@@ -38,6 +38,10 @@ use crate::cli::{
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
+use crate::manage::{
+    DesktopMcpSession, call_desktop_ask_agent, call_desktop_get_result, call_desktop_list_agents,
+    desktop_mcp_is_authorized, format_list_agents_text, format_manage_ask_line,
+};
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
 
 /// Default and supported MCP protocol versions (rulings Q20).
@@ -64,10 +68,14 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "doctor",
 ];
 
-/// Operating mode for the MCP stdio server (extensible by #11 for `--manage --client <id>`).
+/// Known Phase 1 management tools matching `patmat_proto::management_mcp_tools()` 1-to-1 (Q23).
+pub const MANAGEMENT_TOOL_NAMES: &[&str] = &["list_agents", "ask_agent", "get_result"];
+
+/// Operating mode for the MCP stdio server (rulings Q13, Q22, Q23).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpMode {
     Ordinary,
+    Management { client_id: String },
 }
 
 /// Canonical tool execution result rendered into MCP `content[].text`, `isError`, and
@@ -282,6 +290,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     let log_path = std::env::var("PATMAT_MCP_LOG").ok();
     let sink = Arc::new(StdoutSink::new(log_path));
     let inflight = Arc::new(InFlightWaits::default());
+    let mut mgmt_session: Option<DesktopMcpSession> = None;
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
     let stdin = io::stdin();
@@ -341,7 +350,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
 
         match method {
             Some("initialize") => {
-                let resp = handle_initialize(id, &params);
+                let resp = handle_initialize(&mode, id, &params);
                 if !sink.send(
                     &resp,
                     "initialize",
@@ -371,7 +380,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                 }
             }
             Some("tools/list") => {
-                let resp = handle_tools_list(&mode, id);
+                let resp = handle_tools_list(&mode, &mut mgmt_session, id);
                 if !sink.send(
                     &resp,
                     "tools/list",
@@ -384,7 +393,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                 }
             }
             Some("tools/call") => {
-                match prepare_tool_call(&mode, &params) {
+                match prepare_tool_call(&mode, &mut mgmt_session, &params) {
                     PreparedCall::RpcError { code, message, tag } => {
                         let resp = json!({
                             "jsonrpc": "2.0",
@@ -417,8 +426,14 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                         }
                     }
                     PreparedCall::Sync(call) => {
-                        let log_method = format!("tools/call:{}", call.name);
-                        let outcome = execute_ordinary_tool(call, None);
+                        let log_method = format!("tools/call:{}", call.name());
+                        let outcome = execute_tool_call(call, None);
+                        if matches!(
+                            outcome.error_code.as_deref(),
+                            Some("credential_revoked" | "auth_denied")
+                        ) {
+                            mgmt_session = None;
+                        }
                         let resp = outcome.to_rpc_response(id);
                         if !sink.send(
                             &resp,
@@ -437,7 +452,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                             Ok(t) => t,
                             Err(err) => {
                                 let outcome = ToolOutcome::err(&err);
-                                let log_method = format!("tools/call:{}", call.name);
+                                let log_method = format!("tools/call:{}", call.name());
                                 let resp = outcome.to_rpc_response(id);
                                 if !sink.send(
                                     &resp,
@@ -462,8 +477,8 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                             thread::Builder::new()
                                 .name("mcp-wait".into())
                                 .spawn(move || {
-                                    let log_method = format!("tools/call:{}", call.name);
-                                    let outcome = execute_ordinary_tool(call, Some(&token));
+                                    let log_method = format!("tools/call:{}", call.name());
+                                    let outcome = execute_tool_call(call, Some(&token));
                                     inflight_c.unregister(&worker_key);
                                     // Per MCP 2025-06-18, do not emit a response for a cancelled request.
                                     if token.is_cancelled() {
@@ -525,6 +540,7 @@ pub fn run_stdio(mode: McpMode) -> i32 {
     for h in workers {
         let _ = h.join();
     }
+    drop(mgmt_session);
 
     0
 }
@@ -584,7 +600,7 @@ fn canonical_id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
-fn handle_initialize(id: Value, params: &Value) -> Value {
+fn handle_initialize(mode: &McpMode, id: Value, params: &Value) -> Value {
     let requested = params
         .as_object()
         .and_then(|p| p.get("protocolVersion"))
@@ -593,6 +609,17 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
         .filter(|v| SUPPORTED_MCP_VERSIONS.contains(v))
         .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
 
+    let (server_name, instructions) = match mode {
+        McpMode::Ordinary => (
+            "patmat",
+            "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool.",
+        ),
+        McpMode::Management { .. } => (
+            "patmat-manage",
+            "pat&mat management entry: discover live agents across local workspace sessions with list_agents, ask a disambiguated target with ask_agent, and retrieve results by id with get_result.",
+        ),
+    };
+
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -600,15 +627,19 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
             "protocolVersion": negotiated,
             "capabilities": { "tools": {} },
             "serverInfo": {
-                "name": "patmat",
+                "name": server_name,
                 "version": VERSION,
             },
-            "instructions": "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool."
+            "instructions": instructions
         }
     })
 }
 
-fn handle_tools_list(mode: &McpMode, id: Value) -> Value {
+fn handle_tools_list(
+    mode: &McpMode,
+    mgmt_session: &mut Option<DesktopMcpSession>,
+    id: Value,
+) -> Value {
     let tools = match mode {
         McpMode::Ordinary => {
             // Outside herdr and the Herdr app (or nested HERDR_ENV=1 without HERDR_PANE_ID),
@@ -617,6 +648,26 @@ fn handle_tools_list(mode: &McpMode, id: Value) -> Value {
                 ordinary_mcp_tools()
             } else {
                 json!([])
+            }
+        }
+        McpMode::Management { client_id } => {
+            // Q22 L2072 & L2093: Expose management tools ONLY when this desktop client has a
+            // verified paired credential, valid desktop origin, and has not been revoked.
+            if let Some(ref sess) = *mgmt_session {
+                if desktop_mcp_is_authorized(sess) {
+                    management_mcp_tools()
+                } else {
+                    *mgmt_session = None;
+                    json!([])
+                }
+            } else {
+                match DesktopMcpSession::connect(client_id) {
+                    Ok(sess) => {
+                        *mgmt_session = Some(sess);
+                        management_mcp_tools()
+                    }
+                    Err(_) => json!([]),
+                }
             }
         }
     };
@@ -637,14 +688,40 @@ enum PreparedCall {
         tool_name: String,
         outcome: ToolOutcome,
     },
-    Sync(OrdinaryToolCall),
-    AsyncWait(OrdinaryToolCall),
+    Sync(ToolCall),
+    AsyncWait(ToolCall),
+}
+
+enum ToolCall {
+    Ordinary(OrdinaryToolCall),
+    Management(ManagementToolCall),
+}
+
+impl ToolCall {
+    fn name(&self) -> &'static str {
+        match self {
+            ToolCall::Ordinary(c) => c.name,
+            ToolCall::Management(c) => c.name,
+        }
+    }
 }
 
 struct OrdinaryToolCall {
     name: &'static str,
     thread_override: Option<String>,
     parsed: ParsedTool,
+}
+
+struct ManagementToolCall {
+    name: &'static str,
+    auth: ManagementAuth,
+    parsed: ParsedManagementTool,
+}
+
+enum ParsedManagementTool {
+    ListAgents,
+    AskAgent { args: AskArgs, wait_seconds: u64 },
+    GetResult(GetResultArgs),
 }
 
 enum ParsedTool {
@@ -671,7 +748,30 @@ fn extract_codex_thread_id(params: &Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn prepare_tool_call(_mode: &McpMode, params: &Value) -> PreparedCall {
+/// Extract an optional per-call client-supplied conversation key from `_meta` for desktop
+/// management MCP calls (never cached across calls; hashed/scoped by daemon per Q23).
+fn extract_management_conversation_key(params: &Map<String, Value>) -> Option<String> {
+    if let Some(tid) = extract_codex_thread_id(params) {
+        return Some(tid);
+    }
+    let meta = params.get("_meta").and_then(Value::as_object)?;
+    for key in ["conversation_id", "session_id", "thread_id"] {
+        if let Some(val) = meta
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn prepare_tool_call(
+    mode: &McpMode,
+    mgmt_session: &mut Option<DesktopMcpSession>,
+    params: &Value,
+) -> PreparedCall {
     let Some(params_obj) = params.as_object() else {
         let err = PatmatError::new(
             ErrorCode::InvalidArgument,
@@ -691,6 +791,94 @@ fn prepare_tool_call(_mode: &McpMode, params: &Value) -> PreparedCall {
             tag: "unknown_tool",
         };
     };
+
+    match mode {
+        McpMode::Management { client_id } => {
+            prepare_management_tool_call(client_id, mgmt_session, name_str, params_obj)
+        }
+        McpMode::Ordinary => prepare_ordinary_tool_call(name_str, params_obj),
+    }
+}
+
+fn prepare_management_tool_call(
+    client_id: &str,
+    mgmt_session: &mut Option<DesktopMcpSession>,
+    name_str: &str,
+    params_obj: &Map<String, Value>,
+) -> PreparedCall {
+    let Some(&tool_name) = MANAGEMENT_TOOL_NAMES.iter().find(|&&n| n == name_str) else {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    };
+
+    let args_map = match params_obj.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "invalid arguments: expected an object",
+            )
+            .with_stage("input");
+            return PreparedCall::ImmediateOutcome {
+                tool_name: tool_name.into(),
+                outcome: ToolOutcome::err(&err),
+            };
+        }
+    };
+
+    let parsed = match parse_management_tool_arguments(tool_name, args_map) {
+        Ok(p) => p,
+        Err(err) => {
+            return PreparedCall::ImmediateOutcome {
+                tool_name: tool_name.into(),
+                outcome: ToolOutcome::err(&err),
+            };
+        }
+    };
+
+    // Establish or verify authenticated desktop session BEFORE executing any management tool.
+    if mgmt_session.is_none() {
+        match DesktopMcpSession::connect(client_id) {
+            Ok(sess) => *mgmt_session = Some(sess),
+            Err(err) => {
+                return PreparedCall::ImmediateOutcome {
+                    tool_name: tool_name.into(),
+                    outcome: ToolOutcome::err(&err),
+                };
+            }
+        }
+    }
+    let conv_key = extract_management_conversation_key(params_obj);
+    let auth = mgmt_session
+        .as_ref()
+        .expect("management session established above")
+        .auth_for_call(conv_key);
+
+    let is_wait = matches!(
+        parsed,
+        ParsedManagementTool::AskAgent { wait_seconds, .. } if wait_seconds > 0
+    ) || matches!(
+        parsed,
+        ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
+    );
+
+    let call = ToolCall::Management(ManagementToolCall {
+        name: tool_name,
+        auth,
+        parsed,
+    });
+    if is_wait {
+        PreparedCall::AsyncWait(call)
+    } else {
+        PreparedCall::Sync(call)
+    }
+}
+
+fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -> PreparedCall {
     let Some(&tool_name) = ORDINARY_TOOL_NAMES.iter().find(|&&n| n == name_str) else {
         return PreparedCall::RpcError {
             code: rpc_code::INVALID_PARAMS,
@@ -744,11 +932,11 @@ fn prepare_tool_call(_mode: &McpMode, params: &Value) -> PreparedCall {
         ParsedTool::GetResult(ref a) if a.wait_seconds > 0
     );
 
-    let call = OrdinaryToolCall {
+    let call = ToolCall::Ordinary(OrdinaryToolCall {
         name: tool_name,
         thread_override,
         parsed,
-    };
+    });
 
     if is_wait {
         PreparedCall::AsyncWait(call)
@@ -1248,6 +1436,162 @@ fn parse_tool_arguments(
     }
 }
 
+fn parse_management_tool_arguments(
+    tool_name: &'static str,
+    map: Map<String, Value>,
+) -> Result<ParsedManagementTool, PatmatError> {
+    match tool_name {
+        "list_agents" => {
+            if let Some((k, _)) = map.into_iter().next() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("list_agents: unknown argument {k}"),
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedManagementTool::ListAgents)
+        }
+        "ask_agent" => {
+            let mut to: Option<String> = None;
+            let mut subject: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut wait_seconds: u64 = 0;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask_agent requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "subject" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => subject = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask_agent: subject must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "body" => match v.as_str() {
+                        Some(s) => body = Some(s.to_string()),
+                        None => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask_agent requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("ask_agent", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("ask_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "ask_agent requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(body) = body else {
+                return Err(
+                    PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
+                );
+            };
+            Ok(ParsedManagementTool::AskAgent {
+                args: AskArgs { to, subject, body },
+                wait_seconds,
+            })
+        }
+        "get_result" => match parse_tool_arguments("get_result", map)? {
+            ParsedTool::GetResult(args) => Ok(ParsedManagementTool::GetResult(args)),
+            _ => unreachable!(),
+        },
+        _ => Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("unknown management tool {tool_name}"),
+        )),
+    }
+}
+
+fn execute_tool_call(call: ToolCall, cancel: Option<&CancelToken>) -> ToolOutcome {
+    match call {
+        ToolCall::Ordinary(c) => execute_ordinary_tool(c, cancel),
+        ToolCall::Management(c) => execute_management_tool(c, cancel),
+    }
+}
+
+fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken>) -> ToolOutcome {
+    match call.parsed {
+        ParsedManagementTool::ListAgents => match call_desktop_list_agents(call.auth) {
+            Ok(res) => {
+                let text = format_list_agents_text(&res);
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, Vec::new())
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedManagementTool::AskAgent { args, wait_seconds } => {
+            let ask_res = match call_desktop_ask_agent(call.auth.clone(), args) {
+                Ok(r) => r,
+                Err(err) => return ToolOutcome::err(&err),
+            };
+            if wait_seconds == 0 {
+                let text = format_manage_ask_line(&ask_res);
+                let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                return ToolOutcome::ok(text, data, Vec::new());
+            }
+            let get_args = GetResultArgs {
+                id: Some(ask_res.record.id.clone()),
+                operation_id: None,
+                wait_seconds,
+            };
+            run_mcp_manage_get_result(call.auth, get_args, cancel)
+        }
+        ParsedManagementTool::GetResult(args) => run_mcp_manage_get_result(call.auth, args, cancel),
+    }
+}
+
+fn run_mcp_manage_get_result(
+    auth: ManagementAuth,
+    args: GetResultArgs,
+    cancel: Option<&CancelToken>,
+) -> ToolOutcome {
+    match call_desktop_get_result(auth, args, cancel) {
+        CancellableCall::Ok(res) => {
+            let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
+            match res.error {
+                None => ToolOutcome::ok(res.record.render_text(), data, Vec::new()),
+                Some(err) => {
+                    let err = err.normalized();
+                    let text = format!("{}\n{}", res.record.render_text(), err.cli_text());
+                    ToolOutcome::err_with_data(text, data, &err)
+                }
+            }
+        }
+        CancellableCall::Err(err) => ToolOutcome::err(&err),
+        CancellableCall::Cancelled => ToolOutcome::err(
+            &PatmatError::new(ErrorCode::IpcError, "wait cancelled by client").with_stage("wait"),
+        ),
+    }
+}
+
 fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -> ToolOutcome {
     match call.parsed {
         ParsedTool::Who { as_json } => match fetch_who(ClientKind::Mcp, call.thread_override) {
@@ -1384,6 +1728,21 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         let mut mcp_names: Vec<&str> = ORDINARY_TOOL_NAMES.to_vec();
+        reg_names.sort_unstable();
+        mcp_names.sort_unstable();
+        assert_eq!(reg_names, mcp_names);
+    }
+
+    #[test]
+    fn management_tool_names_match_shared_registry_one_to_one() {
+        let tools = management_mcp_tools();
+        let mut reg_names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let mut mcp_names: Vec<&str> = MANAGEMENT_TOOL_NAMES.to_vec();
         reg_names.sort_unstable();
         mcp_names.sort_unstable();
         assert_eq!(reg_names, mcp_names);

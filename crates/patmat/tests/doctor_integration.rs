@@ -255,21 +255,24 @@ fn doctor_reports_delivery_unknown_and_management_clients_and_matches_mcp_errors
     // record into state.sqlite3, then restart via `doctor --json` to verify distinct presentation.
     sb.stop_daemon();
     {
-        let now = 1_700_000_000_000i64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
         let store = Store::open(&sb.state_dir, now).unwrap();
         let conn = store.connection();
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "INSERT INTO workspace_sessions (session_id, host, session_name, endpoint, host_generation, last_seen_at)
-             VALUES ('ws_00000000000000000000000000000001', 'herdr', 'default', 'default', 'gen1', 1700000000000);
+             VALUES ('ws_00000000000000000000000000000001', 'herdr', 'default', 'default', 'gen1', {now});
              INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
-             VALUES ('i_00000000000000000000000000000001', 'ws_00000000000000000000000000000001', 'w1:p2', 'codex', 'host_session', 's1', 'db', 1700000000000, 1700000000000, NULL);
+             VALUES ('i_00000000000000000000000000000001', 'ws_00000000000000000000000000000001', 'w1:p2', 'codex', 'host_session', 's1', 'db', {now}, {now}, NULL);
              INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
-             VALUES ('op_00000000000000000000000000000001', 'i_00000000000000000000000000000001', 'ask', 'abcd', 'unknown', 'web-00000000000000000000000000000001', NULL, 1700000000000, 1700000000000);
+             VALUES ('op_00000000000000000000000000000001', 'i_00000000000000000000000000000001', 'ask', 'abcd', 'unknown', 'web-00000000000000000000000000000001', NULL, {now}, {now});
              INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
-             VALUES ('web-00000000000000000000000000000001', 'op_00000000000000000000000000000001', 'ask', 'i_00000000000000000000000000000001', 'unknown', 'interrupted_during_send', NULL, 1700000000000, 1700000000000);
+             VALUES ('web-00000000000000000000000000000001', 'op_00000000000000000000000000000001', 'ask', 'i_00000000000000000000000000000001', 'unknown', 'interrupted_during_send', NULL, {now}, {now});
              INSERT INTO management_clients (client_id, client_type, display_name, origin_requirement, credential_hash, paired_at, revoked_at, last_used_at)
-             VALUES ('claude-desktop', 'desktop', 'Claude Desktop', 'req', X'DEADBEEF', 1700000000000, 1700000000000, NULL);",
-        )
+             VALUES ('claude-desktop', 'desktop', 'Claude Desktop', 'req', X'DEADBEEF', {now}, {now}, NULL);"
+        ))
         .unwrap();
     }
 

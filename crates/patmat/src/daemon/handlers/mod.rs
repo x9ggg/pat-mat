@@ -10,6 +10,7 @@ pub mod control;
 pub mod dismiss;
 pub mod doctor;
 pub mod get_result;
+pub mod manage;
 pub mod reply;
 pub mod spawn;
 pub mod tell;
@@ -18,7 +19,7 @@ pub mod who;
 use std::os::unix::io::RawFd;
 
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_proto::{Method, RpcError, RpcRequest, RpcResponse, rpc_code};
+use patmat_proto::{ClientKind, Method, RpcError, RpcRequest, RpcResponse, rpc_code};
 
 use crate::daemon::state::DaemonState;
 use crate::sys::PeerCreds;
@@ -26,6 +27,8 @@ use crate::sys::PeerCreds;
 /// Dispatch a post-`hello` RPC request to the owning handler module.
 pub fn dispatch(
     state: &DaemonState,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
     peer: PeerCreds,
     peer_fd: RawFd,
     req: RpcRequest,
@@ -52,13 +55,45 @@ pub fn dispatch(
         Method::Card => card::handle_card(state, peer, req.params),
         Method::Ask => ask::handle_ask(state, peer, req.params),
         Method::Reply => reply::handle_reply(state, peer, req.params),
-        Method::GetResult => get_result::handle_get_result(state, peer, peer_fd, req.params),
+        Method::GetResult => {
+            if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
+                || req.params.get("auth").is_some()
+            {
+                manage::handle_manage_get_result(
+                    state,
+                    client_kind,
+                    ipc_conn_id,
+                    peer,
+                    peer_fd,
+                    req.params,
+                )
+            } else {
+                get_result::handle_get_result(state, peer, peer_fd, req.params)
+            }
+        }
         Method::Tell => tell::handle_tell(state, peer, req.params),
         Method::Spawn => spawn::handle_spawn(state, peer, req.params),
         Method::Dismiss => dismiss::handle_dismiss(state, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, peer, req.params),
+        Method::ManageAuthorize => {
+            manage::handle_manage_authorize(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManagePair => {
+            manage::handle_manage_pair(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManageConnections => {
+            manage::handle_manage_connections(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManageRevoke => {
+            manage::handle_manage_revoke(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ListAgents => {
+            manage::handle_list_agents(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::AskAgent => {
+            manage::handle_ask_agent(state, client_kind, ipc_conn_id, peer, req.params)
+        }
         // Downstream Phase 1 tickets register their handlers here:
-        //   #11: Method::Manage*, Method::ListAgents, Method::AskAgent
         //   #13: Method::Selftest
         _ => Err(RpcError::application(
             &PatmatError::new(

@@ -38,6 +38,8 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           start another CLI as a sub-agent: on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
   patmat dismiss <full name> [--force]    close a sub-agent you started
+  patmat manage <who|ask|result|pair|connections|revoke>
+                                          explicit cross-session management CLI (works in plain terminals and inside Herdr)
   patmat install                          install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat uninstall                        remove links, card pointers, MCP entry, and cards mod added by patmat install
   patmat pointer                          print the card pointer, for adding by hand to other CLIs' global instruction files
@@ -158,6 +160,14 @@ cmd_dismiss() {
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" dismiss "$@"
+}
+
+cmd_manage() {
+  # Explicit cross-session management CLI (#11; rulings Q21, Q22, Q23).
+  # Works in plain terminals and inside Herdr without borrowing terminal identity.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" manage "$@"
 }
 
 cmd_mcp() {
@@ -694,6 +704,7 @@ main() {
     tell) cmd_tell "$@" ;;
     spawn) cmd_spawn "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
+    manage) cmd_manage "$@" ;;
     mcp) cmd_mcp "$@" ;;
     install) cmd_install "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
