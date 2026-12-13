@@ -17,10 +17,13 @@ use patmat_core::evidence::DeliveryState;
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
 use patmat_host::{CardPatch, Envelope, HostAddress, VerifiedInstance};
-use patmat_proto::{OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code};
+use patmat_proto::{
+    ClientKind, OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code,
+};
 use patmat_store::{InstanceRecord, NoticeAdmission};
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -31,7 +34,12 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
-pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Result<Value, RpcError> {
+pub fn handle_tell(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    peer: PeerCreds,
+    params: Value,
+) -> Result<Value, RpcError> {
     let parsed: OrdinaryParams<TellArgs> = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
@@ -84,9 +92,11 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
     let adapter = state.adapter(host_kind);
 
     // 2. Verify caller identity & require verified incarnation (board #43 Q1).
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let Some(caller_pane) = caller.pane_id.clone() else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -175,9 +185,10 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
     }
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite.
-    let roster = adapter
+    let host_roster = adapter
         .roster(&caller.session, now)
         .map_err(|e| RpcError::application(&e))?;
+    let roster = dsh::augment_roster(state, &caller.session, host_roster);
 
     let (caller_inst, inst_by_pane): (InstanceRecord, HashMap<String, InstanceRecord>) = {
         let mut store = state.store();
@@ -305,31 +316,31 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     // 8. Live target re-inspection immediately before Transaction A (catch replacement/exit/blocked).
-    let fresh_target = adapter
-        .inspect(
-            &HostAddress {
-                session: caller.session.clone(),
-                pane_id: target_host_agent.pane_id.clone(),
-            },
-            now,
-        )
-        .map_err(|e| {
-            let mapped = if e.code == ErrorCode::TargetNotFound {
-                PatmatError::new(
-                    ErrorCode::StaleInstance,
-                    format!(
-                        "{} (pane {}) is no longer live; the message was not delivered.",
-                        parsed.args.to, target_host_agent.pane_id
-                    ),
-                )
-                .with_stage("delivery")
-                .with_host(host_kind.as_str())
-                .with_target(&parsed.args.to)
-            } else {
-                e
-            };
-            RpcError::application(&mapped)
-        })?;
+    let target_addr = HostAddress {
+        session: caller.session.clone(),
+        pane_id: target_host_agent.pane_id.clone(),
+    };
+    let fresh_target = match dsh::inspect_if_dsh(state, &target_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&target_addr, now),
+    }
+    .map_err(|e| {
+        let mapped = if e.code == ErrorCode::TargetNotFound {
+            PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{} (pane {}) is no longer live; the message was not delivered.",
+                    parsed.args.to, target_host_agent.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&parsed.args.to)
+        } else {
+            e
+        };
+        RpcError::application(&mapped)
+    })?;
 
     if !fresh_target.delivery_eligible {
         return Err(RpcError::application(
@@ -505,7 +516,8 @@ pub fn handle_tell(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
         target_label: target_display.clone(),
     };
 
-    let delivery_evidence = match adapter.deliver(&verified_target, &envelope) {
+    let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
+    {
         Ok(ev) => ev,
         Err(err) => {
             let err = err

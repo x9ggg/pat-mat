@@ -15,6 +15,7 @@ use patmat_host::herdr::HerdrAdapter;
 use patmat_host::process::{HostExecEnv, MAX_HOST_SUBPROCESSES, SubprocessLimiter};
 use patmat_store::Store;
 
+use crate::daemon::dsh::DshManager;
 use crate::daemon::handlers::manage::ManagementRuntime;
 use crate::paths::RuntimePaths;
 
@@ -192,6 +193,7 @@ pub struct DaemonState {
     pub instance_locks: InstanceLockTable,
     pub waiters: WaiterRegistry,
     pub management: ManagementRuntime,
+    pub dsh: DshManager,
     pub next_ipc_conn_id: AtomicU64,
     pub active_connections: AtomicUsize,
     pub active_waiters: AtomicUsize,
@@ -221,6 +223,7 @@ impl DaemonState {
             instance_locks: InstanceLockTable::default(),
             waiters: WaiterRegistry::default(),
             management: ManagementRuntime::default(),
+            dsh: DshManager::new(),
             next_ipc_conn_id: AtomicU64::new(1),
             active_connections: AtomicUsize::new(0),
             active_waiters: AtomicUsize::new(0),

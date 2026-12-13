@@ -16,12 +16,13 @@ use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_host::{CardPatch, Envelope, HostAddress, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{
-    AskFromInfo, AskToInfo, OrdinaryParams, ReplyArgs, ReplyInfo, ReplyResult, RequestRecord,
-    RpcError, rpc_code,
+    AskFromInfo, AskToInfo, ClientKind, OrdinaryParams, ReplyArgs, ReplyInfo, ReplyResult,
+    RequestRecord, RpcError, rpc_code,
 };
 use patmat_store::{CommitReplyParams, InstanceRecord, PersistedAskRecord, ReplyCommitOutcome};
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -34,6 +35,7 @@ impl Drop for MutationGuard<'_> {
 
 pub fn handle_reply(
     state: &DaemonState,
+    client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -94,9 +96,11 @@ pub fn handle_reply(
     let adapter = state.adapter(host_kind);
 
     // 2. Verify caller identity & require verified incarnation (rulings Q11, Q12, Q15).
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let Some(caller_pane) = caller.pane_id.clone() else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -195,9 +199,10 @@ pub fn handle_reply(
 
     // Fetch fresh same-session roster for reconciling caller & validating optional legacy target.
     // Ruling #82 §②: verify caller consistency against fresh roster and reconcile caller ONCE.
-    let roster = adapter
+    let host_roster = adapter
         .roster(&caller.session, now)
         .map_err(|e| RpcError::application(&e))?;
+    let roster = dsh::augment_roster(state, &caller.session, host_roster);
     if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
         if fresh_caller.kind != caller_agent.kind
             || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
@@ -550,13 +555,14 @@ fn attempt_agent_notification(
     let req_adapter = state.adapter(orig_session.host);
 
     // Revalidate the recorded original requester instance BEFORE claiming/delivering (Q18).
-    let fresh_asker = match req_adapter.inspect(
-        &HostAddress {
-            session: req_ws.clone(),
-            pane_id: req_pane.to_string(),
-        },
-        now_utc_ms(),
-    ) {
+    let asker_addr = HostAddress {
+        session: req_ws.clone(),
+        pane_id: req_pane.to_string(),
+    };
+    let fresh_asker = match match dsh::inspect_if_dsh(state, &asker_addr) {
+        Some(res) => res,
+        None => req_adapter.inspect(&asker_addr, now_utc_ms()),
+    } {
         Ok(a) => a,
         Err(e) => {
             let reason = if e.code == ErrorCode::TargetNotFound {
@@ -659,35 +665,36 @@ fn attempt_agent_notification(
     };
 
     // External host delivery ONCE (no SQLite lock held, never auto-retried).
-    let (notif_state, err_code, detail) = match req_adapter.deliver(&verified_asker, &envelope) {
-        Ok(ev) => {
-            let class = ev.classification;
-            match class.delivery {
-                DeliveryState::Delivered => (NotificationState::Delivered, None, None),
-                DeliveryState::Failed => (
-                    NotificationState::Failed,
-                    class
-                        .error_code
-                        .map(|c| c.as_str().to_string())
-                        .or(class.host_code),
-                    Some(class.message),
-                ),
-                _ => (
-                    NotificationState::Unknown,
-                    class
-                        .error_code
-                        .map(|c| c.as_str().to_string())
-                        .or(class.host_code),
-                    Some(class.message),
-                ),
+    let (notif_state, err_code, detail) =
+        match dsh::deliver_or_host(state, req_adapter, &verified_asker, &envelope) {
+            Ok(ev) => {
+                let class = ev.classification;
+                match class.delivery {
+                    DeliveryState::Delivered => (NotificationState::Delivered, None, None),
+                    DeliveryState::Failed => (
+                        NotificationState::Failed,
+                        class
+                            .error_code
+                            .map(|c| c.as_str().to_string())
+                            .or(class.host_code),
+                        Some(class.message),
+                    ),
+                    _ => (
+                        NotificationState::Unknown,
+                        class
+                            .error_code
+                            .map(|c| c.as_str().to_string())
+                            .or(class.host_code),
+                        Some(class.message),
+                    ),
+                }
             }
-        }
-        Err(e) => (
-            NotificationState::Failed,
-            Some(e.code.as_str().to_string()),
-            Some(e.message),
-        ),
-    };
+            Err(e) => (
+                NotificationState::Failed,
+                Some(e.code.as_str().to_string()),
+                Some(e.message),
+            ),
+        };
 
     {
         let mut store = state.store();

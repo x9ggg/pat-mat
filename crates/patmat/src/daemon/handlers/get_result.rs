@@ -13,11 +13,13 @@ use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{GUIDANCE_FAILED, GUIDANCE_UNKNOWN};
 use patmat_core::ids::{IdKind, is_id, is_legacy_ask_id, validate_opaque_id};
 use patmat_proto::{
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, RpcError, rpc_code,
+    ClientKind, GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, RpcError,
+    rpc_code,
 };
 use patmat_store::PersistedAskRecord;
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
@@ -26,6 +28,7 @@ const WAIT_POLL_SLICE: Duration = Duration::from_millis(100);
 
 pub fn handle_get_result(
     state: &DaemonState,
+    client_kind: ClientKind,
     peer: PeerCreds,
     peer_fd: RawFd,
     params: Value,
@@ -101,9 +104,11 @@ pub fn handle_get_result(
     // 1. Verify ordinary caller identity (read-only: never mutates host metadata or cards).
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let Some(caller_pane) = caller.pane_id.clone() else {
         return Err(RpcError::application(
             &PatmatError::new(

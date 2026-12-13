@@ -15,10 +15,13 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id};
 use patmat_host::{CardPatch, VerifiedInstance};
-use patmat_proto::{CardArgs, CardResult, OrdinaryParams, RpcError, SessionSummary, rpc_code};
+use patmat_proto::{
+    CardArgs, CardResult, ClientKind, OrdinaryParams, RpcError, SessionSummary, rpc_code,
+};
 use patmat_store::OperationReservation;
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -29,7 +32,12 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
-pub fn handle_card(state: &DaemonState, peer: PeerCreds, params: Value) -> Result<Value, RpcError> {
+pub fn handle_card(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    peer: PeerCreds,
+    params: Value,
+) -> Result<Value, RpcError> {
     let parsed: OrdinaryParams<CardArgs> = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
@@ -104,9 +112,11 @@ pub fn handle_card(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
     let adapter = state.adapter(host_kind);
 
     // 2. Verify caller identity & require verified incarnation (board #43 Q1).
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let Some(caller_pane) = caller.pane_id.clone() else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -196,13 +206,17 @@ pub fn handle_card(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
     }
 
     // 6. Revalidate live caller instance immediately before mutating host metadata.
-    let fresh = match adapter.identify_caller(&parsed.caller, peer.pid, now) {
-        Ok(c) => c,
-        Err(e) => {
-            finish_card_error(state, op_id, "failed", &e, now);
-            return Err(RpcError::application(&e));
-        }
-    };
+    let fresh =
+        match match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+            Some(res) => res,
+            None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+        } {
+            Ok(c) => c,
+            Err(e) => {
+                finish_card_error(state, op_id, "failed", &e, now);
+                return Err(RpcError::application(&e));
+            }
+        };
     let same_live = fresh.pane_id.as_deref() == Some(caller_pane.as_str())
         && fresh.agent.as_ref().is_some_and(|a| {
             a.kind == caller_agent.kind && a.incarnation.as_ref() == Some(&caller_inc)
@@ -250,7 +264,10 @@ pub fn handle_card(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
         incarnation: caller_inc.clone(),
     };
 
-    let updated = match adapter.update_card(&verified, &patch) {
+    let updated = match match dsh::update_card_if_dsh(state, &verified, &patch) {
+        Some(res) => res,
+        None => adapter.update_card(&verified, &patch),
+    } {
         Ok(a) => a,
         Err(e) => {
             let definitive_failure = matches!(
