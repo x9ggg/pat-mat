@@ -282,8 +282,8 @@ async function handlePrompt(reqId, params) {
       return;
     }
 
-    // Selftest S1 prompt: real client calls MCP `ask`.
-    if (text.includes("Patmat selftest S1")) {
+    // Selftest S1 / S2 prompt: real client calls MCP `ask`.
+    if (text.includes("Patmat selftest S1") || text.includes("Patmat selftest S2")) {
       const toM = text.match(/to="([^"]+)"/);
       const subjM = text.match(/subject="([^"]+)"/);
       const bodyM = text.match(/body="([^"]+)"/);
@@ -296,6 +296,32 @@ async function handlePrompt(reqId, params) {
         sendUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: `ASK_RESULT:\n${out}\n` },
+        });
+      }
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    // Event 2 independent client re-query prompt (ruling #106 P0): call MCP `get_result`.
+    const rqMatch = text.match(/Independent re-query ([A-Za-z0-9_-]+)/);
+    if (rqMatch) {
+      const rqNonce = rqMatch[1];
+      const idM = text.match(/id="([^"]+)"/);
+      if (idM) {
+        const askId = idM[1];
+        const { text: out } = await runToolWithUpdates(`tc-requery-${reqId}`, "get_result", {
+          id: askId,
+          wait_seconds: 0,
+        });
+        const tokM = out.match(/(PM1R-[A-Za-z0-9_-]+)/);
+        const accM = out.match(/acceptance:\s*([a-z_]+)/);
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: `REQUERY_OK ${rqNonce} ${askId} ${tokM ? tokM[1] : ""} ${accM ? accM[1] : ""}\n`,
+          },
         });
       }
       inflight = false;
