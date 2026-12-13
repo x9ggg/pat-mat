@@ -439,11 +439,13 @@ int32_t patmat_sec_inspect_pid(
     }
 }
 
-// Verify an enclosing on-disk `.app` bundle with strict Apple Developer ID static validation and
-// extract its sealed `CFBundleIdentifier`, `signing_id`, `team_id`, `cdhash`, and signing flags.
+// Verify an on-disk code object (enclosing `.app` bundle OR bare Mach-O executable) with strict
+// Apple Developer ID static validation and extract its sealed `CFBundleIdentifier` (when bound),
+// `signing_id`, `team_id`, `cdhash`, and signing flags. Never aliases `signing_id` as `bundle_id`.
 // Returns 0 on full success, non-zero OSStatus on failure.
-int32_t patmat_sec_verify_static_bundle(
-    const char *bundle_path_utf8,
+static int32_t verify_static_code_dev_id(
+    const char *path_utf8,
+    const char *kind_label,
     char *bundle_id_out,
     size_t bundle_cap,
     char *signing_id_out,
@@ -466,14 +468,14 @@ int32_t patmat_sec_verify_static_bundle(
         }
         copy_cstr("", err_buf, err_cap);
 
-        if (!bundle_path_utf8 || bundle_path_utf8[0] == '\0') {
-            copy_cstr("bundle path is empty", err_buf, err_cap);
+        if (!path_utf8 || path_utf8[0] == '\0') {
+            copy_cstr("code path is empty", err_buf, err_cap);
             return -1;
         }
 
-        NSString *pathStr = [NSString stringWithUTF8String:bundle_path_utf8];
+        NSString *pathStr = [NSString stringWithUTF8String:path_utf8];
         if (!pathStr) {
-            copy_cstr("bundle path is not valid UTF-8", err_buf, err_cap);
+            copy_cstr("code path is not valid UTF-8", err_buf, err_cap);
             return -1;
         }
 
@@ -500,7 +502,7 @@ int32_t patmat_sec_verify_static_bundle(
         CFRelease(devIdReq);
         if (st != errSecSuccess) {
             CFRelease(staticCode);
-            copy_nsstring([NSString stringWithFormat:@"nested bundle failed static Developer ID validation (OSStatus %d)", (int)st], err_buf, err_cap);
+            copy_nsstring([NSString stringWithFormat:@"%s failed static Developer ID validation (OSStatus %d)", kind_label, (int)st], err_buf, err_cap);
             return (int32_t)st;
         }
 
@@ -529,6 +531,75 @@ int32_t patmat_sec_verify_static_bundle(
         CFRelease(staticCode);
         return 0;
     }
+}
+
+// Verify an enclosing on-disk `.app` bundle with strict Apple Developer ID static validation and
+// extract its sealed `CFBundleIdentifier`, `signing_id`, `team_id`, `cdhash`, and signing flags.
+// Returns 0 on full success, non-zero OSStatus on failure.
+int32_t patmat_sec_verify_static_bundle(
+    const char *bundle_path_utf8,
+    char *bundle_id_out,
+    size_t bundle_cap,
+    char *signing_id_out,
+    size_t signing_cap,
+    char *team_id_out,
+    size_t team_cap,
+    char *cdhash_out,
+    size_t cdhash_cap,
+    uint32_t *flags_out,
+    char *err_buf,
+    size_t err_cap
+) {
+    return verify_static_code_dev_id(
+        bundle_path_utf8,
+        "nested bundle",
+        bundle_id_out,
+        bundle_cap,
+        signing_id_out,
+        signing_cap,
+        team_id_out,
+        team_cap,
+        cdhash_out,
+        cdhash_cap,
+        flags_out,
+        err_buf,
+        err_cap
+    );
+}
+
+// Verify a bare on-disk Mach-O executable (e.g. `Contents/Helpers/disclaimer` or
+// `Contents/Resources/bin/language_server`) with strict Apple Developer ID static validation
+// without requiring `CFBundleIdentifier` or aliasing `signing_id` as `bundle_id`.
+// Returns 0 on full success, non-zero OSStatus on failure.
+int32_t patmat_sec_verify_static_executable(
+    const char *exe_path_utf8,
+    char *bundle_id_out,
+    size_t bundle_cap,
+    char *signing_id_out,
+    size_t signing_cap,
+    char *team_id_out,
+    size_t team_cap,
+    char *cdhash_out,
+    size_t cdhash_cap,
+    uint32_t *flags_out,
+    char *err_buf,
+    size_t err_cap
+) {
+    return verify_static_code_dev_id(
+        exe_path_utf8,
+        "bare executable",
+        bundle_id_out,
+        bundle_cap,
+        signing_id_out,
+        signing_cap,
+        team_id_out,
+        team_cap,
+        cdhash_out,
+        cdhash_cap,
+        flags_out,
+        err_buf,
+        err_cap
+    );
 }
 
 // Read bounded argv for a running process PID via Darwin `KERN_PROCARGS2`, strictly parsed by

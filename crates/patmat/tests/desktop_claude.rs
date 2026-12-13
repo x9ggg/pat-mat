@@ -17,31 +17,74 @@ use std::time::Duration;
 
 use desktop_common::{
     DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
-    mock_signed_sig, mock_unsigned_sig,
+    mock_process_node_with_role, mock_signed_sig, mock_unsigned_sig,
 };
 use patmat::desktop::claude::{
-    CLIENT_ID, DEFAULT_CONFIG_PATH, EXPECTED_BUNDLE_ID, EXPECTED_SIGNING_ID, EXPECTED_TEAM_ID,
+    CLAUDE_DESKTOP_VERIFIED_CHAIN_ROLE, CLIENT_ID, DEFAULT_CONFIG_PATH,
+    DISCLAIMER_HELPER_RELATIVE_PATH, DISCLAIMER_HELPER_ROLE, DISCLAIMER_HELPER_SIGNING_ID,
+    EXPECTED_BUNDLE_ID, EXPECTED_SIGNING_ID, EXPECTED_TEAM_ID, LAUNCH_CHAIN_POLICY_VERSION,
 };
 use patmat::desktop::{
-    ConfigIsolation, RegistrationFormat, SigningPolicy, merge_json_mcp_server_entry,
-    profile_for_client, remove_json_mcp_server_entry, validate_registration_plan,
+    ConfigIsolation, PeerArgvContext, ProcessArgvRole, RegistrationFormat, SigningPolicy,
+    VerifiedChain, classify_process_argv, classify_process_argv_with_peer,
+    merge_json_mcp_server_entry, profile_for_client, remove_json_mcp_server_entry,
+    validate_registration_plan,
 };
 use serde_json::{Value, json};
 
-fn pair_valid_claude_desktop(sb: &DesktopSandbox) -> (PathBuf, patmat::desktop::VerifiedChain) {
+fn claude_disclaimer_v2_chain(claude_app: &Path, patmat_bin: &Path) -> VerifiedChain {
+    let disclaimer_exe = claude_app.join(DISCLAIMER_HELPER_RELATIVE_PATH);
+    let peer_exe = fs::canonicalize(patmat_bin).unwrap_or_else(|_| patmat_bin.to_path_buf());
+    let peer_ctx = PeerArgvContext {
+        canonical_peer_executable: &peer_exe,
+        trusted_patmat_executable: &peer_exe,
+    };
+    let disclaimer_str = disclaimer_exe.to_string_lossy().into_owned();
+    let peer_str = peer_exe.to_string_lossy().into_owned();
+    let role = classify_process_argv_with_peer(
+        &disclaimer_exe,
+        &[
+            &disclaimer_str,
+            "--pgroup",
+            "--",
+            &peer_str,
+            "mcp",
+            "--manage",
+            "--client",
+            CLIENT_ID,
+        ],
+        Some(&peer_ctx),
+        |p| Some(p.to_path_buf()),
+    );
+    assert_eq!(role, Some(ProcessArgvRole::ClaudeDisclaimerMcp));
+
+    // Bare Mach-O `Contents/Helpers/disclaimer` carries `bundle_id = None` (never aliased).
+    let sig = mock_signed_sig(
+        DISCLAIMER_HELPER_SIGNING_ID,
+        EXPECTED_TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+        false,
+    );
+    assert_eq!(sig.bundle_id, None);
+    let helper = mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    mock_helper_launch_chain(
+        claude_app,
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        vec![helper],
+        patmat_bin,
+    )
+}
+
+fn pair_valid_claude_desktop(sb: &DesktopSandbox) -> (PathBuf, VerifiedChain) {
     let claude_app = sb.create_mock_app(
         "Claude",
         EXPECTED_BUNDLE_ID,
         EXPECTED_TEAM_ID,
         SigningPolicy::AppleGenericDeveloperId,
     );
-    let direct_chain = mock_direct_launch_chain(
-        &claude_app,
-        EXPECTED_BUNDLE_ID,
-        EXPECTED_TEAM_ID,
-        &sb.patmat_bin(),
-    );
-    sb.set_mock_chain(CLIENT_ID, &direct_chain);
+    let disclaimer_chain = claude_disclaimer_v2_chain(&claude_app, &sb.patmat_bin());
+    sb.set_mock_chain(CLIENT_ID, &disclaimer_chain);
 
     let pair_out = sb.pair_desktop(CLIENT_ID, &claude_app);
     assert!(
@@ -69,14 +112,33 @@ fn pair_valid_claude_desktop(sb: &DesktopSandbox) -> (PathBuf, patmat::desktop::
         assert_eq!(stored_origin["bundle_id"], EXPECTED_BUNDLE_ID);
         assert_eq!(stored_origin["signing_id"], EXPECTED_SIGNING_ID);
         assert_eq!(stored_origin["team_id"], EXPECTED_TEAM_ID);
-        assert_eq!(stored_origin["allowed_launch_chain"]["policy_version"], 1);
+        assert_eq!(
+            stored_origin["allowed_launch_chain"]["policy_version"],
+            LAUNCH_CHAIN_POLICY_VERSION
+        );
         assert_eq!(
             stored_origin["allowed_launch_chain"]["allow_direct_launch"],
-            true
+            false
         );
         assert_eq!(
             stored_origin["allowed_launch_chain"]["allowed_helpers"],
             json!([])
+        );
+        let chains = stored_origin["allowed_launch_chain"]["allowed_chains"]
+            .as_array()
+            .expect("allowed_chains array");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0]["role"], CLAUDE_DESKTOP_VERIFIED_CHAIN_ROLE);
+        assert_eq!(chains[0]["hops"].as_array().unwrap().len(), 1);
+        assert_eq!(chains[0]["hops"][0]["role"], DISCLAIMER_HELPER_ROLE);
+        assert_eq!(
+            chains[0]["hops"][0]["signing_id"],
+            DISCLAIMER_HELPER_SIGNING_ID
+        );
+        assert!(chains[0]["hops"][0].get("bundle_id").is_none());
+        assert_eq!(
+            chains[0]["hops"][0]["required_argv_role"],
+            "claude_disclaimer_mcp"
         );
     }
     let snippet = pair_doc["data"]["registration_snippet"]
@@ -111,7 +173,7 @@ fn pair_valid_claude_desktop(sb: &DesktopSandbox) -> (PathBuf, patmat::desktop::
         !snippet.contains(&token),
         "registration snippet must never contain credential material"
     );
-    (claude_app, direct_chain)
+    (claude_app, disclaimer_chain)
 }
 
 #[test]
@@ -1109,4 +1171,350 @@ fn claude_desktop_ignores_spoofed_conversation_metadata_under_real_verified_chai
     assert_eq!(c1, c2);
     assert_eq!(c1, c3);
     mcp.close_and_wait();
+}
+
+#[test]
+fn claude_desktop_v2_disclaimer_policy_rejects_direct_stale_v1_bad_argv_shell_and_live_drift() {
+    let sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    let (claude_app, valid_v2_chain) = pair_valid_claude_desktop(&sb);
+
+    let disclaimer_exe = claude_app.join(DISCLAIMER_HELPER_RELATIVE_PATH);
+    let disclaimer_str = disclaimer_exe.to_string_lossy().into_owned();
+    let peer_exe =
+        fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin().to_path_buf());
+    let peer_str = peer_exe.to_string_lossy().into_owned();
+    let peer_ctx = PeerArgvContext {
+        canonical_peer_executable: &peer_exe,
+        trusted_patmat_executable: &peer_exe,
+    };
+
+    // 1. Direct launch (0 hops) MUST fail closed under policy v2 (`allow_direct_launch = false`).
+    let direct_chain = mock_direct_launch_chain(
+        &claude_app,
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        &sb.patmat_bin(),
+    );
+
+    // 2. Shell-launched `disclaimer` (`patmat-rs <- disclaimer <- /bin/zsh`, no Claude.app anchor).
+    let shell_launched_disclaimer = VerifiedChain {
+        paired_app_path: claude_app.clone(),
+        paired_bundle_id: EXPECTED_BUNDLE_ID.to_string(),
+        paired_team_id: EXPECTED_TEAM_ID.to_string(),
+        peer: valid_v2_chain.peer.clone(),
+        intermediates: vec![
+            mock_process_node_with_role(
+                2001,
+                2000,
+                2_500_000,
+                disclaimer_exe.clone(),
+                true,
+                mock_signed_sig(
+                    DISCLAIMER_HELPER_SIGNING_ID,
+                    EXPECTED_TEAM_ID,
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+                Some(ProcessArgvRole::ClaudeDisclaimerMcp),
+            ),
+            mock_process_node(
+                2000,
+                1,
+                2_000_000,
+                PathBuf::from("/bin/zsh"),
+                false,
+                mock_signed_sig(
+                    "com.apple.zsh",
+                    "APPLE",
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+            ),
+        ],
+        anchor: None,
+        truncated: true,
+    };
+
+    // 3. Disallowed `disclaimer` argv modes (`--exec`, `--ports-only`, `--responsible`, extra arg,
+    //    wrong peer path, wrong client, no peer context) all classify to `None` and fail closed.
+    let bad_argv_cases: &[(&str, Vec<&str>)] = &[
+        (
+            "disclaimer_exec",
+            vec![
+                &disclaimer_str,
+                "--exec",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                CLIENT_ID,
+            ],
+        ),
+        (
+            "disclaimer_ports_only",
+            vec![
+                &disclaimer_str,
+                "--ports-only",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                CLIENT_ID,
+            ],
+        ),
+        (
+            "disclaimer_responsible",
+            vec![
+                &disclaimer_str,
+                "--responsible",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                CLIENT_ID,
+            ],
+        ),
+        (
+            "disclaimer_extra_arg",
+            vec![
+                &disclaimer_str,
+                "--pgroup",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                CLIENT_ID,
+                "--verbose",
+            ],
+        ),
+        (
+            "disclaimer_wrong_peer",
+            vec![
+                &disclaimer_str,
+                "--pgroup",
+                "--",
+                "/tmp/other-patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                CLIENT_ID,
+            ],
+        ),
+        (
+            "disclaimer_wrong_client",
+            vec![
+                &disclaimer_str,
+                "--pgroup",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                "codex-desktop",
+            ],
+        ),
+    ];
+
+    assert_eq!(
+        classify_process_argv(
+            &disclaimer_exe,
+            &[
+                &disclaimer_str,
+                "--pgroup",
+                "--",
+                &peer_str,
+                "mcp",
+                "--manage",
+                "--client",
+                CLIENT_ID,
+            ],
+        ),
+        None,
+        "classify_process_argv without peer context must fail closed"
+    );
+
+    // 4. Duplicate `disclaimer` (2 hops) and missing anchor `bundle_id`.
+    let dup_disclaimer_chain = mock_helper_launch_chain(
+        &claude_app,
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        vec![
+            mock_process_node_with_role(
+                0,
+                0,
+                0,
+                disclaimer_exe.clone(),
+                true,
+                mock_signed_sig(
+                    DISCLAIMER_HELPER_SIGNING_ID,
+                    EXPECTED_TEAM_ID,
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+                Some(ProcessArgvRole::ClaudeDisclaimerMcp),
+            ),
+            mock_process_node_with_role(
+                0,
+                0,
+                0,
+                disclaimer_exe.clone(),
+                true,
+                mock_signed_sig(
+                    DISCLAIMER_HELPER_SIGNING_ID,
+                    EXPECTED_TEAM_ID,
+                    SigningPolicy::AppleGenericDeveloperId,
+                    false,
+                ),
+                Some(ProcessArgvRole::ClaudeDisclaimerMcp),
+            ),
+        ],
+        &sb.patmat_bin(),
+    );
+
+    let mut missing_anchor_bid_chain = valid_v2_chain.clone();
+    missing_anchor_bid_chain
+        .anchor
+        .as_mut()
+        .unwrap()
+        .signature
+        .bundle_id = None;
+
+    let mut rejected_chains: Vec<(&str, VerifiedChain)> = vec![
+        ("direct_launch_denied_in_v2", direct_chain.clone()),
+        ("shell_launched_disclaimer", shell_launched_disclaimer),
+        ("duplicate_disclaimer_two_hops", dup_disclaimer_chain),
+        ("missing_anchor_bundle_id", missing_anchor_bid_chain),
+    ];
+
+    for (label, argv) in bad_argv_cases {
+        let role = classify_process_argv_with_peer(&disclaimer_exe, argv, Some(&peer_ctx), |p| {
+            Some(p.to_path_buf())
+        });
+        assert_eq!(role, None, "{label} must classify to None");
+        let mut chain = valid_v2_chain.clone();
+        chain.intermediates[0].argv_role = role;
+        rejected_chains.push((label, chain));
+    }
+
+    for (label, bad_chain) in &rejected_chains {
+        sb.set_mock_chain(CLIENT_ID, bad_chain);
+        let mut mcp = sb.spawn_manage_mcp(CLIENT_ID, &[]);
+        mcp.initialize();
+        mcp.send_initialized();
+        assert_eq!(
+            mcp.tools_list(1)["result"]["tools"],
+            json!([]),
+            "{label}: tools/list must be empty"
+        );
+        let ask = mcp.call_tool(
+            2,
+            "ask_agent",
+            json!({ "to": "herdr/beta/qa@w1:p3", "body": format!("denied {label}") }),
+            None,
+        );
+        assert_eq!(ask["result"]["isError"], true);
+        assert_eq!(
+            ask["result"]["structuredContent"]["error"]["code"], "auth_denied",
+            "{label}: ask_agent must return auth_denied"
+        );
+        mcp.close_and_wait();
+    }
+    assert!(
+        sb.deliveries().is_empty(),
+        "rejected callers must produce zero host deliveries"
+    );
+
+    // 5. Mid-connection provenance change: open an authorized v2 session, then drift the chain to
+    //    `--ports-only` / direct launch -> the very next `tools/list` immediately returns `[]` and
+    //    `ask_agent` returns `auth_denied` with zero host deliveries.
+    sb.set_mock_chain(CLIENT_ID, &valid_v2_chain);
+    let mut live_mcp = sb.spawn_manage_mcp(CLIENT_ID, &[]);
+    live_mcp.initialize();
+    live_mcp.send_initialized();
+    assert_eq!(
+        live_mcp.tools_list(1)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    sb.set_mock_chain(CLIENT_ID, &direct_chain);
+    assert_eq!(
+        live_mcp.tools_list(2)["result"]["tools"],
+        json!([]),
+        "live drift to direct launch must immediately drop tools/list to []"
+    );
+    let live_denied = live_mcp.call_tool(
+        3,
+        "ask_agent",
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "mid-connection drift" }),
+        None,
+    );
+    assert_eq!(live_denied["result"]["isError"], true);
+    assert_eq!(
+        live_denied["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
+    live_mcp.close_and_wait();
+    assert!(sb.deliveries().is_empty());
+
+    // 6. Stale v1 policy persisted in SQLite (`version: 2`, `allowed_launch_chain.policy_version: 1`,
+    //    `allow_direct_launch: true`) MUST fail closed and require Touch ID re-pair!
+    sb.stop_daemon();
+    {
+        let store = patmat_store::Store::open(sb.state_dir(), 1_797_118_200_000).unwrap();
+        let rec = store
+            .get_management_client(CLIENT_ID)
+            .unwrap()
+            .expect("claude-desktop client record");
+        let mut stored_origin: Value = serde_json::from_str(&rec.origin_requirement).unwrap();
+        stored_origin["allowed_launch_chain"] = json!({
+            "policy_version": 1,
+            "allow_direct_launch": true,
+            "allowed_helpers": []
+        });
+        let updated = store
+            .connection()
+            .execute(
+                "UPDATE management_clients SET origin_requirement = ?1 WHERE client_id = ?2",
+                [
+                    serde_json::to_string(&stored_origin).unwrap(),
+                    CLIENT_ID.to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+
+    sb.set_mock_chain(CLIENT_ID, &valid_v2_chain);
+    let mut stale_mcp = sb.spawn_manage_mcp(CLIENT_ID, &[]);
+    stale_mcp.initialize();
+    stale_mcp.send_initialized();
+    assert_eq!(
+        stale_mcp.tools_list(1)["result"]["tools"],
+        json!([]),
+        "stale v1 claude-desktop policy must fail closed"
+    );
+    let stale_call = stale_mcp.call_tool(2, "list_agents", json!({}), None);
+    assert_eq!(stale_call["result"]["isError"], true);
+    assert_eq!(
+        stale_call["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
+    assert!(
+        stale_call["result"]["structuredContent"]["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains("manage pair"),
+        "stale v1 policy error should direct user to re-pair"
+    );
+    stale_mcp.close_and_wait();
+    assert!(sb.deliveries().is_empty());
 }

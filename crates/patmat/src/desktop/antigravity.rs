@@ -108,15 +108,16 @@ impl DesktopProfile for AntigravityDesktopProfile {
             isolation: ConfigIsolation::SharedWithCli {
                 shared_config_path: "~/.gemini/config/mcp_config.json".to_string(),
                 shared_cli_name: "agy".to_string(),
-                safe_to_suggest_shared_write: false,
+                safe_to_suggest_shared_write: true,
             },
             snippet: render_json_mcp_servers_snippet(executable, self.client_id()),
             reload_instructions: concat!(
                 "Pair first with `patmat manage pair antigravity-desktop --app \"/Applications/Antigravity.app\"`, ",
                 "back up ~/.gemini/config/mcp_config.json (preserving the ~/.gemini/antigravity/mcp_config.json ",
                 "symlink and all unrelated `mcpServers`; never embed credentials in the JSON), ",
-                "and add ONLY the `patmat-manage` entry after confirming desktop-only `language_server` launch provenance ",
-                "and verifying plain `agy` CLI fails closed (`tools/list` returns `[]` and calls return `auth_denied`). ",
+                "and manually merge ONLY the credential-free `patmat-manage` entry into the resolved target file ",
+                "(suggestion only — `patmat` never auto-writes shared config; verified for the single-hop `language_server` ",
+                "policy where plain `agy` CLI fails closed with `tools/list -> []` and `auth_denied`). ",
                 "Then restart Antigravity Desktop so `language_server` starts `patmat-manage`."
             )
             .to_string(),
@@ -585,12 +586,16 @@ mod tests {
             ConfigIsolation::SharedWithCli {
                 shared_config_path: "~/.gemini/config/mcp_config.json".to_string(),
                 shared_cli_name: "agy".to_string(),
-                safe_to_suggest_shared_write: false,
+                safe_to_suggest_shared_write: true,
             }
         );
         assert!(
             plan.reload_instructions
-                .contains("after confirming desktop-only `language_server` launch provenance")
+                .contains("suggestion only — `patmat` never auto-writes shared config")
+        );
+        assert!(
+            plan.reload_instructions
+                .contains("single-hop `language_server` policy")
         );
 
         let policy = PROFILE.allowed_launch_chain();

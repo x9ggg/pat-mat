@@ -36,7 +36,8 @@
 
 1. **通用黑名单（P0-B）**：`agy` 及所有交互式 shell/终端/CLI broker 在任意层级（含 `.app` 内部）均被直接拒绝。
 2. **主应用锚点校验**：必须追溯到已配对 `.app` 包内的 `Contents/MacOS/Antigravity`（`com.google.antigravity` + `EQHXZ8M8AV` + designated requirement）。`agy` 位于 `~/.local/bin/agy`，Signing ID 为 `cli`，即使同属 Google Team ID `EQHXZ8M8AV` 也无法通过校验。
-3. **单跳 helper 策略**：仅允许 `patmat-rs -> Contents/Resources/bin/language_server -> Contents/MacOS/Antigravity` 单跳链路。直接启动、`Antigravity Helper*.app`、`agy-desktop-helper`、未签名/ad-hoc helper、多跳链及路径前缀伪造均默认拒绝（`tools/list` 返回 `[]`，强制调用返回 `auth_denied`，零宿主投递）。
+3. **单跳 helper 策略**：仅允许 `patmat-rs -> Contents/Resources/bin/language_server -> Contents/MacOS/Antigravity` 单跳链路（`policy_version = 1`，无需重新配对）。直接启动、`Antigravity Helper*.app`、`agy-desktop-helper`、未签名/ad-hoc helper、多跳链及路径前缀伪造均默认拒绝（`tools/list` 返回 `[]`，强制调用返回 `auth_denied`，零宿主投递）。
+4. **共享配置写入建议（`safe_to_suggest_shared_write = true`，裁决 #234）**：基于 Phase C 实机双宿主验证（`Antigravity.app 2.40.0` + `agy 1.5.30` 同配置拒绝 `0` 工具 / `auth_denied` + 停用 `1 → 0` 与配置 SHA-256 / 软链接恢复），`ConfigIsolation::SharedWithCli` 已批准输出共享配置注册建议。该标志**仅允许建议人工合并**，绝不授权自动修改 `~/.gemini/config/mcp_config.json`；仍必须遵守备份、解析软链接真实目标、保留软链接与无关服务器、严禁写入凭据等要求，如未来版本出现不同共享拓扑或可复用 broker 需重新评估。
 
 ---
 

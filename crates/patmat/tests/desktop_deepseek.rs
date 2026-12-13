@@ -410,10 +410,17 @@ fn deepseek_desktop_standalone_settings_registration_and_cli_node_launcher_rejec
     assert!(matches!(
         plan.isolation,
         ConfigIsolation::InAppSettingsOnly { ref manager_hint }
-        if manager_hint.contains("dsh-mcp-manager")
+        if manager_hint.contains("@deepseek-ai/dsh-client-ui-connectors")
+            && manager_hint.contains("插件 → 实验性插件")
+            && manager_hint.contains("添加 MCP 服务器")
     ));
     assert!(plan.reload_instructions.contains("cordis.patch.yml"));
-    assert!(plan.reload_instructions.contains("do NOT edit"));
+    assert!(plan.reload_instructions.contains("do NOT manually edit"));
+    assert!(plan.reload_instructions.contains("本地命令"));
+    assert!(
+        plan.disable_instructions
+            .contains("编辑 patmat-manage → 删除")
+    );
 
     // 2. Seed fake `~/.dsh/profiles/desktop/cordis.patch.yml` and `~/.dsh/profiles/web/cordis.yml`
     //    in temp HOME and assert ZERO mutation across pair + MCP + revoke.

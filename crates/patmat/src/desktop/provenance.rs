@@ -695,20 +695,163 @@ pub fn is_codex_cli_app_server_argv(argv: &[&str]) -> bool {
     true
 }
 
-/// Classify a process's verified `argv` into a redacted [`ProcessArgvRole`].
+/// Verified IPC peer executable context supplied when classifying a direct parent helper's
+/// `KERN_PROCARGS2` argv (e.g., binding `Claude.app/Contents/Helpers/disclaimer --pgroup -- <exe>`
+/// to both the actual kernel IPC peer executable and the trusted `patmat-rs` daemon binary).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerArgvContext<'a> {
+    /// Canonicalized executable path of the connected kernel IPC peer (`proc_pidpath`).
+    pub canonical_peer_executable: &'a Path,
+    /// Canonicalized executable path of the trusted `patmat-rs` binary (e.g., the verifying
+    /// daemon's own `current_exe()`). Both the kernel IPC peer and `argv[3]` (after
+    /// canonicalization) MUST match this trusted executable.
+    pub trusted_patmat_executable: &'a Path,
+}
+
+/// Pure classifier for `Claude.app/Contents/Helpers/disclaimer` exact 8-argument MCP launch form:
+/// `[canonical_disclaimer_exe, "--pgroup", "--", <abs_patmat_rs_path>, "mcp", "--manage", "--client", "claude-desktop"]`.
+///
+/// Enforces:
+/// - Exact `argc == 8` (rejects missing, duplicate, reordered, or extra arguments and flags such
+///   as `--exec`, `--ports-only`, or `--responsible`).
+/// - `argv[0]` equals the verified canonical `disclaimer` executable path.
+/// - `argv[3]` is a clean absolute path (no `..`/`.` or forbidden shell/CLI basename) whose
+///   canonicalized target equals the kernel IPC peer's executable AND the trusted `patmat-rs`
+///   daemon binary (rejecting shell wrappers, script shims, path substitution, and untrusted peers).
+/// - `argv[4..8]` are strictly `["mcp", "--manage", "--client", "claude-desktop"]`.
+pub fn is_claude_disclaimer_mcp_argv_with_resolver<F>(
+    canonical_disclaimer_executable: &Path,
+    argv: &[&str],
+    peer_ctx: &PeerArgvContext<'_>,
+    mut resolve_wrapped_executable: F,
+) -> bool
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    if argv.len() != 8 {
+        return false;
+    }
+    if !canonical_disclaimer_executable.is_absolute()
+        || has_parent_dir_component(canonical_disclaimer_executable)
+        || canonical_disclaimer_executable
+            .file_name()
+            .and_then(OsStr::to_str)
+            != Some("disclaimer")
+    {
+        return false;
+    }
+    if !peer_ctx.canonical_peer_executable.is_absolute()
+        || has_parent_dir_component(peer_ctx.canonical_peer_executable)
+        || !peer_ctx.trusted_patmat_executable.is_absolute()
+        || has_parent_dir_component(peer_ctx.trusted_patmat_executable)
+    {
+        return false;
+    }
+
+    // Bind the kernel IPC peer to the trusted `patmat-rs` binary identity; comparing two
+    // caller-chosen paths alone is insufficient to establish trust.
+    if peer_ctx.canonical_peer_executable != peer_ctx.trusted_patmat_executable {
+        return false;
+    }
+    if is_forbidden_origin_basename(peer_ctx.canonical_peer_executable).is_some() {
+        return false;
+    }
+
+    // argv[0]: exact verified `disclaimer` absolute path.
+    let argv0 = Path::new(argv[0]);
+    if !argv0.is_absolute()
+        || has_parent_dir_component(argv0)
+        || argv0 != canonical_disclaimer_executable
+    {
+        return false;
+    }
+
+    // argv[1..3]: exact `--pgroup` `--` (rejects `--exec`, `--ports-only`, `--responsible`, etc.).
+    if argv[1] != "--pgroup" || argv[2] != "--" {
+        return false;
+    }
+
+    // argv[3]: clean absolute path that canonicalizes to the verified kernel IPC peer executable
+    // (already bound to `trusted_patmat_executable`).
+    let wrapped_raw = Path::new(argv[3]);
+    if !wrapped_raw.is_absolute()
+        || has_parent_dir_component(wrapped_raw)
+        || is_forbidden_origin_basename(wrapped_raw).is_some()
+    {
+        return false;
+    }
+    let Some(canonical_wrapped) = resolve_wrapped_executable(wrapped_raw) else {
+        return false;
+    };
+    if !canonical_wrapped.is_absolute()
+        || has_parent_dir_component(&canonical_wrapped)
+        || canonical_wrapped != peer_ctx.canonical_peer_executable
+    {
+        return false;
+    }
+
+    // argv[4..8]: exact `mcp --manage --client claude-desktop`.
+    argv[4] == "mcp"
+        && argv[5] == "--manage"
+        && argv[6] == "--client"
+        && argv[7] == "claude-desktop"
+}
+
+/// Classify a process's verified `argv` into a redacted [`ProcessArgvRole`], optionally supplying
+/// verified IPC peer context and a wrapped-executable canonicalizer.
 ///
 /// Raw argv is consumed in memory only and never returned, logged, or persisted.
-pub fn classify_process_argv(
+/// Without `peer_ctx`, `disclaimer` always fails closed (`None`).
+pub fn classify_process_argv_with_peer<F>(
     canonical_executable: &Path,
     argv: &[&str],
-) -> Option<ProcessArgvRole> {
+    peer_ctx: Option<&PeerArgvContext<'_>>,
+    resolve_wrapped_executable: F,
+) -> Option<ProcessArgvRole>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
     let file_name = canonical_executable.file_name()?.to_str()?;
     match file_name {
         "Codex (Aperitif)" => is_codex_aperitif_node_service_argv(argv)
             .then_some(ProcessArgvRole::CodexAperitifNodeService),
         "codex" => is_codex_cli_app_server_argv(argv).then_some(ProcessArgvRole::CodexCliAppServer),
+        "disclaimer" => peer_ctx.and_then(|ctx| {
+            is_claude_disclaimer_mcp_argv_with_resolver(
+                canonical_executable,
+                argv,
+                ctx,
+                resolve_wrapped_executable,
+            )
+            .then_some(ProcessArgvRole::ClaudeDisclaimerMcp)
+        }),
         _ => None,
     }
+}
+
+/// Classify a process's verified `argv` into a redacted [`ProcessArgvRole`] using filesystem
+/// canonicalization (`std::fs::canonicalize`) when peer-bound wrapped-executable resolution is
+/// required.
+pub fn classify_process_argv_with_context(
+    canonical_executable: &Path,
+    argv: &[&str],
+    peer_ctx: Option<&PeerArgvContext<'_>>,
+) -> Option<ProcessArgvRole> {
+    classify_process_argv_with_peer(canonical_executable, argv, peer_ctx, |p| {
+        std::fs::canonicalize(p).ok()
+    })
+}
+
+/// Classify a process's verified `argv` into a redacted [`ProcessArgvRole`] without peer context.
+///
+/// Raw argv is consumed in memory only and never returned, logged, or persisted.
+/// Peer-bound roles (such as [`ProcessArgvRole::ClaudeDisclaimerMcp`]) always return `None` here
+/// because no verified IPC peer context is provided.
+pub fn classify_process_argv(
+    canonical_executable: &Path,
+    argv: &[&str],
+) -> Option<ProcessArgvRole> {
+    classify_process_argv_with_peer(canonical_executable, argv, None, |_| None)
 }
 
 /// Validate universal P0-B launch-chain invariants BEFORE delegating to
@@ -1615,6 +1758,301 @@ mod tests {
             assert!(
                 !is_codex_cli_app_server_argv(bad),
                 "CodexCLI argv should be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_disclaimer_argv_enforces_exact_eight_args_and_trusted_peer_binding() {
+        let disclaimer_exe = Path::new("/Applications/Claude.app/Contents/Helpers/disclaimer");
+        let trusted_patmat = Path::new("/Users/test/pat-mat/target/release/patmat-rs");
+        let peer_ctx = PeerArgvContext {
+            canonical_peer_executable: trusted_patmat,
+            trusted_patmat_executable: trusted_patmat,
+        };
+        let identity_resolver = |p: &Path| Some(p.to_path_buf());
+
+        let exact_valid = [
+            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            "--pgroup",
+            "--",
+            "/Users/test/pat-mat/target/release/patmat-rs",
+            "mcp",
+            "--manage",
+            "--client",
+            "claude-desktop",
+        ];
+
+        // 1. Positive: exact 8 args with verified peer == trusted patmat-rs.
+        assert_eq!(
+            classify_process_argv_with_peer(
+                disclaimer_exe,
+                &exact_valid,
+                Some(&peer_ctx),
+                identity_resolver,
+            ),
+            Some(ProcessArgvRole::ClaudeDisclaimerMcp)
+        );
+
+        // 2. Positive: `argv[3]` is an absolute symlink that canonicalizes to the verified peer.
+        let symlink_valid = [
+            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            "--pgroup",
+            "--",
+            "/Users/test/.local/bin/patmat-rs",
+            "mcp",
+            "--manage",
+            "--client",
+            "claude-desktop",
+        ];
+        assert_eq!(
+            classify_process_argv_with_peer(disclaimer_exe, &symlink_valid, Some(&peer_ctx), |p| {
+                if p == Path::new("/Users/test/.local/bin/patmat-rs") {
+                    Some(trusted_patmat.to_path_buf())
+                } else {
+                    Some(p.to_path_buf())
+                }
+            },),
+            Some(ProcessArgvRole::ClaudeDisclaimerMcp)
+        );
+
+        // 3. Negative: calling `classify_process_argv` WITHOUT peer context MUST fail closed.
+        assert_eq!(classify_process_argv(disclaimer_exe, &exact_valid), None);
+
+        // 4. Negative: caller-chosen peer matching `argv[3]` but NOT matching `trusted_patmat_executable`
+        //    (e.g. a rogue binary speaking IPC) MUST be rejected!
+        let rogue_bin = Path::new("/tmp/rogue-mcp");
+        let rogue_ctx = PeerArgvContext {
+            canonical_peer_executable: rogue_bin,
+            trusted_patmat_executable: trusted_patmat,
+        };
+        let rogue_argv = [
+            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            "--pgroup",
+            "--",
+            "/tmp/rogue-mcp",
+            "mcp",
+            "--manage",
+            "--client",
+            "claude-desktop",
+        ];
+        assert_eq!(
+            classify_process_argv_with_peer(
+                disclaimer_exe,
+                &rogue_argv,
+                Some(&rogue_ctx),
+                identity_resolver,
+            ),
+            None
+        );
+
+        // 5. Negative: shell wrapper script (`scripts/patmat`) where canonicalize(argv[3]) != peer.
+        let script_wrapper_argv = [
+            "/Applications/Claude.app/Contents/Helpers/disclaimer",
+            "--pgroup",
+            "--",
+            "/Users/test/.local/bin/patmat",
+            "mcp",
+            "--manage",
+            "--client",
+            "claude-desktop",
+        ];
+        assert_eq!(
+            classify_process_argv_with_peer(
+                disclaimer_exe,
+                &script_wrapper_argv,
+                Some(&peer_ctx),
+                |p| {
+                    if p == Path::new("/Users/test/.local/bin/patmat") {
+                        Some(PathBuf::from("/Users/test/pat-mat/scripts/patmat"))
+                    } else {
+                        Some(p.to_path_buf())
+                    }
+                },
+            ),
+            None
+        );
+
+        // 6. Negative: uncanonicalizable `argv[3]` fails closed.
+        assert_eq!(
+            classify_process_argv_with_peer(disclaimer_exe, &exact_valid, Some(&peer_ctx), |_| {
+                None
+            }),
+            None
+        );
+
+        // 7. Negative: disallowed modes (`--exec`, `--ports-only`, `--responsible`), extra/missing/
+        //    reordered/duplicate flags, wrong argv[0], shells, wrong client, wrong peer path.
+        for bad in [
+            // Disallowed disclaimer flags
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--exec",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--ports-only",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--responsible",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--responsible",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            // Missing `--` or extra trailing argument
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+                "--extra",
+            ][..],
+            // Reordered patmat flags
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--client",
+                "claude-desktop",
+                "--manage",
+            ][..],
+            // Wrong client ID
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "codex-desktop",
+            ][..],
+            // Relative or mismatched argv[0]
+            &[
+                "disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/tmp/disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            // Relative or traversal argv[3]
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/pat-mat/target/release/../release/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+            // Shell or different executable in argv[3]
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "/bin/sh",
+                "-c",
+                "patmat-rs mcp --manage --client claude-desktop",
+                "x",
+                "y",
+            ][..],
+            &[
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                "--pgroup",
+                "--",
+                "/Users/test/other/patmat-rs",
+                "mcp",
+                "--manage",
+                "--client",
+                "claude-desktop",
+            ][..],
+        ] {
+            assert_eq!(
+                classify_process_argv_with_peer(
+                    disclaimer_exe,
+                    bad,
+                    Some(&peer_ctx),
+                    identity_resolver,
+                ),
+                None,
+                "disclaimer argv must be rejected: {bad:?}"
             );
         }
     }

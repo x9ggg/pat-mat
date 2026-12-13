@@ -88,6 +88,11 @@ pub enum ProcessArgvRole {
     /// `CodexCLI.app/Contents/MacOS/codex` invoked with the true `app-server` subcommand
     /// (parsed after consuming valid global flags; explicitly NOT `exec-server` or other modes).
     CodexCliAppServer,
+    /// `Claude.app/Contents/Helpers/disclaimer` invoked with the exact 8-arg MCP launch form:
+    /// `[verified_disclaimer_abs_path, "--pgroup", "--", canonical_verified_patmat_rs_peer_path,
+    /// "mcp", "--manage", "--client", "claude-desktop"]` (explicitly rejecting `--exec`,
+    /// `--ports-only`, `--responsible`, wrappers, shells, wrong peer, or extra/reordered args).
+    ClaudeDisclaimerMcp,
 }
 
 /// Canonical relative executable path matcher inside a paired `.app` bundle.

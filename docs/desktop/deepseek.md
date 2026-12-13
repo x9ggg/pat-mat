@@ -18,7 +18,7 @@ This guide covers connecting **DeepSeek Harness Desktop** (`/Applications/DeepSe
 | Apple Developer Team ID | `NAN929V4UM` (`Developer ID Application: Hangzhou DeepSeek Artificial Intelligence Co., Ltd`) |
 | Main executable (anchor) | `Contents/MacOS/DeepSeek Harness` |
 | Allowed signed intermediate helper | `Contents/Frameworks/DeepSeek Harness Helper.app/Contents/MacOS/DeepSeek Harness Helper` (`com.deepseek.dsh.helper`, Team `NAN929V4UM`) |
-| Registration surface | DeepSeek Harness Desktop Settings UI (`dsh-mcp-manager`) — **zero credentials in config** |
+| Registration surface | In-app Connectors UI (`插件 → 实验性插件 → 启用连接器 (@deepseek-ai/dsh-client-ui-connectors) → 插件 → 连接器 → 添加 MCP 服务器`) — `SettingsUi` / `InAppSettingsOnly`, **zero credentials in config** |
 | Conversation attribution | `ConnectionLocal` (`v_<32hex>` per connection + JSON-RPC ID + durable `ask_id`; generic `_meta` keys ignored) |
 
 ### Explicitly Rejected Launchers
@@ -76,16 +76,18 @@ Command: /Users/<you>/.local/bin/patmat
 Args: mcp --manage --client deepseek-desktop
 ```
 
-### Step 3: Register `patmat-manage` in DeepSeek Harness Desktop Settings UI
+### Step 3: Register `patmat-manage` in DeepSeek Harness Desktop Connectors UI (`0.3.0-rc.1`)
 
-1. Open **DeepSeek Harness Desktop** -> **Settings** -> **MCP** (`dsh-mcp-manager`).
-2. Add a new stdio MCP server using the exact fields printed by `patmat manage pair`:
-   - **Server name**: `patmat-manage`
-   - **Command**: absolute path to `patmat` (e.g. `/Users/<you>/.local/bin/patmat`)
-   - **Args**: `mcp --manage --client deepseek-desktop`
-   - **Env / credentials**: none required (do **not** paste tokens or credentials into settings).
+1. Open **DeepSeek Harness Desktop** and navigate to:
+   **`插件` → `实验性插件` → 启用 `连接器`（`@deepseek-ai/dsh-client-ui-connectors`）→ `插件` → `连接器` → `添加 MCP 服务器`**
+2. Fill in the MCP server form with zero credentials:
+   - **传输方式 (Transport)**: `本地命令`
+   - **名称 (Name)**: `patmat-manage`
+   - **命令 (Command)**: verified absolute path to `patmat-rs` (for example `/path/to/patmat-rs`)
+   - **参数 (Args)**: `["mcp","--manage","--client","deepseek-desktop"]`
+   - **环境变量及凭据 (Env / credentials)**: leave empty (do **not** paste tokens or credentials into UI settings).
 3. Do **not** manually edit `~/.dsh/profiles/desktop/cordis.patch.yml` or any `dsh` CLI profile.
-4. Reload MCP servers in Settings or restart DeepSeek Harness Desktop.
+4. Confirm the in-app **`「运行本地命令？」`** prompt and verify the connection becomes active (no app restart is required).
 
 ### Step 4: Observe real launcher provenance & CLI isolation
 
@@ -113,18 +115,18 @@ Repeat once against a real non-`dsh` target in **`herdr`** and once against a re
 6. Perform an independent `get_result` call by the original `ask_id` and confirm the persisted reply matches.
 7. Disconnect/restart test: send a second ask, disable `patmat-manage` (or restart DeepSeek Harness Desktop) so `active_connections` drops to `0`, have the target submit a late reply while disconnected, re-enable/reconnect, and call `get_result` with the original `ask_id` to confirm recovery.
 
-### Step 6: Disable, revoke, and verify cleanup
+### Step 6: Disable, delete via UI, revoke, and verify cleanup
 
-1. Disable or remove `patmat-manage` in DeepSeek Harness Desktop Settings (`dsh-mcp-manager`).
-2. Restart DeepSeek Harness Desktop (or confirm the stdio process exits and `active_connections` becomes `0`).
-3. Revoke the pairing (requires Touch ID / LocalAuthentication):
+1. **Disable live (no restart needed)**: in **`插件` → `连接器`**, toggle `patmat-manage` OFF and confirm the stdio process exits immediately (`active_connections` drops `1 → 0` live without restarting DeepSeek Harness Desktop).
+2. **Delete via UI**: open **`编辑 patmat-manage → 删除`** (and optionally disable experimental `连接器` if no longer needed). Do **not** manually edit `~/.dsh/profiles/desktop/cordis.patch.yml`; UI deletion restores `cordis.patch.yml` to its original SHA-256.
+3. **Revoke the pairing** (requires Touch ID / LocalAuthentication):
 
 ```bash
 patmat manage revoke deepseek-desktop
 ```
 
 4. Confirm `tools/list` returns `[]` and calls fail with `auth_denied` if invoked after revocation.
-5. Confirm historical results remain persisted in the daemon database (recoverable after explicit re-pairing).
+5. Confirm historical results remain persisted in the daemon database (recoverable via `patmat manage result <ask_id>` or after explicit re-pairing).
 
 ---
 
