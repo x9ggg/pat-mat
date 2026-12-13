@@ -9,10 +9,9 @@
 //!   original created tab when that tab still holds solely that one verified pane), never affecting
 //!   peers or unrelated work.
 
-use std::sync::atomic::Ordering;
-
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
+use patmat_core::ids::{IdKind, is_id};
 use patmat_host::{DismissSpec, HostAddress, HostAgent, VerifiedInstance};
 use patmat_proto::{DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_code};
 use patmat_store::OperationReservation;
@@ -20,28 +19,6 @@ use serde_json::{Value, json};
 
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
-
-struct MutationGuard<'a>(&'a DaemonState);
-impl<'a> MutationGuard<'a> {
-    fn enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
-        state.check_accepting_mutations()?;
-        state.active_mutations.fetch_add(1, Ordering::SeqCst);
-        if state.is_stopping() {
-            state.active_mutations.fetch_sub(1, Ordering::SeqCst);
-            return Err(PatmatError::new(
-                ErrorCode::DaemonStopping,
-                "patmat daemon is shutting down; retry after restart",
-            )
-            .with_stage("daemon"));
-        }
-        Ok(MutationGuard(state))
-    }
-}
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.active_mutations.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 pub fn handle_dismiss(
     state: &DaemonState,
@@ -55,7 +32,9 @@ pub fn handle_dismiss(
         )
     })?;
 
-    let _mut_guard = MutationGuard::enter(state).map_err(|e| RpcError::application(&e))?;
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
 
     let Some(host_kind) = parsed.caller.host else {
         return Err(RpcError::application(
@@ -81,6 +60,15 @@ pub fn handle_dismiss(
             )
         })?
         .to_string();
+    if !is_id(IdKind::Operation, &operation_id) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid operation_id: {operation_id}"),
+            )
+            .with_stage("admission"),
+        ));
+    }
 
     let target_input = parsed.args.full_name.trim();
     if target_input.is_empty() || target_input.starts_with('-') || target_input.contains('\0') {
@@ -113,7 +101,11 @@ pub fn handle_dismiss(
         ));
     };
 
-    let Some(caller_incarnation) = caller_agent.incarnation.clone() else {
+    let Some(caller_incarnation) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -127,31 +119,12 @@ pub fn handle_dismiss(
         ));
     };
 
-    // 2. Resolve live target within the caller's verified workspace session (rulings Q13 & Q24 step 1).
-    let roster = adapter
-        .roster(&caller.session, now)
-        .map_err(|e| RpcError::application(&e))?;
-    let target_agent = resolve_dismiss_target(&roster, target_input, host_kind)
-        .map_err(|e| RpcError::application(&e))?;
-
-    let Some(child_incarnation) = target_agent.incarnation.clone() else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::IdentityUnverified,
-                format!(
-                    "Target {} ({}) lacks verified incarnation evidence (Q11); cannot authorize dismiss.",
-                    target_input, target_agent.pane_id
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host_kind.as_str())
-            .with_target(&target_agent.pane_id),
-        ));
-    };
-
-    // 3. Reconcile workspace session, caller instance, and target instance, then serialize on the
-    //    target child pane so concurrent dismiss calls cannot race.
-    let (sess_rec, caller_rec, child_rec) = {
+    // 1b. Reconcile caller session/instance and check idempotent `operation_id` replay/conflict
+    //     BEFORE resolving the live target (MF-15), so replaying a completed or failed dismiss
+    //     still returns the recorded outcome even after the child is already closed.
+    let (sess_rec, caller_rec) = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = state.store();
         let sess_rec = store
             .upsert_workspace_session(
@@ -174,6 +147,75 @@ pub fn handle_dismiss(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        (sess_rec, caller_rec)
+    };
+
+    let canonical_args = json!({
+        "host": host_kind.as_str(),
+        "session_id": sess_rec.session_id,
+        "caller_instance_id": caller_rec.instance_id,
+        "full_name": target_input,
+        "force": parsed.args.force,
+    });
+    let canonical_bytes = serde_json::to_vec(&canonical_args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+
+    {
+        let store = state.store();
+        if let Some(OperationReservation::Replay {
+            state: op_state,
+            outcome_json,
+            ..
+        }) = store
+            .check_operation_replay(
+                &operation_id,
+                &caller_rec.instance_id,
+                "dismiss",
+                &canonical_bytes,
+            )
+            .map_err(|e| RpcError::application(&e))?
+        {
+            return replay_dismiss_outcome(
+                &operation_id,
+                &op_state,
+                outcome_json.as_deref(),
+                host_kind,
+            );
+        }
+    }
+
+    // 2. Resolve live target within the caller's verified workspace session & reconcile child
+    //    under the session reconciliation lock (rulings Q13, Q24 step 1, MF-04, MF-10).
+    let (target_agent, child_incarnation, child_rec) = {
+        let sess_lock = state.session_reconcile_lock(&caller.session);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let roster = adapter
+            .roster(&caller.session, now)
+            .map_err(|e| RpcError::application(&e))?;
+        let target_agent = resolve_dismiss_target(&roster, target_input, host_kind)
+            .map_err(|e| RpcError::application(&e))?;
+
+        let Some(child_incarnation) = target_agent
+            .identity_verified
+            .then(|| target_agent.incarnation.clone())
+            .flatten()
+        else {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    format!(
+                        "Target {} ({}) lacks verified incarnation evidence (Q11); cannot authorize dismiss.",
+                        target_input, target_agent.pane_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_host(host_kind.as_str())
+                .with_target(&target_agent.pane_id),
+            ));
+        };
+
+        let mut store = state.store();
         let child_rec = store
             .reconcile_instance(
                 &sess_rec.session_id,
@@ -185,23 +227,12 @@ pub fn handle_dismiss(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        (sess_rec, caller_rec, child_rec)
+        (target_agent, child_incarnation, child_rec)
     };
 
     let target_lock_key = format!("{}:{}", sess_rec.session_id, target_agent.pane_id);
     let target_lock = state.instance_locks.lock_for(&target_lock_key);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-    let canonical_args = json!({
-        "host": host_kind.as_str(),
-        "session_id": sess_rec.session_id,
-        "caller_instance_id": caller_rec.instance_id,
-        "child_instance_id": child_rec.instance_id,
-        "full_name": target_input,
-        "force": parsed.args.force,
-    });
-    let canonical_bytes = serde_json::to_vec(&canonical_args)
-        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
     let reservation = {
         let mut store = state.store();
@@ -222,23 +253,12 @@ pub fn handle_dismiss(
         ..
     } = reservation
     {
-        if op_state == "completed" {
-            if let Some(raw) = outcome_json {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    return Ok(val);
-                }
-            }
-        }
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::OperationUnknown,
-                format!(
-                    "dismiss operation {operation_id} is already in state '{op_state}'; inspect the roster before retrying."
-                ),
-            )
-            .with_stage("admission")
-            .with_host(host_kind.as_str()),
-        ));
+        return replay_dismiss_outcome(
+            &operation_id,
+            &op_state,
+            outcome_json.as_deref(),
+            host_kind,
+        );
     }
 
     let fail_op = |err: PatmatError| -> RpcError {
@@ -355,14 +375,18 @@ pub fn handle_dismiss(
             fail_op(mapped)
         })?;
 
-    if live_child.incarnation.as_ref() != Some(&child_incarnation)
+    // MF-04: require live child to remain listed AND identity_verified before closure so a
+    // terminal that exited or returned to a plain shell is never killed.
+    if !live_child.listed
+        || !live_child.identity_verified
+        || live_child.incarnation.as_ref() != Some(&child_incarnation)
         || live_child.kind != target_agent.kind
     {
         return Err(fail_op(
             PatmatError::new(
                 ErrorCode::StaleInstance,
                 format!(
-                    "{target_input} ({}) changed incarnation before closure; aborting dismiss.",
+                    "{target_input} ({}) changed incarnation or is no longer a verified live agent before closure; aborting dismiss.",
                     target_agent.pane_id
                 ),
             )
@@ -509,6 +533,39 @@ pub fn handle_dismiss(
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+fn replay_dismiss_outcome(
+    operation_id: &str,
+    op_state: &str,
+    outcome_json: Option<&str>,
+    host_kind: HostKind,
+) -> Result<Value, RpcError> {
+    if op_state == "completed" {
+        if let Some(raw) = outcome_json {
+            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                return Ok(val);
+            }
+        }
+    }
+    if op_state == "failed" {
+        if let Some(raw) = outcome_json {
+            if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
+                return Err(RpcError::application(&err));
+            }
+        }
+    }
+    Err(RpcError::application(
+        &PatmatError::new(
+            ErrorCode::OperationUnknown,
+            format!(
+                "dismiss operation {operation_id} is already in state '{op_state}'; inspect the roster before retrying."
+            ),
+        )
+        .with_stage("admission")
+        .with_host(host_kind.as_str())
+        .with_operation_id(operation_id),
+    ))
 }
 
 /// Resolve an ordinary target within one verified workspace session following Q13 order:

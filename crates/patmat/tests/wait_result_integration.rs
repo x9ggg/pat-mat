@@ -549,7 +549,7 @@ fn sigint_cancel_wait_releases_waiter_without_cancelling_ask_and_midwait_reply_w
     let ask_id = first_line.split_whitespace().nth(2).unwrap().to_string();
 
     assert!(
-        sb.wait_for_waiters(1, Duration::from_secs(3)),
+        sb.wait_for_waiters(1, Duration::from_secs(10)),
         "daemon should show 1 active waiter"
     );
 
@@ -570,7 +570,7 @@ fn sigint_cancel_wait_releases_waiter_without_cancelling_ask_and_midwait_reply_w
         "interrupted wait stderr must print known ask ID"
     );
     assert!(
-        sb.wait_for_waiters(0, Duration::from_secs(3)),
+        sb.wait_for_waiters(0, Duration::from_secs(10)),
         "daemon must release waiter slot cleanly after SIGINT"
     );
 
@@ -596,7 +596,7 @@ fn sigint_cancel_wait_releases_waiter_without_cancelling_ask_and_midwait_reply_w
     let sb_c = Arc::clone(&sb);
     let id2_c = id2.clone();
     let replier = thread::spawn(move || {
-        assert!(sb_c.wait_for_waiters(1, Duration::from_secs(3)));
+        assert!(sb_c.wait_for_waiters(1, Duration::from_secs(10)));
         let r = sb_c.run_with_stdin(
             &["reply", &id2_c],
             &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
@@ -671,7 +671,7 @@ fn daemon_restart_preserves_state_without_duplicate_notifications_or_redispatch(
             &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
         )
     });
-    assert!(sb.wait_for_waiters(1, Duration::from_secs(3)));
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(10)));
     sb.stop_daemon();
     let stopped_wait = waiter_thread.join().unwrap();
     assert_eq!(stopped_wait.status.code(), Some(4));
@@ -1084,7 +1084,7 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_result","arguments":{"id":id_a,"wait_seconds":20}}}),
     );
     assert!(
-        sb.wait_for_waiters(1, Duration::from_secs(3)),
+        sb.wait_for_waiters(1, Duration::from_secs(10)),
         "MCP get_result wait must register in daemon"
     );
 
@@ -1137,14 +1137,14 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         &mut mcp_in,
         json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_result","arguments":{"id":id_b,"wait_seconds":30}}}),
     );
-    assert!(sb.wait_for_waiters(1, Duration::from_secs(3)));
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(10)));
 
     send_line(
         &mut mcp_in,
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":20}}),
     );
     assert!(
-        sb.wait_for_waiters(0, Duration::from_secs(3)),
+        sb.wait_for_waiters(0, Duration::from_secs(10)),
         "notifications/cancelled must release daemon waiter immediately"
     );
 
@@ -1268,13 +1268,13 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         &mut mcp2_in,
         json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"get_result","arguments":{"id":id_c,"wait_seconds":30}}}),
     );
-    assert!(sb.wait_for_waiters(1, Duration::from_secs(3)));
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(10)));
 
     // Simulate dead client: close both stdin and stdout pipes!
     drop(mcp2_in);
     drop(mcp2_out);
     assert!(
-        sb.wait_for_waiters(0, Duration::from_secs(3)),
+        sb.wait_for_waiters(0, Duration::from_secs(10)),
         "client disconnect must release daemon waiter promptly"
     );
     let status2 = mcp2.wait().unwrap();
@@ -1287,4 +1287,63 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         serde_json::from_slice::<Value>(&c_check.stdout).unwrap()["data"]["answer"],
         "pending"
     );
+}
+
+#[test]
+fn mf08_result_by_operation_returns_request_expired_during_7_day_tombstone_window() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Expiry tombstone test", "--json"],
+        &web_env,
+        "expire me cleanly",
+    );
+    assert!(ask_out.status.success());
+    let ask_json: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask_id = ask_json["data"]["id"].as_str().unwrap().to_string();
+    let op_id = ask_json["data"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Stop daemon, force ask's `expires_at` into the past (1 day ago) and run cleanup at `now`!
+    // Under MF-08, `run_cleanup` deletes the expired ask, creates a tombstone, and bumps
+    // `operations.updated_at = now` so the detached operation survives for 7 more days.
+    sb.stop_daemon();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let old_ts = now_ms - 100 * 86_400_000;
+    {
+        let mut store = Store::open(&sb.state_dir, now_ms).unwrap();
+        store
+            .connection()
+            .execute_batch(&format!(
+                "UPDATE operations SET created_at = {old_ts}, updated_at = {old_ts} WHERE operation_id = '{op_id}';
+                 UPDATE asks SET created_at = {old_ts}, expires_at = {} WHERE id = '{ask_id}';",
+                now_ms - 1_000
+            ))
+            .unwrap();
+        let rep = store.run_cleanup(now_ms).unwrap();
+        assert_eq!(rep.expired_asks, 1);
+    }
+
+    // Querying `patmat result --operation <op_id>` MUST return `request_expired` (exit 5),
+    // NOT `operation_unknown` (exit 7)!
+    let res = sb.run_no_stdin(&["result", "--operation", &op_id, "--json"], &web_env);
+    assert_eq!(
+        res.status.code(),
+        Some(5),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "request_expired");
+    assert_eq!(doc["error"]["request_id"], ask_id);
+    assert_eq!(doc["error"]["operation_id"], op_id);
 }

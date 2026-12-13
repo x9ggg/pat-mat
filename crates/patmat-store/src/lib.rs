@@ -249,6 +249,7 @@ pub struct CleanupReport {
     pub expired_asks: usize,
     pub expired_notices: usize,
     pub expired_tombstones: usize,
+    pub expired_spawn_relations: usize,
     pub expired_instances: usize,
     pub expired_operations: usize,
     pub expired_management_connections: usize,
@@ -269,17 +270,66 @@ impl Store {
     /// upgrading an existing database, apply pending migrations transactionally, and run
     /// `foreign_key_check` + `quick_check` (rulings Q8, Q9).
     pub fn open(state_dir: &Path, now_ms: i64) -> Result<Self, PatmatError> {
+        Self::open_with_migrations(state_dir, now_ms, SCHEMA_VERSION, MIGRATIONS)
+    }
+
+    fn open_with_migrations(
+        state_dir: &Path,
+        now_ms: i64,
+        target_version: i64,
+        migrations: &[(i64, &str)],
+    ) -> Result<Self, PatmatError> {
         let db_path = state_dir.join("state.sqlite3");
         let backup_dir = state_dir.join("backups");
 
         // Reject symlinked database path before SQLite touches it (rulings Q6).
-        if let Ok(meta) = fs::symlink_metadata(&db_path) {
-            if meta.file_type().is_symlink() {
-                return Err(PatmatError::new(
-                    ErrorCode::StoreCorrupt,
-                    format!("refusing symlinked database path {}", db_path.display()),
+        let existed = match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PatmatError::new(
+                        ErrorCode::StoreCorrupt,
+                        format!("refusing symlinked database path {}", db_path.display()),
+                    )
+                    .with_stage("store"));
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        // MF-12 (rulings Q9): inspect existing `PRAGMA user_version` read-only BEFORE opening RW
+        // or running `PRAGMA journal_mode = WAL`, so refusing a newer schema never mutates the
+        // database header or creates `-wal`/`-shm` sidecars.
+        if existed {
+            let ro = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!("failed to inspect {}: {e}", db_path.display()),
                 )
-                .with_stage("store"));
+                .with_stage("store")
+            })?;
+            let probe_version: i64 = ro
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreCorrupt,
+                        format!("cannot read user_version: {e}"),
+                    )
+                })?;
+            drop(ro);
+            if probe_version > target_version {
+                return Err(PatmatError::new(
+                    ErrorCode::SchemaTooNew,
+                    format!(
+                        "database schema version {probe_version} is newer than supported version {target_version}"
+                    ),
+                )
+                .with_stage("store")
+                .with_next_step("Upgrade patmat to a version supporting this database schema."));
             }
         }
 
@@ -300,8 +350,6 @@ impl Store {
         // Enforce 0600 on database and sidecars where present (rulings Q6).
         set_private_mode(&db_path);
 
-        apply_pragmas(&conn)?;
-
         let current_version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|e| {
@@ -311,19 +359,22 @@ impl Store {
                 )
             })?;
 
-        if current_version > SCHEMA_VERSION {
+        if current_version > target_version {
             return Err(PatmatError::new(
                 ErrorCode::SchemaTooNew,
                 format!(
-                    "database schema version {current_version} is newer than supported version {SCHEMA_VERSION}"
+                    "database schema version {current_version} is newer than supported version {target_version}"
                 ),
             )
             .with_stage("store")
             .with_next_step("Upgrade patmat to a version supporting this database schema."));
         }
 
-        // If upgrading an existing database (version > 0 and < SCHEMA_VERSION), back up online first.
-        if current_version > 0 && current_version < SCHEMA_VERSION {
+        apply_pragmas(&conn)?;
+
+        // If upgrading an existing database (version > 0 and < target_version), back up online first.
+        let mut created_backup: Option<PathBuf> = None;
+        if current_version > 0 && current_version < target_version {
             fs::create_dir_all(&backup_dir).map_err(|e| {
                 store_err(
                     ErrorCode::SchemaBackupFailed,
@@ -333,50 +384,81 @@ impl Store {
             let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
             let backup_path = backup_dir.join(format!("state-v{current_version}-{now_ms}.sqlite3"));
             create_online_backup(&conn, &backup_path)?;
+            created_backup = Some(backup_path);
         }
 
-        for &(version, sql) in MIGRATIONS {
-            if version <= current_version {
+        let attach_backup = |mut err: PatmatError, version: Option<i64>| -> PatmatError {
+            if let Some(ref bp) = created_backup {
+                let ver_note = version
+                    .map(|v| format!(" (migration v{current_version} -> v{v})"))
+                    .unwrap_or_default();
+                err.message = format!(
+                    "{}{ver_note}; backup preserved at {}",
+                    err.message,
+                    bp.display()
+                );
+                err = err.with_next_step(format!(
+                    "Original database was preserved; backup is at {}.",
+                    bp.display()
+                ));
+            }
+            err
+        };
+
+        for &(version, sql) in migrations {
+            if version <= current_version || version > target_version {
                 continue;
             }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| {
-                    store_err(
-                        ErrorCode::SchemaMigrationFailed,
-                        format!("cannot start migration v{version}: {e}"),
+                    attach_backup(
+                        store_err(
+                            ErrorCode::SchemaMigrationFailed,
+                            format!("cannot start migration v{version}: {e}"),
+                        ),
+                        Some(version),
                     )
                 })?;
             tx.execute_batch(sql).map_err(|e| {
-                store_err(
-                    ErrorCode::SchemaMigrationFailed,
-                    format!("migration v{version} failed: {e}"),
+                attach_backup(
+                    store_err(
+                        ErrorCode::SchemaMigrationFailed,
+                        format!("migration v{version} failed: {e}"),
+                    ),
+                    Some(version),
                 )
             })?;
             tx.pragma_update(None, "user_version", version)
                 .map_err(|e| {
-                    store_err(
-                        ErrorCode::SchemaMigrationFailed,
-                        format!("failed to set user_version={version}: {e}"),
+                    attach_backup(
+                        store_err(
+                            ErrorCode::SchemaMigrationFailed,
+                            format!("failed to set user_version={version}: {e}"),
+                        ),
+                        Some(version),
                     )
                 })?;
             tx.commit().map_err(|e| {
-                store_err(
-                    ErrorCode::SchemaMigrationFailed,
-                    format!("migration v{version} commit failed: {e}"),
+                attach_backup(
+                    store_err(
+                        ErrorCode::SchemaMigrationFailed,
+                        format!("migration v{version} commit failed: {e}"),
+                    ),
+                    Some(version),
                 )
             })?;
         }
 
         // Integrity checks before opening the listener (rulings Q9 step 7).
-        run_integrity_checks(&conn)?;
+        run_integrity_checks(&conn).map_err(|e| attach_backup(e, None))?;
         tighten_sidecars(&db_path);
 
         let mut store = Store {
             conn,
             db_path,
             backup_dir,
-            schema_version: SCHEMA_VERSION,
+            schema_version: target_version,
         };
         store.recover_interrupted_on_startup(now_ms)?;
         Ok(store)
@@ -519,6 +601,138 @@ impl Store {
             host_generation: host_generation.to_string(),
             last_seen_at: now_ms,
         })
+    }
+
+    /// Read-only lookup of an already-recorded matching live `(workspace_session, instance)` row
+    /// without opening a write transaction or triggering `F_FULLFSYNC` (used by read-only
+    /// `get_result` queries to avoid redundant write fsyncs when identity has not changed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matching_live_instance(
+        &self,
+        host: HostKind,
+        session_name: &str,
+        endpoint: &str,
+        host_generation: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+    ) -> Result<Option<InstanceRecord>, PatmatError> {
+        let host_str = host.as_str();
+        let row = self
+            .conn
+            .query_row(
+                "SELECT
+                    i.instance_id, i.session_id, i.pane_id, i.kind,
+                    i.incarnation_kind, i.incarnation_value, i.current_name,
+                    i.first_seen_at, i.last_seen_at, i.ended_at, ws.session_name
+                 FROM workspace_sessions ws
+                 JOIN instances i ON i.session_id = ws.session_id
+                 WHERE ws.host = ?1
+                   AND ws.endpoint = ?2
+                   AND ws.host_generation = ?3
+                   AND i.pane_id = ?4
+                   AND i.ended_at IS NULL",
+                params![host_str, endpoint, host_generation, pane_id],
+                |row| {
+                    let stored_sess_name: String = row.get(10)?;
+                    let rec = InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    };
+                    Ok((stored_sess_name, rec))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("find matching live instance: {e}"),
+                )
+            })?;
+        match row {
+            Some((stored_sess_name, rec))
+                if stored_sess_name == session_name
+                    && rec.kind == kind
+                    && rec.incarnation_kind == incarnation.kind
+                    && rec.incarnation_value == incarnation.value
+                    && rec.current_name.as_deref() == current_name =>
+            {
+                Ok(Some(rec))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Read-only check for an existing `operation_id` before performing target resolution or host
+    /// inspection (MF-15 / rulings Q5):
+    /// - `Ok(None)` if `operation_id` is new.
+    /// - `Ok(Some(OperationReservation::Replay { .. }))` on exact match of `(principal_id, method, canonical_args)`.
+    /// - `Err(OperationConflict)` if `operation_id` was already used with a different principal, method, or args.
+    pub fn check_operation_replay(
+        &self,
+        operation_id: &str,
+        principal_id: &str,
+        method: &str,
+        canonical_args: &[u8],
+    ) -> Result<Option<OperationReservation>, PatmatError> {
+        let digest = sha256_hex(canonical_args);
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = self
+            .conn
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check_operation_replay: {e}"),
+                )
+            })?;
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+        if row.principal_id == principal_id && row.method == method && row.args_sha256 == digest {
+            return Ok(Some(OperationReservation::Replay {
+                state: row.state,
+                request_id: row.request_id,
+                outcome_json: row.outcome_json,
+            }));
+        }
+        Err(PatmatError::new(
+            ErrorCode::OperationConflict,
+            format!("operation_id {operation_id} was already used for a different request"),
+        )
+        .with_stage("admission")
+        .with_operation_id(operation_id))
     }
 
     /// Reconcile a live agent instance in `session_id` at `pane_id` (rulings Q11).
@@ -1665,25 +1879,45 @@ impl Store {
             ));
         }
 
-        // 4. Recheck caller's stored instance row inside the transaction (rulings Q15 & board #61).
-        let stored_caller: Option<(String, String, Option<i64>)> = tx
+        // 4. Recheck ALL 6 caller instance fields inside `BEGIN IMMEDIATE` (MF-11 / board #60):
+        //    `ended_at IS NULL`, `session_id`, `pane_id`, `kind`, `incarnation_kind`, `incarnation_value`.
+        type StoredCallerRow = (String, String, String, String, String, Option<i64>);
+        let stored_caller: Option<StoredCallerRow> = tx
             .query_row(
-                "SELECT incarnation_kind, incarnation_value, ended_at FROM instances WHERE instance_id = ?1",
+                "SELECT session_id, pane_id, kind, incarnation_kind, incarnation_value, ended_at
+                 FROM instances WHERE instance_id = ?1",
                 params![req.caller_inst.instance_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check caller instance: {e}")))?;
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check caller instance: {e}"),
+                )
+            })?;
 
         match stored_caller {
-            Some((inc_kind, inc_val, None))
-                if inc_kind == req.caller_inst.incarnation_kind
+            Some((sess_id, pane_id, kind, inc_kind, inc_val, None))
+                if sess_id == req.caller_inst.session_id
+                    && pane_id == req.caller_inst.pane_id
+                    && kind == req.caller_inst.kind
+                    && inc_kind == req.caller_inst.incarnation_kind
                     && inc_val == req.caller_inst.incarnation_value => {}
             _ => {
                 return Err(PatmatError::new(
                     ErrorCode::StaleInstance,
                     format!(
-                        "caller instance is no longer live or incarnation changed; reply to {} refused.",
+                        "caller instance is no longer live or identity changed; reply to {} refused.",
                         req.ask_id
                     ),
                 )
@@ -1710,17 +1944,18 @@ impl Store {
 
             let same_pane_replacement = req.caller_inst.session_id == ask.to_session_id
                 && req.caller_inst.pane_id == ask.to_pane_id;
-            let same_name_replacement = matches!(
-                orig_recipient,
-                Some((Some(ref orig_name), Some(_ended)))
-                    if req.caller_inst.current_name.as_deref() == Some(orig_name.as_str())
-            ) || (matches!(orig_recipient, Some((_, Some(_ended))))
-                && ask
-                    .to_address
-                    .split_once('@')
-                    .map(|(n, _)| n)
-                    .filter(|s| !s.is_empty())
-                    == req.caller_inst.current_name.as_deref());
+            let same_name_replacement = req.caller_inst.session_id == ask.to_session_id
+                && (matches!(
+                    orig_recipient,
+                    Some((Some(ref orig_name), Some(_ended)))
+                        if req.caller_inst.current_name.as_deref() == Some(orig_name.as_str())
+                ) || (matches!(orig_recipient, Some((_, Some(_ended))))
+                    && ask
+                        .to_address
+                        .split_once('@')
+                        .map(|(n, _)| n)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|n| req.caller_inst.current_name.as_deref() == Some(n))));
 
             if same_pane_replacement || same_name_replacement {
                 return Err(PatmatError::new(
@@ -1737,6 +1972,21 @@ impl Store {
                 ErrorCode::NotRecipient,
                 format!(
                     "caller is not the original recipient of ask {}; no reply was saved or delivered.",
+                    req.ask_id
+                ),
+            )
+            .with_stage("identity")
+            .with_request_id(req.ask_id));
+        }
+
+        // Also confirm the recipient's persisted session/pane still matches the ask's recorded target.
+        if req.caller_inst.session_id != ask.to_session_id
+            || req.caller_inst.pane_id != ask.to_pane_id
+        {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "caller session/pane no longer matches ask {}; reply refused.",
                     req.ask_id
                 ),
             )
@@ -2426,6 +2676,8 @@ impl Store {
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tombstones: {e}")))?;
 
+        let inst_cutoff = now_ms - RETENTION_ENDED_INSTANCE_MS;
+
         // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
         tx.execute(
             "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
@@ -2439,6 +2691,30 @@ impl Store {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("tombstone expired asks: {e}"),
+            )
+        })?;
+
+        // MF-08 (rulings Q10): bump `operations.updated_at = now_ms` for every operation detaching
+        // from an expiring ask/reply/notice or closing spawn_relation right now, so detached
+        // operations survive for 7 additional days post-expiry (`result --operation` tombstone window).
+        tx.execute(
+            "UPDATE operations
+             SET updated_at = ?1
+             WHERE operation_id IN (
+                 SELECT operation_id FROM asks WHERE expires_at <= ?1
+                 UNION
+                 SELECT operation_id FROM replies WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)
+                 UNION
+                 SELECT operation_id FROM notices WHERE expires_at <= ?1
+                 UNION
+                 SELECT operation_id FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?2
+             )",
+            params![now_ms, inst_cutoff],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("extend detaching operations retention: {e}"),
             )
         })?;
 
@@ -2492,7 +2768,20 @@ impl Store {
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup notices: {e}")))?;
 
-        let inst_cutoff = now_ms - RETENTION_ENDED_INSTANCE_MS;
+        // MF-08 (rulings Q10): delete closed spawn_relations after 30 days BEFORE cleaning ended
+        // instances and detached operations so closed relations do not pin instances/ops forever.
+        report.expired_spawn_relations = tx
+            .execute(
+                "DELETE FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?1",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup spawn relations: {e}"),
+                )
+            })?;
+
         report.expired_instances = tx
             .execute(
                 "DELETE FROM instances
@@ -2653,7 +2942,8 @@ fn load_ask_in_conn(
     Ok(row_opt)
 }
 
-/// Create a consistent SQLite online backup (including committed WAL contents) with mode `0600`.
+/// Create a consistent SQLite online backup (including committed WAL contents) atomically via a
+/// sibling temp file + rename, enforcing mode `0600` and cleaning up on failure (MF-12 / Q9, Q10).
 pub fn create_online_backup(src: &Connection, dest_path: &Path) -> Result<(), PatmatError> {
     if let Ok(meta) = fs::symlink_metadata(dest_path) {
         if meta.file_type().is_symlink() {
@@ -2663,31 +2953,77 @@ pub fn create_online_backup(src: &Connection, dest_path: &Path) -> Result<(), Pa
             ));
         }
     }
-    let mut dst = Connection::open(dest_path).map_err(|e| {
+    let parent = dest_path.parent().ok_or_else(|| {
         store_err(
             ErrorCode::SchemaBackupFailed,
-            format!("cannot create backup {}: {e}", dest_path.display()),
+            format!("backup path {} has no parent dir", dest_path.display()),
         )
     })?;
-    set_private_mode(dest_path);
-    {
-        let backup = Backup::new(src, &mut dst).map_err(|e| {
-            store_err(
-                ErrorCode::SchemaBackupFailed,
-                format!("backup init failed: {e}"),
-            )
-        })?;
-        backup
-            .run_to_completion(128, Duration::from_millis(10), None)
-            .map_err(|e| {
+    let fname = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.sqlite3");
+    static BACKUP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{fname}.{}.{seq}.{nanos}.tmp", std::process::id()));
+
+    let cleanup_tmp = |p: &Path| {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(s));
+        }
+    };
+
+    let res = (|| -> Result<(), PatmatError> {
+        {
+            let mut dst = Connection::open(&tmp_path).map_err(|e| {
                 store_err(
                     ErrorCode::SchemaBackupFailed,
-                    format!("backup copy failed: {e}"),
+                    format!("cannot create backup temp {}: {e}", tmp_path.display()),
                 )
             })?;
+            set_private_mode(&tmp_path);
+            {
+                let backup = Backup::new(src, &mut dst).map_err(|e| {
+                    store_err(
+                        ErrorCode::SchemaBackupFailed,
+                        format!("backup init failed: {e}"),
+                    )
+                })?;
+                backup
+                    .run_to_completion(128, Duration::from_millis(10), None)
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::SchemaBackupFailed,
+                            format!("backup copy failed: {e}"),
+                        )
+                    })?;
+            }
+            // Drop `dst` cleanly before rename so all pages are flushed and sidecars closed.
+        }
+        set_private_mode(&tmp_path);
+        fs::rename(&tmp_path, dest_path).map_err(|e| {
+            store_err(
+                ErrorCode::SchemaBackupFailed,
+                format!(
+                    "cannot atomically commit backup {}: {e}",
+                    dest_path.display()
+                ),
+            )
+        })?;
+        set_private_mode(dest_path);
+        Ok(())
+    })();
+
+    if res.is_err() {
+        cleanup_tmp(&tmp_path);
     }
-    set_private_mode(dest_path);
-    Ok(())
+    res
 }
 
 fn apply_pragmas(conn: &Connection) -> Result<(), PatmatError> {
@@ -2747,8 +3083,10 @@ fn tighten_sidecars(db_path: &Path) {
         let mut p = db_path.as_os_str().to_os_string();
         p.push(suffix);
         let path = PathBuf::from(p);
-        if path.exists() {
-            set_private_mode(&path);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() {
+                set_private_mode(&path);
+            }
         }
     }
 }
@@ -3927,6 +4265,389 @@ mod tests {
                 .get_management_client("claude-desktop")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn mf08_cleanup_retains_detached_ops_for_7_days_and_deletes_closed_spawn_relations() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/s.sock",
+                "gen1",
+                t0,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sa".into(),
+            source: "herdr:claude".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sb".into(),
+            source: "herdr:claude".into(),
+        };
+        let inc_child = Incarnation {
+            kind: "host_session".into(),
+            value: "sc".into(),
+            source: "herdr:claude".into(),
+        };
+        let inst_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("a"),
+                t0,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let inst_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &inc_b,
+                Some("b"),
+                t0,
+                || [3u8; 16],
+            )
+            .unwrap();
+
+        // 1. Admit an open ask at T0 (expires at T0 + 90d).
+        let ask_op = "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: ask_op,
+                    principal_id: &inst_a.instance_id,
+                    canonical_args: b"{\"to\":\"b\"}",
+                    from_type: "agent",
+                    from_id: &inst_a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "a@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &inst_b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "b@w1:p2",
+                    subject: "subj",
+                    subject_source: SubjectSource::Explicit,
+                    body: "hello",
+                    id_prefix: "a",
+                    now_ms: t0,
+                },
+                || Ok([4u8; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted"),
+        };
+
+        // 2. Spawn and dismiss a child at T0 so spawn_relation + child instance end at T0.
+        let spawn_op = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let dismiss_op = "op_cccccccccccccccccccccccccccccccc";
+        store
+            .reserve_operation(spawn_op, &inst_a.instance_id, "spawn", b"{}", t0)
+            .unwrap();
+        let (child_inst, _) = store
+            .commit_spawn_child(
+                &inst_a.instance_id,
+                &sess.session_id,
+                "w1:p99",
+                "claude",
+                &inc_child,
+                Some("child"),
+                spawn_op,
+                Some("tab-99"),
+                t0,
+                || [5u8; 16],
+                |_| "{}".into(),
+            )
+            .unwrap();
+        store
+            .reserve_operation(dismiss_op, &inst_a.instance_id, "dismiss", b"{}", t0)
+            .unwrap();
+        store
+            .end_spawn_relation(&child_inst.instance_id, dismiss_op, "{}", t0)
+            .unwrap();
+
+        // At T0 + 30d: closed spawn_relation AND ended child instance are deleted, while spawn_op
+        // survives 7 additional days post-detachment!
+        let r30 = store.run_cleanup(t0 + RETENTION_ENDED_INSTANCE_MS).unwrap();
+        assert_eq!(r30.expired_spawn_relations, 1);
+        assert_eq!(r30.expired_instances, 1);
+        assert!(
+            store
+                .get_instance(&child_inst.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_operation(spawn_op).unwrap().is_some());
+
+        // At T0 + 30d + 7d: detached spawn_op is deleted.
+        let r37 = store
+            .run_cleanup(t0 + RETENTION_ENDED_INSTANCE_MS + RETENTION_NOTICE_MS)
+            .unwrap();
+        assert!(r37.expired_operations >= 1);
+        assert!(store.get_operation(spawn_op).unwrap().is_none());
+
+        // At T0 + 90d: open ask expires and gets tombstoned, AND ask_op survives 7 more days!
+        let r90 = store.run_cleanup(t0 + RETENTION_OPEN_MS).unwrap();
+        assert_eq!(r90.expired_asks, 1);
+        assert!(store.has_expired_tombstone(&ask_id).unwrap());
+        let op_after_90 = store.get_operation(ask_op).unwrap();
+        assert!(
+            op_after_90.is_some(),
+            "detached ask operation must survive for 7 days after ask expiry"
+        );
+        assert_eq!(
+            op_after_90.unwrap().request_id.as_deref(),
+            Some(ask_id.as_str())
+        );
+
+        // At T0 + 90d + 6d: both tombstone and ask_op still exist.
+        let _ = store
+            .run_cleanup(t0 + RETENTION_OPEN_MS + 6 * DAY_MS)
+            .unwrap();
+        assert!(store.has_expired_tombstone(&ask_id).unwrap());
+        assert!(store.get_operation(ask_op).unwrap().is_some());
+
+        // At T0 + 90d + 7d: both tombstone and detached ask_op expire.
+        let r97 = store
+            .run_cleanup(t0 + RETENTION_OPEN_MS + RETENTION_TOMBSTONE_MS)
+            .unwrap();
+        assert_eq!(r97.expired_tombstones, 1);
+        assert!(r97.expired_operations >= 1);
+        assert!(!store.has_expired_tombstone(&ask_id).unwrap());
+        assert!(store.get_operation(ask_op).unwrap().is_none());
+    }
+
+    #[test]
+    fn mf11_commit_reply_verifies_session_pane_and_kind_inside_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/s.sock",
+                "gen1",
+                t0,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sa".into(),
+            source: "herdr:claude".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sb".into(),
+            source: "herdr:codex".into(),
+        };
+        let inst_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                t0,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let inst_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                t0,
+                || [3u8; 16],
+            )
+            .unwrap();
+
+        let ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_11111111111111111111111111111111",
+                    principal_id: &inst_a.instance_id,
+                    canonical_args: b"{}",
+                    from_type: "agent",
+                    from_id: &inst_a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &inst_b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "s",
+                    subject_source: SubjectSource::Explicit,
+                    body: "q",
+                    id_prefix: "web",
+                    now_ms: t0,
+                },
+                || Ok([4u8; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted"),
+        };
+
+        // Mutated session_id / pane_id / kind on caller_inst must all fail with StaleInstance!
+        for mut spoofed in [
+            {
+                let mut c = inst_b.clone();
+                c.session_id = "s_wrong".into();
+                c
+            },
+            {
+                let mut c = inst_b.clone();
+                c.pane_id = "w1:p99".into();
+                c
+            },
+            {
+                let mut c = inst_b.clone();
+                c.kind = "claude".into();
+                c
+            },
+        ] {
+            spoofed.ended_at = None;
+            let err = store
+                .commit_reply(&CommitReplyParams {
+                    operation_id: "op_22222222222222222222222222222222",
+                    ask_id: &ask_id,
+                    canonical_args: b"{}",
+                    caller_inst: &spoofed,
+                    caller_by_address: "db@w1:p2",
+                    explicit_target: None,
+                    live_roster: &[],
+                    kind: ReplyKind::Answer,
+                    body: "ans",
+                    now_ms: t0 + 1,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleInstance);
+        }
+    }
+
+    #[test]
+    fn mf12_schema_too_new_does_not_mutate_db_and_wal_backup_survives_upgrade_and_failure() {
+        // 1. SchemaTooNew must NOT flip journal_mode to WAL or create -wal/-shm sidecars.
+        let dir_new = tempfile::tempdir().unwrap();
+        let db_new = dir_new.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&db_new).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 99;")
+                .unwrap();
+        }
+        let bytes_before = fs::read(&db_new).unwrap();
+        let err = Store::open(dir_new.path(), 1_700_000_000_000)
+            .err()
+            .expect("must refuse SchemaTooNew");
+        assert_eq!(err.code, ErrorCode::SchemaTooNew);
+        assert_eq!(
+            fs::read(&db_new).unwrap(),
+            bytes_before,
+            "SchemaTooNew must not mutate DB bytes"
+        );
+        assert!(!dir_new.path().join("state.sqlite3-wal").exists());
+        assert!(!dir_new.path().join("state.sqlite3-shm").exists());
+
+        // 2. WAL contents survive online backup during v1 -> v2 upgrade, and migration failure
+        //    reports backup_path and preserves the original v1 DB.
+        let dir_up = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        {
+            let mut st = Store::open(dir_up.path(), t0).unwrap();
+            // Keep WAL uncheckpointed while writing a row.
+            st.connection()
+                .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            st.upsert_workspace_session(
+                HostKind::Herdr,
+                "wal-sess",
+                "/tmp/wal.sock",
+                "gen-wal",
+                t0,
+                || [9u8; 16],
+            )
+            .unwrap();
+            // Drop cleanly; WAL file holds the session row.
+        }
+
+        // Failing v2 migration must report backup_path and leave v1 DB intact.
+        let bad_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, "THIS IS INVALID SQL;"),
+        ];
+        let mig_err = Store::open_with_migrations(dir_up.path(), t0 + 10, 2, bad_migrations)
+            .err()
+            .expect("bad migration must fail");
+        assert_eq!(mig_err.code, ErrorCode::SchemaMigrationFailed);
+        assert!(
+            mig_err.message.contains("state-v1-"),
+            "error must report backup path: {}",
+            mig_err.message
+        );
+        assert!(mig_err.message.contains("v2"));
+
+        // Verify the backup file has mode 0600 and contains the WAL-committed session row!
+        let backup_file = dir_up
+            .path()
+            .join("backups")
+            .join(format!("state-v1-{}.sqlite3", t0 + 10));
+        assert!(backup_file.exists());
+        assert_eq!(
+            fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bconn = Connection::open(&backup_file).unwrap();
+        let count: i64 = bconn
+            .query_row(
+                "SELECT COUNT(*) FROM workspace_sessions WHERE session_name = 'wal-sess'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "WAL contents must survive online backup");
+
+        // Verify a valid v1 -> v2 upgrade succeeds and leaves no stray `.tmp` backup files.
+        let ok_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, "CREATE TABLE extra_v2 (id INTEGER PRIMARY KEY);"),
+        ];
+        let upgraded =
+            Store::open_with_migrations(dir_up.path(), t0 + 20, 2, ok_migrations).unwrap();
+        assert_eq!(upgraded.schema_version(), 2);
+        let entries: Vec<_> = fs::read_dir(dir_up.path().join("backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|n| !n.ends_with(".tmp")),
+            "no temp backup files should remain: {entries:?}"
         );
     }
 }

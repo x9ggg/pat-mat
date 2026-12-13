@@ -379,10 +379,13 @@ pub fn classify_hc_delivery(
                 (Some(b), Some(a)) => a != b,
                 _ => false,
             };
-            let execution = match f.observed_status.as_deref() {
-                Some("working") => ExecutionState::Started,
-                Some("blocked") => ExecutionState::Blocked,
-                _ => ExecutionState::Unknown,
+            let execution = if f.exited_to_shell || f.live == Some(false) {
+                ExecutionState::Unknown
+            } else {
+                match f.observed_status.as_deref() {
+                    Some("blocked") => ExecutionState::Blocked,
+                    _ => ExecutionState::Unknown,
+                }
             };
             let detail = if f.exited_to_shell || f.live == Some(false) {
                 format!(
@@ -542,7 +545,52 @@ mod tests {
             },
         );
         assert_eq!(shell_exit.delivery, DeliveryState::Unknown);
+        assert_eq!(shell_exit.execution, ExecutionState::Unknown);
         assert_eq!(shell_exit.error_code, Some(ErrorCode::DeliveryUnknown));
         assert!(shell_exit.message.contains("no longer running an agent"));
+
+        // MF-13: started=false must NEVER promote uncorrelated "working" to Started, and must
+        // keep execution=Unknown when exited_to_shell or live=false even if status says blocked/working.
+        let uncorrelated_working = classify_hc_delivery(
+            "api",
+            "t2",
+            &HcDeliveryObservation::SendAccepted {
+                started: Some(false),
+                followup: Some(HcFollowupObservation {
+                    live: Some(true),
+                    exited_to_shell: false,
+                    observed_status: Some("working".into()),
+                    turn_before: Some(4),
+                    turn_after: Some(5),
+                    marker_on_screen: Some(true),
+                }),
+            },
+        );
+        assert_eq!(uncorrelated_working.delivery, DeliveryState::Unknown);
+        assert_eq!(uncorrelated_working.execution, ExecutionState::Unknown);
+
+        let shell_exit_with_stale_status = classify_hc_delivery(
+            "api",
+            "t2",
+            &HcDeliveryObservation::SendAccepted {
+                started: Some(false),
+                followup: Some(HcFollowupObservation {
+                    live: Some(false),
+                    exited_to_shell: true,
+                    observed_status: Some("blocked".into()),
+                    turn_before: Some(4),
+                    turn_after: Some(4),
+                    marker_on_screen: None,
+                }),
+            },
+        );
+        assert_eq!(
+            shell_exit_with_stale_status.delivery,
+            DeliveryState::Unknown
+        );
+        assert_eq!(
+            shell_exit_with_stale_status.execution,
+            ExecutionState::Unknown
+        );
     }
 }

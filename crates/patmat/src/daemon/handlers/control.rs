@@ -13,7 +13,7 @@ pub fn handle_ping() -> Result<Value, RpcError> {
 }
 
 pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
-    let schema_version = state.store().schema_version();
+    let schema_version = state.schema_version;
     let res = DaemonStatusResult {
         daemon_id: state.daemon_id.clone(),
         pid: state.pid,
