@@ -13,13 +13,14 @@
 //!    and delivery, and tears down cleanly on close/exit/shutdown.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,14 +30,16 @@ use patmat_core::evidence::{DeliveryClassification, DeliveryState, ExecutionStat
 use patmat_core::identity::{HostKind, is_shell_name};
 use patmat_core::ids::hex;
 use patmat_host::process::{
-    DELIVERY_TIMEOUT, INSPECT_TIMEOUT, endpoint_generation, process_start_time_and_ppid,
-    run_host_command,
+    DELIVERY_TIMEOUT, INSPECT_TIMEOUT, MAX_HOST_SUBPROCESSES, SubprocessLimiter,
+    endpoint_generation, process_start_time_and_ppid, run_host_command,
 };
 use patmat_host::{DeliveryEvidence, Envelope, HostAgent, VerifiedInstance, WorkspaceSession};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::daemon::dsh::acp::{AcpClient, AcpPromptDelivery, AcpTranscriptSnapshot};
+use crate::daemon::dsh::acp::{
+    AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot,
+};
 use crate::daemon::dsh::binding::{
     BindingKey, DshHostBinding, LiveHostProbe, build_ordinary_mcp_server_spec, normalize_endpoint,
     parse_herdr_process_info, validate_dsh_launch_argv, verify_host_terminal_probe,
@@ -49,9 +52,10 @@ const ATTACH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_BUSY_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Request to launch/attach a real host-bound `dsh --profile acp` instance under Daemon control.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DshLaunchRequest {
     pub host: HostKind,
@@ -68,7 +72,12 @@ pub struct DshLaunchRequest {
     pub cwd: String,
     /// Isolated `DSH_HOME` directory (MUST be temporary/isolated; NEVER `~/.dsh`).
     pub dsh_home: String,
-    /// Optional `patmat-rs` wrapper/executable path for mounting ordinary `mcp`.
+    /// Optional isolated `HOME` directory passed to `dsh --profile acp` when running in
+    /// `"temporary_home"` isolation (MF-21; NEVER the user's real `$HOME`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_home: Option<String>,
+    /// Optional `patmat-rs` wrapper/executable path for mounting ordinary `mcp`
+    /// (accepted ONLY when `test_mode` is enabled; MF-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patmat_bin: Option<String>,
     /// Optional authorized `DEEPSEEK_API_KEY` passed ONLY to this authorized `dsh` subprocess
@@ -87,6 +96,30 @@ pub struct DshLaunchRequest {
     pub hc_xdg_state_home: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_xdg_config_home: Option<String>,
+}
+
+impl fmt::Debug for DshLaunchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DshLaunchRequest")
+            .field("host", &self.host)
+            .field("session_name", &self.session_name)
+            .field("endpoint", &self.endpoint)
+            .field("host_generation", &self.host_generation)
+            .field("pane_id", &self.pane_id)
+            .field("full_name", &self.full_name)
+            .field("short_label", &self.short_label)
+            .field("cwd", &self.cwd)
+            .field("dsh_home", &self.dsh_home)
+            .field("isolated_home", &self.isolated_home)
+            .field("patmat_bin", &self.patmat_bin)
+            .field(
+                "deepseek_api_key",
+                &self.deepseek_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("dsh_bin_override", &self.dsh_bin_override)
+            .field("hc_session", &self.hc_session)
+            .finish()
+    }
 }
 
 /// Summary returned after attaching and binding a live `dsh --profile acp` instance.
@@ -143,18 +176,39 @@ impl ManagedDshSession {
 }
 
 /// Daemon-wide registry of live host-bound `dsh --profile acp` instances.
-#[derive(Default)]
 pub struct DshManager {
     sessions: Mutex<HashMap<BindingKey, Arc<ManagedDshSession>>>,
     next_transport_gen: AtomicU64,
+    /// Shared host subprocess concurrency limiter (Q1 cap 16; MF-17).
+    subprocess_limiter: Arc<SubprocessLimiter>,
+    /// Tracks in-flight ACP prompt admission waits so busy reply notifications never deadlock
+    /// against a nested `NO_PRE_UPDATE` call (MF-17).
+    unconfirmed_admissions: AtomicUsize,
+}
+
+impl Default for DshManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DshManager {
     pub fn new() -> Self {
+        Self::with_limiter(Arc::new(SubprocessLimiter::new(MAX_HOST_SUBPROCESSES)))
+    }
+
+    pub fn with_limiter(subprocess_limiter: Arc<SubprocessLimiter>) -> Self {
         DshManager {
             sessions: Mutex::new(HashMap::new()),
             next_transport_gen: AtomicU64::new(1),
+            subprocess_limiter,
+            unconfirmed_admissions: AtomicUsize::new(0),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn subprocess_limiter(&self) -> &Arc<SubprocessLimiter> {
+        &self.subprocess_limiter
     }
 
     #[allow(dead_code)]
@@ -254,6 +308,7 @@ impl DshManager {
             &binding.host_generation,
             &binding.pane_id,
             &session.hc_env,
+            &self.subprocess_limiter,
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -328,10 +383,50 @@ impl DshManager {
                 .with_host(req.host.as_str()));
             }
         }
-        let _ = fs::create_dir_all(dsh_home_path);
+        let mut db = DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        let _ = db.create(dsh_home_path);
 
+        // Validate optional isolated `HOME` (MF-21: must be absolute and never the user's real `$HOME`).
+        let isolated_home = if let Some(ref raw_home) = req.isolated_home {
+            let hp = Path::new(raw_home);
+            if !hp.is_absolute() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("isolated_home must be an absolute path: {raw_home}"),
+                )
+                .with_stage("dsh")
+                .with_host(req.host.as_str()));
+            }
+            if let Some(real_home) = state.exec_env.home.as_deref() {
+                if normalize_endpoint(raw_home) == normalize_endpoint(real_home) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "isolated_home must not equal the user's real HOME directory",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+            }
+            let _ = db.create(hp);
+            Some(raw_home.clone())
+        } else {
+            None
+        };
+
+        // MF-01 / Q4: NEVER accept arbitrary `patmat_bin` from IPC in production (`!test_mode`).
         let patmat_bin = match req.patmat_bin.as_deref().filter(|s| !s.is_empty()) {
-            Some(p) => PathBuf::from(p),
+            Some(p) => {
+                if !state.paths.test_mode {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "patmat_bin IPC override is forbidden outside test_mode",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+                PathBuf::from(p)
+            }
             None => std::env::current_exe().map_err(|e| {
                 PatmatError::new(
                     ErrorCode::BinaryMissing,
@@ -348,11 +443,20 @@ impl DshManager {
             .with_stage("dsh"));
         }
 
-        // Resolve `dsh` executable (only allow override in `test-support` test mode!).
-        let dsh_override = if state.paths.test_mode {
-            req.dsh_bin_override.clone()
-        } else {
-            None
+        // Resolve `dsh` executable (reject override outside `test_mode`; Q4 / MF-01).
+        let dsh_override = match req.dsh_bin_override.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => {
+                if !state.paths.test_mode {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "dsh_bin_override IPC override is forbidden outside test_mode",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+                Some(p.to_string())
+            }
+            None => None,
         };
         let resolved_dsh = match dsh_override.as_deref() {
             Some(p) => {
@@ -460,6 +564,7 @@ impl DshManager {
                     &token_file,
                     &req.cwd,
                     dsh_override.as_deref(),
+                    &self.subprocess_limiter,
                 )?;
                 pane
             }
@@ -474,6 +579,7 @@ impl DshManager {
                 &token_file,
                 dsh_override.as_deref(),
                 &hc_env,
+                &self.subprocess_limiter,
             )?,
         };
 
@@ -586,6 +692,7 @@ impl DshManager {
             "ok": true,
             "dsh_bin": resolved_dsh.to_string_lossy(),
             "dsh_home": req.dsh_home,
+            "isolated_home": isolated_home,
             "deepseek_api_key": req.deepseek_api_key,
         });
         let ack_bytes = serde_json::to_vec(&launch_ack).unwrap_or_default();
@@ -676,6 +783,7 @@ impl DshManager {
             &hc_env,
             wrapper_pid,
             dsh_pid,
+            &self.subprocess_limiter,
         )?;
 
         let transport_gen = self.next_transport_gen.fetch_add(1, Ordering::SeqCst);
@@ -887,10 +995,38 @@ impl DshManager {
             .with_target(&envelope.target_label));
         }
 
+        // MF-17: For one-shot reply notifications (`[pat&mat reply ...]`), if the requester's `dsh`
+        // session is still finishing its `ask` turn (`Working`), wait cleanly until it returns to
+        // `Idle` (holding ZERO SQLite locks!) rather than dropping Event 1 with `acp_session_busy`.
+        // Skip the busy wait if another ACP session is currently blocked in an unconfirmed admission
+        // wait (prevents any cycle on nested `NO_PRE_UPDATE` calls).
+        let is_reply_notification = envelope.text.starts_with("[pat&mat reply ");
+        let binding = if is_reply_notification
+            && matches!(sess.acp.status(), AcpSessionState::Working)
+            && self.unconfirmed_admissions.load(Ordering::SeqCst) == 0
+        {
+            let _ = sess.acp.wait_until_not_working(REPLY_BUSY_WAIT_TIMEOUT);
+            self.verify_live(state, &sess)?
+        } else {
+            binding
+        };
+
+        // Track unconfirmed admission wait with an RAII guard so any concurrent reply notification
+        // can detect a potential nested `NO_PRE_UPDATE` dependency without deadlocking.
+        struct AdmissionGuard<'a>(&'a AtomicUsize);
+        impl Drop for AdmissionGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.unconfirmed_admissions.fetch_add(1, Ordering::SeqCst);
+        let _adm_guard = AdmissionGuard(&self.unconfirmed_admissions);
+
         // Send via ACP `session/prompt` (NO SQLite lock held; never retries!).
         let outcome =
             sess.acp
                 .deliver_prompt(&binding.acp_session_id, &envelope.text, DELIVERY_TIMEOUT);
+        drop(_adm_guard);
         let classification = match outcome {
             AcpPromptDelivery::Delivered {
                 execution,
@@ -1115,6 +1251,7 @@ fn launch_bridge_in_herdr_pane(
     token_file: &Path,
     cwd: &str,
     dsh_override: Option<&str>,
+    limiter: &SubprocessLimiter,
 ) -> Result<(), PatmatError> {
     let bin = state.exec_env.herdr_bin.as_ref().ok_or_else(|| {
         PatmatError::new(ErrorCode::HostUnavailable, "herdr binary not found")
@@ -1143,7 +1280,6 @@ fn launch_bridge_in_herdr_pane(
         extra.push(("HERDR_SOCKET_PATH", endpoint));
     }
 
-    let limiter = patmat_host::process::SubprocessLimiter::new(4);
     let out = run_host_command(
         bin,
         &["pane", "run", pane_id, &command_str],
@@ -1151,7 +1287,7 @@ fn launch_bridge_in_herdr_pane(
         &extra,
         None,
         INSPECT_TIMEOUT,
-        &limiter,
+        limiter,
     )?;
     if out.status != Some(0) {
         return Err(PatmatError::new(
@@ -1180,6 +1316,7 @@ fn launch_bridge_in_hc_terminal(
     token_file: &Path,
     dsh_override: Option<&str>,
     hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
 ) -> Result<String, PatmatError> {
     if existing_pane.is_some() {
         return Err(PatmatError::new(
@@ -1233,7 +1370,6 @@ fn launch_bridge_in_hc_terminal(
         extra.push((k.as_str(), v.as_str()));
     }
 
-    let limiter = patmat_host::process::SubprocessLimiter::new(4);
     let out = run_host_command(
         bin,
         &args,
@@ -1241,7 +1377,7 @@ fn launch_bridge_in_hc_terminal(
         &extra,
         None,
         Duration::from_secs(15),
-        &limiter,
+        limiter,
     )?;
     if out.status != Some(0) {
         return Err(PatmatError::new(
@@ -1287,13 +1423,22 @@ fn probe_host_terminal_with_retry(
     hc_env: &[(String, String)],
     wrapper_pid: u32,
     dsh_pid: u32,
+    limiter: &SubprocessLimiter,
 ) -> Result<LiveHostProbe, PatmatError> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut last_probe: Option<LiveHostProbe> = None;
     let mut last_err: Option<PatmatError> = None;
 
     while Instant::now() < deadline {
-        match probe_host_terminal(state, host, endpoint, host_generation, pane_id, hc_env) {
+        match probe_host_terminal(
+            state,
+            host,
+            endpoint,
+            host_generation,
+            pane_id,
+            hc_env,
+            limiter,
+        ) {
             Ok(p) => {
                 let has_pid = p
                     .foreground_pids
@@ -1334,8 +1479,8 @@ pub fn probe_host_terminal(
     expected_generation: &str,
     pane_id: &str,
     hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
 ) -> Result<LiveHostProbe, PatmatError> {
-    let limiter = patmat_host::process::SubprocessLimiter::new(4);
     match host {
         HostKind::Herdr => {
             let bin = state.exec_env.herdr_bin.as_ref().ok_or_else(|| {
@@ -1354,7 +1499,7 @@ pub fn probe_host_terminal(
                 &extra,
                 None,
                 INSPECT_TIMEOUT,
-                &limiter,
+                limiter,
             )?;
             if out.status != Some(0) {
                 return Err(PatmatError::new(
@@ -1414,7 +1559,7 @@ pub fn probe_host_terminal(
                 &extra,
                 None,
                 INSPECT_TIMEOUT,
-                &limiter,
+                limiter,
             )?;
             if out.status != Some(0) {
                 return Err(PatmatError::new(
@@ -1621,6 +1766,11 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let isolated_home = ack
+        .get("isolated_home")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let deepseek_api_key = ack
         .get("deepseek_api_key")
         .and_then(Value::as_str)
@@ -1633,11 +1783,15 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         return 1;
     }
 
-    // 3. Spawn `dsh --profile acp` with strictly allowlisted argv and isolated `DSH_HOME`.
+    // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, isolated `DSH_HOME`, and
+    //    isolated `HOME` when requested (MF-21: `temporary_home` isolation).
     let mut cmd = Command::new(&dsh_bin);
     cmd.args(["--profile", "acp"]);
     cmd.current_dir(&cwd_str);
     cmd.env("DSH_HOME", &dsh_home);
+    if let Some(ref iso_home) = isolated_home {
+        cmd.env("HOME", iso_home);
+    }
     // Explicitly remove any inherited conflicting env variables.
     cmd.env_remove("PATMAT_DSH_BRIDGE_TOKEN");
     if let Some(ref key) = deepseek_api_key {
@@ -1777,4 +1931,107 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
 fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::RuntimePaths;
+    use patmat_host::process::HostExecEnv;
+    use patmat_store::Store;
+
+    fn test_state_with_mode(tmp: &Path, test_mode: bool) -> DaemonState {
+        let state_dir = tmp.join("state");
+        let runtime_dir = tmp.join("run");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode,
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some(tmp.join("real_home").to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        DaemonState::new("d_test".into(), now, paths, store, exec_env)
+    }
+
+    #[test]
+    fn prod_launch_rejects_ipc_patmat_bin_dsh_override_and_real_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let dsh_home = tmp.path().join("dsh_home");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&dsh_home).unwrap();
+        let state = test_state_with_mode(tmp.path(), false);
+
+        let base_req = DshLaunchRequest {
+            host: HostKind::Herdr,
+            session_name: "s".into(),
+            endpoint: "/tmp/s.sock".into(),
+            host_generation: "g1".into(),
+            pane_id: Some("w1:p1".into()),
+            full_name: "dsh-a".into(),
+            short_label: None,
+            cwd: work.to_string_lossy().into_owned(),
+            dsh_home: dsh_home.to_string_lossy().into_owned(),
+            isolated_home: None,
+            patmat_bin: Some("/tmp/evil-patmat".into()),
+            deepseek_api_key: Some("sk-secret-do-not-log".into()),
+            dsh_bin_override: None,
+            hc_session: None,
+            hc_xdg_runtime_dir: None,
+            hc_xdg_state_home: None,
+            hc_xdg_config_home: None,
+        };
+
+        // Debug redacts deepseek_api_key.
+        let dbg = format!("{base_req:?}");
+        assert!(!dbg.contains("sk-secret-do-not-log"));
+        assert!(dbg.contains("<redacted>"));
+
+        // MF-01: `patmat_bin` IPC override MUST be rejected when `!test_mode`.
+        let err = state
+            .dsh
+            .launch_and_bind(&state, base_req.clone())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("patmat_bin"));
+
+        // MF-01: `dsh_bin_override` MUST be rejected when `!test_mode`.
+        let mut req_dsh_ov = base_req.clone();
+        req_dsh_ov.patmat_bin = None;
+        req_dsh_ov.dsh_bin_override = Some("/tmp/evil-dsh".into());
+        let err2 = state.dsh.launch_and_bind(&state, req_dsh_ov).unwrap_err();
+        assert_eq!(err2.code, ErrorCode::InvalidArgument);
+        assert!(err2.message.contains("dsh_bin_override"));
+
+        // MF-21: `isolated_home` equal to user's real HOME MUST be rejected.
+        let mut req_bad_home = base_req;
+        req_bad_home.patmat_bin = None;
+        req_bad_home.isolated_home = state.exec_env.home.clone();
+        let err3 = state.dsh.launch_and_bind(&state, req_bad_home).unwrap_err();
+        assert_eq!(err3.code, ErrorCode::InvalidArgument);
+        assert!(err3.message.contains("isolated_home"));
+    }
+
+    #[test]
+    fn dsh_manager_shares_supplied_subprocess_limiter() {
+        let shared = Arc::new(SubprocessLimiter::new(MAX_HOST_SUBPROCESSES));
+        let mgr = DshManager::with_limiter(Arc::clone(&shared));
+        assert!(Arc::ptr_eq(&shared, mgr.subprocess_limiter()));
+    }
 }

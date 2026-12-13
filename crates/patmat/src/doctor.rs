@@ -183,6 +183,11 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         daemon_res.as_ref(),
     );
 
+    // MF-20 / Q26: Enforce strict 7-layer ordering (`install`, `version`, `daemon`, `host`,
+    // `identity`, `login`, `management`). Stable sort keeps intra-layer order intact while placing
+    // `check_daemon_version` inside the `version` layer block before `daemon` checks.
+    checks.sort_by_key(|c| c.layer);
+
     DoctorReport {
         may_start_daemon: !opts.no_start,
         may_start_host: !opts.no_start,

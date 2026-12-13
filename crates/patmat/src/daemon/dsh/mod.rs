@@ -17,21 +17,23 @@ pub mod acp;
 pub mod binding;
 pub mod lifecycle;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_host::{
     CallerEvidence, CardPatch, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
     HostResult, VerifiedInstance, WorkspaceSession,
 };
-use patmat_proto::{ClientKind, RpcError, rpc_code};
+use patmat_proto::{ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::daemon::dsh::binding::{normalize_endpoint, verify_caller_provenance};
 use crate::daemon::dsh::lifecycle::DshLaunchRequest;
+use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
+use crate::sys::now_utc_ms;
 
 pub use lifecycle::{DshManager, run_dsh_bridge_cli};
 
@@ -220,6 +222,23 @@ pub enum SelftestDshAction {
         pane_id: String,
     },
     DshList {},
+    /// Strictly read-only roster observation for a bound `dsh` test pane (MF-01: avoids any
+    /// `ClientKind::Selftest` provenance bypass on ordinary handlers).
+    DshWho {
+        host: HostKind,
+        endpoint: String,
+        pane_id: String,
+    },
+    /// Strictly read-only request result observation for a bound `dsh` test pane enforcing Q16
+    /// participant authorization (MF-01).
+    DshGetResult {
+        host: HostKind,
+        endpoint: String,
+        pane_id: String,
+        ask_id: String,
+        #[serde(default)]
+        wait_seconds: u64,
+    },
 }
 
 fn default_prompt_timeout_secs() -> u64 {
@@ -250,8 +269,8 @@ pub fn handle_selftest_dsh_rpc(
 
     match action {
         SelftestDshAction::DshLaunch(req) => {
-            state
-                .check_accepting_mutations()
+            let _guard = state
+                .try_enter_mutation()
                 .map_err(|e| RpcError::application(&e))?;
             let summary = state
                 .dsh
@@ -268,6 +287,9 @@ pub fn handle_selftest_dsh_rpc(
             wait_complete,
             timeout_secs,
         } => {
+            let _guard = state
+                .try_enter_mutation()
+                .map_err(|e| RpcError::application(&e))?;
             let snap = state
                 .dsh
                 .send_selftest_prompt(
@@ -300,6 +322,9 @@ pub fn handle_selftest_dsh_rpc(
             endpoint,
             pane_id,
         } => {
+            let _guard = state
+                .try_enter_mutation()
+                .map_err(|e| RpcError::application(&e))?;
             let closed = state
                 .dsh
                 .close_binding(state, host, &endpoint, &pane_id)
@@ -325,5 +350,287 @@ pub fn handle_selftest_dsh_rpc(
             }
             Ok(json!({ "bindings": live }))
         }
+        SelftestDshAction::DshWho {
+            host,
+            endpoint,
+            pane_id,
+        } => handle_dsh_who_readonly(state, host, &endpoint, &pane_id),
+        SelftestDshAction::DshGetResult {
+            host,
+            endpoint,
+            pane_id,
+            ask_id,
+            wait_seconds,
+        } => {
+            handle_dsh_get_result_readonly(state, host, &endpoint, &pane_id, &ask_id, wait_seconds)
+        }
+    }
+}
+
+fn handle_dsh_who_readonly(
+    state: &DaemonState,
+    host: HostKind,
+    endpoint: &str,
+    pane_id: &str,
+) -> Result<Value, RpcError> {
+    let Some(sess) = state.dsh.get_session(host, endpoint, pane_id) else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "no live bound dsh instance on {} ({pane_id})",
+                    host.as_str()
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host.as_str()),
+        ));
+    };
+    let binding = state
+        .dsh
+        .verify_live(state, &sess)
+        .map_err(|e| RpcError::application(&e))?;
+    let ws = WorkspaceSession {
+        host: binding.host,
+        session_name: binding.session_name.clone(),
+        endpoint: binding.endpoint.clone(),
+        host_generation: binding.host_generation.clone(),
+    };
+    let raw_agents = state
+        .adapter(binding.host)
+        .roster(&ws, now_utc_ms())
+        .unwrap_or_default();
+    let merged = augment_roster(state, &ws, raw_agents);
+    let agents: Vec<Value> = merged
+        .into_iter()
+        .filter(|a| a.listed)
+        .map(|a| a.raw)
+        .collect();
+    let res = WhoResult {
+        me: Some(binding.pane_id),
+        agents,
+        session: SessionSummary {
+            host: ws.host,
+            name: Some(ws.session_name),
+            endpoint: Some(ws.endpoint),
+        },
+    };
+    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+fn handle_dsh_get_result_readonly(
+    state: &DaemonState,
+    host: HostKind,
+    endpoint: &str,
+    pane_id: &str,
+    ask_id: &str,
+    wait_seconds: u64,
+) -> Result<Value, RpcError> {
+    let Some(sess) = state.dsh.get_session(host, endpoint, pane_id) else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "no live bound dsh instance on {} ({pane_id})",
+                    host.as_str()
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host.as_str()),
+        ));
+    };
+    let binding = state
+        .dsh
+        .verify_live(state, &sess)
+        .map_err(|e| RpcError::application(&e))?;
+    let caller_instance_id = binding.instance_id.clone();
+
+    let initial = {
+        let store = state.store();
+        match store
+            .get_ask_record(ask_id)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            Some(rec) => rec,
+            None => {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::UnknownId,
+                        format!("ask {ask_id} has no durable request record."),
+                    )
+                    .with_stage("request")
+                    .with_host(host.as_str())
+                    .with_request_id(ask_id),
+                ));
+            }
+        }
+    };
+
+    // Enforce Q16 participant access control (never leak across requesters!).
+    let is_requester = initial.from_type == "agent" && initial.from_id == caller_instance_id;
+    let is_recipient = initial.to_instance_id == caller_instance_id;
+    if !is_requester && !is_recipient {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!("caller is not authorized to query request {}.", initial.id),
+            )
+            .with_stage("auth")
+            .with_host(host.as_str())
+            .with_request_id(&initial.id),
+        ));
+    }
+
+    let capped_wait = wait_seconds.min(30);
+    if initial.reply.is_some()
+        || initial.delivery == "failed"
+        || initial.delivery == "unknown"
+        || capped_wait == 0
+    {
+        let res = GetResultResult {
+            record: persisted_to_request_record(&initial),
+            error: None,
+        };
+        return serde_json::to_value(res)
+            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+    }
+
+    let _waiter_slot = state
+        .try_acquire_waiter_slot()
+        .map_err(|e| RpcError::application(&e))?;
+    let sub = state.waiters.subscribe(ask_id);
+    let deadline = Instant::now() + Duration::from_secs(capped_wait);
+
+    loop {
+        if state.is_stopping() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::DaemonStopping,
+                    format!("patmat daemon is shutting down while waiting for {ask_id}"),
+                )
+                .with_stage("daemon")
+                .with_host(host.as_str())
+                .with_request_id(ask_id),
+            ));
+        }
+
+        let seen_epoch = sub.epoch();
+        let latest = {
+            let store = state.store();
+            match store
+                .get_ask_record(ask_id)
+                .map_err(|e| RpcError::application(&e))?
+            {
+                Some(rec) => rec,
+                None => {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::UnknownId,
+                            format!("ask {ask_id} has no durable request record."),
+                        )
+                        .with_stage("request")
+                        .with_host(host.as_str())
+                        .with_request_id(ask_id),
+                    ));
+                }
+            }
+        };
+
+        if latest.reply.is_some() || latest.delivery == "failed" || latest.delivery == "unknown" {
+            let res = GetResultResult {
+                record: persisted_to_request_record(&latest),
+                error: None,
+            };
+            return serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let mut record = persisted_to_request_record(&latest);
+            record.timed_out = true;
+            let err = PatmatError::new(
+                ErrorCode::WaitTimeout,
+                format!("Timed out after {capped_wait}s waiting for a reply to {ask_id}."),
+            )
+            .with_stage("wait")
+            .with_host(latest.to_host.as_str())
+            .with_request_id(&latest.id)
+            .with_operation_id(&latest.operation_id)
+            .with_delivery(DeliveryCertainty::Delivered);
+            let res = GetResultResult {
+                record,
+                error: Some(err),
+            };
+            return serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+        }
+
+        let _ = sub.wait_timeout(seen_epoch, remaining.min(Duration::from_millis(100)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::RuntimePaths;
+    use patmat_host::process::HostExecEnv;
+    use patmat_store::Store;
+
+    #[test]
+    fn dsh_mutation_rpc_rejects_when_daemon_stopping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: None,
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let state = DaemonState::new("d_guard".into(), now, paths, store, exec_env);
+        state.request_stop();
+
+        let err = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            json!({
+                "action": "dsh_close",
+                "host": "herdr",
+                "endpoint": "/tmp/s.sock",
+                "pane_id": "w1:p1",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("daemon_stopping")
+        );
+        assert_eq!(
+            state
+                .active_mutations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

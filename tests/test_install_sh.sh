@@ -90,9 +90,45 @@ EOF
   [ ! -e "$MOCK_HOME/.claude/CLAUDE.md" ] || fail "failed build must NOT modify CLI instruction files"
 }
 
+test_install_real_checkout_source_build_path() {
+  install_mock_herdr
+  make_dummy_bin claude
+  cat >"$MOCK_STATE/integration_status" <<'EOF'
+claude: current (/mock)
+EOF
+
+  # MF-23 / Q28: Exercise the real `patmat install` checkout source build path (`cargo build --locked --release`)
+  # with `PATMAT_BIN` unset against an isolated HOME, then verify `~/.local/bin/patmat` executes the built release binary.
+  local cargo_dir rust_cargo_home rust_rustup_home out tools_json doc_json doc_rc=0
+  cargo_dir=$(dirname "$(command -v cargo)")
+  rust_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  rust_rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+
+  out=$(PATH="$(mock_path):$cargo_dir:$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" \
+    CARGO_HOME="$rust_cargo_home" RUSTUP_HOME="$rust_rustup_home" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$PATMAT" install 2>&1) || true
+  assert_contains "$out" "built      $REPO_ROOT/target/release/patmat-rs" "install without PATMAT_BIN must build target/release/patmat-rs"
+  assert_contains "$out" "Done."
+  [ -x "$REPO_ROOT/target/release/patmat-rs" ] || fail "expected executable $REPO_ROOT/target/release/patmat-rs after install"
+  [ -L "$MOCK_HOME/.local/bin/patmat" ] || fail "expected ~/.local/bin/patmat symlink after install"
+
+  # Invoke the installed symlink with PATMAT_BIN="" to confirm it dispatches to target/release/patmat-rs.
+  tools_json=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    | PATH="$(mock_path):$cargo_dir:$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" "$MOCK_HOME/.local/bin/patmat" mcp 2>/dev/null)
+  assert_eq "patmat" "$(jq -r '.result.serverInfo.name' <<<"$tools_json")" "built release binary should respond to MCP initialize"
+
+  doc_json=$(PATH="$(mock_path):$cargo_dir:$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$MOCK_HOME/.local/bin/patmat" doctor --no-start --json 2>/dev/null) || doc_rc=$?
+  [ "$doc_rc" -eq 0 ] || [ "$doc_rc" -eq 1 ] || fail "unexpected doctor exit code $doc_rc"
+  assert_eq "pass" "$(jq -r '.data.checks[] | select(.component=="patmat_binary") | .status' <<<"$doc_json")"
+  assert_contains "$(jq -r '.data.checks[] | select(.component=="patmat_binary") | .path' <<<"$doc_json")" "/target/release/patmat-rs"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
 run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
+run_test "install_real_checkout_source_build_path" test_install_real_checkout_source_build_path
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

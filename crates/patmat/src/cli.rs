@@ -40,6 +40,12 @@ const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
+/// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
+const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
+
+fn want_json_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
+}
 
 static CLI_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -158,6 +164,7 @@ pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
 }
 
 fn run_who(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let mut as_json = false;
     for arg in args {
         match arg.as_str() {
@@ -165,7 +172,7 @@ fn run_who(args: &[String]) -> i32 {
             other => {
                 let err =
                     PatmatError::new(ErrorCode::Usage, format!("who: unknown argument {other}"));
-                eprintln!("{}", err.cli_text());
+                print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
         }
@@ -192,6 +199,7 @@ fn run_who(args: &[String]) -> i32 {
 }
 
 fn run_doctor_cli(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut no_start = false;
     for arg in args {
@@ -202,16 +210,20 @@ fn run_doctor_cli(args: &[String]) -> i32 {
                 let err = PatmatError::new(
                     ErrorCode::Usage,
                     format!("doctor: unknown argument {other}"),
-                )
-                .normalized();
-                if as_json {
-                    let doc = json!({ "ok": false, "error": err });
-                    println!("{}", serde_json::to_string(&doc).unwrap_or_default());
-                }
-                eprintln!("{}", err.cli_text());
+                );
+                print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
         }
+    }
+
+    // MF-20 / Q26: In non-JSON active mode, print the service-startup notice BEFORE starting
+    // the daemon or invoking active host connection checks.
+    if !as_json && !no_start {
+        println!(
+            "patmat doctor: active check may start the patmat daemon and perform active host connection checks (use --no-start for passive inspection)."
+        );
+        let _ = std::io::stdout().flush();
     }
 
     let report = run_doctor(&DoctorOptions {
@@ -499,10 +511,11 @@ fn need_nonempty_val(flag: &str, val: Option<&String>) -> Result<String, PatmatE
 }
 
 fn run_spawn(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let (spec, as_json) = match parse_cli_spawn(args) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, want_json);
             return err.exit_code;
         }
     };
@@ -563,10 +576,11 @@ fn parse_cli_dismiss(args: &[String]) -> Result<(DismissArgs, bool), PatmatError
 }
 
 fn run_dismiss(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let (spec, as_json) = match parse_cli_dismiss(args) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("{}", err.cli_text());
+            print_daemon_err(&err, want_json);
             return err.exit_code;
         }
     };
@@ -1004,6 +1018,7 @@ fn read_cli_stdin_body(cmd: &str) -> Result<String, PatmatError> {
 }
 
 fn run_ask(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut target: Option<String> = None;
     let mut subject: Option<String> = None;
@@ -1019,12 +1034,12 @@ fn run_ask(args: &[String]) -> i32 {
                 let flag = args[i].as_str();
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
                     let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 if subject.is_some() {
                     let err = PatmatError::new(ErrorCode::Usage, "ask: duplicate --subject flag");
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 subject = Some(args[i + 1].clone());
@@ -1034,7 +1049,7 @@ fn run_ask(args: &[String]) -> i32 {
                 let flag = args[i].as_str();
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
                     let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 if wait_seconds.is_some() {
@@ -1042,13 +1057,13 @@ fn run_ask(args: &[String]) -> i32 {
                         ErrorCode::Usage,
                         "ask: duplicate --wait/--timeout option",
                     );
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 match parse_wait_seconds_str(flag, &args[i + 1]) {
                     Ok(secs) => wait_seconds = Some(secs),
                     Err(err) => {
-                        print_daemon_err(&err, as_json);
+                        print_daemon_err(&err, want_json);
                         return err.exit_code;
                     }
                 }
@@ -1057,7 +1072,7 @@ fn run_ask(args: &[String]) -> i32 {
             other if other.starts_with('-') => {
                 let err =
                     PatmatError::new(ErrorCode::Usage, format!("ask: unknown argument {other}"));
-                print_daemon_err(&err, as_json);
+                print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
             other => {
@@ -1066,7 +1081,7 @@ fn run_ask(args: &[String]) -> i32 {
                         ErrorCode::Usage,
                         "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
                     );
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 target = Some(other.to_string());
@@ -1079,7 +1094,7 @@ fn run_ask(args: &[String]) -> i32 {
             ErrorCode::Usage,
             "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
         );
-        print_daemon_err(&err, as_json);
+        print_daemon_err(&err, want_json);
         return err.exit_code;
     };
 
@@ -1095,7 +1110,45 @@ fn run_ask(args: &[String]) -> i32 {
     let ask_res = match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
         Ok(res) => res,
         Err(err) => {
-            print_daemon_err(&err, as_json);
+            let err = err.normalized();
+            // MF-19a / Q20 L1862: When an ask was admitted and delivery ended in exit 6
+            // (`agent_blocked`) or exit 7 (`delivery_unknown` / `agent_prompt_stalled`), include
+            // the durable `RequestRecord` in `"data"` on `--json`.
+            let durable_record = if as_json && matches!(err.exit_code, 6 | 7) {
+                let lookup_id = err.request_id().map(str::to_string);
+                let lookup_op = if lookup_id.is_none() {
+                    err.operation_id().map(str::to_string)
+                } else {
+                    None
+                };
+                if lookup_id.is_some() || lookup_op.is_some() {
+                    match call_get_result(
+                        ClientKind::Cli,
+                        None,
+                        GetResultArgs {
+                            id: lookup_id,
+                            operation_id: lookup_op,
+                            wait_seconds: 0,
+                        },
+                        None,
+                        || false,
+                    ) {
+                        CancellableCall::Ok(res) => Some(res.record),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(record) = durable_record {
+                let doc = json!({ "ok": false, "data": record, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", err.cli_text());
+            } else {
+                print_daemon_err(&err, as_json);
+            }
             return err.exit_code;
         }
     };
@@ -1131,7 +1184,14 @@ fn run_ask(args: &[String]) -> i32 {
     ) {
         CancellableCall::Ok(res) => emit_cli_get_result(&res, as_json),
         CancellableCall::Err(err) => {
-            print_daemon_err(&err, as_json);
+            let err = err.normalized();
+            if as_json {
+                let doc = json!({ "ok": false, "data": ask_res.record, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", err.cli_text());
+            } else {
+                print_daemon_err(&err, false);
+            }
             err.exit_code
         }
         CancellableCall::Cancelled => {
@@ -1758,6 +1818,7 @@ fn attach_uncertain_op_id(err: PatmatError, op_id: &str) -> PatmatError {
 }
 
 fn run_card(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut card_args = CardArgs::default();
     let mut i = 0;
@@ -1770,7 +1831,7 @@ fn run_card(args: &[String]) -> i32 {
             "--full-name" => {
                 if i + 1 >= args.len() || args[i + 1].is_empty() {
                     let err = PatmatError::new(ErrorCode::Usage, "--full-name needs a value");
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 card_args.full_name = Some(args[i + 1].clone());
@@ -1780,7 +1841,7 @@ fn run_card(args: &[String]) -> i32 {
                 if i + 1 >= args.len() {
                     let err =
                         PatmatError::new(ErrorCode::Usage, format!("{} needs a value", args[i]));
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 card_args.name = Some(args[i + 1].clone());
@@ -1789,7 +1850,7 @@ fn run_card(args: &[String]) -> i32 {
             "--role" => {
                 if i + 1 >= args.len() {
                     let err = PatmatError::new(ErrorCode::Usage, "--role needs a value");
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 card_args.role = Some(args[i + 1].clone());
@@ -1798,7 +1859,7 @@ fn run_card(args: &[String]) -> i32 {
             "--doing" => {
                 if i + 1 >= args.len() {
                     let err = PatmatError::new(ErrorCode::Usage, "--doing needs a value");
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 card_args.doing = Some(args[i + 1].clone());
@@ -1807,7 +1868,7 @@ fn run_card(args: &[String]) -> i32 {
             other => {
                 let err =
                     PatmatError::new(ErrorCode::Usage, format!("card: unknown argument {other}"));
-                print_daemon_err(&err, as_json);
+                print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
         }
@@ -1831,6 +1892,7 @@ fn run_card(args: &[String]) -> i32 {
 }
 
 fn run_tell(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut target: Option<String> = None;
     for arg in args {
@@ -1839,7 +1901,7 @@ fn run_tell(args: &[String]) -> i32 {
             other if other.starts_with('-') => {
                 let err =
                     PatmatError::new(ErrorCode::Usage, format!("tell: unknown argument {other}"));
-                print_daemon_err(&err, as_json);
+                print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
             other => {
@@ -1848,7 +1910,7 @@ fn run_tell(args: &[String]) -> i32 {
                         ErrorCode::Usage,
                         "usage: patmat tell <target> [--json] <<'EOF' ...",
                     );
-                    print_daemon_err(&err, as_json);
+                    print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
                 target = Some(other.to_string());
@@ -1860,7 +1922,7 @@ fn run_tell(args: &[String]) -> i32 {
             ErrorCode::Usage,
             "usage: patmat tell <target> [--json] <<'EOF' ...",
         );
-        print_daemon_err(&err, as_json);
+        print_daemon_err(&err, want_json);
         return err.exit_code;
     };
 
@@ -2158,6 +2220,7 @@ fn run_daemon(args: &[String]) -> i32 {
 }
 
 fn run_daemon_status(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
     let mut as_json = false;
     for a in args {
         match a.as_str() {
@@ -2167,7 +2230,7 @@ fn run_daemon_status(args: &[String]) -> i32 {
                     ErrorCode::Usage,
                     format!("daemon status: unknown argument {other}"),
                 );
-                eprintln!("{}", err.cli_text());
+                print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
         }
@@ -2246,7 +2309,7 @@ fn run_daemon_stop(args: &[String]) -> i32 {
     };
     drop(client);
 
-    if let Err(err) = wait_for_daemon_lock_release(&paths, Duration::from_secs(10)) {
+    if let Err(err) = wait_for_daemon_lock_release(&paths, DAEMON_STOP_WAIT_TIMEOUT) {
         eprintln!("{}", err.cli_text());
         return err.exit_code;
     }
@@ -2279,7 +2342,7 @@ fn run_daemon_restart(args: &[String]) -> i32 {
             return err.exit_code;
         }
         drop(client);
-        if let Err(err) = wait_for_daemon_lock_release(&paths, Duration::from_secs(10)) {
+        if let Err(err) = wait_for_daemon_lock_release(&paths, DAEMON_STOP_WAIT_TIMEOUT) {
             eprintln!("{}", err.cli_text());
             return err.exit_code;
         }
@@ -2308,4 +2371,17 @@ fn print_daemon_err(err: &PatmatError, as_json: bool) {
         println!("{}", serde_json::to_string(&doc).unwrap_or_default());
     }
     eprintln!("{}", err.cli_text());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_stop_wait_timeout_covers_full_q7_60s_drain_window() {
+        assert!(
+            DAEMON_STOP_WAIT_TIMEOUT >= Duration::from_secs(65),
+            "MF-16 / Q7: daemon stop/restart wait must exceed 60s drain window"
+        );
+    }
 }

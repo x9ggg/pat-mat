@@ -452,12 +452,12 @@ pub fn verify_host_terminal_probe(
 }
 
 /// Verify that an IPC caller claiming a `dsh` pane genuinely originates from that `dsh` instance
-/// (ruling #83 §8.3–§8.4: env vars alone NEVER establish ordinary caller identity).
+/// (ruling #83 §8.3–§8.4: env vars and `client_kind` NEVER establish caller authority; rulings Q5).
 pub fn verify_caller_provenance(
     binding: &DshHostBinding,
     claims: &CallerClaims,
     peer_pid: Option<u32>,
-    client_kind: ClientKind,
+    _client_kind: ClientKind,
 ) -> Result<(), PatmatError> {
     if claims.host != Some(binding.host) {
         return Err(PatmatError::new(
@@ -500,33 +500,28 @@ pub fn verify_caller_provenance(
         }
     }
 
-    // For ordinary CLI/MCP/Doctor callers, REQUIRE kernel-verified process ancestry under the
-    // bound `dsh` process (so injecting `HERDR_ENV=1 HERDR_PANE_ID=<pane>` from an unrelated
-    // shell or process ALWAYS fails closed).
-    // `ClientKind::Selftest` is allowed read-only observation only on `get_result`/`who` calls
-    // orchestrated by `patmat selftest` itself (never grants authority to arbitrary CLI/MCP).
-    if client_kind != ClientKind::Selftest {
-        let Some(actual_pid) = peer_pid else {
-            return Err(PatmatError::new(
-                ErrorCode::IdentityUnverified,
-                "cannot verify kernel peer pid for dsh caller provenance",
-            )
-            .with_stage("identity")
-            .with_host(binding.host.as_str()));
-        };
-        let is_child = actual_pid == binding.dsh_pid
-            || is_process_descendant(actual_pid as i32, binding.dsh_pid as i32);
-        if !is_child {
-            return Err(PatmatError::new(
-                ErrorCode::IdentityUnverified,
-                format!(
-                    "caller pid {actual_pid} is not a descendant of bound dsh pid {} on {}; env claims alone do not grant identity",
-                    binding.dsh_pid, binding.pane_id
-                ),
-            )
-            .with_stage("identity")
-            .with_host(binding.host.as_str()));
-        }
+    // Unconditionally require kernel-verified process ancestry under the bound `dsh` process for
+    // EVERY `client_kind` (rulings Q5: `client_kind` never grants authority; MF-01).
+    let Some(actual_pid) = peer_pid else {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            "cannot verify kernel peer pid for dsh caller provenance",
+        )
+        .with_stage("identity")
+        .with_host(binding.host.as_str()));
+    };
+    let is_child = actual_pid == binding.dsh_pid
+        || is_process_descendant(actual_pid as i32, binding.dsh_pid as i32);
+    if !is_child {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            format!(
+                "caller pid {actual_pid} is not a descendant of bound dsh pid {} on {}; env claims alone do not grant identity",
+                binding.dsh_pid, binding.pane_id
+            ),
+        )
+        .with_stage("identity")
+        .with_host(binding.host.as_str()));
     }
 
     Ok(())
@@ -780,6 +775,65 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::StaleInstance
+        );
+    }
+
+    #[test]
+    fn verify_caller_provenance_enforces_peer_pid_for_all_client_kinds_including_selftest() {
+        let my_pid = std::process::id();
+        let (my_start, _) = process_start_time_and_ppid(my_pid as i32).unwrap_or((1, 1));
+        let binding = DshHostBinding {
+            host: HostKind::Herdr,
+            endpoint: "/private/tmp/s.sock".into(),
+            host_generation: "gen-1".into(),
+            session_name: "selftest".into(),
+            workspace_session_id: "ws_1".into(),
+            pane_id: "w1:p1".into(),
+            full_name: "dsh-a".into(),
+            short_label: None,
+            role: None,
+            doing: None,
+            cwd: "/private/tmp/work".into(),
+            wrapper_pid: my_pid,
+            wrapper_start_us: my_start,
+            dsh_pid: my_pid,
+            dsh_start_us: my_start,
+            executable: "/opt/homebrew/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            acp_session_id: "sess-1".into(),
+            instance_id: "in_1".into(),
+            incarnation: DshHostBinding::make_incarnation(1, "sess-1", my_pid, my_start),
+        };
+        let claims = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            socket_path: Some("/private/tmp/s.sock".into()),
+            hc_terminal_socket: None,
+            hc_scope: None,
+            thread_id: None,
+            cwd: Some("/private/tmp/work".into()),
+            pid: Some(1),
+        };
+
+        // MF-01: Non-descendant PID (1) MUST be rejected for EVERY client_kind, including Selftest!
+        for kind in [
+            ClientKind::Cli,
+            ClientKind::Mcp,
+            ClientKind::Doctor,
+            ClientKind::Selftest,
+        ] {
+            let err = verify_caller_provenance(&binding, &claims, Some(1), kind).unwrap_err();
+            assert_eq!(err.code, ErrorCode::IdentityUnverified);
+            let missing_pid = verify_caller_provenance(&binding, &claims, None, kind).unwrap_err();
+            assert_eq!(missing_pid.code, ErrorCode::IdentityUnverified);
+        }
+
+        // Exact `dsh_pid` match succeeds.
+        let mut own_claims = claims;
+        own_claims.pid = Some(my_pid);
+        assert!(
+            verify_caller_provenance(&binding, &own_claims, Some(my_pid), ClientKind::Mcp).is_ok()
         );
     }
 }
