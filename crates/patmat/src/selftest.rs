@@ -849,9 +849,10 @@ pub fn detect_client_runtime_block(screen_delta: &str) -> Option<String> {
         || norm.contains("reached your usage limit")
         || norm.contains("resource-exhausted")
         || norm.contains("too many requests")
+        || norm.contains("upgrade to supergrok")
     {
         return Some(
-            "client runtime quota/rate-limit block detected (quota exhausted or too many requests)"
+            "client runtime quota/rate-limit block detected (quota exhausted, upgrade required, or too many requests)"
                 .to_string(),
         );
     }
@@ -5911,6 +5912,7 @@ mod tests {
             .is_some()
         );
         assert!(detect_client_runtime_block("Error: insufficient_quota for model").is_some());
+        assert!(detect_client_runtime_block("1 (○) Upgrade to SuperGrok").is_some());
         assert!(detect_client_runtime_block("Please log in to continue").is_some());
         assert!(detect_client_runtime_block("Normal agent output READY").is_none());
     }
