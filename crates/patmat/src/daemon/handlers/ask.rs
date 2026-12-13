@@ -182,9 +182,38 @@ pub fn handle_ask(state: &DaemonState, peer: PeerCreds, params: Value) -> Result
     }
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite.
+    // Ruling #82 §②: verify the caller against the fresh roster snapshot BEFORE reconciling, so a
+    // stale earlier snapshot can never overwrite or double-reconcile the caller's pane.
     let roster = adapter
         .roster(&caller.session, now)
         .map_err(|e| RpcError::application(&e))?;
+    if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
+        if fresh_caller.kind != caller_agent.kind
+            || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "caller in {caller_pane} changed incarnation during ask admission; retry with fresh identity"
+                    ),
+                )
+                .with_stage("identity")
+                .with_host(host_kind.as_str()),
+            ));
+        }
+    } else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "caller in {caller_pane} disappeared from the live roster before ask admission"
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    }
 
     let (session_id, caller_inst, inst_by_pane): (
         String,
@@ -218,7 +247,11 @@ pub fn handle_ask(state: &DaemonState, peer: PeerCreds, params: Value) -> Result
             .map_err(|e| RpcError::application(&e))?;
 
         let mut map = HashMap::new();
+        map.insert(caller_pane.clone(), c_inst.clone());
         for a in &roster {
+            if a.pane_id == caller_pane {
+                continue;
+            }
             if let Some(inc) = &a.incarnation {
                 if let Ok(rec) = store.reconcile_instance(
                     &sess_rec.session_id,

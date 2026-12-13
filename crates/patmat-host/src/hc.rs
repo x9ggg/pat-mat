@@ -58,6 +58,7 @@ impl HcAdapter {
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if !session.endpoint.is_empty() && session.endpoint != "default" {
             extra.push(("HC_TERMINAL_SOCKET", &session.endpoint));
+            extra.push(("HC_SOCKET", &session.endpoint));
         }
         let out = run_host_command(
             bin,
@@ -89,9 +90,10 @@ impl HcAdapter {
         timeout: Duration,
     ) -> HostResult<CmdOutput> {
         let bin = self.bin()?;
-        let mut env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 1);
+        let mut env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 2);
         if !session.endpoint.is_empty() && session.endpoint != "default" {
             env.push(("HC_TERMINAL_SOCKET", &session.endpoint));
+            env.push(("HC_SOCKET", &session.endpoint));
         }
         for &(k, v) in extra_env {
             env.push((k, v));
@@ -395,6 +397,7 @@ impl HostAdapter for HcAdapter {
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
             extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run_host_command(
@@ -450,6 +453,7 @@ impl HostAdapter for HcAdapter {
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
             extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
         }
 
         // Invoke `hc send` ONCE — NEVER retry automatically (rulings Q17 & board #43 Q3).

@@ -194,9 +194,37 @@ pub fn handle_reply(
     let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     // Fetch fresh same-session roster for reconciling caller & validating optional legacy target.
+    // Ruling #82 §②: verify caller consistency against fresh roster and reconcile caller ONCE.
     let roster = adapter
         .roster(&caller.session, now)
         .map_err(|e| RpcError::application(&e))?;
+    if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
+        if fresh_caller.kind != caller_agent.kind
+            || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "caller in {caller_pane} changed incarnation before reply commit; reply refused"
+                    ),
+                )
+                .with_stage("identity")
+                .with_host(host_kind.as_str()),
+            ));
+        }
+    } else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "caller in {caller_pane} disappeared from the live roster before reply commit"
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    }
 
     let (caller_inst, inst_by_pane): (InstanceRecord, HashMap<String, InstanceRecord>) = {
         let mut store = state.store();
@@ -226,7 +254,11 @@ pub fn handle_reply(
             .map_err(|e| RpcError::application(&e))?;
 
         let mut map = HashMap::new();
+        map.insert(caller_pane.clone(), c_inst.clone());
         for a in &roster {
+            if a.pane_id == caller_pane {
+                continue;
+            }
             if let Some(inc) = &a.incarnation {
                 if let Ok(rec) = store.reconcile_instance(
                     &sess_rec.session_id,

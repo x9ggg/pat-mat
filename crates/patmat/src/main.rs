@@ -7,6 +7,7 @@ mod daemon;
 mod doctor;
 mod mcp;
 mod paths;
+mod selftest;
 mod sys;
 
 fn main() {
