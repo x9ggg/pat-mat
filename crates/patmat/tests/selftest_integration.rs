@@ -99,6 +99,13 @@ impl SelftestSandbox {
         );
     }
 
+    fn install_mock_client(&self, name: &str, version_line: &str) {
+        write_exec(
+            &self.bin_dir.join(name),
+            &format!("#!/usr/bin/env bash\necho '{version_line}'\n"),
+        );
+    }
+
     fn install_mock_herdr(&self) {
         let patmat_bin = self.patmat_bin().to_string_lossy().into_owned();
         let state_dir = self.state_dir.to_string_lossy().into_owned();
@@ -241,18 +248,41 @@ case "${{1:-}}" in
           printf '%s\n' "$text" >>"$state/screens/herdr_${{cur_sess}}_w1:p2.txt"
         fi
 
-        # If this is Scenario 1 prompt to selftest-a, simulate real client calling `patmat ask`!
-        if grep -q 'Patmat selftest S1' <<<"$text"; then
+        # Resolve checkout-local wrapper on PATH when available, else fallback to compiled patmat-rs.
+        pm_cmd=$(command -v patmat 2>/dev/null || printf '%s' "{patmat_bin}")
+
+        # If this is Scenario 1 or Scenario 2 prompt, simulate real client calling `patmat ask`!
+        if grep -qE 'Patmat selftest S[12]' <<<"$text"; then
           marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
           rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
           subj=$(printf '%s' "$text" | sed -n 's/.*subject="\([^"]*\)".*/\1/p')
+          ask_target="selftest-r"
+          if grep -q 'Patmat selftest S2' <<<"$text"; then
+            ask_target="selftest-a"
+          fi
           (
             out=$(printf 'Selftest marker %s. Reply with %s' "$marker" "$rtok" \
               | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
                 HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
-                "{patmat_bin}" ask selftest-r -s "$subj" 2>&1 || true)
+                "$pm_cmd" ask "$ask_target" -s "$subj" 2>&1 || true)
             printf '%s\n' "$out" >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
           ) >/dev/null 2>&1 &
+        fi
+
+        # If this is Event 2 independent re-query prompt, call `patmat result` and print REQUERY_OK!
+        if grep -q 'Independent re-query ' <<<"$text" && [ "$mode" != "skip_requery" ]; then
+          rq_nonce=$(printf '%s' "$text" | sed -n 's/.*Independent re-query \([A-Za-z0-9_-]*\).*/\1/p')
+          ask_id=$(printf '%s' "$text" | sed -n 's/.*REQUERY_OK [A-Za-z0-9_-]* \([A-Za-z0-9_-]*\).*/\1/p')
+          if [ -n "$rq_nonce" ] && [ -n "$ask_id" ]; then
+            (
+              res_out=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+                HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
+                "$pm_cmd" result "$ask_id" 2>&1 || true)
+              tok=$(printf '%s' "$res_out" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p' | head -1)
+              acc=$(printf '%s' "$res_out" | sed -n 's/.*acceptance: \([a-z_]*\).*/\1/p' | head -1)
+              printf 'REQUERY_OK %s %s %s %s\n' "$rq_nonce" "$ask_id" "$tok" "$acc" >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+            ) >/dev/null 2>&1 &
+          fi
         fi
 
         # If this is a `[pat&mat ask <id>]` message with a reply token, simulate the agent replying!
@@ -271,7 +301,7 @@ case "${{1:-}}" in
               printf 'Verified answer %s' "$rtok" \
                 | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
                   HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
-                  "{patmat_bin}" reply "$ask_id" >/dev/null 2>&1 || true
+                  "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
             ) >/dev/null 2>&1 &
           fi
         fi
@@ -400,6 +430,11 @@ case "${{1:-}}" in
     ;;
   rm)
     addr=$2
+    mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
+    if [ "$mode" = "fail_hc_rm" ] && [ "$addr" = "t1" ]; then
+      printf '{{"error":{{"kind":"internal","message":"mock rm denied for %s"}}}}\n' "$addr" >&2
+      exit 1
+    fi
     tmp=$(mktemp)
     jq --arg a "$addr" '.result.terminals |= map(select(.address != $a))' "$terms_file" >"$tmp"
     mv "$tmp" "$terms_file"
@@ -413,17 +448,38 @@ case "${{1:-}}" in
       printf '%s\n' "$text" >>"$state/screens/hc_${{core_key}}_t2.txt"
     fi
 
-    if grep -q 'Patmat selftest S1' <<<"$text"; then
+    pm_cmd=$(command -v patmat 2>/dev/null || printf '%s' "{patmat_bin}")
+
+    if grep -qE 'Patmat selftest S[12]' <<<"$text"; then
       marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
       rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
       subj=$(printf '%s' "$text" | sed -n 's/.*subject="\([^"]*\)".*/\1/p')
+      ask_target="selftest-r"
+      if grep -q 'Patmat selftest S2' <<<"$text"; then
+        ask_target="selftest-a"
+      fi
       (
         out=$(printf 'Selftest marker %s. Reply with %s' "$marker" "$rtok" \
           | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
             HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
-            "{patmat_bin}" ask selftest-r -s "$subj" 2>&1 || true)
+            "$pm_cmd" ask "$ask_target" -s "$subj" 2>&1 || true)
         printf '%s\n' "$out" >>"$state/screens/hc_${{core_key}}_${{addr}}.txt"
       ) >/dev/null 2>&1 &
+    fi
+
+    if grep -q 'Independent re-query ' <<<"$text" && [ "$mode" != "skip_requery" ]; then
+      rq_nonce=$(printf '%s' "$text" | sed -n 's/.*Independent re-query \([A-Za-z0-9_-]*\).*/\1/p')
+      ask_id=$(printf '%s' "$text" | sed -n 's/.*REQUERY_OK [A-Za-z0-9_-]* \([A-Za-z0-9_-]*\).*/\1/p')
+      if [ -n "$rq_nonce" ] && [ -n "$ask_id" ]; then
+        (
+          res_out=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
+            HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
+            "$pm_cmd" result "$ask_id" 2>&1 || true)
+          tok=$(printf '%s' "$res_out" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p' | head -1)
+          acc=$(printf '%s' "$res_out" | sed -n 's/.*acceptance: \([a-z_]*\).*/\1/p' | head -1)
+          printf 'REQUERY_OK %s %s %s %s\n' "$rq_nonce" "$ask_id" "$tok" "$acc" >>"$state/screens/hc_${{core_key}}_${{addr}}.txt"
+        ) >/dev/null 2>&1 &
+      fi
     fi
 
     if grep -q '\[pat&mat ask ' <<<"$text" && [ "$mode" != "receipt_only" ]; then
@@ -441,7 +497,7 @@ case "${{1:-}}" in
           printf 'Verified answer %s' "$rtok" \
             | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
               HC_TERMINAL_ID="$addr" HC_TERMINAL_SOCKET="$sock_file" \
-              "{patmat_bin}" reply "$ask_id" >/dev/null 2>&1 || true
+              "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
         ) >/dev/null 2>&1 &
       fi
     fi
@@ -616,11 +672,19 @@ fn selftest_passes_all_four_scenarios_on_both_herdr_and_hc_and_cleans_only_own_r
         );
         let scs = combo["scenarios"].as_array().unwrap();
         assert_eq!(scs.len(), 4);
-        for sc in scs {
+        for (idx, sc) in scs.iter().enumerate() {
             assert_eq!(sc["status"], "pass", "scenario failed: {sc}");
             assert!(sc["ask_id"].as_str().is_some());
             assert!(sc["first_reply_location"].as_str().is_some());
-            assert_eq!(sc["first_reply_location"], sc["requery_location"]);
+            assert!(sc["requery_location"].as_str().is_some());
+            if idx < 2 {
+                // S1 & S2 require independent client re-query in the exact originating window!
+                assert_eq!(sc["first_reply_location"], sc["requery_location"]);
+                assert_eq!(
+                    sc["observation_source"],
+                    "verified_host_screen_client_requery_and_daemon_crosscheck"
+                );
+            }
             assert_eq!(sc["reply_sha256"].as_str().unwrap().len(), 64);
         }
         // Scenario 3 concurrent reverse order verified!
@@ -1041,4 +1105,106 @@ esac
         serde_json::from_slice::<Value>(&out_term.stdout).unwrap()["error"]["code"],
         "stale_instance"
     );
+}
+
+/// Issue #14 & Ruling #106 offline regressions:
+/// 1. `agy` (`transport=patmat_cli`, `mcp_status=unverified_dotfile_freeze`), `claude`
+///    (`transport=patmat_mcp`), and `grok` (`transport=patmat_mcp`) each pass all 4 scenarios
+///    across both mock hosts using `--workspace-root` (`workspace_strategy=trusted_subdirectory`).
+/// 2. Missing independent Event-2 client re-query (`skip_requery`) reports `unverified`
+///    (`client_requery_unobserved`, exit 13) rather than falsely passing on daemon cross-check alone.
+/// 3. Failing `hc rm` during cleanup does NOT increment `removed`, populates `cleanup.errors` and
+///    `cleanup.retained`, and flips overall status to `fail` (`cleanup_failed`, exit 13).
+#[test]
+fn issue_14_other_clis_transport_workspace_root_requery_and_cleanup_regressions() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.install_mock_client("agy", "1.5.30-mock");
+    sb.install_mock_client("claude", "2.1.339-mock (Claude Code)");
+    sb.install_mock_client("grok", "grok 1.0.112-mock");
+
+    let trusted_root = TempDir::new().unwrap();
+    let root_str = trusted_root.path().to_string_lossy().into_owned();
+
+    // 1. Verify agy (patmat_cli), claude (patmat_mcp), and grok (patmat_mcp) across both hosts!
+    for (cli, exp_transport, exp_mcp) in [
+        ("agy", "patmat_cli", "unverified_dotfile_freeze"),
+        ("claude", "patmat_mcp", "isolated_mcp_configured"),
+        ("grok", "patmat_mcp", "isolated_mcp_configured"),
+    ] {
+        let out = sb
+            .cmd(&[
+                "selftest",
+                "--host",
+                "all",
+                "--client",
+                cli,
+                "--workspace-root",
+                &root_str,
+                "--yes",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "mock selftest for {cli} must pass; stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["status"], "pass");
+        for combo in rep["combinations"].as_array().unwrap() {
+            assert_eq!(combo["client"], cli);
+            assert_eq!(combo["transport"], exp_transport);
+            assert_eq!(combo["mcp_status"], exp_mcp);
+            assert_eq!(combo["workspace_strategy"], "trusted_subdirectory");
+            assert_eq!(combo["status"], "pass");
+            assert_eq!(combo["cleanup"]["created"], combo["cleanup"]["removed"]);
+            assert!(combo["cleanup"]["errors"].as_array().unwrap().is_empty());
+        }
+    }
+
+    // 2. Missing Event 2 client re-query MUST return `unverified` (`client_requery_unobserved`, exit 13)!
+    fs::write(sb.mock_state.join("mock_mode"), "skip_requery").unwrap();
+    let unv = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(unv.status.code(), Some(13));
+    let uj: Value = serde_json::from_slice(&unv.stdout).unwrap();
+    assert_eq!(uj["status"], "unverified");
+    assert_eq!(uj["scenarios"][0]["status"], "unverified");
+    assert_eq!(
+        uj["scenarios"][0]["reason_code"],
+        "client_requery_unobserved"
+    );
+    assert!(uj["scenarios"][0]["first_reply_location"].is_string());
+    assert!(uj["scenarios"][0]["requery_location"].is_null());
+
+    // 3. `hc rm` cleanup error MUST NOT inflate `removed` and MUST fail with `cleanup_failed` (exit 13)!
+    fs::write(sb.mock_state.join("mock_mode"), "fail_hc_rm").unwrap();
+    let cln = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "claude", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(cln.status.code(), Some(13));
+    let cj: Value = serde_json::from_slice(&cln.stdout).unwrap();
+    assert_eq!(cj["status"], "fail");
+    assert_eq!(cj["combinations"][0]["reason_code"], "cleanup_failed");
+    assert!(
+        cj["cleanup"]["removed"].as_u64().unwrap() < cj["cleanup"]["created"].as_u64().unwrap()
+    );
+    assert!(!cj["cleanup"]["errors"].as_array().unwrap().is_empty());
+    assert!(!cj["cleanup"]["retained"].as_array().unwrap().is_empty());
 }
