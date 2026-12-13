@@ -766,7 +766,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         ask_id: input.daemon_record.map(|r| r.id.clone()),
         secondary_ask_id: None,
         expected_target: Some(input.expected_target_label.to_string()),
-        observed_target: input.daemon_record.map(|r| format_observed_target(r)),
+        observed_target: input.daemon_record.map(format_observed_target),
         delivery_state: input.daemon_record.map(|r| r.delivery.clone()),
         first_reply_location: None,
         requery_location: None,
