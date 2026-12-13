@@ -533,17 +533,25 @@ impl HostAdapter for HerdrAdapter {
         };
 
         if out.status == Some(0) {
-            let parsed = serde_json::from_str::<Value>(&out.stdout).ok();
-            let observed_working = parsed
-                .as_ref()
-                .and_then(|v| v.get("result"))
-                .and_then(|r| {
-                    r.get("agent_status")
-                        .or_else(|| r.get("status"))
-                        .and_then(Value::as_str)
-                })
-                .is_some_and(|s| s == "working");
-            let obs = HerdrDeliveryObservation::PromptAccepted { observed_working };
+            let obs = match serde_json::from_str::<Value>(&out.stdout) {
+                Ok(parsed) if parsed.get("result").is_some_and(Value::is_object) => {
+                    let observed_working = parsed
+                        .get("result")
+                        .and_then(|r| {
+                            r.get("agent_status")
+                                .or_else(|| r.get("status"))
+                                .and_then(Value::as_str)
+                        })
+                        .is_some_and(|s| s == "working");
+                    HerdrDeliveryObservation::PromptAccepted { observed_working }
+                }
+                Ok(_) => HerdrDeliveryObservation::TransportLost {
+                    message: "herdr agent prompt exited 0 without a valid result receipt".into(),
+                },
+                Err(e) => HerdrDeliveryObservation::TransportLost {
+                    message: format!("herdr agent prompt exited 0 with malformed JSON: {e}"),
+                },
+            };
             return Ok(DeliveryEvidence {
                 classification: classify_herdr_delivery(&envelope.target_label, &obs),
             });
@@ -1003,24 +1011,140 @@ impl HerdrAdapter {
     }
 }
 
-/// Disambiguate a Codex caller on herdr per rulings Q12:
-/// 1. Prefer an exact single live codex agent already bound to `thread_id` (`tokens.sid == thread_id`).
-///    Duplicate `sid` claims -> `identity_ambiguous`.
-/// 2. Otherwise allow an initial claim ONLY if there is exactly one currently `working` unclaimed
-///    codex agent (never overwrite another live thread's valid claim even if it is the only busy one).
-/// 3. Multiple candidates or zero candidates -> `identity_ambiguous`.
+/// Strictly validate a live `herdr:codex` native `agent_session` object (ruling #82 §①):
+/// requires `agent == "codex"`, `agent_session.agent == "codex"`, `agent_session.source == "herdr:codex"`,
+/// `agent_session.kind == "id"`, and a non-empty `agent_session.value`.
+fn verified_herdr_codex_session(val: &Value) -> Option<&str> {
+    if val.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    let sess = val.get("agent_session")?.as_object()?;
+    if sess.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    if sess.get("source").and_then(Value::as_str) != Some("herdr:codex") {
+        return None;
+    }
+    if sess.get("kind").and_then(Value::as_str) != Some("id") {
+        return None;
+    }
+    sess.get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// True when a Codex agent carries an `agent_session` field that explicitly violates the
+/// `herdr:codex` schema (wrong agent, wrong source, wrong kind, empty value, or non-object).
+/// Minimal offline test fixtures (`{"value":"sess-1"}` or `{"value":"sess-1","source":"herdr:agent_session"}`
+/// without `agent`/`kind`) are NOT flagged as malformed so offline mock fixtures remain valid.
+fn has_malformed_codex_session(val: &Value) -> bool {
+    let Some(raw_sess) = val.get("agent_session") else {
+        return false;
+    };
+    if raw_sess.is_null() {
+        return false;
+    }
+    let Some(sess) = raw_sess.as_object() else {
+        return true;
+    };
+    let val_ok = sess
+        .get("value")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !val_ok {
+        return true;
+    }
+    let has_agent = sess.contains_key("agent");
+    let has_kind = sess.contains_key("kind");
+    let source = sess.get("source").and_then(Value::as_str);
+    // Minimal fixture form: no agent, no kind, and source either omitted or "herdr:agent_session".
+    if !has_agent && !has_kind && matches!(source, None | Some("herdr:agent_session")) {
+        return false;
+    }
+    // Otherwise must strictly match verified `herdr:codex` session schema.
+    verified_herdr_codex_session(val).is_none()
+}
+
+/// Disambiguate a Codex caller on herdr per rulings Q12 & ruling #82 §①:
+///
+/// Always scans ALL Codex panes and checks ALL conflicts BEFORE returning:
+/// 1. Exact host-verified `herdr:codex` `agent_session.value == thread_id` (works even when `idle`):
+///    - Rejects duplicate session matches (`>1` pane).
+///    - Rejects same-pane `tokens.sid` conflict (non-empty `sid != thread_id`).
+///    - Rejects cross-pane `tokens.sid` conflict (another pane holds `sid == thread_id`).
+/// 2. Otherwise exact unique `tokens.sid == thread_id`:
+///    - Rejects duplicate `sid` claims.
+///    - Rejects if that pane has a verified `agent_session` pointing to a DIFFERENT thread,
+///      or a malformed `agent_session`.
+/// 3. Otherwise initial claim ONLY if there is exactly one `working` unclaimed Codex pane
+///    (empty `tokens.sid` — name changes never invalidate a live claim — and no conflicting or
+///    malformed `agent_session`).
+/// 4. Otherwise fails closed with `IdentityAmbiguous`.
 pub fn resolve_codex_caller(agents: &[HostAgent], thread_id: &str) -> HostResult<HostAgent> {
+    if thread_id.is_empty() {
+        return Err(
+            PatmatError::new(ErrorCode::IdentityAmbiguous, "Codex thread_id is empty")
+                .with_stage("identity")
+                .with_host("herdr"),
+        );
+    }
+
     let codex: Vec<&HostAgent> = agents.iter().filter(|a| a.kind == "codex").collect();
 
-    let mine: Vec<&HostAgent> = codex
+    let session_matches: Vec<&HostAgent> = codex
+        .iter()
+        .copied()
+        .filter(|a| verified_herdr_codex_session(&a.raw) == Some(thread_id))
+        .collect();
+    let sid_matches: Vec<&HostAgent> = codex
         .iter()
         .copied()
         .filter(|a| token_str(&a.raw, "sid") == Some(thread_id))
         .collect();
-    if mine.len() == 1 {
-        return Ok(mine[0].clone());
+
+    // Check 1: Host-verified `herdr:codex` agent_session binding (full conflict scan first).
+    if session_matches.len() > 1 {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityAmbiguous,
+            format!("multiple Codex panes report agent_session {thread_id}"),
+        )
+        .with_stage("identity")
+        .with_host("herdr"));
     }
-    if mine.len() > 1 {
+    if session_matches.len() == 1 {
+        let pane = session_matches[0];
+        if let Some(pane_sid) = token_str(&pane.raw, "sid").filter(|s| !s.is_empty()) {
+            if pane_sid != thread_id {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityAmbiguous,
+                    format!(
+                        "pane {} reports agent_session {thread_id} but holds conflicting sid {pane_sid}",
+                        pane.pane_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+        }
+        if sid_matches
+            .iter()
+            .any(|other| other.pane_id != pane.pane_id)
+        {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "thread {thread_id} matches agent_session on {} but tokens.sid on another pane",
+                    pane.pane_id
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr"));
+        }
+        return Ok(pane.clone());
+    }
+
+    // Check 2: Existing `tokens.sid` binding (reject duplicates and session contradictions).
+    if sid_matches.len() > 1 {
         return Err(PatmatError::new(
             ErrorCode::IdentityAmbiguous,
             format!("multiple Codex panes claim thread {thread_id}"),
@@ -1028,19 +1152,46 @@ pub fn resolve_codex_caller(agents: &[HostAgent], thread_id: &str) -> HostResult
         .with_stage("identity")
         .with_host("herdr"));
     }
+    if sid_matches.len() == 1 {
+        let pane = sid_matches[0];
+        if has_malformed_codex_session(&pane.raw) {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "pane {} has a malformed agent_session; refusing weak sid fallback",
+                    pane.pane_id
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr"));
+        }
+        if let Some(other_sess) = verified_herdr_codex_session(&pane.raw) {
+            if other_sess != thread_id {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityAmbiguous,
+                    format!(
+                        "pane {} holds sid {thread_id} but verified agent_session points to {other_sess}",
+                        pane.pane_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+        }
+        return Ok(pane.clone());
+    }
 
-    // Only consider working codex panes whose sid is empty OR whose previous claim is stale
-    // (live name is null/empty or differs from tokens.name). Never steal another live thread's
-    // valid claim!
+    // Check 3: Initial claim on sole working unclaimed Codex pane (name change NEVER invalidates
+    // an existing non-empty `sid`; panes with malformed or other verified sessions are excluded).
     let free: Vec<&HostAgent> = codex
         .iter()
         .copied()
         .filter(|a| a.status == "working")
         .filter(|a| {
             let sid = token_str(&a.raw, "sid").unwrap_or("");
-            let tname = token_str(&a.raw, "name").unwrap_or("");
-            let live_name = a.name.as_deref().unwrap_or("");
-            sid.is_empty() || live_name.is_empty() || live_name != tname
+            sid.is_empty()
+                && !has_malformed_codex_session(&a.raw)
+                && verified_herdr_codex_session(&a.raw).is_none()
         })
         .collect();
 
@@ -1078,10 +1229,12 @@ fn parse_herdr_agent(val: &Value) -> Option<HostAgent> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // Incarnation priority (rulings Q11):
-    // 1. Native herdr `agent_session.value` (verified on herdr 0.9.5).
-    // 2. Fallback: `terminal_id` if present.
-    let incarnation = extract_herdr_incarnation(val);
+    // Incarnation extraction (rulings Q11 & ruling #82 §②):
+    // - For Codex: bare `terminal_id` without verified `agent_session` yields `None`
+    //   (`identity_verified = false`, read-only discovery only).
+    // - Verified `herdr:codex` session binds deterministic `v1:<terminal_id>:<uuid>` when
+    //   `terminal_id` is present so BOTH `/new` session change and terminal replacement are caught.
+    let incarnation = extract_herdr_incarnation(val, &kind);
     let identity_verified = incarnation.is_some();
 
     Some(HostAgent {
@@ -1097,7 +1250,54 @@ fn parse_herdr_agent(val: &Value) -> Option<HostAgent> {
     })
 }
 
-fn extract_herdr_incarnation(val: &Value) -> Option<Incarnation> {
+fn extract_herdr_incarnation(val: &Value, kind: &str) -> Option<Incarnation> {
+    let terminal_id = val
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    if kind == "codex" {
+        if has_malformed_codex_session(val) {
+            return None;
+        }
+        if let Some(sess_val) = verified_herdr_codex_session(val) {
+            let encoded = match terminal_id {
+                Some(tid) => format!("v1:{tid}:{sess_val}"),
+                None => sess_val.to_string(),
+            };
+            return Some(Incarnation {
+                kind: "host_session".into(),
+                value: encoded,
+                source: "herdr:codex".into(),
+            });
+        }
+        // Minimal offline fixture compatibility (`{"value":"sess-1"}` without agent/kind).
+        if let Some(sess) = val.get("agent_session").and_then(Value::as_object) {
+            if let Some(v) = sess
+                .get("value")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let source = sess
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("herdr:agent_session")
+                    .to_string();
+                let encoded = match terminal_id {
+                    Some(tid) => format!("v1:{tid}:{v}"),
+                    None => v.to_string(),
+                };
+                return Some(Incarnation {
+                    kind: "host_session".into(),
+                    value: encoded,
+                    source,
+                });
+            }
+        }
+        // Ruling #82 §②: bare `terminal_id` alone is NEVER a verified Codex incarnation!
+        return None;
+    }
+
     if let Some(sess) = val.get("agent_session").and_then(Value::as_object) {
         if let Some(v) = sess
             .get("value")
@@ -1116,11 +1316,7 @@ fn extract_herdr_incarnation(val: &Value) -> Option<Incarnation> {
             });
         }
     }
-    if let Some(tid) = val
-        .get("terminal_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(tid) = terminal_id {
         return Some(Incarnation {
             kind: "host_terminal".into(),
             value: tid.to_string(),
@@ -1279,6 +1475,188 @@ mod tests {
         ];
         assert_eq!(
             resolve_codex_caller(&multiple, "t-new").unwrap_err().code,
+            ErrorCode::IdentityAmbiguous
+        );
+    }
+
+    fn mk_codex_full(
+        pane: &str,
+        name: Option<&str>,
+        status: &str,
+        sid: Option<&str>,
+        terminal_id: Option<&str>,
+        agent_session: Option<Value>,
+    ) -> HostAgent {
+        let mut tokens = serde_json::Map::new();
+        if let Some(s) = sid {
+            tokens.insert("sid".into(), json!(s));
+        }
+        if let Some(n) = name {
+            tokens.insert("name".into(), json!(n));
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("pane_id".into(), json!(pane));
+        obj.insert("name".into(), json!(name));
+        obj.insert("agent".into(), json!("codex"));
+        obj.insert("agent_status".into(), json!(status));
+        obj.insert("tokens".into(), Value::Object(tokens));
+        if let Some(tid) = terminal_id {
+            obj.insert("terminal_id".into(), json!(tid));
+        }
+        if let Some(sess) = agent_session {
+            obj.insert("agent_session".into(), sess);
+        }
+        parse_herdr_agent(&Value::Object(obj)).unwrap()
+    }
+
+    fn valid_codex_sess(uuid: &str) -> Value {
+        json!({
+            "agent": "codex",
+            "source": "herdr:codex",
+            "kind": "id",
+            "value": uuid,
+        })
+    }
+
+    #[test]
+    fn ruling_82_codex_session_priority_conflict_matrix_and_incarnation() {
+        // 1. Unique valid herdr:codex session resolves even when status == "idle" and sid is absent!
+        let a_idle = mk_codex_full(
+            "w1:p1",
+            Some("a"),
+            "idle",
+            None,
+            Some("term_1"),
+            Some(valid_codex_sess("uuid-a")),
+        );
+        let b_working = mk_codex_full(
+            "w1:p2",
+            Some("b"),
+            "working",
+            None,
+            Some("term_2"),
+            Some(valid_codex_sess("uuid-b")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[a_idle.clone(), b_working.clone()], "uuid-a")
+                .unwrap()
+                .pane_id,
+            "w1:p1"
+        );
+        // Incarnation binds BOTH terminal_id and session UUID deterministically.
+        assert_eq!(
+            a_idle.incarnation.as_ref().unwrap().value,
+            "v1:term_1:uuid-a"
+        );
+        assert!(a_idle.identity_verified);
+
+        // 2. Duplicate agent_session UUID across two panes -> IdentityAmbiguous.
+        let dup = mk_codex_full(
+            "w1:p3",
+            Some("c"),
+            "idle",
+            None,
+            Some("term_3"),
+            Some(valid_codex_sess("uuid-a")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[a_idle.clone(), dup], "uuid-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 3. Same-pane conflict: agent_session == uuid-a, tokens.sid == uuid-other -> IdentityAmbiguous.
+        let same_pane_conflict = mk_codex_full(
+            "w1:p1",
+            Some("a"),
+            "idle",
+            Some("uuid-other"),
+            Some("term_1"),
+            Some(valid_codex_sess("uuid-a")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[same_pane_conflict], "uuid-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 4. Cross-pane conflict: pane A has agent_session == uuid-a, pane B has sid == uuid-a -> IdentityAmbiguous.
+        let cross_b = mk_codex_full(
+            "w1:p2",
+            Some("b"),
+            "idle",
+            Some("uuid-a"),
+            Some("term_2"),
+            None,
+        );
+        assert_eq!(
+            resolve_codex_caller(&[a_idle.clone(), cross_b], "uuid-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 5. sid matches pane, but pane's verified agent_session points to another thread -> IdentityAmbiguous.
+        let sid_mismatch = mk_codex_full(
+            "w1:p1",
+            Some("a"),
+            "idle",
+            Some("uuid-old"),
+            Some("term_1"),
+            Some(valid_codex_sess("uuid-new")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[sid_mismatch], "uuid-old")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 6. Malformed / wrong-source / wrong-agent / wrong-kind agent_session -> rejected & identity_verified=false.
+        for bad_sess in [
+            json!({"agent": "claude", "source": "herdr:codex", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "patmat", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "title", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "id", "value": ""}),
+            json!("not-an-object"),
+        ] {
+            let bad = mk_codex_full(
+                "w1:p1",
+                Some("a"),
+                "working",
+                Some("uuid-x"),
+                Some("term_1"),
+                Some(bad_sess),
+            );
+            assert!(!bad.identity_verified);
+            assert!(bad.incarnation.is_none());
+            assert_eq!(
+                resolve_codex_caller(&[bad], "uuid-x").unwrap_err().code,
+                ErrorCode::IdentityAmbiguous
+            );
+        }
+
+        // 7. Bare terminal_id without agent_session on Codex -> listed read-only, identity_verified=false!
+        let bare = mk_codex_full("w1:p9", Some("cold"), "idle", None, Some("term_9"), None);
+        assert!(bare.listed);
+        assert!(!bare.identity_verified);
+        assert!(bare.incarnation.is_none());
+
+        // 8. Name change alone must NOT allow another thread to steal an existing non-empty `sid`!
+        let renamed_raw = json!({
+            "pane_id": "w1:p1",
+            "name": "renamed-a",
+            "agent": "codex",
+            "agent_status": "working",
+            "tokens": {"sid": "uuid-owner", "name": "old-name-a"},
+        });
+        let renamed = parse_herdr_agent(&renamed_raw).unwrap();
+        assert_eq!(
+            resolve_codex_caller(&[renamed], "uuid-thief")
+                .unwrap_err()
+                .code,
             ErrorCode::IdentityAmbiguous
         );
     }

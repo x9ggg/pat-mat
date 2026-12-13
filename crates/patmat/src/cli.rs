@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, manage, daemon, doctor, mcp, version)",
+            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, manage, daemon, doctor, selftest, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -87,6 +87,7 @@ pub fn run(args: &[String]) -> i32 {
         "manage" => crate::manage::run_manage(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
         "doctor" => run_doctor_cli(&args[1..]),
+        "selftest" => crate::selftest::run_selftest_cli(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
         "mcp-tools" => {
             println!(

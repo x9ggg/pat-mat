@@ -8,6 +8,7 @@ mod doctor;
 mod manage;
 mod mcp;
 mod paths;
+mod selftest;
 mod sys;
 
 fn main() {
