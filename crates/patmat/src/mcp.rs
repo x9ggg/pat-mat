@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use patmat::desktop::{ConversationKey, profile_for_client};
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::select_entry;
@@ -748,23 +749,20 @@ fn extract_codex_thread_id(params: &Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Extract an optional per-call client-supplied conversation key from `_meta` for desktop
-/// management MCP calls (never cached across calls; hashed/scoped by daemon per Q23).
-fn extract_management_conversation_key(params: &Map<String, Value>) -> Option<String> {
-    if let Some(tid) = extract_codex_thread_id(params) {
-        return Some(tid);
+/// Extract an optional per-call verified conversation key from `_meta` using the desktop
+/// client's [`patmat::desktop::DesktopProfile`] (P0-C: never trusts generic unverified
+/// `_meta.{conversation_id,session_id,thread_id}`, never caches across calls; falls back to
+/// connection-local `v_...` ID + JSON-RPC call ID + ask ID).
+fn extract_management_conversation_key(
+    client_id: &str,
+    params: &Map<String, Value>,
+) -> Option<String> {
+    let profile = profile_for_client(client_id)?;
+    let meta = params.get("_meta").unwrap_or(&Value::Null);
+    match profile.conversation_key(meta) {
+        ConversationKey::ClientScoped(key) if !key.is_empty() => Some(key),
+        _ => None,
     }
-    let meta = params.get("_meta").and_then(Value::as_object)?;
-    for key in ["conversation_id", "session_id", "thread_id"] {
-        if let Some(val) = meta
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(val.to_string());
-        }
-    }
-    None
 }
 
 fn prepare_tool_call(
@@ -852,7 +850,7 @@ fn prepare_management_tool_call(
             }
         }
     }
-    let conv_key = extract_management_conversation_key(params_obj);
+    let conv_key = extract_management_conversation_key(client_id, params_obj);
     let auth = mgmt_session
         .as_ref()
         .expect("management session established above")

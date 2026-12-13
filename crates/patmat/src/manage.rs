@@ -2,6 +2,10 @@
 //! `LocalAuthentication` (Q21) and `Security.framework` origin verification (Q22), and desktop
 //! management MCP client helpers (Q23).
 
+#[cfg(feature = "test-support")]
+use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -10,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use patmat::desktop::{
+    ExpectedIdentity, InspectedBundle, OriginRequirementRecord, SigningPolicy, VerifiedChain,
+    VerifiedCodeSignature, VerifiedProcessNode, evaluate_origin_with_invariants,
+    path_within_bundle, profile_for_client, verify_stored_origin_record,
+};
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -22,8 +31,11 @@ use patmat_proto::{
     ManageRevokeResult, ManagementAuth,
 };
 use patmat_store::sha256_hex;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(feature = "test-support")]
+use serde::Deserialize;
+#[cfg(feature = "test-support")]
+use serde_json::Value;
+use serde_json::json;
 
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::paths::{RuntimePaths, ensure_private_dir};
@@ -59,25 +71,8 @@ fn manage_interrupted() -> bool {
     MANAGE_SIGINT.load(Ordering::SeqCst)
 }
 
-/// Persisted origin requirement serialized into `management_clients.origin_requirement` (Q22).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OriginRequirementRecord {
-    pub version: u32,
-    pub app_path: String,
-    pub bundle_id: Option<String>,
-    pub designated_requirement: String,
-    #[serde(default)]
-    pub test_mode_mock: bool,
-}
-
-/// Result of inspecting a desktop application bundle during `patmat manage pair`.
-#[derive(Clone, Debug)]
-pub struct InspectedAppBundle {
-    pub canonical_app_path: String,
-    pub bundle_id: Option<String>,
-    pub designated_requirement: String,
-    pub test_mode_mock: bool,
-}
+#[cfg(target_os = "macos")]
+const SEC_CODE_SIGNATURE_ADHOC: u32 = 0x0002;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -88,19 +83,39 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> i32;
 
+    #[allow(clippy::too_many_arguments)]
     fn patmat_sec_inspect_app_bundle(
         app_path_utf8: *const libc::c_char,
+        expected_policy_req_utf8: *const libc::c_char,
         req_out: *mut libc::c_char,
         req_cap: usize,
         bundle_id_out: *mut libc::c_char,
         bundle_cap: usize,
+        signing_id_out: *mut libc::c_char,
+        signing_cap: usize,
+        team_id_out: *mut libc::c_char,
+        team_cap: usize,
+        cdhash_out: *mut libc::c_char,
+        cdhash_cap: usize,
+        flags_out: *mut u32,
         err_buf: *mut libc::c_char,
         err_cap: usize,
     ) -> i32;
 
-    fn patmat_sec_verify_pid_requirement(
+    #[allow(clippy::too_many_arguments)]
+    fn patmat_sec_inspect_pid(
         pid: i32,
-        req_utf8: *const libc::c_char,
+        paired_req_utf8: *const libc::c_char,
+        valid_out: *mut i32,
+        matches_req_out: *mut i32,
+        apple_dev_id_out: *mut i32,
+        signing_id_out: *mut libc::c_char,
+        signing_cap: usize,
+        team_id_out: *mut libc::c_char,
+        team_cap: usize,
+        cdhash_out: *mut libc::c_char,
+        cdhash_cap: usize,
+        flags_out: *mut u32,
         err_buf: *mut libc::c_char,
         err_cap: usize,
     ) -> i32;
@@ -431,14 +446,22 @@ struct TestAuthPolicy {
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Deserialize)]
 struct TestOriginPolicy {
-    /// Allowed `client_id`s or `"*"` when simulating verified signed desktop origin; empty/missing
-    /// or `deny: true` rejects origin verification cleanly.
+    /// Legacy `#11` mock client allowance used ONLY when `chains` has no entry for `client_id`
+    /// and `default_chain` is `None`. `#16`–`#19` desktop tests MUST populate `chains` so the
+    /// real `evaluate_origin_with_invariants` + `DesktopProfile::evaluate_origin` pipeline runs.
     #[serde(default)]
     allowed_clients: Vec<String>,
     #[serde(default)]
     allow_mock_bundles: bool,
     #[serde(default)]
     deny_reason: Option<String>,
+    /// Per-client synthetic `VerifiedChain` fixtures evaluated through the full production
+    /// provenance & `DesktopProfile::evaluate_origin` pipeline.
+    #[serde(default)]
+    chains: HashMap<String, VerifiedChain>,
+    /// Optional fallback `VerifiedChain` fixture when `chains` has no per-client entry.
+    #[serde(default)]
+    default_chain: Option<VerifiedChain>,
 }
 
 /// Perform daemon-side local user authentication for an explicit management CLI invocation (Q21).
@@ -555,11 +578,12 @@ fn evaluate_native_local_auth(_reason: &str) -> Result<(), PatmatError> {
     .with_stage("auth"))
 }
 
-/// Verify an installed desktop application bundle during `patmat manage pair` (rulings Q22).
+/// Verify an installed desktop application bundle during `patmat manage pair` (rulings Q22, P0-A).
 pub fn inspect_desktop_app_bundle(
     #[allow(unused_variables)] paths: &RuntimePaths,
     app_path: &str,
-) -> Result<InspectedAppBundle, PatmatError> {
+    expected: &ExpectedIdentity,
+) -> Result<InspectedBundle, PatmatError> {
     let p = Path::new(app_path);
     if !p.is_absolute() {
         return Err(PatmatError::new(
@@ -593,8 +617,8 @@ pub fn inspect_desktop_app_bundle(
     })?;
     let canonical_str = canonical.to_string_lossy().into_owned();
 
-    // Try native macOS Security.framework inspection first.
-    let native_err = match inspect_native_app_bundle(&canonical_str) {
+    // Try native macOS Security.framework inspection first (enforcing `expected.security_requirement()`).
+    let native_err = match inspect_native_app_bundle(&canonical, &canonical_str, expected) {
         Ok(inspected) => return Ok(inspected),
         Err(err) => err,
     };
@@ -627,6 +651,31 @@ pub fn inspect_desktop_app_bundle(
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let signing_id = meta
+                        .get("signing_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| bundle_id.clone());
+                    let team_id = meta
+                        .get("team_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let signing_policy = match meta.get("signing_policy") {
+                        None | Some(Value::Null) => SigningPolicy::AppleGenericDeveloperId,
+                        Some(v) => serde_json::from_value::<SigningPolicy>(v.clone())
+                            .unwrap_or(SigningPolicy::Unknown),
+                    };
+                    let signature_valid = meta
+                        .get("signature_valid")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let cdhash = meta
+                        .get("cdhash")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let req = meta
                         .get("designated_requirement")
                         .and_then(Value::as_str)
@@ -638,10 +687,15 @@ pub fn inspect_desktop_app_bundle(
                             )
                             .with_stage("auth")
                         })?;
-                    return Ok(InspectedAppBundle {
-                        canonical_app_path: canonical_str,
+                    return Ok(InspectedBundle {
+                        canonical_app_path: canonical,
                         bundle_id,
+                        signing_id,
+                        team_id,
+                        signing_policy,
                         designated_requirement: req.to_string(),
+                        signature_valid,
+                        cdhash,
                         test_mode_mock: true,
                     });
                 }
@@ -653,7 +707,21 @@ pub fn inspect_desktop_app_bundle(
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle, PatmatError> {
+fn inspect_native_app_bundle(
+    canonical: &Path,
+    canonical_path: &str,
+    expected: &ExpectedIdentity,
+) -> Result<InspectedBundle, PatmatError> {
+    let Some(policy_req_str) = expected.security_requirement() else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "refusing untrusted expected signing policy {} for {canonical_path}",
+                expected.signing_policy.as_str()
+            ),
+        )
+        .with_stage("auth"));
+    };
     let c_path = CString::new(canonical_path).map_err(|_| {
         PatmatError::new(
             ErrorCode::InvalidArgument,
@@ -661,16 +729,35 @@ fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle,
         )
         .with_stage("auth")
     })?;
+    let c_policy = CString::new(policy_req_str).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            "expected policy requirement contains NUL byte",
+        )
+        .with_stage("auth")
+    })?;
     let mut req_buf = [0 as libc::c_char; 4096];
     let mut bid_buf = [0 as libc::c_char; 512];
+    let mut sid_buf = [0 as libc::c_char; 512];
+    let mut team_buf = [0 as libc::c_char; 128];
+    let mut cdhash_buf = [0 as libc::c_char; 128];
+    let mut flags: u32 = 0;
     let mut err_buf = [0 as libc::c_char; 512];
     let rc = unsafe {
         patmat_sec_inspect_app_bundle(
             c_path.as_ptr(),
+            c_policy.as_ptr(),
             req_buf.as_mut_ptr(),
             req_buf.len(),
             bid_buf.as_mut_ptr(),
             bid_buf.len(),
+            sid_buf.as_mut_ptr(),
+            sid_buf.len(),
+            team_buf.as_mut_ptr(),
+            team_buf.len(),
+            cdhash_buf.as_mut_ptr(),
+            cdhash_buf.len(),
+            &raw mut flags,
             err_buf.as_mut_ptr(),
             err_buf.len(),
         )
@@ -693,6 +780,15 @@ fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle,
     let bid = unsafe { CStr::from_ptr(bid_buf.as_ptr()) }
         .to_string_lossy()
         .into_owned();
+    let sid = unsafe { CStr::from_ptr(sid_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let team = unsafe { CStr::from_ptr(team_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let cdhash = unsafe { CStr::from_ptr(cdhash_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
     if req.is_empty() {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -700,16 +796,37 @@ fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle,
         )
         .with_stage("auth"));
     }
-    Ok(InspectedAppBundle {
-        canonical_app_path: canonical_path.to_string(),
+    let signing_policy = if (flags & SEC_CODE_SIGNATURE_ADHOC) != 0 {
+        SigningPolicy::Adhoc
+    } else if !team.is_empty() {
+        // Security.framework already validated `policy_req_str` above.
+        expected.signing_policy
+    } else {
+        SigningPolicy::Unknown
+    };
+    Ok(InspectedBundle {
+        canonical_app_path: canonical.to_path_buf(),
         bundle_id: if bid.is_empty() { None } else { Some(bid) },
+        signing_id: if sid.is_empty() { None } else { Some(sid) },
+        team_id: if team.is_empty() { None } else { Some(team) },
+        signing_policy,
         designated_requirement: req,
+        signature_valid: true,
+        cdhash: if cdhash.is_empty() {
+            None
+        } else {
+            Some(cdhash)
+        },
         test_mode_mock: false,
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle, PatmatError> {
+fn inspect_native_app_bundle(
+    _canonical: &Path,
+    canonical_path: &str,
+    _expected: &ExpectedIdentity,
+) -> Result<InspectedBundle, PatmatError> {
     Err(PatmatError::new(
         ErrorCode::AuthDenied,
         format!("desktop bundle verification is not supported on this platform ({canonical_path})"),
@@ -717,51 +834,25 @@ fn inspect_native_app_bundle(canonical_path: &str) -> Result<InspectedAppBundle,
     .with_stage("auth"))
 }
 
-/// Interactive terminal hosts / generic shells that MUST NEVER be accepted as desktop origin (Q22).
-const FORBIDDEN_ORIGIN_BASENAMES: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "dash",
-    "ash",
-    "ksh",
-    "mksh",
-    "csh",
-    "tcsh",
-    "nu",
-    "elvish",
-    "xonsh",
-    "pwsh",
-    "herdr",
-    "herdr-core",
-    "hc",
-    "tmux",
-    "screen",
-    "terminal",
-    "iterm2",
-    "claude",
-    "codex",
-    "agy",
-    "grok",
-    "dsh",
-];
-
-/// Verify that the connected desktop MCP peer PID descends from the paired signed desktop
-/// application without passing through a generic shell or terminal CLI (rulings Q22).
+/// Verify that the connected desktop MCP peer PID has a complete, uncorrupted launch chain
+/// anchored in the paired signed desktop application and approved by its [`DesktopProfile`]
+/// (rulings Q22, P0-A, P0-B).
 pub fn verify_desktop_peer_origin(
     #[allow(unused_variables)] paths: &RuntimePaths,
     client_id: &str,
     peer_pid: Option<u32>,
     origin_json: &str,
 ) -> Result<(), PatmatError> {
-    let req_rec: OriginRequirementRecord = serde_json::from_str(origin_json).map_err(|e| {
-        PatmatError::new(
+    let Some(profile) = profile_for_client(client_id) else {
+        return Err(PatmatError::new(
             ErrorCode::AuthDenied,
-            format!("corrupt origin requirement for {client_id}: {e}"),
+            format!("unknown management desktop client: {client_id}"),
         )
-        .with_stage("auth")
-    })?;
+        .with_stage("auth"));
+    };
+
+    // P0-A: Strictly require a v2 product-bound origin record matching `profile.expected_identity()`.
+    let req_rec = verify_stored_origin_record(profile, origin_json)?;
 
     #[cfg(feature = "test-support")]
     if paths.test_mode && req_rec.test_mode_mock {
@@ -782,6 +873,18 @@ pub fn verify_desktop_peer_origin(
             )
             .with_stage("auth")
         })?;
+
+        // When a synthetic `VerifiedChain` fixture is configured for this client (or default),
+        // ALWAYS execute the full production provenance + `DesktopProfile::evaluate_origin` pipeline.
+        if let Some(chain) = policy
+            .chains
+            .get(client_id)
+            .or(policy.default_chain.as_ref())
+        {
+            evaluate_origin_with_invariants(profile, &req_rec, chain)?;
+            return Ok(());
+        }
+
         if policy
             .allowed_clients
             .iter()
@@ -811,15 +914,115 @@ pub fn verify_desktop_peer_origin(
         .with_stage("auth"));
     };
 
-    verify_native_ancestor_chain(pid as i32, client_id, &req_rec)
+    let chain = collect_native_verified_chain(pid as i32, client_id, &req_rec)?;
+    evaluate_origin_with_invariants(profile, &req_rec, &chain)?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn verify_native_ancestor_chain(
+fn inspect_native_process_node(
+    pid: i32,
+    paired_bundle: &Path,
+    c_req: &CString,
+) -> Option<VerifiedProcessNode> {
+    let (start_before, ppid_before) = patmat_host::process::process_start_time_and_ppid(pid)?;
+    if start_before == 0 {
+        return None;
+    }
+    let raw_exe = process_executable_path(pid)?;
+    let canonical_executable = fs::canonicalize(Path::new(&raw_exe)).ok()?;
+    let in_paired_bundle = path_within_bundle(&canonical_executable, paired_bundle);
+
+    let mut valid_out: i32 = 0;
+    let mut matches_req_out: i32 = 0;
+    let mut apple_dev_id_out: i32 = 0;
+    let mut sid_buf = [0 as libc::c_char; 512];
+    let mut team_buf = [0 as libc::c_char; 128];
+    let mut cdhash_buf = [0 as libc::c_char; 128];
+    let mut flags: u32 = 0;
+    let mut err_buf = [0 as libc::c_char; 256];
+
+    let rc = unsafe {
+        patmat_sec_inspect_pid(
+            pid,
+            c_req.as_ptr(),
+            &raw mut valid_out,
+            &raw mut matches_req_out,
+            &raw mut apple_dev_id_out,
+            sid_buf.as_mut_ptr(),
+            sid_buf.len(),
+            team_buf.as_mut_ptr(),
+            team_buf.len(),
+            cdhash_buf.as_mut_ptr(),
+            cdhash_buf.len(),
+            &raw mut flags,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+
+    // Re-check kernel start time & ppid AFTER inspection to detect PID reuse / replacement races.
+    let (start_after, ppid_after) = patmat_host::process::process_start_time_and_ppid(pid)?;
+    if start_after != start_before || ppid_after != ppid_before {
+        return None;
+    }
+
+    let signature = if rc != 0 {
+        VerifiedCodeSignature {
+            valid: false,
+            signing_id: None,
+            team_id: None,
+            signing_policy: SigningPolicy::Unsigned,
+            cdhash: None,
+            matches_paired_requirement: false,
+        }
+    } else {
+        let sid = unsafe { CStr::from_ptr(sid_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let team = unsafe { CStr::from_ptr(team_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let cdhash = unsafe { CStr::from_ptr(cdhash_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let signing_policy = if (flags & SEC_CODE_SIGNATURE_ADHOC) != 0 {
+            SigningPolicy::Adhoc
+        } else if valid_out != 0 && apple_dev_id_out != 0 && !team.is_empty() {
+            SigningPolicy::AppleGenericDeveloperId
+        } else {
+            SigningPolicy::Unknown
+        };
+        VerifiedCodeSignature {
+            valid: valid_out != 0,
+            signing_id: if sid.is_empty() { None } else { Some(sid) },
+            team_id: if team.is_empty() { None } else { Some(team) },
+            signing_policy,
+            cdhash: if cdhash.is_empty() {
+                None
+            } else {
+                Some(cdhash)
+            },
+            matches_paired_requirement: valid_out != 0 && matches_req_out != 0,
+        }
+    };
+
+    Some(VerifiedProcessNode {
+        pid,
+        ppid: ppid_before,
+        start_time_us: start_before,
+        canonical_executable,
+        in_paired_bundle,
+        signature,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn collect_native_verified_chain(
     peer_pid: i32,
     client_id: &str,
     req_rec: &OriginRequirementRecord,
-) -> Result<(), PatmatError> {
+) -> Result<VerifiedChain, PatmatError> {
     let c_req = CString::new(req_rec.designated_requirement.as_str()).map_err(|_| {
         PatmatError::new(
             ErrorCode::AuthDenied,
@@ -827,75 +1030,77 @@ fn verify_native_ancestor_chain(
         )
         .with_stage("auth")
     })?;
-    let app_prefix = format!("{}/", req_rec.app_path.trim_end_matches('/'));
+    let paired_bundle = PathBuf::from(&req_rec.app_path);
 
-    let mut cur = peer_pid;
-    let mut step = 0usize;
-    while step < 16 {
-        let Some((_, ppid)) = patmat_host::process::process_start_time_and_ppid(cur) else {
-            break;
-        };
-        if ppid <= 1 || ppid == cur {
+    let Some(peer) = inspect_native_process_node(peer_pid, &paired_bundle, &c_req) else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot verify desktop IPC peer process {peer_pid} for {client_id}"),
+        )
+        .with_stage("auth"));
+    };
+
+    let mut intermediates = Vec::new();
+    let mut anchor = None;
+    let mut truncated = false;
+    let mut visited = HashSet::new();
+    visited.insert(peer.pid);
+
+    let mut cur_ppid = peer.ppid;
+    let mut child_start_us = peer.start_time_us;
+
+    for _ in 0..16 {
+        if cur_ppid <= 1 || !visited.insert(cur_ppid) {
+            truncated = true;
             break;
         }
-        cur = ppid;
-        step += 1;
-
-        let exe_path = process_executable_path(cur).unwrap_or_default();
-        let in_paired_bundle = !exe_path.is_empty() && exe_path.starts_with(&app_prefix);
-
-        // Dynamic code-signature check against the paired application's designated requirement.
-        let mut err_buf = [0 as libc::c_char; 256];
-        let rc = unsafe {
-            patmat_sec_verify_pid_requirement(
-                cur,
-                c_req.as_ptr(),
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
+        let Some(parent) = inspect_native_process_node(cur_ppid, &paired_bundle, &c_req) else {
+            truncated = true;
+            break;
+        };
+        // Reject PID reuse / process replacement immediately if parent started after child.
+        if parent.start_time_us > child_start_us {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "desktop launch chain for {client_id} detected process start-time inversion (possible PID reuse)"
+                ),
             )
-        };
-        if rc == 0 {
-            return Ok(());
+            .with_stage("auth"));
         }
-
-        // If the ancestor is NOT inside the paired bundle, refuse crossing any generic shell,
-        // terminal emulator, or ordinary CLI process (rulings Q22 L2025-2029).
-        if !in_paired_bundle {
-            let base = exe_path
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .strip_prefix('-')
-                .unwrap_or_else(|| exe_path.rsplit('/').next().unwrap_or(""))
-                .to_ascii_lowercase();
-            if FORBIDDEN_ORIGIN_BASENAMES.contains(&base.as_str()) {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "desktop origin rejected for {client_id}: launched via unverified shell/CLI ({base})"
-                    ),
-                )
-                .with_stage("auth"));
-            }
+        if parent.signature.valid
+            && parent.signature.matches_paired_requirement
+            && parent.in_paired_bundle
+        {
+            anchor = Some(parent);
+            break;
         }
+        cur_ppid = parent.ppid;
+        child_start_us = parent.start_time_us;
+        intermediates.push(parent);
     }
 
-    Err(PatmatError::new(
-        ErrorCode::AuthDenied,
-        format!(
-            "desktop origin verification failed for {client_id}: launcher chain does not match paired signed application {}",
-            req_rec.app_path
-        ),
-    )
-    .with_stage("auth"))
+    if anchor.is_none() {
+        truncated = true;
+    }
+
+    Ok(VerifiedChain {
+        paired_app_path: paired_bundle,
+        paired_bundle_id: req_rec.bundle_id.clone(),
+        paired_team_id: req_rec.team_id.clone(),
+        peer,
+        intermediates,
+        anchor,
+        truncated,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn verify_native_ancestor_chain(
+fn collect_native_verified_chain(
     _peer_pid: i32,
     client_id: &str,
     _req_rec: &OriginRequirementRecord,
-) -> Result<(), PatmatError> {
+) -> Result<VerifiedChain, PatmatError> {
     Err(PatmatError::new(
         ErrorCode::AuthDenied,
         format!("desktop origin verification is not supported on this platform for {client_id}"),
@@ -904,56 +1109,15 @@ fn verify_native_ancestor_chain(
 }
 
 /// Build the per-desktop registration snippet & restart instructions returned by `manage pair`
-/// (rulings Q22; NEVER includes any credential or token!).
+/// (rulings Q22; NEVER includes any credential or token!), delegating to the product's
+/// [`patmat::desktop::DesktopProfile`].
 pub fn build_registration_guidance(client_id: &str, patmat_cmd: &str) -> (String, String) {
-    match client_id {
-        "codex-desktop" => {
-            let snippet = format!(
-                "[mcp_servers.patmat-manage]\ncommand = \"{patmat_cmd}\"\nargs = [\"mcp\", \"--manage\", \"--client\", \"{client_id}\"]"
-            );
-            let instructions = "Add [mcp_servers.patmat-manage] to Codex Desktop's MCP configuration (keep [mcp_servers.patmat] ordinary and NEVER place credentials in ~/.codex/config.toml), then restart Codex Desktop.".to_string();
-            (snippet, instructions)
+    match profile_for_client(client_id) {
+        Some(profile) => {
+            let plan = profile.registration(Path::new(patmat_cmd));
+            (plan.snippet, plan.reload_instructions)
         }
-        "claude-desktop" => {
-            let snippet = serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "patmat-manage": {
-                        "command": patmat_cmd,
-                        "args": ["mcp", "--manage", "--client", client_id]
-                    }
-                }
-            }))
-            .unwrap_or_default();
-            let instructions = "Add the patmat-manage entry to ~/Library/Application Support/Claude/claude_desktop_config.json (preserving unrelated entries), then restart Claude Desktop.".to_string();
-            (snippet, instructions)
-        }
-        "antigravity-desktop" => {
-            let snippet = serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "patmat-manage": {
-                        "command": patmat_cmd,
-                        "args": ["mcp", "--manage", "--client", client_id]
-                    }
-                }
-            }))
-            .unwrap_or_default();
-            let instructions = "Register patmat-manage in Antigravity Desktop's desktop-only MCP configuration (do NOT store management credentials in shared ~/.gemini/config/mcp_config.json), then restart Antigravity Desktop.".to_string();
-            (snippet, instructions)
-        }
-        "deepseek-desktop" => {
-            let snippet = serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "patmat-manage": {
-                        "command": patmat_cmd,
-                        "args": ["mcp", "--manage", "--client", client_id]
-                    }
-                }
-            }))
-            .unwrap_or_default();
-            let instructions = "Register patmat-manage through DeepSeek Harness Desktop settings (without modifying CLI profiles), then restart DeepSeek Harness Desktop.".to_string();
-            (snippet, instructions)
-        }
-        _ => (
+        None => (
             String::new(),
             "Restart the desktop application.".to_string(),
         ),
@@ -1010,29 +1174,35 @@ impl DesktopMcpSession {
     }
 }
 
-/// Lightweight live auth verification for `tools/list` on management MCP (rulings Q22 L2072 &
-/// L2093): never exposes tools if credential is missing, revoked, or desktop origin fails.
+/// Side-effect-free live daemon authorization re-check for `tools/list` on management MCP
+/// (rulings Q22 L2072 & L2093, P0-B): fails closed immediately if the credential file was removed
+/// or rotated, if the client or connection was revoked/disconnected, or if desktop launch-chain
+/// provenance is no longer valid — without creating a connection row or waking hosts.
 pub fn desktop_mcp_is_authorized(session: &DesktopMcpSession) -> bool {
     let Ok(paths) = RuntimePaths::resolve() else {
         return false;
     };
-    let Ok(mut client) = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp) else {
-        return false;
-    };
-    // Verify via a non-mutating check: re-authenticate credentials & origin without creating a new
-    // persistent connection row by calling `list_agents`? Better: verify with `manage_authorize`?
-    // Actually `DesktopSession` creates a connection row, so we only verify when calling tools or
-    // check `read_credential_file` + `ping` + `list_agents`? Wait: if revoked, the credential file
-    // is removed AND the daemon rejects any call on `list_agents` / `ask_agent` / `get_result`.
-    // Checking `read_credential_file` first avoids waking hosts on `tools/list`, and we can also
-    // check `credential` hasn't been removed or changed!
     let Ok(fresh_cred) = read_credential_file(&paths, &session.client_id) else {
         return false;
     };
     if fresh_cred != session.credential {
         return false;
     }
-    client.call::<_, Value>("ping", &json!({})).is_ok()
+    let Ok(mut client) = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp) else {
+        return false;
+    };
+    let params = ManageAuthorizeParams::DesktopCheck {
+        client_id: session.client_id.clone(),
+        credential: session.credential.clone(),
+        connection_id: session.connection_id.clone(),
+    };
+    client
+        .call_with_timeout::<_, ManageAuthorizeResult>(
+            "manage_authorize",
+            &params,
+            MANAGE_ADMIN_IPC_TIMEOUT,
+        )
+        .is_ok()
 }
 
 pub fn call_desktop_list_agents(auth: ManagementAuth) -> Result<ListAgentsResult, PatmatError> {
