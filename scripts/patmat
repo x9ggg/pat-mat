@@ -28,8 +28,11 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT]
                                           post or update your own card (--doing "" clears it).
                                           NAME is for the user and leads the sidebar row; full name N is the address between agents
-  patmat ask <target> [-s SUBJECT]        ask a question or request work; body on stdin; prints this ask's id
+  patmat ask <target> [-s SUBJECT] [--wait SECONDS]
+                                          ask a question or request work; body on stdin; prints this ask's id (async by default)
   patmat reply <id> [--refuse]            reply to an ask (legacy: patmat reply <target> --re <id>); body on stdin
+  patmat result <id> [--wait SECONDS] [--json]
+                                          query an ask's status and reply (or --operation <op_id>)
   patmat tell <target>                    one-way notice; body on stdin
   patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]
                                           start another CLI as a sub-agent: on herdr in a new tab labelled with
@@ -85,16 +88,6 @@ resolve_rust_bin() {
   exit 4
 }
 
-# detect_backend: succeeds when ordinary host env is present (rulings Q13).
-# Nested herdr takes precedence; HERDR_ENV=1 without HERDR_PANE_ID MUST NOT fall through to HC_TERMINAL_ID.
-detect_backend() {
-  if [ "${HERDR_ENV:-}" = 1 ]; then
-    [ -n "${HERDR_PANE_ID:-}" ]
-    return
-  fi
-  [ -n "${HC_TERMINAL_ID:-}" ]
-}
-
 cmd_who() {
   # Migrated to the resident Rust daemon in #6 (rulings Q2, Q3, board #25).
   # Zero fallback to direct host calls when binary or daemon is unavailable.
@@ -118,7 +111,7 @@ cmd_card() {
 }
 
 cmd_ask() {
-  # Migrated to the resident Rust daemon in #8 (rulings Q2, Q3, Q8, Q14, Q19, board #61).
+  # Migrated to the resident Rust daemon in #8/#9 (rulings Q2, Q3, Q8, Q14, Q16, Q19, board #61).
   # Zero fallback to direct host calls when binary or daemon is unavailable.
   local bin
   bin=$(resolve_rust_bin)
@@ -131,6 +124,14 @@ cmd_reply() {
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" reply "$@"
+}
+
+cmd_result() {
+  # Migrated to the resident Rust daemon in #9 (rulings Q2, Q3, Q5, Q16, Q17, Q18, Q20).
+  # Zero fallback to direct host calls when binary or daemon is unavailable.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" result "$@"
 }
 
 cmd_tell() {
@@ -157,258 +158,13 @@ cmd_dismiss() {
   exec "$bin" dismiss "$@"
 }
 
-# The collaboration commands as MCP tools, sourced from the shared Rust registry (board #25 Q2).
-mcp_tools() {
-  local bin
-  bin=$(resolve_rust_bin)
-  "$bin" mcp-tools
-}
-
-# Parse a tools/call request into NUL-delimited fields:
-#   ok\0<subcommand>\0<arg1>\0...
-#   unknown\0
-#   invalid\0<message>\0
-# Emitting NUL-delimited tokens lets bash build argv directly without eval.
-MCP_CALL='
-  def build:
-    if (.params | type) != "object" then {status: "invalid", msg: "invalid params: expected an object"}
-    else
-      .params as $p
-      | if ($p.name | type) != "string" then {status: "unknown"}
-        elif ($p.arguments != null) and (($p.arguments | type) != "object") then {status: "invalid", msg: "invalid arguments: expected an object"}
-        else
-          ($p.arguments // {}) as $a
-          | $p.name as $n
-          | if $n == "who" then
-              if (($a | keys) - ["json"] | length) > 0 then
-                {status: "invalid", msg: "who: unknown argument"}
-              elif ($a.json != null) and (($a.json | type) != "boolean") then
-                {status: "invalid", msg: "who: json must be a boolean"}
-              else
-                {status: "ok", argv: (["who"] + (if $a.json == true then ["--json"] else [] end))}
-              end
-            elif $n == "card" then
-              {status: "ok", argv: ["card"]}
-            elif $n == "ask" then
-              {status: "ok", argv: ["ask"]}
-            elif $n == "reply" then
-              {status: "ok", argv: ["reply"]}
-            elif $n == "tell" then
-              {status: "ok", argv: ["tell"]}
-            elif $n == "spawn" then
-              {status: "ok", argv: ["spawn"]}
-            elif $n == "dismiss" then
-              {status: "ok", argv: ["dismiss"]}
-            elif $n == "doctor" then
-              if (($a | keys) - ["no_start"] | length) > 0 then
-                {status: "invalid", msg: "doctor: unknown argument"}
-              elif ($a.no_start != null) and (($a.no_start | type) != "boolean") then
-                {status: "invalid", msg: "doctor: no_start must be a boolean"}
-              else
-                {status: "ok", argv: (["doctor"] + (if $a.no_start == true then ["--no-start"] else [] end))}
-              end
-            else {status: "unknown"} end
-        end
-    end;
-  build
-  | if .status == "ok" then
-      ("ok", .argv[]) | tostring | gsub("\u0000"; "") | ., "\u0000"
-    elif .status == "unknown" then
-      "unknown", "\u0000"
-    else
-      ("invalid", .msg) | tostring | gsub("\u0000"; "") | ., "\u0000"
-    end'
-
-# Redacted MCP traffic logging (rulings Q10 & board #25 Q2): never write raw frames, message
-# bodies, subjects, tokens, or raw environment into PATMAT_MCP_LOG.
-mcp_log_redacted() {
-  [ -n "${PATMAT_MCP_LOG:-}" ] || return 0
-  local dir=$1 method=$2 bytes=$3 err_code=${4:-} bin
-  if bin=$(resolve_rust_bin 2>/dev/null); then
-    "$bin" mcp-log --direction "$dir" --method "$method" --byte-count "$bytes" --error-code "$err_code" >/dev/null 2>&1 || true
-    return 0
-  fi
-  # Minimal redacted fallback if binary is missing; still never logs payload content.
-  (
-    umask 077
-    jq -cn --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg dir "$dir" --arg method "$method" \
-      --argjson bytes "${bytes:-0}" --arg err "$err_code" \
-      '{timestamp:$ts, direction:$dir, method:$method, stage:"mcp", error_code:(if $err == "" then null else $err end), byte_count:$bytes}' \
-      >>"$PATMAT_MCP_LOG" 2>/dev/null || true
-  )
-}
-
-mcp_send() {
-  local frame=$1 method=${2:-response} err_code=${3:-}
-  mcp_log_redacted "out" "$method" "${#frame}" "$err_code"
-  printf '%s\n' "$frame"
-}
-
-# MCP server on stdin/stdout: one JSON-RPC message per line (transitional Bash bridge; full
-# `exec patmat-rs mcp` switch arrives with --wait/get_result in #9). Every collaboration tool
-# (`who`, `card`, `ask`, `reply`, `tell`, `spawn`, `dismiss`, `doctor`) routes via `patmat-rs` to
-# the resident daemon with `client_kind=mcp`, Q12 caller verification, Q20 structuredContent, and
-# zero direct-host fallback.
 cmd_mcp() {
-  command -v jq >/dev/null 2>&1 || die "jq not found"
-  local self line method id out resp thread argf bodyf item rust_bin
-  local args=()
+  # Migrated to the native Rust MCP stdio server in #9 (rulings Q2, Q5, Q10, Q13, Q20, board #25 Q2).
+  # Zero Bash JSON-RPC loop remains; missing/invalid binary fails with exit 4 (binary_missing).
+  local self bin
   self=$(script_path)
-  argf=$(mktemp -t patmat-mcp-arg.XXXXXX)
-  bodyf=$(mktemp -t patmat-mcp-body.XXXXXX)
-  CLEANUP_FILES+=("$argf" "$bodyf")
-  while IFS= read -r line || [ -n "$line" ]; do
-    method=$(jq -r 'if type == "object" then (.method | strings) else empty end' <<<"$line" 2>/dev/null) || continue
-    if [ -n "${line//[[:space:]]/}" ]; then
-      mcp_log_redacted "in" "${method:-malformed}" "${#line}" ""
-    fi
-    id=$(jq -c 'if type == "object" and has("id") then .id else empty end' <<<"$line" 2>/dev/null) || continue
-    [ -n "$id" ] || continue # a notification or blank line: nothing to answer
-    case "$method" in
-      initialize)
-        resp=$(jq -c --argjson id "$id" --arg ver "$VERSION" '{jsonrpc: "2.0", id: $id, result: {
-          protocolVersion: ((.params | objects | .protocolVersion | strings) // "2025-06-18"),
-          capabilities: {tools: {}},
-          serverInfo: {name: "patmat", version: $ver},
-          instructions: "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool."}}' <<<"$line")
-        mcp_send "$resp" "initialize" ""
-        ;;
-      ping)
-        mcp_send "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{}}" "ping" ""
-        ;;
-      tools/list)
-        # Outside herdr and the Herdr app (or incomplete nested HERDR_ENV=1 without HERDR_PANE_ID)
-        # every ordinary tool could only fail, so offer none (rulings Q13 & board #25 Q2).
-        local tools_json="[]"
-        if detect_backend; then
-          if tools_json=$(mcp_tools 2>/dev/null); then
-            :
-          else
-            resp=$(jq -cn --argjson id "$id" '{jsonrpc:"2.0", id:$id, error:{code:-32003, message:"patmat runtime binary missing; run patmat install"}}')
-            mcp_send "$resp" "tools/list" "binary_missing"
-            continue
-          fi
-        fi
-        resp=$(jq -c --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {tools: .}}' <<<"$tools_json")
-        mcp_send "$resp" "tools/list" ""
-        ;;
-      tools/call)
-        args=()
-        if jq -j "$MCP_CALL" <<<"$line" >"$argf" 2>/dev/null; then
-          while IFS= read -r -d '' item; do
-            args+=("$item")
-          done <"$argf"
-        fi
-        case "${args[0]:-}" in
-          ok) ;;
-          invalid)
-            local inv_msg=${args[1]:-invalid arguments}
-            resp=$(jq -cn --argjson id "$id" --arg text "$inv_msg" '{
-              jsonrpc: "2.0", id: $id,
-              result: {
-                content: [{type: "text", text: $text}],
-                isError: true,
-                structuredContent: {
-                  ok: false,
-                  error: {code: "invalid_argument", exit_code: 2, stage: "input", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $text, next_step: null}
-                }
-              }
-            }')
-            mcp_send "$resp" "tools/call" "invalid_argument"
-            continue
-            ;;
-          *)
-            mcp_send "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32602,\"message\":\"unknown tool\"}}" "tools/call" "unknown_tool"
-            continue
-            ;;
-        esac
-        # Reject direct ordinary collaboration calls outside a host with Q20 not_in_host (board #25 Q2).
-        if ! detect_backend; then
-          local nh_code="not_in_host" nh_msg="Not inside herdr or the Herdr app (neither HERDR_ENV=1 nor HC_TERMINAL_ID is set). Start this agent inside one of them, then try again."
-          local nh_next="Start this agent inside herdr or the Herdr app, then retry."
-          if [ "${HERDR_ENV:-}" = 1 ]; then
-            nh_code="missing_pane"
-            nh_msg="HERDR_ENV=1 is set, but HERDR_PANE_ID is empty. Start this agent inside a herdr pane (or pass HERDR_PANE_ID to the MCP server), then try again."
-          fi
-          resp=$(jq -cn --argjson id "$id" --arg code "$nh_code" --arg msg "$nh_msg" --arg next "$nh_next" '{
-            jsonrpc: "2.0", id: $id,
-            result: {
-              content: [{type: "text", text: ("patmat: " + $code + ": " + $msg + "\n  [stage=identity]\n" + $next)}],
-              isError: true,
-              structuredContent: {
-                ok: false,
-                error: {code: $code, exit_code: 3, stage: "identity", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $msg, next_step: $next}
-              }
-            }
-          }')
-          mcp_send "$resp" "tools/call" "$nh_code"
-          continue
-        fi
-        # Codex's shared daemon starts this server with another session's HERDR_PANE_ID, but each call
-        # names the calling thread, which is how patmat finds a Codex session's own pane.
-        thread=$(jq -r '(.params | objects | ._meta | objects | .["x-codex-turn-metadata"] | objects | .thread_id | strings) // empty' <<<"$line" 2>/dev/null || true)
-        local tool_name=${args[1]}
-        if ! rust_bin=$(resolve_rust_bin 2>"$bodyf"); then
-          out=$(cat "$bodyf")
-          resp=$(jq -cn --argjson id "$id" --arg text "$out" '{
-            jsonrpc: "2.0", id: $id,
-            result: {
-              content: [{type: "text", text: $text}],
-              isError: true,
-              structuredContent: {
-                ok: false,
-                error: {code: "binary_missing", exit_code: 4, stage: "install", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $text, next_step: "Run patmat install."}
-              }
-            }
-          }')
-          mcp_send "$resp" "tools/call:${tool_name}" "binary_missing"
-          continue
-        fi
-        local bridge_args=()
-        [ -n "$thread" ] && bridge_args+=(--thread-id "$thread")
-        if [ "$tool_name" = who ]; then
-          [ "${args[2]:-}" = "--json" ] && bridge_args+=(--json)
-          out=$("$rust_bin" mcp-who ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
-        elif [ "$tool_name" = doctor ]; then
-          [ "${args[2]:-}" = "--no-start" ] && bridge_args+=(--no-start)
-          out=$(PATMAT_SHIM_PATH="$self" "$rust_bin" mcp-doctor ${bridge_args[@]+"${bridge_args[@]}"} </dev/null 2>/dev/null || true)
-        else
-          jq -c '(.params | objects | .arguments) // {}' <<<"$line" >"$bodyf" 2>/dev/null || printf '{}' >"$bodyf"
-          out=$("$rust_bin" "mcp-${tool_name}" ${bridge_args[@]+"${bridge_args[@]}"} <"$bodyf" 2>/dev/null || true)
-        fi
-        if [ -z "$out" ] || ! jq -e 'type == "object" and has("text") and has("isError") and has("structuredContent")' <<<"$out" >/dev/null 2>&1; then
-          local fallback_msg="patmat: daemon_unavailable: failed to get structured response from patmat-rs"
-          resp=$(jq -cn --argjson id "$id" --arg text "$fallback_msg" '{
-            jsonrpc: "2.0", id: $id,
-            result: {
-              content: [{type: "text", text: $text}],
-              isError: true,
-              structuredContent: {
-                ok: false,
-                error: {code: "daemon_unavailable", exit_code: 4, stage: "daemon", host: null, target: null, request_id: null, operation_id: null, delivery: null, message: $text, next_step: "Run patmat doctor --no-start, then patmat daemon run to diagnose."}
-              }
-            }
-          }')
-          mcp_send "$resp" "tools/call:${tool_name}" "daemon_unavailable"
-          continue
-        fi
-        local err_c
-        err_c=$(jq -r '.structuredContent.error.code // empty' <<<"$out")
-        resp=$(jq -cn --argjson id "$id" --argjson r "$out" '{
-          jsonrpc: "2.0", id: $id,
-          result: {
-            content: [{type: "text", text: $r.text}],
-            isError: $r.isError,
-            structuredContent: $r.structuredContent
-          }
-        }')
-        mcp_send "$resp" "tools/call:${tool_name}" "$err_c"
-        ;;
-      *)
-        mcp_send "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" "${method:-unknown}" "method_not_found"
-        ;;
-    esac
-  done
+  bin=$(resolve_rust_bin)
+  PATMAT_SHIM_PATH="$self" exec "$bin" mcp "$@"
 }
 
 # Supported CLIs, one per line: command|herdr integration id|global skill directory|global instruction file
@@ -924,10 +680,11 @@ main() {
     card) cmd_card "$@" ;;
     ask) cmd_ask "$@" ;;
     reply) cmd_reply "$@" ;;
+    result) cmd_result "$@" ;;
     tell) cmd_tell "$@" ;;
     spawn) cmd_spawn "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
-    mcp) cmd_mcp ;;
+    mcp) cmd_mcp "$@" ;;
     install) cmd_install "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
     pointer) pointer_text ;;

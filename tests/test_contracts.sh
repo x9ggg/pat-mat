@@ -95,10 +95,12 @@ test_mcp_schema_and_runtime_contract_sync() {
   tools=$(jq -c '.result.tools' <<<"$resp")
 
   # Every tool must declare type=object, additionalProperties=false, and valid required keys.
-  # Stage #12 exposes 8 ordinary tools (baseline 7 + doctor; #9 adds get_result).
+  # Stage #9 exposes 9 ordinary tools (baseline 7 + doctor + get_result).
   jq -e '
-    length == 8 and
+    length == 9 and
     any(.[]; .name == "doctor" and .inputSchema.properties.no_start.type == "boolean") and
+    any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer") and
+    any(.[]; .name == "get_result" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.operation_id.type == "string") and
     all(.[];
       .inputSchema.type == "object" and
       .inputSchema.additionalProperties == false and
@@ -116,19 +118,24 @@ test_mcp_schema_and_runtime_contract_sync() {
   assert_eq '["re","body"]' "$(jq -c '.[] | select(.name=="reply") | .inputSchema.required' <<<"$tools")" "reply MCP schema must require only re and body (Q15)"
   assert_eq "boolean" "$(jq -r '.[] | select(.name=="reply") | .inputSchema.properties.refuse.type' <<<"$tools")" "reply MCP schema must declare boolean refuse (Q15)"
 
-  # Tool names in mcp_tools() must match MCP_CALL branches 1-to-1.
+  # Tool names in patmat-proto ordinary_mcp_tools() must match Rust mcp.rs ORDINARY_TOOL_NAMES 1-to-1,
+  # and scripts/patmat must contain ZERO Bash JSON-RPC MCP loop (board #25 Q2 takeover).
   mcp_names=$(jq -r '.[].name' <<<"$tools" | sort -u)
   parser_names=$(awk '
-    /\$n == "[a-z_]+"/ {
+    /^pub const ORDINARY_TOOL_NAMES:/ { on = 1; next }
+    on && /^\];/ { exit }
+    on {
       line = $0
-      while (match(line, /\$n == "[a-z_]+"/)) {
-        tok = substr(line, RSTART + 7, RLENGTH - 8)
-        print tok
+      while (match(line, /"[a-z_]+"/)) {
+        print substr(line, RSTART + 1, RLENGTH - 2)
         line = substr(line, RSTART + RLENGTH)
       }
     }
-  ' "$REPO_ROOT/scripts/patmat" | sort -u)
-  assert_eq "$mcp_names" "$parser_names" "mcp_tools() names must match MCP_CALL branches"
+  ' "$REPO_ROOT/crates/patmat/src/mcp.rs" | sort -u)
+  assert_eq "$mcp_names" "$parser_names" "ordinary_mcp_tools() names must match Rust mcp.rs ORDINARY_TOOL_NAMES"
+  local bash_mcp_leaks
+  bash_mcp_leaks=$(awk '/^[[:space:]]*#/ { next } /MCP_CALL|mcp_send|mcp_tools\(/ { print FILENAME ":" NR ": " $0 }' "$REPO_ROOT/scripts/patmat")
+  [ -z "$bash_mcp_leaks" ] || fail "transitional Bash MCP loop still present in scripts/patmat: $bash_mcp_leaks"
 
   # spawn.kind.enum must match the shared Rust allowlist (patmat-core/src/spawn.rs) and exclude dsh (Q25).
   valid_kinds=$(awk '

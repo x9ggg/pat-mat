@@ -281,3 +281,71 @@ fn rotate_logs(base: &Path) {
         let _ = fs::rename(&src, &dst);
     }
 }
+
+/// Non-blocking probe checking whether the peer of a Unix stream socket has closed/disconnected.
+pub fn is_peer_disconnected(fd: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return true;
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        let mut byte = [0u8; 1];
+        let n = unsafe {
+            libc::recv(
+                fd,
+                byte.as_mut_ptr().cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        return n == 0;
+    }
+    false
+}
+
+/// Non-blocking probe checking whether a write-end pipe/socket fd (e.g. `STDOUT_FILENO`) has no
+/// remaining reader (`POLLHUP` / `POLLERR` / `POLLNVAL`).
+pub fn is_write_fd_closed(fd: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        // macOS requires POLLOUT in `events` to report POLLHUP on a pipe write-end.
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn peer_disconnect_and_pipe_close_probes_detect_eof() {
+        let (a, b) = UnixStream::pair().unwrap();
+        assert!(!is_peer_disconnected(a.as_raw_fd()));
+        drop(b);
+        assert!(is_peer_disconnected(a.as_raw_fd()));
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+        assert!(!is_write_fd_closed(wfd));
+        unsafe {
+            libc::close(rfd);
+        }
+        assert!(is_write_fd_closed(wfd));
+        unsafe {
+            libc::close(wfd);
+        }
+    }
+}

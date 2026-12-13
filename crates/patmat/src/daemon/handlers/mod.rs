@@ -9,10 +9,13 @@ pub mod card;
 pub mod control;
 pub mod dismiss;
 pub mod doctor;
+pub mod get_result;
 pub mod reply;
 pub mod spawn;
 pub mod tell;
 pub mod who;
+
+use std::os::unix::io::RawFd;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_proto::{Method, RpcError, RpcRequest, RpcResponse, rpc_code};
@@ -21,7 +24,12 @@ use crate::daemon::state::DaemonState;
 use crate::sys::PeerCreds;
 
 /// Dispatch a post-`hello` RPC request to the owning handler module.
-pub fn dispatch(state: &DaemonState, peer: PeerCreds, req: RpcRequest) -> RpcResponse {
+pub fn dispatch(
+    state: &DaemonState,
+    peer: PeerCreds,
+    peer_fd: RawFd,
+    req: RpcRequest,
+) -> RpcResponse {
     let Some(method) = Method::parse(&req.method) else {
         return RpcResponse::err(
             req.id,
@@ -44,12 +52,12 @@ pub fn dispatch(state: &DaemonState, peer: PeerCreds, req: RpcRequest) -> RpcRes
         Method::Card => card::handle_card(state, peer, req.params),
         Method::Ask => ask::handle_ask(state, peer, req.params),
         Method::Reply => reply::handle_reply(state, peer, req.params),
+        Method::GetResult => get_result::handle_get_result(state, peer, peer_fd, req.params),
         Method::Tell => tell::handle_tell(state, peer, req.params),
         Method::Spawn => spawn::handle_spawn(state, peer, req.params),
         Method::Dismiss => dismiss::handle_dismiss(state, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, peer, req.params),
         // Downstream Phase 1 tickets register their handlers here:
-        //   #9:  Method::GetResult
         //   #11: Method::Manage*, Method::ListAgents, Method::AskAgent
         //   #13: Method::Selftest
         _ => Err(RpcError::application(

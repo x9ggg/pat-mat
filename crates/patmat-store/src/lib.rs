@@ -147,11 +147,25 @@ pub struct PersistedAskRecord {
     pub created_at: i64,
     pub expires_at: i64,
     pub delivery: String,
+    pub delivery_host_code: Option<String>,
     pub execution: String,
     pub acceptance: String,
     pub reply: Option<PersistedReplyRecord>,
     pub notification_state: Option<String>,
     pub notification_error: Option<String>,
+}
+
+/// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationRecord {
+    pub operation_id: String,
+    pub principal_id: String,
+    pub method: String,
+    pub state: String,
+    pub request_id: Option<String>,
+    pub outcome_json: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// Persisted final reply row from `replies`.
@@ -368,6 +382,30 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("startup recovery tx: {e}")))?;
+        tx.execute(
+            "UPDATE operations SET state = 'failed', updated_at = ?1
+             WHERE state = 'pending'
+               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'queued')",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover queued operations: {e}"),
+            )
+        })?;
+        tx.execute(
+            "UPDATE operations SET state = 'unknown', updated_at = ?1
+             WHERE state = 'pending'
+               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'sending')",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover sending operations: {e}"),
+            )
+        })?;
         tx.execute(
             "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'",
             params![now_ms],
@@ -1900,6 +1938,69 @@ impl Store {
         load_ask_in_conn(&self.conn, ask_id)
     }
 
+    /// Read-only lookup of an operation row by `operation_id` (rulings Q5, Q16).
+    pub fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT operation_id, principal_id, method, state, request_id, outcome_json, created_at, updated_at
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OperationRecord {
+                        operation_id: row.get(0)?,
+                        principal_id: row.get(1)?,
+                        method: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_operation: {e}")))
+    }
+
+    /// Read-only lookup of a persisted ask by its admitting `operation_id` (rulings Q5, Q16).
+    pub fn get_ask_by_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<PersistedAskRecord>, PatmatError> {
+        let ask_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM asks WHERE operation_id = ?1",
+                params![operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("lookup ask by operation: {e}"),
+                )
+            })?;
+        match ask_id {
+            Some(id) => load_ask_in_conn(&self.conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    /// Check whether an expired open ask tombstone exists for `id` (rulings Q10).
+    pub fn has_expired_tombstone(&self, id: &str) -> Result<bool, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM expired_tombstones WHERE id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone: {e}")))
+    }
+
     /// Run retention cleanup per rulings Q10. Preserves rows referenced by foreign keys.
     pub fn run_cleanup(&mut self, now_ms: i64) -> Result<CleanupReport, PatmatError> {
         let mut report = CleanupReport::default();
@@ -2033,7 +2134,7 @@ fn load_ask_in_conn(
                 a.from_conversation_id, a.from_address, a.from_session_id, a.from_pane_id,
                 a.to_instance_id, ws.host, a.to_session_id, a.to_pane_id, a.to_address,
                 a.subject, a.subject_source, a.body, a.created_at, a.expires_at,
-                COALESCE(d.state, 'unknown'), a.execution, a.acceptance,
+                COALESCE(d.state, 'unknown'), d.host_code, a.execution, a.acceptance,
                 r.operation_id, r.by_instance_id, r.by_address, r.kind, r.body, r.saved_at,
                 n.state, n.error_code
              FROM asks a
@@ -2056,10 +2157,10 @@ fn load_ask_in_conn(
                 } else {
                     SubjectSource::Summary
                 };
-                let reply_op: Option<String> = row.get(22)?;
+                let reply_op: Option<String> = row.get(23)?;
                 let reply = match reply_op {
                     Some(op) => {
-                        let kind_str: String = row.get(25)?;
+                        let kind_str: String = row.get(26)?;
                         let kind = if kind_str == "refusal" {
                             ReplyKind::Refusal
                         } else {
@@ -2068,11 +2169,11 @@ fn load_ask_in_conn(
                         Some(PersistedReplyRecord {
                             ask_id: row.get(0)?,
                             operation_id: op,
-                            by_instance_id: row.get(23)?,
-                            by_address: row.get(24)?,
+                            by_instance_id: row.get(24)?,
+                            by_address: row.get(25)?,
                             kind,
-                            body: row.get(26)?,
-                            saved_at: row.get(27)?,
+                            body: row.get(27)?,
+                            saved_at: row.get(28)?,
                         })
                     }
                     None => None,
@@ -2098,11 +2199,12 @@ fn load_ask_in_conn(
                     created_at: row.get(17)?,
                     expires_at: row.get(18)?,
                     delivery: row.get(19)?,
-                    execution: row.get(20)?,
-                    acceptance: row.get(21)?,
+                    delivery_host_code: row.get(20)?,
+                    execution: row.get(21)?,
+                    acceptance: row.get(22)?,
                     reply,
-                    notification_state: row.get(28)?,
-                    notification_error: row.get(29)?,
+                    notification_state: row.get(29)?,
+                    notification_error: row.get(30)?,
                 })
             },
         )
@@ -3129,5 +3231,154 @@ mod tests {
             .unwrap_err();
         assert_eq!(exp_err.code, ErrorCode::RequestExpired);
         assert_eq!(exp_err.exit_code, 5);
+    }
+
+    #[test]
+    fn operation_lookup_and_startup_recovery_transition_interrupted_rows() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/h.sock",
+                "gen-1",
+                1_000,
+                || [0x11; 16],
+            )
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "s-a".into(),
+            source: "herdr".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "s-b".into(),
+            source: "herdr".into(),
+        };
+        let a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [0x22; 16],
+            )
+            .unwrap();
+        let b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                1_000,
+                || [0x33; 16],
+            )
+            .unwrap();
+
+        let AskAdmission::Admitted { ask_id: q_id } = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_11111111111111111111111111111111",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"q",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "Queued",
+                    subject_source: SubjectSource::Explicit,
+                    body: "queued",
+                    id_prefix: "web",
+                    now_ms: 1_000,
+                },
+                || Ok([0x44; 16]),
+            )
+            .unwrap()
+        else {
+            panic!("expected admitted");
+        };
+
+        let AskAdmission::Admitted { ask_id: s_id } = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_22222222222222222222222222222222",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"s",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "Sending",
+                    subject_source: SubjectSource::Explicit,
+                    body: "sending",
+                    id_prefix: "web",
+                    now_ms: 1_000,
+                },
+                || Ok([0x55; 16]),
+            )
+            .unwrap()
+        else {
+            panic!("expected admitted");
+        };
+        assert!(store.claim_delivery_sending(&s_id, 1_100).unwrap());
+
+        let by_op = store
+            .get_ask_by_operation("op_22222222222222222222222222222222")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_op.id, s_id);
+        assert_eq!(by_op.delivery, "sending");
+        drop(store);
+
+        // Reopen store (simulating daemon restart) -> queued->failed, sending->unknown, operations updated.
+        let reopened = Store::open(dir.path(), 2_000).unwrap();
+        let q_rec = reopened.get_ask_record(&q_id).unwrap().unwrap();
+        assert_eq!(q_rec.delivery, "failed");
+        assert_eq!(
+            q_rec.delivery_host_code.as_deref(),
+            Some("interrupted_before_send")
+        );
+        assert_eq!(
+            reopened
+                .get_operation("op_11111111111111111111111111111111")
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+
+        let s_rec = reopened.get_ask_record(&s_id).unwrap().unwrap();
+        assert_eq!(s_rec.delivery, "unknown");
+        assert_eq!(
+            s_rec.delivery_host_code.as_deref(),
+            Some("interrupted_during_send")
+        );
+        assert_eq!(
+            reopened
+                .get_operation("op_22222222222222222222222222222222")
+                .unwrap()
+                .unwrap()
+                .state,
+            "unknown"
+        );
     }
 }

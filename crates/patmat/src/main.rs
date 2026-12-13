@@ -1,10 +1,11 @@
-//! `patmat-rs`: single executable serving both the resident per-user daemon (`patmat daemon run`)
-//! and thin client invocations (`who`, `daemon status|stop|restart`, MCP bridge helpers).
+//! `patmat-rs`: single executable serving the resident per-user daemon (`patmat daemon run`),
+//! native MCP stdio server (`patmat mcp`), and thin CLI client commands.
 
 mod cli;
 mod client;
 mod daemon;
 mod doctor;
+mod mcp;
 mod paths;
 mod sys;
 

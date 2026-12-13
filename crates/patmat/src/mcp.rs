@@ -1,0 +1,1422 @@
+//! Native Rust MCP stdio server (`patmat-rs mcp`, rulings Q5, Q10, Q12, Q13, Q16, Q20 & board #25 Q2).
+//!
+//! Modularized around [`McpMode`] so Issue #11 can add `Management { client_id }` cleanly on top
+//! of the same framed stdio transport, redacted logging, Q20 structured tool results, and
+//! non-blocking cancellable wait engine.
+//!
+//! Concurrency & ordering invariants:
+//! - Stdout carries ONLY compact newline-delimited JSON-RPC 2.0 frames, serialized via a `Mutex`.
+//! - Fast / non-waiting calls run synchronously in arrival order so pipelined sequences
+//!   (`spawn` -> `dismiss`, Codex `thread-A` -> `thread-B` -> `thread-A`) stay deterministic.
+//! - Long-running waits (`ask{wait_seconds > 0}`, `get_result{wait_seconds > 0}`) run on bounded
+//!   worker threads (`MAX_CONCURRENT_MCP_WAITS`), keeping `ping`, `tools/list`, `who`, `reply`, and
+//!   `notifications/cancelled` completely unblocked.
+//! - Client cancellation (`notifications/cancelled`) or client death (`STDOUT_FILENO` closed after
+//!   stdin EOF) cancels every active [`CancelToken`] immediately, closing the daemon IPC stream so
+//!   the daemon unregisters its waiter without cancelling the underlying ask.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use patmat_core::VERSION;
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::identity::select_entry;
+use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
+use patmat_proto::{
+    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ReplyArgs,
+    SpawnArgs, TellArgs, ordinary_mcp_tools, rpc_code,
+};
+use serde_json::{Map, Value, json};
+
+use crate::cli::{
+    call_ask, call_card, call_dismiss, call_get_result, call_reply, call_spawn, call_tell,
+    fetch_who, format_who_output,
+};
+use crate::client::{CancelToken, CancellableCall};
+use crate::doctor::{DoctorOptions, run_doctor};
+use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
+
+/// Default and supported MCP protocol versions (rulings Q20).
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Hard upper bound for a single incoming MCP stdio line (2 MiB, protects against unbounded reads
+/// while staying well above large tool arguments such as the 200 KiB validation stress case).
+const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum simultaneous asynchronous MCP wait workers per MCP server process.
+const MAX_CONCURRENT_MCP_WAITS: usize = 16;
+
+/// Known ordinary collaboration tools matching `patmat_proto::ordinary_mcp_tools()` 1-to-1.
+pub const ORDINARY_TOOL_NAMES: &[&str] = &[
+    "who",
+    "card",
+    "ask",
+    "reply",
+    "get_result",
+    "tell",
+    "spawn",
+    "dismiss",
+    "doctor",
+];
+
+/// Operating mode for the MCP stdio server (extensible by #11 for `--manage --client <id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpMode {
+    Ordinary,
+}
+
+/// Canonical tool execution result rendered into MCP `content[].text`, `isError`, and
+/// `structuredContent` (rulings Q20).
+#[derive(Clone, Debug)]
+struct ToolOutcome {
+    text: String,
+    is_error: bool,
+    structured_content: Value,
+    error_code: Option<String>,
+    request_id: Option<String>,
+    operation_id: Option<String>,
+}
+
+impl ToolOutcome {
+    fn ok(text: String, data: Value, warnings: Vec<String>) -> Self {
+        let request_id = data.get("id").and_then(Value::as_str).map(str::to_string);
+        let operation_id = data
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        ToolOutcome {
+            text,
+            is_error: false,
+            structured_content: json!({
+                "ok": true,
+                "data": data,
+                "warnings": warnings,
+            }),
+            error_code: None,
+            request_id,
+            operation_id,
+        }
+    }
+
+    fn err(err: &PatmatError) -> Self {
+        let err = err.clone().normalized();
+        let error_code = Some(err.code.as_str().to_string());
+        let request_id = err.request_id().map(str::to_string);
+        let operation_id = err.operation_id().map(str::to_string);
+        let text = err.cli_text();
+        ToolOutcome {
+            text,
+            is_error: true,
+            structured_content: json!({
+                "ok": false,
+                "error": err,
+            }),
+            error_code,
+            request_id,
+            operation_id,
+        }
+    }
+
+    fn err_with_data(text: String, data: Value, err: &PatmatError) -> Self {
+        let err = err.clone().normalized();
+        let error_code = Some(err.code.as_str().to_string());
+        let request_id = err
+            .request_id()
+            .map(str::to_string)
+            .or_else(|| data.get("id").and_then(Value::as_str).map(str::to_string));
+        let operation_id = err.operation_id().map(str::to_string).or_else(|| {
+            data.get("operation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        ToolOutcome {
+            text,
+            is_error: true,
+            structured_content: json!({
+                "ok": false,
+                "data": data,
+                "error": err,
+            }),
+            error_code,
+            request_id,
+            operation_id,
+        }
+    }
+
+    fn to_rpc_response(&self, id: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": self.text }],
+                "isError": self.is_error,
+                "structuredContent": self.structured_content,
+            }
+        })
+    }
+}
+
+/// Tracks in-flight asynchronous MCP wait requests by JSON-RPC request ID for cancellation.
+#[derive(Default)]
+struct InFlightWaits {
+    tokens: Mutex<HashMap<String, CancelToken>>,
+}
+
+impl InFlightWaits {
+    fn register(&self, key: &str) -> Result<CancelToken, PatmatError> {
+        let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_CONCURRENT_MCP_WAITS {
+            return Err(PatmatError::new(
+                ErrorCode::Busy,
+                "too many concurrent waiting MCP calls; retry shortly",
+            )
+            .with_stage("mcp"));
+        }
+        let token = CancelToken::new();
+        map.insert(key.to_string(), token.clone());
+        Ok(token)
+    }
+
+    fn unregister(&self, key: &str) {
+        let mut map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key);
+    }
+
+    fn cancel(&self, key: &str) {
+        let token = {
+            let map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(key).cloned()
+        };
+        if let Some(t) = token {
+            t.cancel();
+        }
+    }
+
+    fn cancel_all(&self) {
+        let tokens: Vec<CancelToken> = {
+            let map = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        for t in tokens {
+            t.cancel();
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+struct StdoutSink {
+    writer: Mutex<BufWriter<io::Stdout>>,
+    log_path: Option<String>,
+}
+
+impl StdoutSink {
+    fn new(log_path: Option<String>) -> Self {
+        StdoutSink {
+            writer: Mutex::new(BufWriter::new(io::stdout())),
+            log_path,
+        }
+    }
+
+    fn log_in(&self, method: &str, byte_count: usize) {
+        self.log(&RedactedLogEntry {
+            direction: "in",
+            method,
+            request_id: None,
+            operation_id: None,
+            host: None,
+            stage: Some("mcp"),
+            error_code: None,
+            duration_ms: None,
+            byte_count: Some(byte_count),
+        });
+    }
+
+    fn send(
+        &self,
+        frame: &Value,
+        method: &str,
+        request_id: Option<&str>,
+        operation_id: Option<&str>,
+        error_code: Option<&str>,
+        duration_ms: Option<u64>,
+    ) -> bool {
+        let Ok(bytes) = serde_json::to_vec(frame) else {
+            return false;
+        };
+        self.log(&RedactedLogEntry {
+            direction: "out",
+            method,
+            request_id,
+            operation_id,
+            host: None,
+            stage: Some("mcp"),
+            error_code,
+            duration_ms,
+            byte_count: Some(bytes.len()),
+        });
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_all(&bytes).is_ok() && w.write_all(b"\n").is_ok() && w.flush().is_ok()
+    }
+
+    fn log(&self, entry: &RedactedLogEntry<'_>) {
+        if let Some(path) = self.log_path.as_deref().filter(|s| !s.is_empty()) {
+            append_redacted_log(Path::new(path), false, entry);
+        }
+    }
+}
+
+/// Run the native Rust MCP JSON-RPC 2.0 server over stdin/stdout.
+pub fn run_stdio(mode: McpMode) -> i32 {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let log_path = std::env::var("PATMAT_MCP_LOG").ok();
+    let sink = Arc::new(StdoutSink::new(log_path));
+    let inflight = Arc::new(InFlightWaits::default());
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line_buf = Vec::new();
+
+    loop {
+        line_buf.clear();
+        match read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_LINE_BYTES) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::TooLong(n)) => {
+                sink.log_in("oversized", n);
+                continue;
+            }
+            Ok(LineRead::Line) => {}
+            Err(_) => break,
+        }
+
+        // Trim trailing CR/LF and ignore blank lines completely (zero output).
+        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+            line_buf.pop();
+        }
+        if line_buf.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+
+        let byte_count = line_buf.len();
+        let Ok(val) = serde_json::from_slice::<Value>(&line_buf) else {
+            sink.log_in("malformed", byte_count);
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            sink.log_in("malformed", byte_count);
+            continue;
+        };
+
+        let method = obj.get("method").and_then(Value::as_str);
+        sink.log_in(method.unwrap_or("malformed"), byte_count);
+
+        let id = obj.get("id").cloned();
+        let Some(id) = id else {
+            // Notification (no `id`): handle `notifications/cancelled`; otherwise ignore.
+            if method == Some("notifications/cancelled") {
+                if let Some(req_id) = obj
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("requestId"))
+                {
+                    inflight.cancel(&canonical_id_key(req_id));
+                }
+            }
+            continue;
+        };
+
+        let start = Instant::now();
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            Some("initialize") => {
+                let resp = handle_initialize(id, &params);
+                if !sink.send(
+                    &resp,
+                    "initialize",
+                    None,
+                    None,
+                    None,
+                    Some(start.elapsed().as_millis() as u64),
+                ) {
+                    break;
+                }
+            }
+            Some("ping") => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {},
+                });
+                if !sink.send(
+                    &resp,
+                    "ping",
+                    None,
+                    None,
+                    None,
+                    Some(start.elapsed().as_millis() as u64),
+                ) {
+                    break;
+                }
+            }
+            Some("tools/list") => {
+                let resp = handle_tools_list(&mode, id);
+                if !sink.send(
+                    &resp,
+                    "tools/list",
+                    None,
+                    None,
+                    None,
+                    Some(start.elapsed().as_millis() as u64),
+                ) {
+                    break;
+                }
+            }
+            Some("tools/call") => {
+                match prepare_tool_call(&mode, &params) {
+                    PreparedCall::RpcError { code, message, tag } => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": code, "message": message },
+                        });
+                        if !sink.send(
+                            &resp,
+                            "tools/call",
+                            None,
+                            None,
+                            Some(tag),
+                            Some(start.elapsed().as_millis() as u64),
+                        ) {
+                            break;
+                        }
+                    }
+                    PreparedCall::ImmediateOutcome { tool_name, outcome } => {
+                        let log_method = format!("tools/call:{tool_name}");
+                        let resp = outcome.to_rpc_response(id);
+                        if !sink.send(
+                            &resp,
+                            &log_method,
+                            outcome.request_id.as_deref(),
+                            outcome.operation_id.as_deref(),
+                            outcome.error_code.as_deref(),
+                            Some(start.elapsed().as_millis() as u64),
+                        ) {
+                            break;
+                        }
+                    }
+                    PreparedCall::Sync(call) => {
+                        let log_method = format!("tools/call:{}", call.name);
+                        let outcome = execute_ordinary_tool(call, None);
+                        let resp = outcome.to_rpc_response(id);
+                        if !sink.send(
+                            &resp,
+                            &log_method,
+                            outcome.request_id.as_deref(),
+                            outcome.operation_id.as_deref(),
+                            outcome.error_code.as_deref(),
+                            Some(start.elapsed().as_millis() as u64),
+                        ) {
+                            break;
+                        }
+                    }
+                    PreparedCall::AsyncWait(call) => {
+                        let key = canonical_id_key(&id);
+                        let token = match inflight.register(&key) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                let outcome = ToolOutcome::err(&err);
+                                let log_method = format!("tools/call:{}", call.name);
+                                let resp = outcome.to_rpc_response(id);
+                                if !sink.send(
+                                    &resp,
+                                    &log_method,
+                                    None,
+                                    None,
+                                    outcome.error_code.as_deref(),
+                                    Some(start.elapsed().as_millis() as u64),
+                                ) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        // Reap any finished worker handles before spawning a new one.
+                        workers.retain(|h| !h.is_finished());
+
+                        let sink_c = Arc::clone(&sink);
+                        let inflight_c = Arc::clone(&inflight);
+                        let worker_key = key.clone();
+                        let handle =
+                            thread::Builder::new()
+                                .name("mcp-wait".into())
+                                .spawn(move || {
+                                    let log_method = format!("tools/call:{}", call.name);
+                                    let outcome = execute_ordinary_tool(call, Some(&token));
+                                    inflight_c.unregister(&worker_key);
+                                    // Per MCP 2025-06-18, do not emit a response for a cancelled request.
+                                    if token.is_cancelled() {
+                                        return;
+                                    }
+                                    let resp = outcome.to_rpc_response(id);
+                                    let _ = sink_c.send(
+                                        &resp,
+                                        &log_method,
+                                        outcome.request_id.as_deref(),
+                                        outcome.operation_id.as_deref(),
+                                        outcome.error_code.as_deref(),
+                                        Some(start.elapsed().as_millis() as u64),
+                                    );
+                                });
+                        match handle {
+                            Ok(h) => workers.push(h),
+                            Err(_) => {
+                                inflight.unregister(&key);
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": rpc_code::UNKNOWN_METHOD,
+                        "message": "method not found",
+                    }
+                });
+                if !sink.send(
+                    &resp,
+                    other.unwrap_or("unknown"),
+                    None,
+                    None,
+                    Some("method_not_found"),
+                    Some(start.elapsed().as_millis() as u64),
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Drain any still-running async wait workers cleanly:
+    // - If stdout is STILL open (e.g. `printf '...' | patmat mcp`), allow the wait to complete.
+    // - If stdout has closed (`POLLHUP`/`POLLERR` — client disconnected/died), cancel all active
+    //   waits immediately so the daemon releases its waiters without cancelling the underlying asks.
+    while inflight.active_count() > 0 {
+        if is_write_fd_closed(libc::STDOUT_FILENO) {
+            inflight.cancel_all();
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    for h in workers {
+        let _ = h.join();
+    }
+
+    0
+}
+
+enum LineRead {
+    Line,
+    TooLong(usize),
+    Eof,
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<LineRead> {
+    let mut discarded = 0usize;
+    let mut too_long = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return if too_long {
+                Ok(LineRead::TooLong(discarded))
+            } else if out.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Line)
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if too_long || out.len() + pos > limit {
+                discarded += out.len() + pos;
+                out.clear();
+                reader.consume(pos + 1);
+                return Ok(LineRead::TooLong(discarded));
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            return Ok(LineRead::Line);
+        }
+        let n = buf.len();
+        if too_long || out.len() + n > limit {
+            too_long = true;
+            discarded += out.len() + n;
+            out.clear();
+        } else {
+            out.extend_from_slice(buf);
+        }
+        reader.consume(n);
+    }
+}
+
+fn canonical_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn handle_initialize(id: Value, params: &Value) -> Value {
+    let requested = params
+        .as_object()
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(Value::as_str);
+    let negotiated = requested
+        .filter(|v| SUPPORTED_MCP_VERSIONS.contains(v))
+        .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": negotiated,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "patmat",
+                "version": VERSION,
+            },
+            "instructions": "pat&mat: work with the other coding agents in this herdr or Herdr app. Messages from them arrive in your conversation starting with [pat&mat; answer an ask with the reply tool."
+        }
+    })
+}
+
+fn handle_tools_list(mode: &McpMode, id: Value) -> Value {
+    let tools = match mode {
+        McpMode::Ordinary => {
+            // Outside herdr and the Herdr app (or nested HERDR_ENV=1 without HERDR_PANE_ID),
+            // expose ZERO tools and never start the daemon (rulings Q13 & board #25 Q2).
+            if select_entry(|k| std::env::var(k).ok(), None).is_ok() {
+                ordinary_mcp_tools()
+            } else {
+                json!([])
+            }
+        }
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "tools": tools },
+    })
+}
+
+enum PreparedCall {
+    RpcError {
+        code: i64,
+        message: &'static str,
+        tag: &'static str,
+    },
+    ImmediateOutcome {
+        tool_name: String,
+        outcome: ToolOutcome,
+    },
+    Sync(OrdinaryToolCall),
+    AsyncWait(OrdinaryToolCall),
+}
+
+struct OrdinaryToolCall {
+    name: &'static str,
+    thread_override: Option<String>,
+    parsed: ParsedTool,
+}
+
+enum ParsedTool {
+    Who { as_json: bool },
+    Card(CardArgs),
+    Ask { args: AskArgs, wait_seconds: u64 },
+    Reply(ReplyArgs),
+    GetResult(GetResultArgs),
+    Tell(TellArgs),
+    Spawn(SpawnArgs),
+    Dismiss(DismissArgs),
+    Doctor { no_start: bool },
+}
+
+fn extract_codex_thread_id(params: &Map<String, Value>) -> Option<String> {
+    params
+        .get("_meta")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("x-codex-turn-metadata"))
+        .and_then(Value::as_object)
+        .and_then(|x| x.get("thread_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn prepare_tool_call(_mode: &McpMode, params: &Value) -> PreparedCall {
+    let Some(params_obj) = params.as_object() else {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "invalid params: expected an object",
+        )
+        .with_stage("input");
+        return PreparedCall::ImmediateOutcome {
+            tool_name: "unknown".into(),
+            outcome: ToolOutcome::err(&err),
+        };
+    };
+
+    let Some(name_str) = params_obj.get("name").and_then(Value::as_str) else {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    };
+    let Some(&tool_name) = ORDINARY_TOOL_NAMES.iter().find(|&&n| n == name_str) else {
+        return PreparedCall::RpcError {
+            code: rpc_code::INVALID_PARAMS,
+            message: "unknown tool",
+            tag: "unknown_tool",
+        };
+    };
+
+    let args_map = match params_obj.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "invalid arguments: expected an object",
+            )
+            .with_stage("input");
+            return PreparedCall::ImmediateOutcome {
+                tool_name: tool_name.into(),
+                outcome: ToolOutcome::err(&err),
+            };
+        }
+    };
+
+    // Enforce host presence before executing ordinary tools (rulings Q13 & board #25 Q2).
+    if let Err(err) = select_entry(|k| std::env::var(k).ok(), None) {
+        return PreparedCall::ImmediateOutcome {
+            tool_name: tool_name.into(),
+            outcome: ToolOutcome::err(&err),
+        };
+    }
+
+    // Per-call Codex thread ID override; never cached across calls (rulings Q12).
+    let thread_override = extract_codex_thread_id(params_obj);
+
+    let parsed = match parse_tool_arguments(tool_name, args_map) {
+        Ok(p) => p,
+        Err(err) => {
+            return PreparedCall::ImmediateOutcome {
+                tool_name: tool_name.into(),
+                outcome: ToolOutcome::err(&err),
+            };
+        }
+    };
+
+    let is_wait = matches!(
+        parsed,
+        ParsedTool::Ask { wait_seconds, .. } if wait_seconds > 0
+    ) || matches!(
+        parsed,
+        ParsedTool::GetResult(ref a) if a.wait_seconds > 0
+    );
+
+    let call = OrdinaryToolCall {
+        name: tool_name,
+        thread_override,
+        parsed,
+    };
+
+    if is_wait {
+        PreparedCall::AsyncWait(call)
+    } else {
+        PreparedCall::Sync(call)
+    }
+}
+
+fn parse_mcp_wait_seconds(tool: &str, v: &Value) -> Result<u64, PatmatError> {
+    if v.is_null() {
+        return Ok(0);
+    }
+    let Some(n) = v.as_u64() else {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{tool}: wait_seconds must be an integer between 0 and {MAX_WAIT_SECONDS}"),
+        )
+        .with_stage("mcp"));
+    };
+    if n > MAX_WAIT_SECONDS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{tool}: wait_seconds {n} exceeds maximum allowed value of {MAX_WAIT_SECONDS}"),
+        )
+        .with_stage("mcp"));
+    }
+    Ok(n)
+}
+
+fn parse_tool_arguments(
+    tool_name: &'static str,
+    map: Map<String, Value>,
+) -> Result<ParsedTool, PatmatError> {
+    match tool_name {
+        "who" => {
+            let mut as_json = false;
+            for (k, v) in map {
+                match k.as_str() {
+                    "json" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => as_json = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: json must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("who: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedTool::Who { as_json })
+        }
+        "card" => {
+            let mut card_args = CardArgs::default();
+            for (k, v) in map {
+                if v.is_null() {
+                    continue;
+                }
+                let Some(s) = v.as_str() else {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("card: {k} must be a string"),
+                    )
+                    .with_stage("mcp"));
+                };
+                match k.as_str() {
+                    "name" => card_args.name = Some(s.to_string()),
+                    "full_name" => {
+                        if !s.is_empty() {
+                            card_args.full_name = Some(s.to_string());
+                        }
+                    }
+                    "role" => card_args.role = Some(s.to_string()),
+                    "doing" => card_args.doing = Some(s.to_string()),
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("card: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedTool::Card(card_args))
+        }
+        "ask" => {
+            let mut to: Option<String> = None;
+            let mut subject: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut wait_seconds: u64 = 0;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "subject" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => subject = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask: subject must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "body" => match v.as_str() {
+                        Some(s) => body = Some(s.to_string()),
+                        None => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "ask requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("ask", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("ask: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "ask requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(body) = body else {
+                return Err(
+                    PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
+                );
+            };
+            Ok(ParsedTool::Ask {
+                args: AskArgs { to, subject, body },
+                wait_seconds,
+            })
+        }
+        "reply" => {
+            let mut re: Option<String> = None;
+            let mut to: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut refuse = false;
+            for (k, v) in map {
+                match k.as_str() {
+                    "re" => match v.as_str() {
+                        Some(s) if !s.is_empty() => re = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "reply requires a non-empty string \"re\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "to" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => to = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "reply: to must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "body" => match v.as_str() {
+                        Some(s) => body = Some(s.to_string()),
+                        None => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "reply requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "refuse" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => refuse = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "reply: refuse must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("reply: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(re) = re else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "reply requires a non-empty string \"re\"",
+                )
+                .with_stage("mcp"));
+            };
+            validate_opaque_id(&re)?;
+            let Some(body) = body else {
+                return Err(
+                    PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
+                );
+            };
+            Ok(ParsedTool::Reply(ReplyArgs {
+                re,
+                to,
+                body,
+                refuse,
+            }))
+        }
+        "get_result" => {
+            let mut id: Option<String> = None;
+            let mut operation_id: Option<String> = None;
+            let mut wait_seconds: u64 = 0;
+            for (k, v) in map {
+                match k.as_str() {
+                    "id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => id = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "get_result: id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "operation_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.is_empty() => operation_id = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "get_result: operation_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("get_result", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("get_result: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            match (id.as_deref(), operation_id.as_deref()) {
+                (Some(req_id), None) => {
+                    validate_opaque_id(req_id)?;
+                }
+                (None, Some(op_id)) => {
+                    if !is_id(IdKind::Operation, op_id) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("get_result: invalid operation_id {op_id}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "get_result accepts either \"id\" or \"operation_id\", not both",
+                    )
+                    .with_stage("mcp"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "get_result requires either \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            Ok(ParsedTool::GetResult(GetResultArgs {
+                id,
+                operation_id,
+                wait_seconds,
+            }))
+        }
+        "tell" => {
+            let mut to: Option<String> = None;
+            let mut body: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "tell requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "body" => match v.as_str() {
+                        Some(s) => body = Some(s.to_string()),
+                        None => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "tell requires a string \"body\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("tell: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "tell requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(body) = body else {
+                return Err(
+                    PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp"),
+                );
+            };
+            Ok(ParsedTool::Tell(TellArgs { to, body }))
+        }
+        "spawn" => {
+            const ALLOWED: &[&str] = &["kind", "name", "full_name", "cwd", "role", "args"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("spawn: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let kind = match map.get("kind").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "spawn requires a non-empty string \"kind\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let opt_str = |key: &str| -> Result<Option<String>, PatmatError> {
+                match map.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if s.is_empty() => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("spawn: {key} must be a string"),
+                    )
+                    .with_stage("mcp")),
+                }
+            };
+            let name = opt_str("name")?;
+            let full_name = opt_str("full_name")?;
+            let cwd = opt_str("cwd")?;
+            let role = opt_str("role")?;
+            let cli_args = match map.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "invalid arguments: args must be an array of strings",
+                            )
+                            .with_stage("mcp"));
+                        };
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "invalid arguments: args must be an array of strings",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Spawn(SpawnArgs {
+                kind,
+                name,
+                full_name,
+                cwd,
+                role,
+                args: cli_args,
+            }))
+        }
+        "dismiss" => {
+            const ALLOWED: &[&str] = &["full_name", "force"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("dismiss: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let full_name = match map.get("full_name").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "dismiss requires a non-empty string \"full_name\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let force = match map.get("force") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "dismiss: force must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Dismiss(DismissArgs { full_name, force }))
+        }
+        "doctor" => {
+            let mut no_start = false;
+            for (k, v) in map {
+                match k.as_str() {
+                    "no_start" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => no_start = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "doctor: no_start must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("doctor: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedTool::Doctor { no_start })
+        }
+        _ => Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("unknown tool {tool_name}"),
+        )),
+    }
+}
+
+fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -> ToolOutcome {
+    match call.parsed {
+        ParsedTool::Who { as_json } => match fetch_who(ClientKind::Mcp, call.thread_override) {
+            Ok(res) => {
+                let text = format_who_output(&res, as_json);
+                let data = json!({
+                    "agents": res.agents,
+                    "me": res.me,
+                    "session": res.session,
+                });
+                ToolOutcome::ok(text, data, Vec::new())
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Card(args) => match call_card(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let text = res.cli_line();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, Vec::new())
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Ask { args, wait_seconds } => {
+            let ask_res = match call_ask(ClientKind::Mcp, call.thread_override.clone(), args) {
+                Ok(r) => r,
+                Err(err) => return ToolOutcome::err(&err),
+            };
+            if wait_seconds == 0 {
+                let text = ask_res.cli_line();
+                let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
+                return ToolOutcome::ok(text, data, Vec::new());
+            }
+            let get_args = GetResultArgs {
+                id: Some(ask_res.record.id.clone()),
+                operation_id: None,
+                wait_seconds,
+            };
+            run_mcp_get_result(call.thread_override, get_args, cancel)
+        }
+        ParsedTool::Reply(args) => match call_reply(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let text = res.cli_line();
+                let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, res.warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::GetResult(args) => run_mcp_get_result(call.thread_override, args, cancel),
+        ParsedTool::Tell(args) => match call_tell(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let text = res.cli_line();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, Vec::new())
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Spawn(args) => match call_spawn(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let text = res.message.clone();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, Vec::new())
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Dismiss(args) => {
+            match call_dismiss(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = res.message.clone();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedTool::Doctor { no_start } => {
+            let report = run_doctor(&DoctorOptions {
+                no_start,
+                thread_override: call.thread_override,
+                client_kind: Some(ClientKind::Mcp),
+            });
+            let env = report.to_json_envelope();
+            let err_code = if report.has_failures() {
+                Some("doctor_failed".to_string())
+            } else {
+                None
+            };
+            ToolOutcome {
+                text: report.render_text(),
+                is_error: report.has_failures(),
+                structured_content: env,
+                error_code: err_code,
+                request_id: None,
+                operation_id: None,
+            }
+        }
+    }
+}
+
+fn run_mcp_get_result(
+    thread_override: Option<String>,
+    args: GetResultArgs,
+    cancel: Option<&CancelToken>,
+) -> ToolOutcome {
+    match call_get_result(ClientKind::Mcp, thread_override, args, cancel, || false) {
+        CancellableCall::Ok(res) => {
+            let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
+            match res.error {
+                None => ToolOutcome::ok(res.record.render_text(), data, Vec::new()),
+                Some(err) => {
+                    let err = err.normalized();
+                    let text = format!("{}\n{}", res.record.render_text(), err.cli_text());
+                    ToolOutcome::err_with_data(text, data, &err)
+                }
+            }
+        }
+        CancellableCall::Err(err) => ToolOutcome::err(&err),
+        CancellableCall::Cancelled => ToolOutcome::err(
+            &PatmatError::new(ErrorCode::IpcError, "wait cancelled by client").with_stage("wait"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_tool_names_match_shared_registry_one_to_one() {
+        let tools = ordinary_mcp_tools();
+        let mut reg_names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let mut mcp_names: Vec<&str> = ORDINARY_TOOL_NAMES.to_vec();
+        reg_names.sort_unstable();
+        mcp_names.sort_unstable();
+        assert_eq!(reg_names, mcp_names);
+    }
+
+    #[test]
+    fn get_result_argument_validation_enforces_exactly_one_selector_and_bounds() {
+        assert!(parse_tool_arguments("get_result", Map::new()).is_err());
+
+        let mut both = Map::new();
+        both.insert("id".into(), json!("web-0123456789abcdef0123456789abcdef"));
+        both.insert(
+            "operation_id".into(),
+            json!("op_0123456789abcdef0123456789abcdef"),
+        );
+        assert!(parse_tool_arguments("get_result", both).is_err());
+
+        let mut bad_wait = Map::new();
+        bad_wait.insert("id".into(), json!("web-0123456789abcdef0123456789abcdef"));
+        bad_wait.insert("wait_seconds".into(), json!(3601));
+        assert!(parse_tool_arguments("get_result", bad_wait).is_err());
+
+        let mut neg_wait = Map::new();
+        neg_wait.insert("id".into(), json!("web-0123456789abcdef0123456789abcdef"));
+        neg_wait.insert("wait_seconds".into(), json!(-1));
+        assert!(parse_tool_arguments("get_result", neg_wait).is_err());
+
+        let mut ok_op = Map::new();
+        ok_op.insert(
+            "operation_id".into(),
+            json!("op_0123456789abcdef0123456789abcdef"),
+        );
+        ok_op.insert("wait_seconds".into(), json!(30));
+        assert!(parse_tool_arguments("get_result", ok_op).is_ok());
+    }
+}
