@@ -130,8 +130,14 @@ pub fn validate_opaque_id(id: &str) -> Result<(), PatmatError> {
             format!("message id exceeds {MAX_OPAQUE_ID_BYTES} bytes"),
         ));
     }
+    if id.chars().any(char::is_whitespace) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidId,
+            format!("--re id must not contain whitespace: {id}"),
+        ));
+    }
     for ch in id.chars() {
-        if ch.is_whitespace() || ch.is_control() || matches!(ch, '[' | ']' | '\\') {
+        if ch.is_control() || matches!(ch, '[' | ']' | '\\') {
             return Err(PatmatError::new(
                 ErrorCode::InvalidId,
                 format!("message id contains forbidden character: {id}"),
@@ -139,6 +145,20 @@ pub fn validate_opaque_id(id: &str) -> Result<(), PatmatError> {
         }
     }
     Ok(())
+}
+
+/// True when `id` matches the recognizable pre-daemon legacy ask ID format
+/// `^[A-Za-z0-9_-]+-[0-9a-fA-F]{6}$` (rulings Q29).
+pub fn is_legacy_ask_id(id: &str) -> bool {
+    let Some((prefix, suffix)) = id.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && suffix.len() == 6
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -202,5 +222,17 @@ mod tests {
             validate_opaque_id(&"a".repeat(129)).unwrap_err().code,
             ErrorCode::InvalidId
         );
+    }
+
+    #[test]
+    fn recognizes_q29_legacy_six_hex_ask_ids() {
+        assert!(is_legacy_ask_id("web-00000a"));
+        assert!(is_legacy_ask_id("my_app-1-AbCdEf"));
+        assert!(is_legacy_ask_id("w1p1-123456"));
+        assert!(!is_legacy_ask_id("web-0123456789abcdef0123456789abcdef"));
+        assert!(!is_legacy_ask_id("-123456"));
+        assert!(!is_legacy_ask_id("web-12345"));
+        assert!(!is_legacy_ask_id("web-12345g"));
+        assert!(!is_legacy_ask_id("notsix"));
     }
 }

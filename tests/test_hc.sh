@@ -81,10 +81,10 @@ test_hc_ghost_shell_excluded_and_bad_doing_at_safe() {
   assert_contains "$out" 'kimi-dev "Kimi"'
   assert_not_contains "$out" "ghost-shell" "exited-to-shell terminal must stay off roster"
 
-  # Attempting to send a message to ghost-shell must fail instead of pasting into zsh!
+  # Attempting to send a message to ghost-shell must fail with Q20 exit 5 (target_not_found) instead of pasting into zsh!
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" ask ghost-shell <<<'rm -rf /tmp/nope' 2>&1) || rc=$?
-  assert_eq 1 "$rc" "asking ghost-shell must fail"
+  assert_eq 5 "$rc" "asking ghost-shell must fail with Q20 exit 5 (target_not_found)"
   assert_contains "$out" "is not on the roster"
 }
 

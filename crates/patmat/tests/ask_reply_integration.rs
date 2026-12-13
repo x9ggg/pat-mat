@@ -1,0 +1,887 @@
+//! End-to-end Rust daemon integration tests for Issue #8 (`ask` and `reply`).
+//!
+//! Verifies through the compiled `patmat-rs` binary and isolated SQLite state:
+//! - Concurrent asks + out-of-order replies restored by sender & explicit subject / escaped 80-scalar summary
+//! - All Q15 CLI forms (`reply <id>`, `reply --re <id>`, `reply <target> --re <id>`, `--refuse`)
+//!   and MCP `reply` (`{re, body}`, `{to, re, body}`, `{re, body, refuse: true}`)
+//! - Unrecorded legacy 6-hex ID -> `legacy_unlinked` (exit 5), unknown ID -> `unknown_id` (exit 5)
+//! - Impersonation -> `not_recipient` (exit 9, zero body/sender leak), wrong target -> `target_mismatch` (exit 9)
+//! - Rename continuity (same incarnation keeps association) vs same-name replacement -> `stale_instance` (exit 9)
+//! - Concurrent duplicate replies -> strictly ONE winner (exit 0), all others `already_answered` (exit 11),
+//!   strictly 1 reply row & 1 notification
+//! - `--refuse` as valid final answer (`kind="refusal"`, `answer="answered"`, `acceptance="unverified"`)
+//! - Store write failure (Tx A / Tx C / reply commit) -> `store_failure` (exit 10), never reports success
+//! - Post-commit notification failure (blocked, gone, or replaced requester) -> exit 0 with Q18 warning
+//!   and persisted answer intact in SQLite
+//! - Delivery/execution/answer/acceptance independence across both `herdr` and `hc`, including
+//!   late reply after `delivery_unknown`
+
+#![cfg(feature = "test-support")]
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use patmat_store::Store;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Sandbox {
+    _root: TempDir,
+    _sock_dir: TempDir,
+    bin_dir: PathBuf,
+    home_dir: PathBuf,
+    mock_state: PathBuf,
+    state_dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pmint8-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let mock_state = root.path().join("mock-state");
+        let state_dir = root.path().join("daemon-state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let socket_path = sock_dir.path().join("d.sock");
+        Sandbox {
+            _root: root,
+            _sock_dir: sock_dir,
+            bin_dir,
+            home_dir,
+            mock_state,
+            state_dir,
+            socket_path,
+        }
+    }
+
+    fn patmat_bin(&self) -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+    }
+
+    fn path_env(&self) -> String {
+        let jq_dir = Command::new("which")
+            .arg("jq")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                Path::new(s.trim())
+                    .parent()
+                    .map(|p| p.display().to_string())
+            })
+            .unwrap_or_else(|| "/opt/homebrew/bin".into());
+        format!(
+            "{}:{jq_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.bin_dir.display()
+        )
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(self.patmat_bin());
+        c.args(args);
+        c.env_clear();
+        c.env("PATH", self.path_env());
+        c.env("HOME", &self.home_dir);
+        c.env("MOCK_STATE", &self.mock_state);
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", &self.state_dir);
+        c.env("PATMAT_SOCKET", &self.socket_path);
+        c
+    }
+
+    fn run_with_stdin(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        input: &str,
+    ) -> std::process::Output {
+        let mut cmd = self.cmd(args);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn deliveries(&self) -> Vec<Value> {
+        let path = self.mock_state.join("deliveries");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn install_mock_herdr(&self) {
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+case "${1:-}" in
+  session)
+    if [ "${2:-}" = list ] && [ -f "$state/sessions.json" ]; then
+      cat "$state/sessions.json"
+    fi
+    ;;
+  agent)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      list)
+        cat "$state/agents.json"
+        ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        if [ -z "$out" ]; then
+          printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
+          exit 1
+        fi
+        printf '%s\n' "$out"
+        ;;
+      rename)
+        pane=$1 newname=$2
+        tmp=$(mktemp)
+        jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      prompt)
+        target=$1 text=$2
+        mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
+        if [ "$mode" != blocked ]; then
+          jq -cn --arg p "$target" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
+        fi
+        case "$mode" in
+          ok) printf '{"result":{"ok":true}}\n' ;;
+          blocked) printf '{"error":{"code":"agent_blocked","message":"blocked"}}\n' >&2; exit 1 ;;
+          stalled_advance)
+            tmp=$(mktemp)
+            jq --arg t "$target" '.result.agents |= map(if (.pane_id == $t or .name == $t) then .state_change_seq = ((.state_change_seq // 0) + 1) else . end)' "$state/agents.json" >"$tmp"
+            mv "$tmp" "$state/agents.json"
+            printf '{"error":{"code":"agent_prompt_stalled","message":"stalled"}}\n' >&2
+            exit 1
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+  pane)
+    sub=${2:-}; shift 2
+    if [ "$sub" = report-metadata ]; then
+      pane=$1; shift
+      tmp=$(mktemp)
+      cp "$state/agents.json" "$tmp"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --token)
+            kv=$2; k=${kv%%=*}; v=${kv#*=}
+            jq --arg p "$pane" --arg k "$k" --arg v "$v" '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
+            mv "$tmp.2" "$tmp"
+            shift 2 ;;
+          --clear-token)
+            k=$2
+            jq --arg p "$pane" --arg k "$k" '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+            mv "$tmp.2" "$tmp"
+            shift 2 ;;
+          --source | --ttl-ms) shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      mv "$tmp" "$state/agents.json"
+      printf '{"result":{"ok":true}}\n'
+    fi
+    ;;
+esac
+"#;
+        write_exec(&self.bin_dir.join("herdr"), script);
+    }
+
+    fn install_mock_hc(&self) {
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/hc.log"
+case "${1:-}" in
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+  get)
+    addr=$2
+    out=$(jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0] // empty' "$state/terminals.json")
+    if [ -z "$out" ]; then
+      printf '{"error":{"kind":"not_found","message":"no terminal %s"}}\n' "$addr" >&2
+      exit 1
+    fi
+    printf '%s\n' "$out"
+    ;;
+  send)
+    addr=$2; text=$3
+    mode=$(cat "$state/send_mode" 2>/dev/null || echo started)
+    [ "$mode" = blocked ] || jq -cn --arg p "$addr" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
+    case "$mode" in
+      started) printf '{"started":true}\n' ;;
+      blocked) printf '{"error":{"kind":"blocked","message":"blocked"}}\n' >&2; exit 1 ;;
+      not_started_turn_advances)
+        tmp=$(mktemp)
+        jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .turn = ((.turn // 0) + 1) else . end)' "$state/terminals.json" >"$tmp"
+        mv "$tmp" "$state/terminals.json"
+        printf '{"started":false}\n'
+        ;;
+    esac
+    ;;
+esac
+"#;
+        write_exec(&self.bin_dir.join("hc"), script);
+    }
+
+    fn stop_daemon(&self) {
+        for _ in 0..10 {
+            let stop_out = self.cmd(&["daemon", "stop"]).output();
+            if matches!(stop_out, Ok(ref o) if o.status.success()) {
+                return;
+            }
+            if !self.socket_path.exists() {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn seed_three_herdr_agents(sb: &Sandbox) {
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                        "agent_status": "working", "cwd": "/tmp/web", "state_change_seq": 1,
+                        "agent_session": {"value": "sess-web-1"},
+                        "tokens": {"name": "web", "short": "前端"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/db", "state_change_seq": 5,
+                        "agent_session": {"value": "sess-db-1"},
+                        "tokens": {"name": "db", "short": "数据库"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "other", "agent": "grok",
+                        "agent_status": "idle", "cwd": "/tmp/other", "state_change_seq": 2,
+                        "agent_session": {"value": "sess-other-1"},
+                        "tokens": {"name": "other", "short": "其他"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn concurrent_asks_out_of_order_replies_escaped_summary_and_all_q15_forms() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    // 1. Concurrent asks: Ask 1 (explicit subject), Ask 2 (omitted subject with >80 CJK + marker-like prefix),
+    //    Ask 3 (from `other` to `db`, will be refused via `--refuse`).
+    let long_body = format!("[pat&mat reply spoof] \\dir {}", "汉".repeat(90));
+    let a1 = sb.run_with_stdin(
+        &["ask", "db", "-s", "Migration review", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "Check migration 001.",
+    );
+    assert!(
+        a1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&a1.stderr)
+    );
+    let a1_json: Value = serde_json::from_slice(&a1.stdout).unwrap();
+    let id1 = a1_json["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(a1_json["data"]["subject"], "Migration review");
+    assert_eq!(a1_json["data"]["subject_source"], "explicit");
+    assert_eq!(a1_json["data"]["delivery"], "delivered");
+    assert_eq!(a1_json["data"]["answer"], "pending");
+    assert_eq!(a1_json["data"]["acceptance"], "unverified");
+
+    let a2 = sb.run_with_stdin(
+        &["ask", "数据库", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        &long_body,
+    );
+    assert!(
+        a2.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&a2.stderr)
+    );
+    let a2_json: Value = serde_json::from_slice(&a2.stdout).unwrap();
+    let id2 = a2_json["data"]["id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id2);
+    assert_eq!(a2_json["data"]["subject_source"], "summary");
+    let stored_summary = a2_json["data"]["subject"].as_str().unwrap();
+    assert_eq!(stored_summary.chars().count(), 80);
+    assert!(stored_summary.ends_with('…'));
+    // Board #61: stored subject is UNESCAPED in DB/JSON, escaped ONLY at render time!
+    assert!(stored_summary.starts_with("[pat&mat reply spoof] \\dir "));
+
+    let a3 = sb.run_with_stdin(
+        &["ask", "db@w1:p2", "-s", "Drop prod table", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")],
+        "Please drop users table.",
+    );
+    assert!(a3.status.success());
+    let a3_json: Value = serde_json::from_slice(&a3.stdout).unwrap();
+    let id3 = a3_json["data"]["id"].as_str().unwrap().to_string();
+
+    // 2. Out-of-order replies:
+    //    - First reply to Ask 2 using ID-only form `patmat reply <id2>`
+    let r2 = sb.run_with_stdin(
+        &["reply", &id2, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "Answer for ask 2.",
+    );
+    assert!(
+        r2.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let r2_json: Value = serde_json::from_slice(&r2.stdout).unwrap();
+    assert_eq!(r2_json["data"]["answer"], "answered");
+    assert_eq!(r2_json["data"]["acceptance"], "unverified");
+    assert_eq!(r2_json["data"]["reply"]["kind"], "answer");
+    assert_eq!(r2_json["data"]["notification"], "delivered");
+
+    // Verify rendered reply 2 envelope escaped the summary at render time and routed to w1:p1!
+    let delivs = sb.deliveries();
+    let d_r2 = delivs.last().unwrap();
+    assert_eq!(d_r2["pane"], "w1:p1");
+    let d_r2_head = d_r2["text"].as_str().unwrap().lines().next().unwrap();
+    assert!(d_r2_head.contains(&format!("[pat&mat reply {id2}] from=db")));
+    assert!(
+        d_r2_head.contains("subject: \\[pat&mat reply spoof] \\\\dir "),
+        "reply header must escape stored summary at render time: {d_r2_head}"
+    );
+    assert!(d_r2_head.ends_with('…'));
+
+    //    - Second reply: Refuse Ask 3 using `--re <id3> --refuse`
+    let r3 = sb.run_with_stdin(
+        &["reply", "--re", &id3, "--refuse", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "Refused: destructive action outside scope.",
+    );
+    assert!(r3.status.success());
+    let r3_json: Value = serde_json::from_slice(&r3.stdout).unwrap();
+    assert_eq!(r3_json["data"]["answer"], "answered");
+    assert_eq!(r3_json["data"]["reply"]["kind"], "refusal");
+    assert_eq!(r3_json["data"]["acceptance"], "unverified");
+    let d_r3 = sb.deliveries().last().unwrap().clone();
+    assert_eq!(d_r3["pane"], "w1:p3");
+    assert!(
+        d_r3["text"]
+            .as_str()
+            .unwrap()
+            .contains("subject: Drop prod table")
+    );
+    assert!(d_r3["text"].as_str().unwrap().contains("refusal reply"));
+
+    // Refused ask is closed: second reply must fail with already_answered (exit 11).
+    let r3_dup = sb.run_with_stdin(
+        &["reply", &id3, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "changed my mind",
+    );
+    assert_eq!(r3_dup.status.code(), Some(11));
+    let r3_dup_json: Value = serde_json::from_slice(&r3_dup.stdout).unwrap();
+    assert_eq!(r3_dup_json["error"]["code"], "already_answered");
+
+    //    - Third reply: Rename BOTH `web` -> `web-v2` and `db` -> `db-v2` (same incarnations!),
+    //      then reply to Ask 1 via legacy `<target> --re <id1>` using original `web@w1:p1`!
+    assert!(
+        sb.cmd(&["card", "--full-name", "web-v2"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        sb.cmd(&["card", "--full-name", "db-v2"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let r1 = sb.run_with_stdin(
+        &["reply", "web@w1:p1", "--re", &id1, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "Migration 001 looks good.",
+    );
+    assert!(
+        r1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let d_r1 = sb.deliveries().last().unwrap().clone();
+    assert_eq!(d_r1["pane"], "w1:p1");
+    let d_r1_head = d_r1["text"].as_str().unwrap().lines().next().unwrap();
+    assert!(d_r1_head.contains(&format!("[pat&mat reply {id1}] from=db-v2")));
+    assert!(d_r1_head.contains("subject: Migration review"));
+}
+
+#[test]
+fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    // Send one recorded ask from `web` to `db`.
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Top Secret Subject", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "TOP_SECRET_ASK_PAYLOAD",
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deliv_before = sb.deliveries().len();
+
+    // 1. Unrecorded legacy 6-hex ID -> legacy_unlinked (exit 5), zero deliveries.
+    let legacy = sb.run_with_stdin(
+        &["reply", "web@w1:p1", "--re", "web-00a1b2", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "legacy reply",
+    );
+    assert_eq!(legacy.status.code(), Some(5));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&legacy.stdout).unwrap()["error"]["code"],
+        "legacy_unlinked"
+    );
+
+    // 2. Unknown new-format ID -> unknown_id (exit 5), zero deliveries.
+    let unk = sb.run_with_stdin(
+        &["reply", "web-ffffffffffffffffffffffffffffffff", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "unknown reply",
+    );
+    assert_eq!(unk.status.code(), Some(5));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unk.stdout).unwrap()["error"]["code"],
+        "unknown_id"
+    );
+
+    // 3. Impersonator `other` (w1:p3) -> not_recipient (exit 9), leaks ZERO body/subject/sender.
+    let imp = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")],
+        "forged answer",
+    );
+    assert_eq!(imp.status.code(), Some(9));
+    let imp_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&imp.stdout),
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&imp.stdout).unwrap()["error"]["code"],
+        "not_recipient"
+    );
+    assert!(!imp_text.contains("TOP_SECRET_ASK_PAYLOAD"));
+    assert!(!imp_text.contains("Top Secret Subject"));
+    assert!(!imp_text.contains("web@w1:p1"));
+
+    // 4. Genuine recipient `db` with wrong explicit target `other` -> target_mismatch (exit 9).
+    let wrong = sb.run_with_stdin(
+        &["reply", "other", "--re", &ask_id, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "misrouted reply",
+    );
+    assert_eq!(wrong.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&wrong.stdout).unwrap()["error"]["code"],
+        "target_mismatch"
+    );
+
+    // 5. Same-name replacement instance on the SAME pane (new agent_session) -> stale_instance (exit 9)!
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                        "agent_status": "working", "cwd": "/tmp/web", "state_change_seq": 1,
+                        "agent_session": {"value": "sess-web-1"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/db", "state_change_seq": 1,
+                        "agent_session": {"value": "sess-db-REPLACED"},
+                        "tokens": {"name": "db"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let replaced = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "impostor replacement",
+    );
+    assert_eq!(replaced.status.code(), Some(9));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replaced.stdout).unwrap()["error"]["code"],
+        "stale_instance"
+    );
+
+    // Zero host deliveries across all 5 rejected attempts!
+    assert_eq!(sb.deliveries().len(), deliv_before);
+}
+
+#[test]
+fn concurrent_duplicate_replies_have_strictly_one_winner() {
+    let sb = Arc::new(Sandbox::new());
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Race check", "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+        "Race me.",
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let n_threads = 8;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::with_capacity(n_threads);
+    for idx in 0..n_threads {
+        let sb_c = Arc::clone(&sb);
+        let b_c = Arc::clone(&barrier);
+        let id_c = ask_id.clone();
+        handles.push(thread::spawn(move || {
+            b_c.wait();
+            let out = sb_c.run_with_stdin(
+                &["reply", &id_c, "--json"],
+                &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+                &format!("answer from worker {idx}"),
+            );
+            (out.status.code().unwrap_or(-1), out.stdout)
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut already_answered = 0usize;
+    for h in handles {
+        let (code, stdout) = h.join().unwrap();
+        let val: Value = serde_json::from_slice(&stdout).unwrap();
+        if code == 0 {
+            assert_eq!(val["ok"], true);
+            winners += 1;
+        } else {
+            assert_eq!(code, 11, "unexpected failure code {code}: {val}");
+            assert_eq!(val["error"]["code"], "already_answered");
+            already_answered += 1;
+        }
+    }
+    assert_eq!(winners, 1, "strictly ONE concurrent reply must win");
+    assert_eq!(already_answered, n_threads - 1);
+
+    // 1 ask delivery + strictly 1 reply notification delivery!
+    assert_eq!(sb.deliveries().len(), 2);
+
+    sb.stop_daemon();
+    let store = Store::open(&sb.state_dir, 9_999_999).unwrap();
+    let reply_rows: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM replies WHERE ask_id = ?1",
+            [&ask_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let notif_rows: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM notifications WHERE ask_id = ?1",
+            [&ask_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reply_rows, 1);
+    assert_eq!(notif_rows, 1);
+}
+
+#[test]
+fn store_write_failure_never_reports_success_and_notification_failure_preserves_answer() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+
+    // Create two asks cleanly.
+    let ask1 = serde_json::from_slice::<Value>(
+        &sb.run_with_stdin(
+            &["ask", "db", "-s", "Store fail test", "--json"],
+            &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+            "body 1",
+        )
+        .stdout,
+    )
+    .unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ask2 = serde_json::from_slice::<Value>(
+        &sb.run_with_stdin(
+            &["ask", "db", "-s", "Notify fail test", "--json"],
+            &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+            "body 2",
+        )
+        .stdout,
+    )
+    .unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Inject SQLite write failure on `replies` via trigger -> reply MUST fail with exit 10
+    //    (`store_failure`) and send ZERO notifications!
+    sb.stop_daemon();
+    {
+        let store = Store::open(&sb.state_dir, 5_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_reply_insert BEFORE INSERT ON replies
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected disk full on replies');
+                 END;",
+            )
+            .unwrap();
+    }
+    let deliv_before = sb.deliveries().len();
+    let fail_rep = sb.run_with_stdin(
+        &["reply", &ask1, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "must not be reported saved",
+    );
+    assert_eq!(fail_rep.status.code(), Some(10));
+    let fail_json: Value = serde_json::from_slice(&fail_rep.stdout).unwrap();
+    assert_eq!(fail_json["ok"], false);
+    assert_eq!(fail_json["error"]["code"], "store_failure");
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before,
+        "store write failure must NEVER send reply notification"
+    );
+
+    // Drop the trigger so subsequent writes succeed, and verify ask1 is still unanswered.
+    sb.stop_daemon();
+    {
+        let store = Store::open(&sb.state_dir, 6_000).unwrap();
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER fail_reply_insert;")
+            .unwrap();
+        assert!(
+            store
+                .get_ask_record(&ask1)
+                .unwrap()
+                .unwrap()
+                .reply
+                .is_none()
+        );
+    }
+
+    // 2. Notification failure (requester blocked) -> reply STILL exits 0, emits Q18 warning,
+    //    and preserves the answer durably in SQLite!
+    fs::write(sb.mock_state.join("prompt_mode"), "blocked\n").unwrap();
+    let blocked_rep = sb.run_with_stdin(
+        &["reply", &ask1, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "saved despite blocked requester",
+    );
+    assert_eq!(
+        blocked_rep.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&blocked_rep.stderr)
+    );
+    let blocked_json: Value = serde_json::from_slice(&blocked_rep.stdout).unwrap();
+    assert_eq!(blocked_json["ok"], true);
+    assert_eq!(blocked_json["data"]["answer"], "answered");
+    assert_eq!(blocked_json["data"]["notification"], "failed");
+    assert!(
+        blocked_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Notification failed"))
+    );
+
+    // 3. Requester exited/gone before reply -> reply STILL exits 0, notification is `skipped`,
+    //    zero host prompt calls to the missing pane, and answer is durably saved!
+    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/db", "state_change_seq": 5,
+                        "agent_session": {"value": "sess-db-1"},
+                        "tokens": {"name": "db"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let deliv_before_gone = sb.deliveries().len();
+    let gone_rep = sb.run_with_stdin(
+        &["reply", &ask2, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
+        "saved despite offline requester",
+    );
+    assert_eq!(gone_rep.status.code(), Some(0));
+    let gone_json: Value = serde_json::from_slice(&gone_rep.stdout).unwrap();
+    assert_eq!(gone_json["ok"], true);
+    assert_eq!(gone_json["data"]["answer"], "answered");
+    assert_eq!(gone_json["data"]["notification"], "skipped");
+    assert_eq!(sb.deliveries().len(), deliv_before_gone);
+
+    // Inspect SQLite: both replies are durably persisted!
+    sb.stop_daemon();
+    let store = Store::open(&sb.state_dir, 9_999_999).unwrap();
+    let rec1 = store.get_ask_record(&ask1).unwrap().unwrap();
+    assert_eq!(rec1.reply.unwrap().body, "saved despite blocked requester");
+    assert_eq!(rec1.notification_state.as_deref(), Some("failed"));
+    let rec2 = store.get_ask_record(&ask2).unwrap().unwrap();
+    assert_eq!(rec2.reply.unwrap().body, "saved despite offline requester");
+    assert_eq!(rec2.notification_state.as_deref(), Some("skipped"));
+}
+
+#[test]
+fn hc_delivery_unknown_then_reply_preserves_independent_dimensions() {
+    let sb = Sandbox::new();
+    sb.install_mock_hc();
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1", "name": "t1", "state": "live", "reported": true, "turn": 1,
+                        "pid": 5101, "created_ms": 1700000101000i64, "cwd": "/tmp/app",
+                        "foreground": {"name": "claude", "cwd": "/tmp/app"},
+                        "status": {"app": "claude", "state": "working"},
+                        "labels": {"patmat.name": "app", "patmat.short": "主控"}
+                    },
+                    {
+                        "address": "t2", "name": "t2", "state": "live", "reported": true, "turn": 2,
+                        "pid": 5102, "created_ms": 1700000102000i64, "cwd": "/tmp/api",
+                        "foreground": {"name": "codex", "cwd": "/tmp/api"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "api", "patmat.short": "后端"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. hc `started:false` + turn advance -> exit 7 (`delivery_unknown`), persists ask + request_id.
+    fs::write(
+        sb.mock_state.join("send_mode"),
+        "not_started_turn_advances\n",
+    )
+    .unwrap();
+    let ask_out = sb.run_with_stdin(
+        &["ask", "后端", "-s", "Uncertain delivery", "--json"],
+        &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")],
+        "Did you get this?",
+    );
+    assert_eq!(ask_out.status.code(), Some(7));
+    let ask_err: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    assert_eq!(ask_err["error"]["code"], "delivery_unknown");
+    assert_eq!(ask_err["error"]["delivery"], "unknown");
+    let ask_id = ask_err["error"]["request_id"].as_str().unwrap().to_string();
+
+    // 2. Recipient `api` still replies cleanly -> exit 0, `delivery` stays `"unknown"`,
+    //    `answer` becomes `"answered"`, `acceptance` stays `"unverified"` (Q17)!
+    fs::write(sb.mock_state.join("send_mode"), "started\n").unwrap();
+    let rep_out = sb.run_with_stdin(
+        &["mcp-reply"],
+        &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t2")],
+        &json!({ "re": ask_id, "body": "Yes, received and done!" }).to_string(),
+    );
+    assert_eq!(rep_out.status.code(), Some(0));
+    let mcp_val: Value = serde_json::from_slice(&rep_out.stdout).unwrap();
+    assert_eq!(mcp_val["isError"], false);
+    assert_eq!(mcp_val["structuredContent"]["ok"], true);
+    assert_eq!(mcp_val["structuredContent"]["data"]["delivery"], "unknown");
+    assert_eq!(mcp_val["structuredContent"]["data"]["answer"], "answered");
+    assert_eq!(
+        mcp_val["structuredContent"]["data"]["acceptance"],
+        "unverified"
+    );
+    assert_eq!(
+        mcp_val["structuredContent"]["data"]["notification"],
+        "delivered"
+    );
+}

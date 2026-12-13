@@ -16,11 +16,12 @@ use std::time::Duration;
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::select_entry;
-use patmat_core::ids::{IdKind, format_id};
+use patmat_core::ids::{IdKind, format_id, validate_opaque_id};
 use patmat_core::roster::render_who_lines;
 use patmat_proto::{
-    CardArgs, CardResult, ClientKind, DismissArgs, DismissResult, OrdinaryParams, SpawnArgs,
-    SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, ordinary_mcp_tools,
+    AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
+    OrdinaryParams, ReplyArgs, ReplyResult, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs,
+    WhoResult, ordinary_mcp_tools,
 };
 use serde_json::{Value, json};
 
@@ -31,6 +32,8 @@ use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, random_16};
 
 const CARD_IPC_TIMEOUT: Duration = Duration::from_secs(15);
+const ASK_IPC_TIMEOUT: Duration = Duration::from_secs(45);
+const REPLY_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -39,7 +42,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, daemon, doctor, version)",
+            "patmat-rs requires a subcommand (who, card, ask, reply, tell, spawn, dismiss, daemon, doctor, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -49,6 +52,8 @@ pub fn run(args: &[String]) -> i32 {
     match args[0].as_str() {
         "who" => run_who(&args[1..]),
         "card" => run_card(&args[1..]),
+        "ask" => run_ask(&args[1..]),
+        "reply" => run_reply(&args[1..]),
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
@@ -63,6 +68,8 @@ pub fn run(args: &[String]) -> i32 {
         }
         "mcp-who" => run_mcp_who(&args[1..]),
         "mcp-card" => run_mcp_card(&args[1..]),
+        "mcp-ask" => run_mcp_ask(&args[1..]),
+        "mcp-reply" => run_mcp_reply(&args[1..]),
         "mcp-tell" => run_mcp_tell(&args[1..]),
         "mcp-spawn" => run_mcp_spawn(&args[1..]),
         "mcp-dismiss" => run_mcp_dismiss(&args[1..]),
@@ -851,6 +858,503 @@ fn call_card(
     client
         .call_with_timeout("card", &params, CARD_IPC_TIMEOUT)
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+fn call_ask(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: AskArgs,
+) -> Result<AskResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("ask", &params, ASK_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+fn call_reply(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: ReplyArgs,
+) -> Result<ReplyResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("reply", &params, REPLY_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+fn read_cli_stdin_body(cmd: &str) -> Result<String, PatmatError> {
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!(
+                "The body goes on stdin: patmat {cmd} ... <<'EOF', then the body on the following lines, ending with EOF"
+            ),
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut raw_bytes).map_err(|e| {
+        PatmatError::new(ErrorCode::InvalidBody, format!("failed to read stdin: {e}"))
+    })?;
+    String::from_utf8(raw_bytes)
+        .map_err(|_| PatmatError::new(ErrorCode::InvalidBody, "message body must be valid UTF-8"))
+}
+
+fn run_ask(args: &[String]) -> i32 {
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+    let mut subject: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "-s" | "--subject" => {
+                let flag = args[i].as_str();
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                if subject.is_some() {
+                    let err = PatmatError::new(ErrorCode::Usage, "ask: duplicate --subject flag");
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                subject = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                let err =
+                    PatmatError::new(ErrorCode::Usage, format!("ask: unknown argument {other}"));
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+            other => {
+                if target.is_some() {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        "usage: patmat ask <target> [-s SUBJECT] [--json] <<'EOF' ...",
+                    );
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                target = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let Some(to) = target else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat ask <target> [-s SUBJECT] [--json] <<'EOF' ...",
+        );
+        print_daemon_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let body = match read_cli_stdin_body("ask") {
+        Ok(b) => b,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+/// Parse all three Q15 CLI reply forms:
+/// - `patmat reply <id> [--refuse] [--json]`
+/// - `patmat reply --re <id> [--refuse] [--json]`
+/// - `patmat reply <target> --re <id> [--refuse] [--json]`
+fn parse_cli_reply(args: &[String]) -> Result<(Option<String>, String, bool, bool), PatmatError> {
+    let mut as_json = false;
+    let mut refuse = false;
+    let mut re_opt: Option<String> = None;
+    let mut positional: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--refuse" => {
+                refuse = true;
+                i += 1;
+            }
+            "--re" => {
+                if re_opt.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "reply: duplicate --re option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--re needs a value"));
+                }
+                re_opt = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("reply: unknown argument {other}"),
+                ));
+            }
+            pos => {
+                if positional.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("reply: unexpected argument {pos}"),
+                    ));
+                }
+                positional = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let (to, re) = match (positional, re_opt) {
+        (Some(pos), Some(re)) => (Some(pos), re),
+        (None, Some(re)) => (None, re),
+        (Some(id), None) => (None, id),
+        (None, None) => {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat reply <id> [--refuse] [--json] (or: patmat reply [<target>] --re <id> [--refuse]) <<'EOF' ...",
+            ));
+        }
+    };
+
+    validate_opaque_id(&re)?;
+    Ok((to, re, refuse, as_json))
+}
+
+fn run_reply(args: &[String]) -> i32 {
+    let want_json_hint = args.iter().any(|a| a == "--json");
+    let (to, re, refuse, as_json) = match parse_cli_reply(args) {
+        Ok(v) => v,
+        Err(err) => {
+            print_daemon_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+    };
+
+    let body = match read_cli_stdin_body("reply") {
+        Ok(b) => b,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    match call_reply(
+        ClientKind::Cli,
+        None,
+        ReplyArgs {
+            re,
+            to,
+            body,
+            refuse,
+        },
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res.record, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.cli_line());
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_mcp_ask(args: &[String]) -> i32 {
+    let thread_override = match parse_mcp_thread_flag(args) {
+        Ok(t) => t,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+    let obj = match read_mcp_arguments_from_stdin() {
+        Ok(m) => m,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+
+    let mut to: Option<String> = None;
+    let mut subject: Option<String> = None;
+    let mut body: Option<String> = None;
+    for (k, v) in obj {
+        match k.as_str() {
+            "to" => match v.as_str() {
+                Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                _ => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "ask requires a non-empty string \"to\"",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            "subject" => match v {
+                Value::Null => {}
+                Value::String(s) if s.is_empty() => {}
+                Value::String(s) => subject = Some(s),
+                _ => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "ask: subject must be a string",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            "body" => match v.as_str() {
+                Some(s) => body = Some(s.to_string()),
+                None => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "ask requires a string \"body\"",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("ask: unknown argument {other}"),
+                )
+                .with_stage("mcp");
+                emit_mcp_error(&err);
+                return err.exit_code;
+            }
+        }
+    }
+
+    let Some(to) = to else {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "ask requires a non-empty string \"to\"",
+        )
+        .with_stage("mcp");
+        emit_mcp_error(&err);
+        return err.exit_code;
+    };
+    let Some(body) = body else {
+        let err = PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp");
+        emit_mcp_error(&err);
+        return err.exit_code;
+    };
+
+    match call_ask(
+        ClientKind::Mcp,
+        thread_override,
+        AskArgs { to, subject, body },
+    ) {
+        Ok(res) => {
+            let text = res.cli_line();
+            let structured = json!({
+                "ok": true,
+                "data": res.record,
+                "warnings": [],
+            });
+            let out = json!({
+                "text": text,
+                "isError": false,
+                "structuredContent": structured,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            emit_mcp_error(&err);
+            err.exit_code
+        }
+    }
+}
+
+fn run_mcp_reply(args: &[String]) -> i32 {
+    let thread_override = match parse_mcp_thread_flag(args) {
+        Ok(t) => t,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+    let obj = match read_mcp_arguments_from_stdin() {
+        Ok(m) => m,
+        Err(e) => {
+            emit_mcp_error(&e);
+            return e.exit_code;
+        }
+    };
+
+    let mut re: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut refuse = false;
+    for (k, v) in obj {
+        match k.as_str() {
+            "re" => match v.as_str() {
+                Some(s) if !s.is_empty() => re = Some(s.to_string()),
+                _ => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "reply requires a non-empty string \"re\"",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            "to" => match v {
+                Value::Null => {}
+                Value::String(s) if s.is_empty() => {}
+                Value::String(s) => to = Some(s),
+                _ => {
+                    let err =
+                        PatmatError::new(ErrorCode::InvalidArgument, "reply: to must be a string")
+                            .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            "body" => match v.as_str() {
+                Some(s) => body = Some(s.to_string()),
+                None => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "reply requires a string \"body\"",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            "refuse" => match v {
+                Value::Null => {}
+                Value::Bool(b) => refuse = b,
+                _ => {
+                    let err = PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "reply: refuse must be a boolean",
+                    )
+                    .with_stage("mcp");
+                    emit_mcp_error(&err);
+                    return err.exit_code;
+                }
+            },
+            other => {
+                let err = PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("reply: unknown argument {other}"),
+                )
+                .with_stage("mcp");
+                emit_mcp_error(&err);
+                return err.exit_code;
+            }
+        }
+    }
+
+    let Some(re) = re else {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "reply requires a non-empty string \"re\"",
+        )
+        .with_stage("mcp");
+        emit_mcp_error(&err);
+        return err.exit_code;
+    };
+    if let Err(err) = validate_opaque_id(&re) {
+        emit_mcp_error(&err);
+        return err.exit_code;
+    }
+    let Some(body) = body else {
+        let err = PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp");
+        emit_mcp_error(&err);
+        return err.exit_code;
+    };
+
+    match call_reply(
+        ClientKind::Mcp,
+        thread_override,
+        ReplyArgs {
+            re,
+            to,
+            body,
+            refuse,
+        },
+    ) {
+        Ok(res) => {
+            let text = res.cli_line();
+            let structured = json!({
+                "ok": true,
+                "data": res.record,
+                "warnings": res.warnings,
+            });
+            let out = json!({
+                "text": text,
+                "isError": false,
+                "structuredContent": structured,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            emit_mcp_error(&err);
+            err.exit_code
+        }
+    }
 }
 
 fn call_tell(
