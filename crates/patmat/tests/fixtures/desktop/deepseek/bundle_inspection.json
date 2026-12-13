@@ -1,0 +1,51 @@
+{
+  "observed_at": "2026-12-13",
+  "app_path": "/Applications/DeepSeek Harness.app",
+  "cf_bundle_short_version_string": "0.3.0-rc.1",
+  "cf_bundle_version": "0.3.0-rc.1",
+  "cf_bundle_identifier": "com.deepseek.dsh",
+  "cf_bundle_executable": "DeepSeek Harness",
+  "main_executable_rel_path": "Contents/MacOS/DeepSeek Harness",
+  "signing_id": "com.deepseek.dsh",
+  "team_id": "NAN929V4UM",
+  "signing_policy": "apple_generic_developer_id",
+  "designated_requirement": "identifier \"com.deepseek.dsh\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = NAN929V4UM",
+  "allowed_electron_helper": {
+    "role": "electron_helper",
+    "signing_id": "com.deepseek.dsh.helper",
+    "team_id": "NAN929V4UM",
+    "relative_executable_path": "Contents/Frameworks/DeepSeek Harness Helper.app/Contents/MacOS/DeepSeek Harness Helper"
+  },
+  "rejected_in_bundle_binaries": [
+    {
+      "relative_path": "Contents/Frameworks/DeepSeek Harness Helper (Renderer).app/Contents/MacOS/DeepSeek Harness Helper (Renderer)",
+      "signing_id": "com.deepseek.dsh.helper.Renderer",
+      "reason": "sandboxed renderer helper is not an allowed MCP launcher"
+    },
+    {
+      "relative_path": "Contents/Frameworks/DeepSeek Harness Helper (GPU).app/Contents/MacOS/DeepSeek Harness Helper (GPU)",
+      "signing_id": "com.deepseek.dsh.helper.GPU",
+      "reason": "GPU helper is not an allowed MCP launcher"
+    },
+    {
+      "relative_path": "Contents/Frameworks/DeepSeek Harness Helper (Plugin).app/Contents/MacOS/DeepSeek Harness Helper (Plugin)",
+      "signing_id": "com.deepseek.dsh.helper.Plugin",
+      "reason": "plugin helper is not an allowed MCP launcher"
+    },
+    {
+      "relative_path": "Contents/Resources/runtime/cli/link-entry",
+      "signing_id": "link-entry",
+      "reason": "CLI link-entry shim shares Team ID NAN929V4UM but must never authorize desktop management"
+    },
+    {
+      "relative_path": "Contents/Resources/runtime/bin/node",
+      "signing_id": null,
+      "reason": "unsigned node shell wrapper must be rejected"
+    },
+    {
+      "relative_path": "Contents/Resources/runtime/cli/bin/dsh",
+      "signing_id": null,
+      "reason": "unsigned dsh CLI wrapper must be rejected"
+    }
+  ]
+}
