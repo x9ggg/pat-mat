@@ -40,6 +40,29 @@ pub struct HostAgent {
     pub raw: Value,
 }
 
+/// Live host terminal/pane whose agent is currently unlisted only because it is transiently
+/// running a foreground command (e.g. a shell command on `hc`), preserving reliable original
+/// process identity so roster refreshes distinguish transient invisibility from confirmed exit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransientLiveAgent {
+    pub pane_id: String,
+    /// Verified canonical agent kind when directly observable on the live terminal program.
+    pub kind: Option<String>,
+    /// Verified original agent process incarnation when directly observable on the live terminal.
+    pub incarnation: Option<Incarnation>,
+    /// Live foreground PID on the terminal, when present, so daemon reconciliation can verify
+    /// kernel ancestry for shell-launched agents temporarily executing a foreground command.
+    pub foreground_pid: Option<u32>,
+}
+
+/// Combined roster snapshot distinguishing visible roster agents from transiently invisible live
+/// terminals in a single host query.
+#[derive(Clone, Debug, Default)]
+pub struct RosterSnapshot {
+    pub agents: Vec<HostAgent>,
+    pub transient_live: Vec<TransientLiveAgent>,
+}
+
 /// Target address inside a verified session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostAddress {
@@ -153,6 +176,18 @@ pub trait HostAdapter: Send + Sync {
     fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>>;
 
     fn roster(&self, session: &WorkspaceSession, now_ms: i64) -> HostResult<Vec<HostAgent>>;
+
+    /// Fetch both the visible roster and transiently invisible live terminals in one host query.
+    fn roster_snapshot(
+        &self,
+        session: &WorkspaceSession,
+        now_ms: i64,
+    ) -> HostResult<RosterSnapshot> {
+        Ok(RosterSnapshot {
+            agents: self.roster(session, now_ms)?,
+            transient_live: Vec::new(),
+        })
+    }
 
     fn inspect(&self, target: &HostAddress, now_ms: i64) -> HostResult<HostAgent>;
 

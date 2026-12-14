@@ -7,15 +7,13 @@
 
 use std::collections::HashMap;
 
-use patmat_core::address::{
-    RosterCandidate, TargetQuery, auto_name_candidates, parse_target, resolve_target,
-};
+use patmat_core::address::{RosterCandidate, TargetQuery, parse_target, resolve_target};
 use patmat_core::envelope::{format_sender_desc, normalize_body, render_tell_envelope};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::DeliveryState;
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
-use patmat_host::{CardPatch, Envelope, HostAddress, VerifiedInstance};
+use patmat_host::{Envelope, HostAddress, VerifiedInstance};
 use patmat_proto::{
     ClientKind, OrdinaryParams, RpcError, SessionSummary, TellArgs, TellResult, rpc_code,
 };
@@ -23,7 +21,8 @@ use patmat_store::{InstanceRecord, NoticeAdmission, OperationReservation};
 use serde_json::Value;
 
 use crate::daemon::dsh;
-use crate::daemon::handlers::ask::classify_deliver_err_certainty;
+use crate::daemon::handlers::ask::{classify_deliver_err_certainty, project_codex_caller_identity};
+use crate::daemon::handlers::who::collect_transient_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -125,58 +124,24 @@ pub fn handle_tell(
         ));
     };
 
-    // 3. Codex thread initial claim projection on herdr when needed (rulings Q12 L1165).
-    if host_kind == HostKind::Herdr {
-        if let Some(tid) = parsed.caller.thread_id.as_deref().filter(|s| !s.is_empty()) {
-            let cur_sid = caller_agent
-                .raw
-                .get("tokens")
-                .and_then(|t| t.get("sid"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cur_tname = caller_agent
-                .raw
-                .get("tokens")
-                .and_then(|t| t.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cur_name = caller_agent.name.as_deref().unwrap_or("");
-            if cur_name.is_empty() || cur_sid != tid || cur_tname != cur_name {
-                let home = std::env::var("HOME").ok();
-                let cwd = caller_agent
-                    .raw
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .or(parsed.caller.cwd.as_deref());
-                let temp_verified = VerifiedInstance {
-                    instance_id: String::new(),
-                    session: caller.session.clone(),
-                    pane_id: caller_pane.clone(),
-                    kind: caller_agent.kind.clone(),
-                    incarnation: caller_inc.clone(),
-                };
-                if cur_name.is_empty() {
-                    let patch = CardPatch {
-                        current_name: None,
-                        auto_name_candidates: auto_name_candidates(
-                            cwd,
-                            home.as_deref(),
-                            &caller_agent.kind,
-                        ),
-                        codex_thread_id: Some(tid.to_string()),
-                        now_ms: now,
-                        ..CardPatch::default()
-                    };
-                    caller_agent = adapter
-                        .update_card(&temp_verified, &patch)
-                        .map_err(|e| RpcError::application(&e))?;
-                } else {
-                    adapter
-                        .claim_codex_thread(&temp_verified, tid, cur_name)
-                        .map_err(|e| RpcError::application(&e))?;
-                }
-            }
-        }
+    // 3. Codex thread initial claim projection on herdr when needed (F8; rulings Q12 L1165).
+    //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
+    let op_already_recorded = {
+        let store = state.store();
+        store.get_operation(op_id).ok().flatten().is_some()
+    };
+    if !op_already_recorded {
+        caller_agent = project_codex_caller_identity(
+            adapter,
+            host_kind,
+            &caller.session,
+            &caller_pane,
+            caller_agent,
+            &caller_inc,
+            &parsed.caller,
+            now,
+        )
+        .map_err(|e| RpcError::application(&e))?;
     }
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
@@ -190,10 +155,10 @@ pub fn handle_tell(
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let host_roster = adapter
-            .roster(&caller.session, now)
+        let snapshot = adapter
+            .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let roster = dsh::augment_roster(state, &caller.session, host_roster);
+        let roster = dsh::augment_roster(state, &caller.session, snapshot.agents);
         if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
             if fresh_caller.kind != caller_agent.kind
                 || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
@@ -233,7 +198,18 @@ pub fn handle_tell(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        let preserved_panes = collect_transient_live_panes(
+            &store,
+            &sess_rec.session_id,
+            &roster,
+            &snapshot.transient_live,
+        );
         let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        for p in &preserved_panes {
+            if !live_panes.contains(&p.as_str()) {
+                live_panes.push(p.as_str());
+            }
+        }
         if !live_panes.contains(&caller_pane.as_str()) {
             live_panes.push(caller_pane.as_str());
         }
@@ -376,6 +352,30 @@ pub fn handle_tell(
     // 7. Serialize deliveries to the target instance (no SQLite tx held across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
+    //     this target instance before we waited on `_target_guard`.
+    {
+        let store = state.store();
+        let still_live = store
+            .get_instance(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some_and(|rec| rec.ended_at.is_none());
+        if !still_live {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "{} (pane {}) is no longer live; the message was not delivered.",
+                        parsed.args.to, target_host_agent.pane_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to),
+            ));
+        }
+    }
 
     // 8. Live target re-inspection immediately before Transaction A (catch replacement/exit/blocked).
     let target_addr = HostAddress {

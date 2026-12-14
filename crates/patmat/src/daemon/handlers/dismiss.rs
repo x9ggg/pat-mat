@@ -17,6 +17,7 @@ use patmat_proto::{DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_cod
 use patmat_store::OperationReservation;
 use serde_json::{Value, json};
 
+use crate::daemon::handlers::ask::project_codex_caller_identity;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -89,7 +90,8 @@ pub fn handle_dismiss(
         .identify_caller(&parsed.caller, peer.pid, now)
         .map_err(|e| RpcError::application(&e))?;
 
-    let (Some(caller_pane), Some(caller_agent)) = (caller.pane_id.clone(), caller.agent.clone())
+    let (Some(caller_pane), Some(mut caller_agent)) =
+        (caller.pane_id.clone(), caller.agent.clone())
     else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -184,6 +186,37 @@ pub fn handle_dismiss(
         }
     }
 
+    // 1c. Project verified Codex thread claim (`sid` + auto-name) on herdr when not replaying (F8).
+    //     Drop caller lock strictly before resolving child or acquiring `child_rec.instance_id` lock.
+    {
+        let caller_lock = state.instance_locks.lock_for(&caller_rec.instance_id);
+        let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_name = caller_agent.name.clone();
+        caller_agent = project_codex_caller_identity(
+            adapter,
+            host_kind,
+            &caller.session,
+            &caller_pane,
+            caller_agent,
+            &caller_incarnation,
+            &parsed.caller,
+            now,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+        if caller_agent.name != prev_name {
+            let mut store = state.store();
+            let _ = store.reconcile_instance(
+                &sess_rec.session_id,
+                &caller_pane,
+                &caller_agent.kind,
+                &caller_incarnation,
+                caller_agent.name.as_deref(),
+                now,
+                random_16,
+            );
+        }
+    }
+
     // 2. Resolve live target within the caller's verified workspace session & reconcile child
     //    under the session reconciliation lock (rulings Q13, Q24 step 1, MF-04, MF-10).
     let (target_agent, child_incarnation, child_rec) = {
@@ -230,8 +263,10 @@ pub fn handle_dismiss(
         (target_agent, child_incarnation, child_rec)
     };
 
-    let target_lock_key = format!("{}:{}", sess_rec.session_id, target_agent.pane_id);
-    let target_lock = state.instance_locks.lock_for(&target_lock_key);
+    // F6: Lock on `child_rec.instance_id` (the EXACT same lock key used by `ask`, `tell`, `reply`,
+    //     `card`, and `manage ask`), NEVER the legacy `session_id:pane_id` key. Hold `_target_guard`
+    //     until host closure and `end_spawn_relation` complete; NEVER hold SQLite lock across host calls.
+    let target_lock = state.instance_locks.lock_for(&child_rec.instance_id);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let reservation = {
@@ -284,16 +319,35 @@ pub fn handle_dismiss(
     };
 
     let Some(rel) = relation else {
-        let replaced = {
+        let (replaced, already_closed_by_parent) = {
             let store = state.store();
-            store
+            let replaced = store
                 .has_replaced_child_on_pane(
                     &sess_rec.session_id,
                     &target_agent.pane_id,
                     &caller_rec.instance_id,
                     &child_rec.instance_id,
                 )
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let ended_own_child = store
+                .connection()
+                .query_row(
+                    "SELECT 1 FROM spawn_relations
+                     WHERE child_instance_id = ?1
+                       AND parent_instance_id = ?2
+                       AND session_id = ?3
+                       AND ended_at IS NOT NULL
+                     LIMIT 1",
+                    [
+                        child_rec.instance_id.as_str(),
+                        caller_rec.instance_id.as_str(),
+                        sess_rec.session_id.as_str(),
+                    ],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+                .is_some();
+            (replaced, ended_own_child)
         };
         if replaced {
             return Err(fail_op(
@@ -307,6 +361,17 @@ pub fn handle_dismiss(
                 .with_stage("authorization")
                 .with_host(host_kind.as_str())
                 .with_target(target_input),
+            ));
+        }
+        if already_closed_by_parent {
+            return Err(fail_op(
+                PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!("{target_input} ({}) is already gone.", target_agent.pane_id),
+                )
+                .with_stage("dismiss")
+                .with_host(host_kind.as_str())
+                .with_target(&target_agent.pane_id),
             ));
         }
         return Err(fail_op(
@@ -336,22 +401,32 @@ pub fn handle_dismiss(
         ));
     }
 
-    // 5. Working-state protection (rulings Q24 step 4): refuse working child unless `--force`.
-    if target_agent.status == "working" && !parsed.args.force {
+    // Re-verify inside the instance lock that the child instance is still live in SQLite.
+    let child_still_live = {
+        let store = state.store();
+        store
+            .get_instance(&child_rec.instance_id)
+            .map_err(fail_op)?
+            .is_some_and(|inst| inst.ended_at.is_none())
+    };
+    if !child_still_live {
         return Err(fail_op(
             PatmatError::new(
-                ErrorCode::ChildWorking,
+                ErrorCode::StaleInstance,
                 format!(
-                    "{target_input} is still working. Wait for it to stop before dismissing, or add --force if you mean to abort it."
+                    "{target_input} ({}) is no longer a live instance; aborting dismiss.",
+                    target_agent.pane_id
                 ),
             )
-            .with_stage("protection")
+            .with_stage("identity")
             .with_host(host_kind.as_str())
-            .with_target(target_input),
+            .with_target(&target_agent.pane_id),
         ));
     }
 
-    // 6. Reinspect the exact terminal immediately before closure (rulings Q24 step 5).
+    // 5. Reinspect the exact terminal inside the unified instance lock immediately before closure
+    //    (F6, rulings Q24 steps 4–5) so working-state protection reflects the latest live state
+    //    after any concurrent `ask`/`tell`/`reply`/`manage ask` releases the instance lock.
     let live_child = adapter
         .inspect(
             &HostAddress {

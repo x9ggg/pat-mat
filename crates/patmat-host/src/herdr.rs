@@ -140,12 +140,43 @@ impl HerdrAdapter {
             });
         }
 
-        if let Some(def) = discovered
-            .iter()
-            .find(|s| s.session_name == "default")
-            .or_else(|| discovered.first())
-        {
-            return Ok(def.clone());
+        // Caller did NOT supply `HERDR_SOCKET_PATH`.
+        // Safe ONLY when exactly one distinct running session exists; when multiple named sessions
+        // are running, pane addresses (e.g. `w1:p1`) can collide across sessions, so fail closed
+        // instead of guessing `"default"` or the first session.
+        let mut unique_sessions: Vec<&WorkspaceSession> = Vec::new();
+        for s in &discovered {
+            let norm = normalize_path_str(&s.endpoint);
+            if !unique_sessions
+                .iter()
+                .any(|u| normalize_path_str(&u.endpoint) == norm)
+            {
+                unique_sessions.push(s);
+            }
+        }
+        if unique_sessions.len() == 1 {
+            return Ok(unique_sessions[0].clone());
+        }
+        if unique_sessions.len() > 1 {
+            let names = unique_sessions
+                .iter()
+                .map(|s| s.session_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pane_hint = claims
+                .pane_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(unknown)");
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "multiple running herdr sessions ({names}) exist and HERDR_SOCKET_PATH is not set; refusing to guess which session owns pane {pane_hint}"
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr")
+            .with_next_step("Ensure HERDR_SOCKET_PATH is passed from the active herdr pane before retrying."));
         }
 
         if self.test_mode {
@@ -1975,5 +2006,145 @@ mod tests {
         let err = missing_adapter.deliver(&target, &envl).unwrap_err();
         assert_eq!(err.code, ErrorCode::HostUnavailable);
         assert_eq!(err.delivery, Some(DeliveryCertainty::Failed));
+    }
+
+    #[test]
+    fn p1_herdr_multi_session_same_pane_without_socket_refuses_to_guess() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_default = dir.path().join("herdr-default.sock");
+        let sock_work = dir.path().join("herdr-work.sock");
+        std::fs::write(&sock_default, "").unwrap();
+        std::fs::write(&sock_work, "").unwrap();
+        let canon_default = std::fs::canonicalize(&sock_default)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_work = std::fs::canonicalize(&sock_work)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let sessions_file = dir.path().join("sessions.json");
+        let mock_herdr = dir.path().join("herdr");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  session)
+    cat '{sessions}'
+    ;;
+  agent)
+    if [ "$2" = list ]; then
+      if [ "${{HERDR_SOCKET_PATH:-}}" = "{sock_w}" ]; then
+        printf '{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"bob","agent":"claude","agent_status":"idle","terminal_id":"term_w1","agent_session":{{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-bob"}},"tokens":{{"name":"bob"}}}}]}}}}\n'
+      else
+        printf '{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"alice","agent":"claude","agent_status":"idle","terminal_id":"term_d1","agent_session":{{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-alice"}},"tokens":{{"name":"alice"}}}}]}}}}\n'
+      fi
+    fi
+    ;;
+esac
+"#,
+            sessions = sessions_file.display(),
+            sock_w = canon_work,
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+
+        // Case 1: Two running sessions (`default` + `work`) share pane `w1:p1`; caller lacks
+        // `HERDR_SOCKET_PATH` -> MUST fail closed with `IdentityAmbiguous` (never guess `default`!).
+        std::fs::write(
+            &sessions_file,
+            json!({
+                "sessions": [
+                    {"name": "default", "running": true, "socket_path": canon_default},
+                    {"name": "work", "running": true, "socket_path": canon_work},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let no_sock_claims = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            ..CallerClaims::default()
+        };
+        let err1 = adapter
+            .identify_caller(&no_sock_claims, None, 0)
+            .unwrap_err();
+        assert_eq!(
+            err1.code,
+            ErrorCode::IdentityAmbiguous,
+            "multi-session caller without socket must fail closed instead of picking default: {err1:?}"
+        );
+
+        // Case 2: Same multi-session setup with Codex thread_id and missing socket -> STILL fails closed.
+        let codex_no_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            thread_id: Some("uuid-thread-1".into()),
+            ..CallerClaims::default()
+        };
+        let err_cx = adapter
+            .identify_caller(&codex_no_sock, None, 0)
+            .unwrap_err();
+        assert_eq!(err_cx.code, ErrorCode::IdentityAmbiguous);
+
+        // Case 3: Supplying the exact session socket resolves `work`'s `w1:p1` (`bob`) cleanly.
+        let with_work_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            socket_path: Some(canon_work.clone()),
+            ..CallerClaims::default()
+        };
+        let ev_work = adapter.identify_caller(&with_work_sock, None, 0).unwrap();
+        assert_eq!(ev_work.session.session_name, "work");
+        assert_eq!(ev_work.agent.unwrap().name.as_deref(), Some("bob"));
+
+        // Case 4: Two non-default sessions (`alpha` + `beta`) share pane `w1:p1`; missing socket ->
+        // MUST fail closed instead of picking the first session!
+        std::fs::write(
+            &sessions_file,
+            json!({
+                "sessions": [
+                    {"name": "alpha", "running": true, "socket_path": canon_default},
+                    {"name": "beta", "running": true, "socket_path": canon_work},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err2 = adapter
+            .identify_caller(&no_sock_claims, None, 0)
+            .unwrap_err();
+        assert_eq!(
+            err2.code,
+            ErrorCode::IdentityAmbiguous,
+            "two non-default sessions without socket must not guess first session: {err2:?}"
+        );
+
+        // Case 5: Only ONE running session (`work`) -> missing socket resolves unambiguously.
+        std::fs::write(
+            &sessions_file,
+            json!({
+                "sessions": [
+                    {"name": "work", "running": true, "socket_path": canon_work},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let single_ev = adapter.identify_caller(&no_sock_claims, None, 0).unwrap();
+        assert_eq!(single_ev.session.session_name, "work");
+        assert_eq!(single_ev.agent.unwrap().name.as_deref(), Some("bob"));
     }
 }
