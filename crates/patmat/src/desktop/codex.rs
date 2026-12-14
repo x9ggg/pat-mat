@@ -443,8 +443,9 @@ mod tests {
 
     use super::*;
     use crate::desktop::provenance::{
-        FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, VerifiedCodeSignature, VerifiedProcessNode,
-        evaluate_origin_with_invariants, verify_inspected_bundle, verify_stored_origin_record,
+        FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, TrustedPatmatIdentity, VerifiedCodeSignature,
+        VerifiedProcessNode, evaluate_origin_with_invariants, verify_inspected_bundle,
+        verify_stored_origin_record,
     };
     use crate::desktop::registration::validate_registration_plan;
 
@@ -470,6 +471,15 @@ mod tests {
         }
     }
 
+    const TEST_PEER_CDHASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn test_trusted_peer() -> TrustedPatmatIdentity {
+        TrustedPatmatIdentity {
+            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            code_cdhash: Some(TEST_PEER_CDHASH.to_string()),
+        }
+    }
+
     fn peer_node(ppid: i32) -> VerifiedProcessNode {
         VerifiedProcessNode {
             pid: 3000,
@@ -483,7 +493,7 @@ mod tests {
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,
-                cdhash: None,
+                cdhash: Some(TEST_PEER_CDHASH.to_string()),
                 matches_paired_requirement: false,
             },
             argv_role: None,
@@ -642,7 +652,7 @@ mod tests {
         assert_eq!(chain_policy.allowed_chains.len(), 1);
         assert_eq!(chain_policy.allowed_chains[0].hops.len(), 2);
 
-        let exe = Path::new("/Users/nineofour/.local/bin/patmat");
+        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
         let plan = PROFILE.registration(exe);
         validate_registration_plan(&plan).unwrap();
         assert_eq!(plan.format, RegistrationFormat::TomlMcpServers);
@@ -663,25 +673,28 @@ mod tests {
     #[test]
     fn origin_allows_only_verified_ordered_two_hop_codex_cli_aperitif_chain() {
         let record = verify_inspected_bundle(&PROFILE, &valid_chatgpt_bundle()).unwrap();
+        let trusted = test_trusted_peer();
 
         let observed = valid_two_hop_codex_chain("159.0.8154.59");
-        let role = evaluate_origin_with_invariants(&PROFILE, &record, &observed).unwrap();
+        let role = evaluate_origin_with_invariants(&PROFILE, &record, &observed, &trusted).unwrap();
         assert_eq!(role, CODEX_DESKTOP_VERIFIED_CHAIN_ROLE);
 
         // Updated single numeric framework version must also pass without hardcoded CDHashes.
         let updated_ver = valid_two_hop_codex_chain("160.2.9001.12");
-        let role2 = evaluate_origin_with_invariants(&PROFILE, &record, &updated_ver).unwrap();
+        let role2 =
+            evaluate_origin_with_invariants(&PROFILE, &record, &updated_ver, &trusted).unwrap();
         assert_eq!(role2, CODEX_DESKTOP_VERIFIED_CHAIN_ROLE);
     }
 
     #[test]
     fn origin_rejects_direct_single_hop_reordered_bad_argv_traversal_and_cli_brokers() {
         let record = verify_inspected_bundle(&PROFILE, &valid_chatgpt_bundle()).unwrap();
+        let trusted = test_trusted_peer();
         let app = chatgpt_app();
 
         // 1. Direct ChatGPT.app launch (0 intermediates) is now denied by default.
         let direct = direct_chatgpt_chain();
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &direct).is_err());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &direct, &trusted).is_err());
 
         // 2. Single-hop Aperitif -> ChatGPT.app (missing CodexCLI) is denied.
         let only_aperitif = VerifiedChain {
@@ -705,7 +718,9 @@ mod tests {
             )),
             truncated: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &only_aperitif).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &only_aperitif, &trusted).is_err()
+        );
 
         // 3. Single-hop CodexCLI -> ChatGPT.app (missing Aperitif, e.g. PID 16328 shape) is denied.
         let missing_aperitif = VerifiedChain {
@@ -728,7 +743,10 @@ mod tests {
             )),
             truncated: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &missing_aperitif).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &missing_aperitif, &trusted)
+                .is_err()
+        );
 
         // 4. Out-of-order `[Aperitif, CodexCLI]` -> ChatGPT.app is denied.
         let reordered = VerifiedChain {
@@ -761,36 +779,45 @@ mod tests {
             )),
             truncated: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &reordered).is_err());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &reordered, &trusted).is_err());
 
         // 5. Missing/unclassified argv_role on CodexCLI (e.g. exec-server or `-c x=app-server exec`).
         let mut bad_cli_argv = valid_two_hop_codex_chain("159.0.8154.59");
         bad_cli_argv.intermediates[0].argv_role = None;
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &bad_cli_argv).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &bad_cli_argv, &trusted).is_err()
+        );
 
         // 6. Missing/unclassified argv_role on Aperitif (e.g. gpu-process or NetworkService).
         let mut bad_aperitif_argv = valid_two_hop_codex_chain("159.0.8154.59");
         bad_aperitif_argv.intermediates[1].argv_role = None;
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &bad_aperitif_argv).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &bad_aperitif_argv, &trusted)
+                .is_err()
+        );
 
         // 7. Wrong bundle ID, wrong Team ID, or ad-hoc signature on CodexCLI is denied.
         let mut wrong_cli_bid = valid_two_hop_codex_chain("159.0.8154.59");
         wrong_cli_bid.intermediates[0].signature.bundle_id = Some("com.openai.other".to_string());
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_cli_bid).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &wrong_cli_bid, &trusted).is_err()
+        );
 
         let mut wrong_cli_team = valid_two_hop_codex_chain("159.0.8154.59");
         wrong_cli_team.intermediates[0].signature.team_id = Some("FOREIGN123".to_string());
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_cli_team).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &wrong_cli_team, &trusted).is_err()
+        );
 
         let mut adhoc_cli = valid_two_hop_codex_chain("159.0.8154.59");
         adhoc_cli.intermediates[0].signature.signing_policy = SigningPolicy::Adhoc;
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &adhoc_cli).is_err());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &adhoc_cli, &trusted).is_err());
 
         // 8. Non-numeric / traversal `<ver>` component (`Current`, `..`, `159.0-beta`) is denied.
         for bad_ver in ["Current", "..", "159.0-beta", "159.0/evil"] {
             let bad_chain = valid_two_hop_codex_chain(bad_ver);
             assert!(
-                evaluate_origin_with_invariants(&PROFILE, &record, &bad_chain).is_err(),
+                evaluate_origin_with_invariants(&PROFILE, &record, &bad_chain, &trusted).is_err(),
                 "framework version `{bad_ver}` must be rejected"
             );
         }
@@ -808,7 +835,10 @@ mod tests {
             cdhash: None,
             matches_paired_requirement: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &unsigned_bundled).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &unsigned_bundled, &trusted)
+                .is_err()
+        );
 
         // 10. Extra shell hop (`zsh` between CodexCLI and Aperitif) MUST fail closed.
         let extra_shell = VerifiedChain {
@@ -858,7 +888,9 @@ mod tests {
             )),
             truncated: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &extra_shell).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &extra_shell, &trusted).is_err()
+        );
 
         // 11. External Homebrew `codex` CLI (same OpenAI Team ID `2DC432GLL2`) MUST fail closed.
         let external_cli = VerifiedChain {
@@ -888,7 +920,22 @@ mod tests {
             anchor: None,
             truncated: true,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &external_cli).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &external_cli, &trusted).is_err()
+        );
+
+        // 12. F4: Valid 2-hop ancestor chain with wrong peer executable or swapped CDHash fails.
+        let mut wrong_peer = valid_two_hop_codex_chain("159.0.8154.59");
+        wrong_peer.peer.canonical_executable = PathBuf::from("/usr/bin/python3");
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_peer, &trusted).is_err());
+
+        let mut swapped_peer_cdhash = valid_two_hop_codex_chain("159.0.8154.59");
+        swapped_peer_cdhash.peer.signature.cdhash =
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &swapped_peer_cdhash, &trusted)
+                .is_err()
+        );
 
         // 12. Legacy v1 persisted `codex-desktop` policy (policy_version=1, allow_direct_launch=true)
         //     MUST be rejected by `verify_stored_origin_record` and require re-pairing!
@@ -952,7 +999,7 @@ mod tests {
 model = "gpt-5"
 
 [mcp_servers.patmat]
-command = "/Users/nineofour/.local/bin/patmat"
+command = "/Users/example/.local/bin/patmat"
 args = ["mcp"]
 env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"]
 
@@ -960,13 +1007,13 @@ env_vars = ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_TERMINAL_ID",
 command = "/usr/local/bin/node_repl"
 args = []
 "#;
-        let exe = Path::new("/Users/nineofour/.local/bin/patmat");
+        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
         let merged = merge_codex_toml_management_entry(initial, exe).unwrap();
         assert!(merged.contains("# User Codex config"));
         assert!(merged.contains("model = \"gpt-5\""));
-        assert!(merged.contains("[mcp_servers.patmat]\ncommand = \"/Users/nineofour/.local/bin/patmat\"\nargs = [\"mcp\"]\nenv_vars = ["));
+        assert!(merged.contains("[mcp_servers.patmat]\ncommand = \"/Users/example/.local/bin/patmat\"\nargs = [\"mcp\"]\nenv_vars = ["));
         assert!(merged.contains("[mcp_servers.node_repl]"));
-        assert!(merged.contains("[mcp_servers.patmat-manage]\ncommand = \"/Users/nineofour/.local/bin/patmat\"\nargs = [\"mcp\", \"--manage\", \"--client\", \"codex-desktop\"]"));
+        assert!(merged.contains("[mcp_servers.patmat-manage]\ncommand = \"/Users/example/pat-mat/target/release/patmat-rs\"\nargs = [\"mcp\", \"--manage\", \"--client\", \"codex-desktop\"]"));
         assert!(!merged.to_ascii_lowercase().contains("token"));
         assert!(!merged.to_ascii_lowercase().contains("credential"));
 

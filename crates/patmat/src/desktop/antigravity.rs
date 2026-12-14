@@ -487,7 +487,7 @@ mod tests {
 
     use super::*;
     use crate::desktop::provenance::{
-        InspectedBundle, VerifiedCodeSignature, VerifiedProcessNode,
+        InspectedBundle, TrustedPatmatIdentity, VerifiedCodeSignature, VerifiedProcessNode,
         evaluate_origin_with_invariants, verify_inspected_bundle,
     };
     use crate::desktop::registration::validate_registration_plan;
@@ -519,6 +519,15 @@ mod tests {
         }
     }
 
+    const TEST_PEER_CDHASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn test_trusted_peer() -> TrustedPatmatIdentity {
+        TrustedPatmatIdentity {
+            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            code_cdhash: Some(TEST_PEER_CDHASH.to_string()),
+        }
+    }
+
     fn valid_language_server_chain() -> VerifiedChain {
         let app = PathBuf::from("/Applications/Antigravity.app");
         VerifiedChain {
@@ -537,7 +546,7 @@ mod tests {
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
-                    cdhash: None,
+                    cdhash: Some(TEST_PEER_CDHASH.to_string()),
                     matches_paired_requirement: false,
                 },
                 argv_role: None,
@@ -578,7 +587,8 @@ mod tests {
         assert!(req.contains("identifier \"com.google.antigravity\""));
         assert!(req.contains("subject.OU] = \"EQHXZ8M8AV\""));
 
-        let plan = PROFILE.registration(Path::new("/Users/example/.local/bin/patmat"));
+        let plan =
+            PROFILE.registration(Path::new("/Users/example/pat-mat/target/release/patmat-rs"));
         validate_registration_plan(&plan).unwrap();
         assert_eq!(plan.format, RegistrationFormat::JsonMcpServers);
         assert_eq!(
@@ -623,11 +633,12 @@ mod tests {
     #[test]
     fn origin_allows_exact_language_server_chain_and_denies_all_deviations() {
         let record = verify_inspected_bundle(&PROFILE, &antigravity_bundle()).unwrap();
+        let trusted = test_trusted_peer();
 
         // Positive: patmat-rs -> Contents/Resources/bin/language_server -> Contents/MacOS/Antigravity.
         let good = valid_language_server_chain();
         assert_eq!(
-            evaluate_origin_with_invariants(&PROFILE, &record, &good).unwrap(),
+            evaluate_origin_with_invariants(&PROFILE, &record, &good, &trusted).unwrap(),
             "language_server"
         );
 
@@ -639,7 +650,7 @@ mod tests {
             PROFILE.evaluate_origin(&direct),
             OriginDecision::Deny { .. }
         ));
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &direct).is_err());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &direct, &trusted).is_err());
 
         // Negative 2: Plain `agy` CLI (same Google Team ID `EQHXZ8M8AV`, signing_id `cli`, outside bundle).
         let mut agy_cli = valid_language_server_chain();
@@ -648,7 +659,7 @@ mod tests {
         agy_cli.intermediates[0].canonical_executable = PathBuf::from("/Users/test/.local/bin/agy");
         agy_cli.intermediates[0].in_paired_bundle = false;
         agy_cli.intermediates[0].signature = make_sig("cli", TEAM_ID, false);
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &agy_cli).is_err());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &agy_cli, &trusted).is_err());
 
         // Negative 3: `agy` CLI even if spawned underneath Antigravity.app.
         let mut agy_under_app = valid_language_server_chain();
@@ -656,7 +667,9 @@ mod tests {
             PathBuf::from("/Users/test/.local/bin/agy");
         agy_under_app.intermediates[0].in_paired_bundle = false;
         agy_under_app.intermediates[0].signature = make_sig("cli", TEAM_ID, false);
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &agy_under_app).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &agy_under_app, &trusted).is_err()
+        );
 
         // Negative 4: Other Google-signed helpers inside Antigravity.app must NOT be authorized.
         for (rel_path, sid) in [
@@ -682,7 +695,8 @@ mod tests {
                 other_helper.paired_app_path.join(rel_path);
             other_helper.intermediates[0].signature = make_sig(sid, TEAM_ID, false);
             assert!(
-                evaluate_origin_with_invariants(&PROFILE, &record, &other_helper).is_err(),
+                evaluate_origin_with_invariants(&PROFILE, &record, &other_helper, &trusted)
+                    .is_err(),
                 "helper {rel_path} must be denied"
             );
         }
@@ -698,13 +712,17 @@ mod tests {
             cdhash: None,
             matches_paired_requirement: false,
         };
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &unsigned_ls).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &unsigned_ls, &trusted).is_err()
+        );
 
         // Negative 6: Wrong Team ID on language_server is denied.
         let mut wrong_team_ls = valid_language_server_chain();
         wrong_team_ls.intermediates[0].signature =
             make_sig(LANGUAGE_SERVER_SIGNING_ID, "Q6L2SF6YDW", false);
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_team_ls).is_err());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &wrong_team_ls, &trusted).is_err()
+        );
 
         // Negative 7: Multi-hop chain (language_server -> language_server) is denied.
         let mut multi_hop = valid_language_server_chain();
@@ -718,7 +736,7 @@ mod tests {
             PROFILE.evaluate_origin(&multi_hop),
             OriginDecision::Deny { .. }
         ));
-        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &multi_hop).is_err());
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &multi_hop, &trusted).is_err());
 
         // Negative 8: Wrong anchor executable name inside bundle is denied.
         let mut wrong_anchor = valid_language_server_chain();
@@ -728,6 +746,18 @@ mod tests {
             PROFILE.evaluate_origin(&wrong_anchor),
             OriginDecision::Deny { .. }
         ));
+
+        // Negative 9 (F4): Valid ancestor chain + wrong peer executable or swapped CDHash fails.
+        let mut wrong_peer = valid_language_server_chain();
+        wrong_peer.peer.canonical_executable = PathBuf::from("/bin/zsh");
+        assert!(evaluate_origin_with_invariants(&PROFILE, &record, &wrong_peer, &trusted).is_err());
+
+        let mut swapped_cdhash = valid_language_server_chain();
+        swapped_cdhash.peer.signature.cdhash =
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        assert!(
+            evaluate_origin_with_invariants(&PROFILE, &record, &swapped_cdhash, &trusted).is_err()
+        );
     }
 
     #[test]
@@ -755,7 +785,7 @@ mod tests {
         fs::set_permissions(&shared_target, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&shared_target, &desktop_link).unwrap();
 
-        let exe = Path::new("/Users/example/.local/bin/patmat");
+        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
 
         // 1. Preview performs zero writes.
         let preview = preview_antigravity_registration(home, exe).unwrap();
@@ -787,7 +817,7 @@ mod tests {
         assert_eq!(
             on_disk["mcpServers"]["patmat-manage"],
             json!({
-                "command": "/Users/example/.local/bin/patmat",
+                "command": "/Users/example/pat-mat/target/release/patmat-rs",
                 "args": ["mcp", "--manage", "--client", "antigravity-desktop"]
             })
         );

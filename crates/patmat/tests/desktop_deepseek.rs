@@ -20,8 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use desktop_common::{
-    DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
-    mock_signed_sig, mock_unsigned_sig,
+    DesktopSandbox, assert_f4_wrong_peers_rejected, mock_direct_launch_chain,
+    mock_helper_launch_chain, mock_process_node, mock_signed_sig, mock_unsigned_sig,
+    parse_settings_ui_registration_snippet,
 };
 use patmat::desktop::deepseek::{
     CLIENT_ID, ELECTRON_HELPER_REL_PATH, ELECTRON_HELPER_SIGNING_ID, EXPECTED_BUNDLE_ID,
@@ -403,7 +404,8 @@ fn deepseek_desktop_standalone_settings_registration_and_cli_node_launcher_rejec
     sb.approve_cli_auth();
     sb.clear_mock_chains();
 
-    // 1. Validate RegistrationPlan contract (SettingsUi, InAppSettingsOnly, zero credentials).
+    // 1. Validate RegistrationPlan contract (SettingsUi, InAppSettingsOnly, English CLI/JSON output
+    //    per F11, zero credentials).
     let plan = PROFILE.registration(&sb.patmat_bin());
     validate_registration_plan(&plan).expect("deepseek registration plan valid");
     assert_eq!(plan.format, RegistrationFormat::SettingsUi);
@@ -411,16 +413,24 @@ fn deepseek_desktop_standalone_settings_registration_and_cli_node_launcher_rejec
         plan.isolation,
         ConfigIsolation::InAppSettingsOnly { ref manager_hint }
         if manager_hint.contains("@deepseek-ai/dsh-client-ui-connectors")
-            && manager_hint.contains("插件 → 实验性插件")
-            && manager_hint.contains("添加 MCP 服务器")
+            && manager_hint.contains("Plugins -> Experimental Plugins")
+            && manager_hint.contains("Add MCP Server")
+            && manager_hint.is_ascii()
     ));
     assert!(plan.reload_instructions.contains("cordis.patch.yml"));
     assert!(plan.reload_instructions.contains("do NOT manually edit"));
-    assert!(plan.reload_instructions.contains("本地命令"));
+    assert!(plan.reload_instructions.contains("local command transport"));
+    assert!(
+        plan.reload_instructions
+            .contains("docs/desktop/deepseek.md")
+    );
+    assert!(plan.reload_instructions.is_ascii());
+    assert!(plan.disable_instructions.contains("Edit -> Delete"));
     assert!(
         plan.disable_instructions
-            .contains("编辑 patmat-manage → 删除")
+            .contains("patmat manage revoke deepseek-desktop")
     );
+    assert!(plan.disable_instructions.is_ascii());
 
     // 2. Seed fake `~/.dsh/profiles/desktop/cordis.patch.yml` and `~/.dsh/profiles/web/cordis.yml`
     //    in temp HOME and assert ZERO mutation across pair + MCP + revoke.
@@ -1054,4 +1064,118 @@ fn deepseek_desktop_credential_rotation_failed_repair_preservation_and_redaction
     let mut fresh_mcp = sb.spawn_manage_mcp(CLIENT_ID, &[]);
     assert_eq!(extract_tool_names(&fresh_mcp.tools_list(1)).len(), 3);
     fresh_mcp.close_and_wait();
+}
+
+#[test]
+fn f4_f5_deepseek_peer_identity_and_verified_rust_binary_registration() {
+    let mut sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.clear_mock_chains();
+
+    let app = create_deepseek_mock_app(&sb);
+
+    // F5 (default binary) + F11 (English-only CLI/JSON guidance): `manage pair deepseek-desktop
+    // --json` emits the canonical verified `patmat-rs` path and English instructions (no CJK).
+    let expected_default = fs::canonicalize(sb.patmat_bin()).expect("canonical default patmat-rs");
+    let pair1 = sb.pair_desktop(CLIENT_ID, &app);
+    assert!(
+        pair1.status.success(),
+        "deepseek default pair failed: {}",
+        String::from_utf8_lossy(&pair1.stderr)
+    );
+    let pair1_doc: Value = serde_json::from_slice(&pair1.stdout).expect("parse pair1 json");
+    let snippet1 = pair1_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet1");
+    let restart1 = pair1_doc["data"]["restart_instructions"]
+        .as_str()
+        .expect("restart1");
+    assert!(
+        snippet1.is_ascii(),
+        "F11: registration_snippet must be English/ASCII, got: {snippet1}"
+    );
+    assert!(
+        restart1.is_ascii(),
+        "F11: restart_instructions must be English/ASCII, got: {restart1}"
+    );
+    let (cmd1, args1) = parse_settings_ui_registration_snippet(snippet1);
+    assert_eq!(PathBuf::from(&cmd1), expected_default);
+    assert_eq!(args1, vec!["mcp", "--manage", "--client", CLIENT_ID]);
+
+    // F5 (spaces + symlink): daemon invoked via symlink -> spaced path emits exact canonical path
+    // with spaces, English-only guidance, and zero credential leakage.
+    let (canonical_spaced_bin, symlink_bin) = sb.use_spaced_symlinked_patmat_bin();
+    assert_ne!(canonical_spaced_bin, symlink_bin);
+    assert!(canonical_spaced_bin.to_string_lossy().contains(' '));
+
+    let pair2 = sb.pair_desktop(CLIENT_ID, &app);
+    assert!(
+        pair2.status.success(),
+        "deepseek spaced/symlink pair failed: {}",
+        String::from_utf8_lossy(&pair2.stderr)
+    );
+    let pair2_doc: Value = serde_json::from_slice(&pair2.stdout).expect("parse pair2 json");
+    let cred_path = PathBuf::from(pair2_doc["data"]["credential_path"].as_str().unwrap());
+    let token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    let snippet2 = pair2_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet2");
+    let restart2 = pair2_doc["data"]["restart_instructions"]
+        .as_str()
+        .expect("restart2");
+    assert!(snippet2.is_ascii());
+    assert!(restart2.is_ascii());
+    assert!(!snippet2.contains(&token));
+    assert!(!restart2.contains(&token));
+    assert!(!String::from_utf8_lossy(&pair2.stdout).contains(&token));
+    let (cmd2, args2) = parse_settings_ui_registration_snippet(snippet2);
+    assert_eq!(PathBuf::from(&cmd2), canonical_spaced_bin);
+    assert_eq!(
+        fs::canonicalize(&cmd2).expect("canonicalized command"),
+        canonical_spaced_bin
+    );
+    assert_eq!(args2, vec!["mcp", "--manage", "--client", CLIENT_ID]);
+
+    // F4: Both authorized DeepSeek launch shapes (direct main app AND signed Electron utility
+    // helper) enforce direct IPC peer executable & live CDHash checks through the full pipeline.
+    let valid_direct = mock_direct_launch_chain(
+        &app,
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        &canonical_spaced_bin,
+    );
+    assert_f4_wrong_peers_rejected(
+        &sb,
+        CLIENT_ID,
+        &valid_direct,
+        "mgr-00000000000000000000000000000000",
+    );
+
+    let helper_node = mock_process_node(
+        0,
+        0,
+        0,
+        app.join(ELECTRON_HELPER_REL_PATH),
+        true,
+        mock_signed_sig(
+            ELECTRON_HELPER_SIGNING_ID,
+            EXPECTED_TEAM_ID,
+            SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+    );
+    let valid_helper = mock_helper_launch_chain(
+        &app,
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        vec![helper_node],
+        &canonical_spaced_bin,
+    );
+    assert_f4_wrong_peers_rejected(
+        &sb,
+        CLIENT_ID,
+        &valid_helper,
+        "mgr-00000000000000000000000000000000",
+    );
 }

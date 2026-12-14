@@ -45,11 +45,11 @@ Codex Desktop 与终端 `codex` CLI 共享 `~/.codex/config.toml`（`ConfigIsola
 - **严禁**把管理凭据、token 或密钥写入 `~/.codex/config.toml`（凭据只保存在 `~/.local/state/patmat/credentials/codex-desktop.token`，权限 `0600`）。
 - **必须保留**已有普通 `[mcp_servers.patmat]`（含 `args = ["mcp"]` 与 `env_vars`），不要给普通服务器添加 `--manage`。
 - **不得破坏**软链接、注释及其他 `[mcp_servers.*]` 配置。
-- 独立管理服务器片段（使用本机绝对可执行路径替换 `<PATMAT_BIN>`）：
+- 独立管理服务器片段（直接使用 `patmat manage pair codex-desktop` 输出的经 Daemon 校验的 `patmat-rs` 绝对二进制路径，切勿使用 `~/.local/bin/patmat` Bash 包装脚本）：
 
 ```toml
 [mcp_servers.patmat-manage]
-command = "/Users/<you>/.local/bin/patmat"
+command = "/Users/example/pat-mat/target/release/patmat-rs"
 args = ["mcp", "--manage", "--client", "codex-desktop"]
 ```
 

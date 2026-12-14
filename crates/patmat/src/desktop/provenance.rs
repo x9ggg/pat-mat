@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+#[cfg(target_os = "macos")]
+use std::ffi::{CStr, CString};
 use std::path::{Component, Path, PathBuf};
 
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -16,6 +18,17 @@ use crate::desktop::profile::{
     AllowedChainHopRule, AllowedHelperRule, AllowedIntermediateChain, AllowedLaunchChain,
     DesktopProfile, OriginDecision, ProcessArgvRole, RelativePathMatch, SigningPolicy,
 };
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn patmat_sec_static_executable_cdhash(
+        exe_path_utf8: *const libc::c_char,
+        cdhash_out: *mut libc::c_char,
+        cdhash_cap: usize,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+}
 
 /// Current schema version for `management_clients.origin_requirement` (P0-A).
 ///
@@ -156,6 +169,70 @@ pub struct VerifiedProcessNode {
     /// (raw argv and environment are NEVER stored, logged, or persisted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv_role: Option<ProcessArgvRole>,
+}
+
+/// Daemon-verified identity of the trusted `patmat-rs` executable allowed to connect as a
+/// direct desktop management IPC peer (F4, F5).
+///
+/// Always sourced strictly from the verifying Daemon's own verified executable (NEVER supplied by
+/// the client or read from registration/config text).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPatmatIdentity {
+    /// Clean canonical absolute path of the verifying Daemon's `patmat-rs` executable.
+    pub canonical_executable: PathBuf,
+    /// Live macOS `Security.framework` unique CDHash (lowercase hex) of the Daemon's verified
+    /// running executable. When `Some`, the connected IPC peer MUST carry a valid code signature
+    /// whose verified CDHash matches exactly (canonical path string alone is not sufficient).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_cdhash: Option<String>,
+}
+
+/// True iff `s` is a non-empty lowercase ASCII hex CDHash string (at least 16 bytes / 32 hex chars).
+pub fn is_valid_cdhash_hex(s: &str) -> bool {
+    s.len() >= 32
+        && s.len() <= 128
+        && s.len() % 2 == 0
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Statically verify an on-disk Mach-O executable via macOS `Security.framework` and return its
+/// unique lowercase hex CDHash (`kSecCodeInfoUnique`). Returns `None` if unsigned, tampered,
+/// unreadable, or on non-macOS platforms.
+#[cfg(target_os = "macos")]
+pub fn inspect_static_executable_cdhash(exe_path: &Path) -> Option<String> {
+    if !exe_path.is_absolute() || has_parent_dir_component(exe_path) {
+        return None;
+    }
+    let c_path = CString::new(exe_path.to_string_lossy().as_bytes()).ok()?;
+    let mut cdhash_buf = [0 as libc::c_char; 128];
+    let mut err_buf = [0 as libc::c_char; 256];
+    let rc = unsafe {
+        patmat_sec_static_executable_cdhash(
+            c_path.as_ptr(),
+            cdhash_buf.as_mut_ptr(),
+            cdhash_buf.len(),
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let cdhash = unsafe { CStr::from_ptr(cdhash_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    if is_valid_cdhash_hex(&cdhash) {
+        Some(cdhash)
+    } else {
+        None
+    }
+}
+
+/// Non-macOS stub returning `None` (no `Security.framework` CDHash available).
+#[cfg(not(target_os = "macos"))]
+pub fn inspect_static_executable_cdhash(_exe_path: &Path) -> Option<String> {
+    None
 }
 
 /// Full kernel-verified launch chain from the Unix-socket IPC peer upward (P0-B).
@@ -857,10 +934,16 @@ pub fn classify_process_argv(
     classify_process_argv_with_peer(canonical_executable, argv, None, |_| None)
 }
 
-/// Validate universal P0-B launch-chain invariants BEFORE delegating to
+/// Validate universal P0-B + F4 launch-chain invariants BEFORE delegating to
 /// [`DesktopProfile::evaluate_origin`].
 ///
 /// Enforces:
+/// - Daemon-sourced [`TrustedPatmatIdentity`] is valid and non-forbidden (fail closed otherwise).
+/// - Direct Unix-socket IPC `chain.peer` strictly matches `trusted_peer.canonical_executable`
+///   (rejecting shells, interpreters, wrong binaries, and same-name different-path executables)
+///   AND, when `trusted_peer.code_cdhash` is present (mandatory on macOS), carries a valid code
+///   signature with exact matching live CDHash (swapped-identity binaries fail closed even at the
+///   same path).
 /// - Paired record matches profile identity and chain metadata.
 /// - Non-truncated chain with a valid anchor inside the paired `.app` bundle.
 /// - Complete parent-child PID linkage, no cycles, non-zero monotonic `start_time_us`
@@ -877,10 +960,62 @@ pub fn validate_chain_invariants(
     profile: &dyn DesktopProfile,
     record: &OriginRequirementRecord,
     chain: &VerifiedChain,
+    trusted_peer: &TrustedPatmatIdentity,
 ) -> Result<(), PatmatError> {
     let client_id = profile.client_id();
     let expected = profile.expected_identity();
     let paired_bundle = Path::new(&record.app_path);
+
+    // F4: Fail closed if Daemon's own trusted executable identity is invalid or forbidden.
+    if !trusted_peer.canonical_executable.is_absolute()
+        || has_parent_dir_component(&trusted_peer.canonical_executable)
+        || trusted_peer.canonical_executable.file_name().is_none()
+        || is_forbidden_origin_basename(&trusted_peer.canonical_executable).is_some()
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("trusted patmat executable identity is invalid for {client_id}"),
+        )
+        .with_stage("auth"));
+    }
+    if let Some(expected_cdhash) = trusted_peer.code_cdhash.as_deref() {
+        if !is_valid_cdhash_hex(expected_cdhash) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("trusted patmat code identity digest is malformed for {client_id}"),
+            )
+            .with_stage("auth"));
+        }
+    }
+
+    // F4: Uniformly verify the direct Unix-socket IPC peer across ALL 4 desktop clients BEFORE
+    // any product-specific policy runs.
+    if !chain.peer.canonical_executable.is_absolute()
+        || has_parent_dir_component(&chain.peer.canonical_executable)
+        || is_forbidden_origin_basename(&chain.peer.canonical_executable).is_some()
+        || chain.peer.canonical_executable != trusted_peer.canonical_executable
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop IPC peer executable for {client_id} does not match the verified patmat-rs binary"
+            ),
+        )
+        .with_stage("auth"));
+    }
+    if let Some(expected_cdhash) = trusted_peer.code_cdhash.as_deref() {
+        if !chain.peer.signature.valid
+            || chain.peer.signature.cdhash.as_deref() != Some(expected_cdhash)
+        {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "desktop IPC peer live code identity for {client_id} does not match the verified patmat-rs daemon binary"
+                ),
+            )
+            .with_stage("auth"));
+        }
+    }
 
     if record.client_id != client_id
         || chain.paired_app_path != paired_bundle
@@ -1261,16 +1396,18 @@ fn helper_matches_rule(
         && node.canonical_executable == expected_path
 }
 
-/// Full P0-B origin evaluation:
-/// 1. Enforces universal kernel, timestamp, containment, blacklist, and signature invariants.
+/// Full P0-B + F4 origin evaluation:
+/// 1. Enforces universal direct IPC peer executable + live code identity, kernel, timestamp,
+///    containment, blacklist, and signature invariants.
 /// 2. Enforces the persisted `record.allowed_launch_chain` recorded at pairing time.
 /// 3. Enforces the live `profile.evaluate_origin(chain)` decision.
 pub fn evaluate_origin_with_invariants(
     profile: &dyn DesktopProfile,
     record: &OriginRequirementRecord,
     chain: &VerifiedChain,
+    trusted_peer: &TrustedPatmatIdentity,
 ) -> Result<String, PatmatError> {
-    validate_chain_invariants(profile, record, chain)?;
+    validate_chain_invariants(profile, record, chain, trusted_peer)?;
 
     if let OriginDecision::Deny { reason } =
         evaluate_against_allowed_chain(chain, &record.allowed_launch_chain)
@@ -1375,6 +1512,15 @@ mod tests {
         }
     }
 
+    const TEST_PATMAT_CDHASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn test_trusted_peer() -> TrustedPatmatIdentity {
+        TrustedPatmatIdentity {
+            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            code_cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
+        }
+    }
+
     fn direct_chain() -> VerifiedChain {
         VerifiedChain {
             paired_app_path: PathBuf::from("/Applications/Claude.app"),
@@ -1392,7 +1538,7 @@ mod tests {
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
-                    cdhash: None,
+                    cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
                     matches_paired_requirement: false,
                 },
                 argv_role: None,
@@ -1491,10 +1637,11 @@ mod tests {
             helpers: vec![helper_rule],
         };
         let record = verify_inspected_bundle(&profile, &good_bundle()).unwrap();
+        let trusted = test_trusted_peer();
 
         // 1. Direct verified launch succeeds.
         assert_eq!(
-            evaluate_origin_with_invariants(&profile, &record, &direct_chain()).unwrap(),
+            evaluate_origin_with_invariants(&profile, &record, &direct_chain(), &trusted).unwrap(),
             "main_app_direct"
         );
 
@@ -1502,7 +1649,7 @@ mod tests {
         let mut reused = direct_chain();
         reused.anchor.as_mut().unwrap().start_time_us = 9_999;
         assert_eq!(
-            evaluate_origin_with_invariants(&profile, &record, &reused)
+            evaluate_origin_with_invariants(&profile, &record, &reused, &trusted)
                 .unwrap_err()
                 .code,
             ErrorCode::AuthDenied
@@ -1532,7 +1679,7 @@ mod tests {
             argv_role: None,
         });
         assert_eq!(
-            evaluate_origin_with_invariants(&profile, &record, &bundled_cli)
+            evaluate_origin_with_invariants(&profile, &record, &bundled_cli, &trusted)
                 .unwrap_err()
                 .code,
             ErrorCode::AuthDenied
@@ -1561,7 +1708,7 @@ mod tests {
             argv_role: None,
         });
         assert_eq!(
-            evaluate_origin_with_invariants(&profile, &record, &unsigned_helper)
+            evaluate_origin_with_invariants(&profile, &record, &unsigned_helper, &trusted)
                 .unwrap_err()
                 .code,
             ErrorCode::AuthDenied
@@ -1590,7 +1737,7 @@ mod tests {
             argv_role: None,
         });
         assert_eq!(
-            evaluate_origin_with_invariants(&profile, &record, &good_helper).unwrap(),
+            evaluate_origin_with_invariants(&profile, &record, &good_helper, &trusted).unwrap(),
             "claude_helper"
         );
 
@@ -1609,11 +1756,98 @@ mod tests {
             .signature
             .signing_id = Some("com.anthropic.otherapp".to_string());
         assert_eq!(
-            evaluate_origin_with_invariants(&profile, &record, &same_team_other_app)
+            evaluate_origin_with_invariants(&profile, &record, &same_team_other_app, &trusted)
                 .unwrap_err()
                 .code,
             ErrorCode::AuthDenied
         );
+    }
+
+    #[test]
+    fn f4_validate_chain_invariants_rejects_wrong_peer_paths_and_swapped_code_identity() {
+        let profile = TestProfile {
+            allow_direct: true,
+            helpers: Vec::new(),
+        };
+        let record = verify_inspected_bundle(&profile, &good_bundle()).unwrap();
+        let trusted = test_trusted_peer();
+
+        // Valid peer + chain passes.
+        assert!(validate_chain_invariants(&profile, &record, &direct_chain(), &trusted).is_ok());
+
+        // 1. Shell, interpreter, wrong binary, and same-name different-path peers MUST fail.
+        for bad_peer in [
+            "/bin/zsh",
+            "/bin/sh",
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/node",
+            "/usr/bin/curl",
+            "/tmp/evil/patmat-rs",
+            "/Users/test/.local/bin/patmat",
+        ] {
+            let mut chain = direct_chain();
+            chain.peer.canonical_executable = PathBuf::from(bad_peer);
+            assert_eq!(
+                validate_chain_invariants(&profile, &record, &chain, &trusted)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AuthDenied,
+                "wrong peer executable `{bad_peer}` must fail closed"
+            );
+        }
+
+        // 2. Exact matching path string with swapped CDHash, missing CDHash, or invalid signature
+        //    MUST fail closed (path string alone is insufficient).
+        let mut swapped_cdhash = direct_chain();
+        swapped_cdhash.peer.signature.cdhash =
+            Some("ffffffffffffffffffffffffffffffffffffffff".to_string());
+        assert_eq!(
+            validate_chain_invariants(&profile, &record, &swapped_cdhash, &trusted)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        let mut missing_cdhash = direct_chain();
+        missing_cdhash.peer.signature.cdhash = None;
+        assert_eq!(
+            validate_chain_invariants(&profile, &record, &missing_cdhash, &trusted)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        let mut invalid_peer_sig = direct_chain();
+        invalid_peer_sig.peer.signature.valid = false;
+        assert_eq!(
+            validate_chain_invariants(&profile, &record, &invalid_peer_sig, &trusted)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        // 3. Invalid or forbidden trusted identity MUST fail closed.
+        for bad_trusted in [
+            TrustedPatmatIdentity {
+                canonical_executable: PathBuf::from("patmat-rs"),
+                code_cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
+            },
+            TrustedPatmatIdentity {
+                canonical_executable: PathBuf::from("/bin/zsh"),
+                code_cdhash: Some(TEST_PATMAT_CDHASH.to_string()),
+            },
+            TrustedPatmatIdentity {
+                canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+                code_cdhash: Some("not-hex".to_string()),
+            },
+        ] {
+            assert_eq!(
+                validate_chain_invariants(&profile, &record, &direct_chain(), &bad_trusted)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AuthDenied
+            );
+        }
     }
 
     #[test]

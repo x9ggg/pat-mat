@@ -23,13 +23,14 @@ pub use profile::{
 };
 pub use provenance::{
     FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, ORIGIN_RECORD_VERSION, OriginRequirementRecord,
-    PeerArgvContext, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode,
-    classify_process_argv, classify_process_argv_with_context, classify_process_argv_with_peer,
-    evaluate_against_allowed_chain, evaluate_origin_with_invariants,
+    PeerArgvContext, TrustedPatmatIdentity, VerifiedChain, VerifiedCodeSignature,
+    VerifiedProcessNode, classify_process_argv, classify_process_argv_with_context,
+    classify_process_argv_with_peer, evaluate_against_allowed_chain,
+    evaluate_origin_with_invariants, inspect_static_executable_cdhash,
     is_claude_disclaimer_mcp_argv_with_resolver, is_codex_aperitif_node_service_argv,
     is_codex_cli_app_server_argv, is_forbidden_origin_basename,
-    is_single_numeric_version_component, parse_codex_cli_subcommand, path_within_bundle,
-    relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
+    is_single_numeric_version_component, is_valid_cdhash_hex, parse_codex_cli_subcommand,
+    path_within_bundle, relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
     verify_stored_origin_record,
 };
 pub use registration::{
@@ -69,7 +70,7 @@ mod tests {
 
     #[test]
     fn registry_covers_all_phase1_desktop_clients_with_unique_identities_and_valid_plans() {
-        let exe = Path::new("/Users/example/.local/bin/patmat");
+        let exe = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
         let mut seen_bundles = HashSet::new();
         let mut seen_teams = HashSet::new();
 
@@ -149,7 +150,7 @@ mod tests {
                     signing_id: Some("patmat-rs".to_string()),
                     team_id: None,
                     signing_policy: SigningPolicy::Adhoc,
-                    cdhash: None,
+                    cdhash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
                     matches_paired_requirement: false,
                 },
                 argv_role: None,
@@ -179,6 +180,10 @@ mod tests {
     #[test]
     fn deny_all_stub_and_profile_invariants_reject_invalid_intermediates() {
         let deny_stub = AllowedLaunchChain::deny_all_stub();
+        let trusted_peer = TrustedPatmatIdentity {
+            canonical_executable: PathBuf::from("/Users/test/.local/bin/patmat-rs"),
+            code_cdhash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+        };
 
         for profile in all_profiles() {
             let ident = profile.expected_identity();
@@ -242,8 +247,9 @@ mod tests {
                 "profile {} must deny unsigned intermediate",
                 profile.client_id()
             );
-            let unsigned_err = evaluate_origin_with_invariants(*profile, &record, &unsigned_chain)
-                .expect_err("unsigned intermediate must fail full provenance evaluation");
+            let unsigned_err =
+                evaluate_origin_with_invariants(*profile, &record, &unsigned_chain, &trusted_peer)
+                    .expect_err("unsigned intermediate must fail full provenance evaluation");
             assert_eq!(unsigned_err.code, patmat_core::error::ErrorCode::AuthDenied);
 
             // (b2) Every profile must deny forbidden CLI intermediates (even if signed inside `.app`).
@@ -277,8 +283,11 @@ mod tests {
                     "profile {} must deny forbidden CLI intermediate `{cli}`",
                     profile.client_id()
                 );
-                let cli_err = evaluate_origin_with_invariants(*profile, &record, &cli_chain)
-                    .expect_err("forbidden CLI intermediate must fail full provenance evaluation");
+                let cli_err =
+                    evaluate_origin_with_invariants(*profile, &record, &cli_chain, &trusted_peer)
+                        .expect_err(
+                            "forbidden CLI intermediate must fail full provenance evaluation",
+                        );
                 assert_eq!(cli_err.code, patmat_core::error::ErrorCode::AuthDenied);
             }
         }

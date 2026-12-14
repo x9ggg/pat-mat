@@ -4,10 +4,12 @@
 //! executable path, and `["mcp", "--manage", "--client", "<client-id>"]`. Credentials are NEVER
 //! placed in registration snippets or client config files.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::desktop::provenance::is_forbidden_origin_basename;
 
 /// Canonical MCP server name shared by all Phase 1 desktop management entries (ruling #83).
 pub const MANAGEMENT_SERVER_NAME: &str = "patmat-manage";
@@ -167,10 +169,21 @@ pub fn validate_registration_plan(plan: &RegistrationPlan) -> Result<(), String>
             plan.server_name
         ));
     }
-    if !Path::new(&plan.command).is_absolute() {
+    let cmd_path = Path::new(&plan.command);
+    if !cmd_path.is_absolute()
+        || cmd_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || cmd_path.file_name().is_none()
+    {
         return Err(format!(
-            "registration command must be an absolute path, got {}",
+            "registration command must be a clean absolute path, got {}",
             plan.command
+        ));
+    }
+    if let Some(forbidden) = is_forbidden_origin_basename(cmd_path) {
+        return Err(format!(
+            "registration command must not point to a forbidden shell/CLI binary ({forbidden})"
         ));
     }
     let expected_args = management_args(&plan.client_id);
