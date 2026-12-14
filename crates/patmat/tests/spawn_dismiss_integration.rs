@@ -2089,3 +2089,174 @@ fn p1_hc_transient_shell_does_not_orphan_pending_ask_across_peer_who() {
     assert_eq!(res_doc["data"]["from"]["id"], orig_from_id);
     assert_eq!(res_doc["data"]["reply"]["body"], "migration clean");
 }
+
+#[test]
+fn p1_hc_transient_shell_does_not_orphan_pending_ask_across_manage_who() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_hc();
+    fs::write(
+        sb.state_dir.join("test_auth_policy.json"),
+        json!({"mode": "approve"}).to_string(),
+    )
+    .unwrap();
+    let my_pid = std::process::id();
+
+    let both_live = json!({
+        "result": {
+            "terminals": [
+                {
+                    "address": "t1", "name": "alpha", "state": "live", "reported": true, "turn": 1,
+                    "pid": my_pid, "created_ms": 1700000001000u64, "cwd": "/tmp",
+                    "program": {"name": "codex", "pid": my_pid},
+                    "foreground": {"name": "codex", "pid": my_pid, "cwd": "/tmp"},
+                    "status": {"app": "codex", "state": "working"},
+                    "labels": {"patmat.name": "alpha"}
+                },
+                {
+                    "address": "t2", "name": "beta", "state": "live", "reported": true, "turn": 1,
+                    "pid": 4002, "created_ms": 1700000002000u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "beta"}
+                }
+            ]
+        }
+    });
+    fs::write(sb.mock_state.join("terminals.json"), both_live.to_string()).unwrap();
+
+    // 1. `t1` (alpha) asks `t2` (beta).
+    let ask_out = sb.run_with_stdin(
+        &["ask", "beta", "--json"],
+        &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")],
+        "check manage who seam",
+    );
+    assert!(
+        ask_out.status.success(),
+        "ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stdout)
+    );
+    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+    let orig_from_id = ask_doc["data"]["from"]["id"].as_str().unwrap().to_string();
+
+    // 2. While `t1` temporarily runs a foreground shell (`zsh`), `manage who --json` refreshes
+    //    the hc roster. `t1` is hidden from visible agents, but MUST NOT be marked ended!
+    let t1_in_shell = json!({
+        "result": {
+            "terminals": [
+                {
+                    "address": "t1", "name": "alpha", "state": "live", "reported": true, "turn": 1,
+                    "pid": my_pid, "created_ms": 1700000001000u64, "cwd": "/tmp",
+                    "program": {"name": "codex", "pid": my_pid},
+                    "foreground": {"name": "zsh", "pid": my_pid, "cwd": "/tmp"},
+                    "status": {"app": "codex", "state": "working"},
+                    "labels": {"patmat.name": "alpha"}
+                },
+                {
+                    "address": "t2", "name": "beta", "state": "live", "reported": true, "turn": 1,
+                    "pid": 4002, "created_ms": 1700000002000u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "beta"}
+                }
+            ]
+        }
+    });
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        t1_in_shell.to_string(),
+    )
+    .unwrap();
+
+    let manage_who_out = sb
+        .cmd(&["manage", "who", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "")
+        .output()
+        .unwrap();
+    assert!(
+        manage_who_out.status.success(),
+        "manage who failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&manage_who_out.stdout),
+        String::from_utf8_lossy(&manage_who_out.stderr)
+    );
+    let manage_who_doc: Value = serde_json::from_slice(&manage_who_out.stdout).unwrap();
+    let listed = manage_who_doc["data"]["agents"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["pane_id"], "t2");
+
+    // 3. `t2` replies and `t1` returns to `codex`; `t1` must still hold `orig_from_id` and read
+    //    the reply without being orphaned by `manage who`.
+    let rep_out = sb.run_with_stdin(
+        &["reply", "--re", &ask_id, "--json"],
+        &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t2")],
+        "seam verified",
+    );
+    assert!(
+        rep_out.status.success(),
+        "reply failed: {}",
+        String::from_utf8_lossy(&rep_out.stdout)
+    );
+
+    fs::write(sb.mock_state.join("terminals.json"), both_live.to_string()).unwrap();
+    let res_out = sb
+        .cmd(&["result", &ask_id, "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(
+        res_out.status.success(),
+        "t1 must remain authorized after manage who during transient shell: {}",
+        String::from_utf8_lossy(&res_out.stdout)
+    );
+    let res_doc: Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    assert_eq!(res_doc["data"]["from"]["id"], orig_from_id);
+    assert_eq!(res_doc["data"]["reply"]["body"], "seam verified");
+
+    // 4. Confirmed exit control: once `t1` genuinely exits, `manage who` DOES mark `t1` ended.
+    let t1_exited = json!({
+        "result": {
+            "terminals": [
+                {
+                    "address": "t1", "name": "alpha", "state": "exited", "reported": true, "turn": 1,
+                    "pid": my_pid, "created_ms": 1700000001000u64, "cwd": "/tmp",
+                    "program": {"name": "codex", "pid": my_pid},
+                    "foreground": {"name": "codex", "pid": my_pid, "cwd": "/tmp"},
+                    "status": {"app": "codex", "state": "idle"},
+                    "labels": {"patmat.name": "alpha"}
+                },
+                {
+                    "address": "t2", "name": "beta", "state": "live", "reported": true, "turn": 1,
+                    "pid": 4002, "created_ms": 1700000002000u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "beta"}
+                }
+            ]
+        }
+    });
+    fs::write(sb.mock_state.join("terminals.json"), t1_exited.to_string()).unwrap();
+
+    let manage_who_after_exit = sb
+        .cmd(&["manage", "who", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "")
+        .output()
+        .unwrap();
+    assert!(manage_who_after_exit.status.success());
+
+    let store = Store::open(&sb.state_dir, 1_797_118_200_000).unwrap();
+    let ended_at: Option<i64> = store
+        .connection()
+        .query_row(
+            "SELECT ended_at FROM instances WHERE instance_id = ?1",
+            [&orig_from_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ended_at.is_some(),
+        "confirmed exited t1 must be marked ended by manage who"
+    );
+}

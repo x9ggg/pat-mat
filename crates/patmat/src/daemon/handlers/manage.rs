@@ -45,6 +45,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
+use crate::daemon::handlers::who::collect_transient_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::manage::{
     AUTH_TIMEOUT_SECS, PreparedCredentialFile, PreparedCredentialRemoval,
@@ -1179,8 +1180,8 @@ fn collect_session_agents(
     let session_lock = state.instance_locks.lock_for(&session_lock_key);
     let _session_guard = session_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let host_roster = match adapter.roster(&session, now_ms) {
-        Ok(r) => r,
+    let snapshot = match adapter.roster_snapshot(&session, now_ms) {
+        Ok(s) => s,
         Err(err) => {
             out_unavailable.push(UnavailableSessionInfo {
                 host: session.host,
@@ -1192,7 +1193,7 @@ fn collect_session_agents(
             return;
         }
     };
-    let roster = dsh::augment_roster(state, &session, host_roster);
+    let roster = dsh::augment_roster(state, &session, snapshot.agents);
 
     let (session_id, inst_by_pane) = {
         let mut store = state.store();
@@ -1213,7 +1214,18 @@ fn collect_session_agents(
             });
             return;
         };
-        let live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let preserved_panes = collect_transient_live_panes(
+            &store,
+            &sess_rec.session_id,
+            &roster,
+            &snapshot.transient_live,
+        );
+        let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        for p in &preserved_panes {
+            if !live_panes.contains(&p.as_str()) {
+                live_panes.push(p.as_str());
+            }
+        }
         let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now_ms);
         let mut map = HashMap::new();
         for a in &roster {
