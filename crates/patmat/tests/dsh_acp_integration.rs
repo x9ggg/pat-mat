@@ -36,6 +36,7 @@ struct DshSandbox {
     _root: TempDir,
     _sock_dir: TempDir,
     home: PathBuf,
+    selftest_ws: PathBuf,
     work: PathBuf,
     dsh_home: PathBuf,
     state_dir: PathBuf,
@@ -45,6 +46,7 @@ struct DshSandbox {
     write_spy_log: PathBuf,
     acp_log: PathBuf,
     daemon_child: RefCell<Option<Child>>,
+    selftest_auth: RefCell<Option<(String, String)>>,
 }
 
 impl DshSandbox {
@@ -57,12 +59,21 @@ impl DshSandbox {
         fs::set_permissions(sock_dir.path(), Permissions::from_mode(0o700)).unwrap();
 
         let home = root.path().join("home");
-        let work = root.path().join("work");
-        let dsh_home = root.path().join("dsh_home");
+        let selftest_ws = root.path().join("selftest_ws");
+        let work = selftest_ws.join("work");
+        let dsh_home = selftest_ws.join("dsh_home");
         let state_dir = root.path().join("state");
         let mock_bin = root.path().join("mock_bin");
         let mock_state = root.path().join("mock_state");
-        for d in [&home, &work, &dsh_home, &state_dir, &mock_bin, &mock_state] {
+        for d in [
+            &home,
+            &selftest_ws,
+            &work,
+            &dsh_home,
+            &state_dir,
+            &mock_bin,
+            &mock_state,
+        ] {
             fs::create_dir_all(d).unwrap();
             fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
         }
@@ -85,6 +96,7 @@ impl DshSandbox {
             _root: root,
             _sock_dir: sock_dir,
             home,
+            selftest_ws,
             work,
             dsh_home,
             state_dir,
@@ -94,7 +106,83 @@ impl DshSandbox {
             write_spy_log,
             acp_log,
             daemon_child: RefCell::new(None),
+            selftest_auth: RefCell::new(None),
         }
+    }
+
+    fn allow_test_harness_selftest(&self) {
+        let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let policy_path = self.state_dir.join("test_selftest_policy.json");
+        fs::write(
+            &policy_path,
+            serde_json::to_string_pretty(&json!({
+                "allowed_executables": [exe.to_string_lossy()],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&policy_path, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn begin_selftest_run(
+        &self,
+        run_id: &str,
+        hosts: &[&str],
+        ops: &[&str],
+        allow_existing_auth: bool,
+        ttl_ms: Option<u64>,
+    ) -> Value {
+        let mut params = json!({
+            "action": "run_begin",
+            "run_id": run_id,
+            "allowed_hosts": hosts,
+            "allowed_ops": ops,
+            "workspace_root": self.selftest_ws.to_string_lossy(),
+            "allow_existing_auth": allow_existing_auth,
+            "ttl_secs": 300,
+        });
+        if let Some(ms) = ttl_ms {
+            params["ttl_ms"] = json!(ms);
+        }
+        self.rpc_raw("selftest", "selftest", params)
+    }
+
+    fn ensure_default_selftest_run(&self) -> (String, String) {
+        if let Some(pair) = self.selftest_auth.borrow().clone() {
+            return pair;
+        }
+        self.allow_test_harness_selftest();
+        let resp = self.begin_selftest_run(
+            "st_testdefault0000000000000001",
+            &["herdr", "hc"],
+            &[
+                "register_resource",
+                "dsh_launch",
+                "dsh_prompt",
+                "dsh_events",
+                "dsh_close",
+                "dsh_list",
+                "dsh_who",
+                "dsh_audit",
+                "dsh_get_result",
+                "ask_waiter_count",
+                "observe_pending_wait",
+                "run_resources",
+                "run_end",
+            ],
+            true,
+            None,
+        );
+        assert!(
+            resp.get("error").is_none(),
+            "default F3 selftest run_begin failed: {resp}"
+        );
+        let pair = (
+            resp["result"]["run_id"].as_str().unwrap().to_string(),
+            resp["result"]["auth_token"].as_str().unwrap().to_string(),
+        );
+        *self.selftest_auth.borrow_mut() = Some(pair.clone());
+        pair
     }
 
     fn path_env(&self) -> String {
@@ -419,7 +507,7 @@ process.stdout.write("{}\n");
         panic!("isolated test daemon did not start within 5s");
     }
 
-    fn rpc(&self, client_kind: &str, method: &str, params: Value) -> Value {
+    fn rpc_raw(&self, client_kind: &str, method: &str, params: Value) -> Value {
         let stream = UnixStream::connect(&self.socket_path).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
@@ -452,7 +540,24 @@ process.stdout.write("{}\n");
         serde_json::from_str(line.trim()).unwrap()
     }
 
+    fn rpc(&self, client_kind: &str, method: &str, mut params: Value) -> Value {
+        if method == "selftest" {
+            let is_run_begin = params.get("action").and_then(Value::as_str) == Some("run_begin");
+            let has_explicit_auth =
+                params.get("run_id").is_some() || params.get("auth_token").is_some();
+            if !is_run_begin && !has_explicit_auth {
+                let (run_id, auth_token) = self.ensure_default_selftest_run();
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("run_id".into(), json!(run_id));
+                    obj.insert("auth_token".into(), json!(auth_token));
+                }
+            }
+        }
+        self.rpc_raw(client_kind, method, params)
+    }
+
     fn stop_daemon(&self) {
+        *self.selftest_auth.borrow_mut() = None;
         for _ in 0..15 {
             let out = self.cmd(&["daemon", "stop"]).output();
             if matches!(out, Ok(ref o) if o.status.success()) || !self.socket_path.exists() {
@@ -3152,6 +3257,7 @@ fn ruling_221_dsh_get_result_socket_drop_waiter_isolation_and_s4_early_reply_fai
     );
 
     // Helper to open a raw `dsh_get_result` waiting IPC stream and keep it open until dropped.
+    let (default_run_id, default_auth_token) = sb.ensure_default_selftest_run();
     let open_dsh_waiter = |pane: &str, ask_id: &str| -> UnixStream {
         let stream = UnixStream::connect(&sb.socket_path).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -3173,6 +3279,8 @@ fn ruling_221_dsh_get_result_socket_drop_waiter_isolation_and_s4_early_reply_fai
             "method": "selftest",
             "params": {
                 "action": "dsh_get_result",
+                "run_id": default_run_id,
+                "auth_token": default_auth_token,
                 "host": "herdr",
                 "endpoint": sock,
                 "pane_id": pane,
@@ -3333,9 +3441,32 @@ fn dsh_keep_on_fail_closes_all_live_acp_bindings_and_retains_zero_credentials() 
     assert_eq!(report["status"], "fail");
     let combo = &report["combinations"][0];
     assert_eq!(combo["status"], "fail");
-    assert!(
-        combo["cleanup"]["removed"].as_u64().unwrap_or(0) >= 3,
+    // F10(b) + MF-D3: `closed_bindings` is tracked separately from host `removed`; under
+    // `--keep-on-fail` all 3 ACP bindings MUST be closed (`closed_bindings == 3`), host resources
+    // retained (`removed == 0`), and `created == removed + retained.len()` MUST hold.
+    assert_eq!(
+        combo["cleanup"]["closed_bindings"].as_u64(),
+        Some(3),
         "all 3 live dsh ACP bindings MUST be closed even under --keep-on-fail: {combo}"
+    );
+    assert_eq!(
+        combo["cleanup"]["removed"].as_u64(),
+        Some(0),
+        "host resources must remain retained under --keep-on-fail (closed_bindings not mixed into removed): {combo}"
+    );
+    let created = combo["cleanup"]["created"].as_u64().unwrap();
+    let removed = combo["cleanup"]["removed"].as_u64().unwrap();
+    let retained_len = combo["cleanup"]["retained"].as_array().unwrap().len() as u64;
+    assert_eq!(
+        created,
+        removed + retained_len,
+        "F10(b) invariant created == removed + retained violated: {combo}"
+    );
+    assert!(
+        combo["cleanup"]["retained_bindings"]
+            .as_array()
+            .is_none_or(|b| b.is_empty()),
+        "zero bindings may be retained under --keep-on-fail: {combo}"
     );
     assert!(
         combo["cleanup"]["errors"]
@@ -3397,4 +3528,1153 @@ fn dsh_keep_on_fail_closes_all_live_acp_bindings_and_retains_zero_credentials() 
 
     // Clean up retained workspace after assertion.
     let _ = fs::remove_dir_all(ws_path);
+}
+
+// =============================================================================
+// Batch 1 Track A Offline Verification Tests: F3, F10(a), F10(b), F16(b), F12(b)
+// =============================================================================
+
+/// F3: A same-UID unauthorized client claiming `ClientKind::Selftest` (both an external `node`
+/// process AND an unallowlisted test binary without policy) MUST be rejected (`auth_denied`) on
+/// EVERY `Method::Selftest` op with zero host launches, zero credential reads, and zero binding
+/// mutations.
+#[test]
+fn f3_unauthorized_same_uid_client_rejected_on_all_ops_with_zero_side_effects() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, _pane_r) = seed_mock_herdr_session(&sb);
+
+    // Seed a synthetic credentials file and snapshot its metadata + mock host state BEFORE attacks.
+    let synth_root = TempDir::new().unwrap();
+    let synth_creds = write_synthetic_credentials_yaml(
+        synth_root.path(),
+        "https://platform.deepseek.com",
+        "dsh_canary_never_read_by_unauth",
+    );
+    let herdr_state_before = fs::read_to_string(sb.mock_state.join("herdr_state.json")).unwrap();
+
+    // 1. Unallowlisted Cargo test binary itself (no `test_selftest_policy.json` written) MUST get `auth_denied`!
+    for params in [
+        json!({
+            "action": "run_begin",
+            "run_id": "st_unallowlisted_test_bin",
+            "allowed_hosts": ["herdr"],
+            "allowed_ops": ["dsh_list"],
+        }),
+        json!({
+            "action": "dsh_launch",
+            "host": "herdr",
+            "session_name": "test",
+            "endpoint": sock,
+            "host_generation": host_gen,
+            "pane_id": pane_a,
+            "full_name": "spoof",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.to_string_lossy(),
+            "use_existing_auth": true,
+            "existing_auth_source_override": synth_creds.to_string_lossy(),
+        }),
+        json!({ "action": "dsh_list" }),
+        json!({ "action": "dsh_audit" }),
+    ] {
+        let resp = sb.rpc_raw("selftest", "selftest", params.clone());
+        assert_eq!(
+            resp["error"]["data"]["code"], "auth_denied",
+            "unallowlisted peer must be rejected on {params}; got {resp}"
+        );
+    }
+
+    // Even AFTER allowlisting the Cargo test harness binary, a separate same-UID `node` executable
+    // claiming `client_kind="selftest"` MUST STILL be rejected on EVERY single selftest op!
+    let (legit_run_id, legit_token) = sb.ensure_default_selftest_run();
+    let attacker_script = r#"
+const net = require("node:net");
+const sockPath = process.argv[1];
+const ops = JSON.parse(process.argv[2]);
+
+function sendOne(params) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(sockPath);
+    let buf = "";
+    let stage = 0;
+    conn.on("connect", () => {
+      conn.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "hello",
+        params: { proto: 1, client_version: "0.1.0", client_kind: "selftest" }
+      }) + "\n");
+    });
+    conn.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const idx = buf.indexOf("\n");
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (stage === 0) {
+          stage = 1;
+          conn.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "selftest",
+            params
+          }) + "\n");
+        } else {
+          conn.end();
+          resolve(msg);
+          return;
+        }
+      }
+    });
+    conn.on("error", reject);
+  });
+}
+
+(async () => {
+  const out = [];
+  for (const op of ops) {
+    out.push(await sendOne(op));
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+    let attack_ops = json!([
+        {
+            "action": "run_begin",
+            "run_id": "st_attacker_node_0001",
+            "allowed_hosts": ["herdr", "hc"],
+            "allowed_ops": ["dsh_launch", "dsh_list"],
+            "workspace_root": sb.selftest_ws.to_string_lossy(),
+            "allow_existing_auth": true
+        },
+        {
+            "action": "run_register_resource",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "endpoint": sock,
+            "host_generation": host_gen,
+            "pane_id": pane_a,
+            "kind": "herdr_pane"
+        },
+        {
+            "action": "run_resources",
+            "run_id": legit_run_id,
+            "auth_token": legit_token
+        },
+        {
+            "action": "dsh_launch",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "session_name": "test",
+            "endpoint": sock,
+            "host_generation": host_gen,
+            "pane_id": pane_a,
+            "full_name": "evil",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.to_string_lossy(),
+            "use_existing_auth": true,
+            "existing_auth_source_override": synth_creds.to_string_lossy()
+        },
+        {
+            "action": "dsh_prompt",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "hi"
+        },
+        {
+            "action": "dsh_events",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a
+        },
+        {
+            "action": "dsh_close",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a
+        },
+        {
+            "action": "dsh_list",
+            "run_id": legit_run_id,
+            "auth_token": legit_token
+        },
+        {
+            "action": "dsh_who",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a
+        },
+        {
+            "action": "dsh_audit",
+            "run_id": legit_run_id,
+            "auth_token": legit_token
+        },
+        {
+            "action": "dsh_get_result",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "ask_id": "a-00000000000000000000000000000001",
+            "wait_seconds": 0
+        },
+        {
+            "action": "ask_waiter_count",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "ask_id": "a-00000000000000000000000000000001",
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a
+        },
+        {
+            "action": "observe_pending_wait",
+            "run_id": legit_run_id,
+            "auth_token": legit_token,
+            "ask_id": "a-00000000000000000000000000000001",
+            "wait_seconds": 1,
+            "attributed_receipt_verified": true,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a
+        },
+        {
+            "action": "run_end",
+            "run_id": legit_run_id,
+            "auth_token": legit_token
+        }
+    ]);
+
+    let node_out = Command::new("node")
+        .args([
+            "-e",
+            attacker_script,
+            &sb.socket_path.to_string_lossy(),
+            &attack_ops.to_string(),
+        ])
+        .output()
+        .expect("spawn same-UID node attacker");
+    assert!(
+        node_out.status.success(),
+        "node attacker script errored: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    let replies: Vec<Value> = serde_json::from_slice(&node_out.stdout).unwrap();
+    assert_eq!(replies.len(), attack_ops.as_array().unwrap().len());
+    for (idx, rep) in replies.iter().enumerate() {
+        assert_eq!(
+            rep["error"]["data"]["code"], "auth_denied",
+            "same-UID node attacker op #{idx} MUST be rejected with auth_denied (even with stolen token!); got {rep}"
+        );
+    }
+
+    // Confirm ZERO side effects: no host mutations, no ACP spawns, no live bindings!
+    assert_eq!(
+        fs::read_to_string(sb.mock_state.join("herdr_state.json")).unwrap(),
+        herdr_state_before,
+        "rejected selftest ops must NEVER mutate host state"
+    );
+    assert!(
+        !sb.mock_state.join("hc_state.json").exists(),
+        "rejected selftest ops must NEVER launch hc"
+    );
+    assert!(
+        sb.read_acp_log().trim().is_empty(),
+        "rejected selftest ops must NEVER spawn dsh ACP"
+    );
+    let list_ok = sb.rpc("selftest", "selftest", json!({ "action": "dsh_list" }));
+    assert_eq!(list_ok["result"]["bindings"].as_array().unwrap().len(), 0);
+}
+
+/// F3: Parallel selftest isolation + expired auth + revoked auth + replaced instance + daemon
+/// restart invalidation.
+#[test]
+fn f3_parallel_selftests_isolated_and_expired_revoked_replaced_restarted_rejected() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+    sb.allow_test_harness_selftest();
+    let (sock, host_gen, pane_a, pane_b) = seed_mock_herdr_session(&sb);
+    let pane_c = "w1:p3".to_string();
+
+    let all_ops = &[
+        "register_resource",
+        "dsh_launch",
+        "dsh_prompt",
+        "dsh_events",
+        "dsh_close",
+        "dsh_list",
+        "dsh_who",
+        "dsh_audit",
+        "dsh_get_result",
+        "ask_waiter_count",
+        "observe_pending_wait",
+        "run_resources",
+        "run_end",
+    ];
+    let begin_a = sb.begin_selftest_run("st_parallel_run_a", &["herdr"], all_ops, false, None);
+    let begin_b = sb.begin_selftest_run("st_parallel_run_b", &["herdr"], all_ops, false, None);
+    let begin_c = sb.begin_selftest_run("st_parallel_run_c", &["herdr"], all_ops, false, None);
+    assert!(begin_a.get("error").is_none(), "begin_a: {begin_a}");
+    assert!(begin_b.get("error").is_none(), "begin_b: {begin_b}");
+    assert!(begin_c.get("error").is_none(), "begin_c: {begin_c}");
+    let tok_a = begin_a["result"]["auth_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_b = begin_b["result"]["auth_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_c = begin_c["result"]["auth_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Launch `dsh-a` in `run_a` (`w1:p1`), `dsh-b` in `run_b` (`w1:p2`), `dsh-c` in `run_c` (`w1:p3`).
+    let launch_in = |run_id: &str, tok: &str, pane: &str, name: &str| -> Value {
+        sb.rpc_raw(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "run_id": run_id,
+                "auth_token": tok,
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        )
+    };
+    let la = launch_in("st_parallel_run_a", &tok_a, &pane_a, "dsh-a");
+    let lb = launch_in("st_parallel_run_b", &tok_b, &pane_b, "dsh-b");
+    let lc = launch_in("st_parallel_run_c", &tok_c, &pane_c, "dsh-c");
+    assert!(la.get("error").is_none(), "launch a: {la}");
+    assert!(lb.get("error").is_none(), "launch b: {lb}");
+    assert!(lc.get("error").is_none(), "launch c: {lc}");
+
+    // 1. Two parallel runs CANNOT cross-observe, cross-prompt, cross-close, or hijack each other!
+    for cross_params in [
+        json!({ "action": "dsh_events", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b }),
+        json!({ "action": "dsh_who", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b }),
+        json!({ "action": "dsh_prompt", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b, "prompt": "cross hijack" }),
+        json!({ "action": "dsh_close", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b }),
+        json!({ "action": "dsh_get_result", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b, "ask_id": "a-00000000000000000000000000000001", "wait_seconds": 0 }),
+        json!({ "action": "ask_waiter_count", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b, "ask_id": "a-00000000000000000000000000000001" }),
+        json!({ "action": "observe_pending_wait", "run_id": "st_parallel_run_a", "auth_token": tok_a, "host": "herdr", "endpoint": sock, "pane_id": pane_b, "ask_id": "a-00000000000000000000000000000001", "wait_seconds": 1, "attributed_receipt_verified": true }),
+    ] {
+        let rep = sb.rpc_raw("selftest", "selftest", cross_params.clone());
+        assert_eq!(
+            rep["error"]["data"]["code"], "auth_denied",
+            "run_a MUST NOT cross-access run_b binding on {cross_params}; got {rep}"
+        );
+    }
+    // `run_b` cannot relaunch onto `run_a`'s active pane `w1:p1`!
+    let hijack_launch = launch_in("st_parallel_run_b", &tok_b, &pane_a, "dsh-hijack");
+    assert_eq!(hijack_launch["error"]["data"]["code"], "auth_denied");
+
+    // `dsh_list` is strictly scoped per run: `run_a` sees ONLY `w1:p1`, `run_b` sees ONLY `w1:p2`!
+    let list_a = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_list", "run_id": "st_parallel_run_a", "auth_token": tok_a }),
+    );
+    let panes_a: Vec<&str> = list_a["result"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["pane_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(panes_a, vec!["w1:p1"]);
+    let list_b = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_list", "run_id": "st_parallel_run_b", "auth_token": tok_b }),
+    );
+    let panes_b: Vec<&str> = list_b["result"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["pane_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(panes_b, vec!["w1:p2"]);
+
+    // 2. Replaced instance rejection: kill `dsh-c`, wait for eviction, rebind `w1:p3` under `run_b`;
+    //    `run_c` trying to observe/prompt/close the replacement on `w1:p3` MUST be rejected!
+    let c_pid = lc["result"]["dsh_pid"].as_u64().unwrap() as i32;
+    unsafe {
+        libc::kill(c_pid, libc::SIGKILL);
+    }
+    let evict_dl = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < evict_dl {
+        let ev = sb.rpc_raw(
+            "selftest",
+            "selftest",
+            json!({ "action": "dsh_who", "run_id": "st_parallel_run_c", "auth_token": tok_c, "host": "herdr", "endpoint": sock, "pane_id": pane_c }),
+        );
+        if ev.get("error").is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    // Close `run_c`'s dead binding cleanly (or confirm already evicted) then revoke `run_c`? No: keep
+    // `run_c` active so we prove `run_c`'s old grant CANNOT touch the new instance!
+    let _ = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_close", "run_id": "st_parallel_run_c", "auth_token": tok_c, "host": "herdr", "endpoint": sock, "pane_id": pane_c }),
+    );
+    let lb_replace = launch_in("st_parallel_run_b", &tok_b, &pane_c, "dsh-c-replacement");
+    assert!(
+        lb_replace.get("error").is_none(),
+        "replacement launch under run_b failed: {lb_replace}"
+    );
+    for stale_op in [
+        json!({ "action": "dsh_events", "run_id": "st_parallel_run_c", "auth_token": tok_c, "host": "herdr", "endpoint": sock, "pane_id": pane_c }),
+        json!({ "action": "dsh_prompt", "run_id": "st_parallel_run_c", "auth_token": tok_c, "host": "herdr", "endpoint": sock, "pane_id": pane_c, "prompt": "touch replacement" }),
+        json!({ "action": "dsh_close", "run_id": "st_parallel_run_c", "auth_token": tok_c, "host": "herdr", "endpoint": sock, "pane_id": pane_c }),
+    ] {
+        let rep = sb.rpc_raw("selftest", "selftest", stale_op.clone());
+        let code = rep["error"]["data"]["code"].as_str().unwrap_or("");
+        assert!(
+            matches!(code, "auth_denied" | "stale_instance" | "target_gone"),
+            "old run_c MUST NOT access replaced instance on {stale_op}; got {rep}"
+        );
+    }
+    // Confirm `run_b`'s replacement binding is STILL alive and untouched!
+    let repl_alive = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_events", "run_id": "st_parallel_run_b", "auth_token": tok_b, "host": "herdr", "endpoint": sock, "pane_id": pane_c }),
+    );
+    assert!(
+        repl_alive.get("error").is_none(),
+        "replacement was mutated: {repl_alive}"
+    );
+
+    // 3. Expired auth (`ttl_ms`) rejected!
+    let begin_exp = sb.begin_selftest_run(
+        "st_short_ttl_exp",
+        &["herdr"],
+        &["dsh_list"],
+        false,
+        Some(120),
+    );
+    assert!(begin_exp.get("error").is_none());
+    let tok_exp = begin_exp["result"]["auth_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    thread::sleep(Duration::from_millis(200));
+    let after_exp = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_list", "run_id": "st_short_ttl_exp", "auth_token": tok_exp }),
+    );
+    assert_eq!(after_exp["error"]["data"]["code"], "auth_denied");
+
+    // 4. Revoked auth (`run_end`) closes owned bindings and rejects subsequent calls!
+    let end_a = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_parallel_run_a", "auth_token": tok_a }),
+    );
+    assert!(end_a.get("error").is_none());
+    let after_revoke = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_list", "run_id": "st_parallel_run_a", "auth_token": tok_a }),
+    );
+    assert_eq!(after_revoke["error"]["data"]["code"], "auth_denied");
+
+    // 5. Daemon restart invalidates all previously issued run tokens!
+    sb.stop_daemon();
+    sb.start_daemon();
+    let after_restart = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_list", "run_id": "st_parallel_run_b", "auth_token": tok_b }),
+    );
+    assert_eq!(
+        after_restart["error"]["data"]["code"], "auth_denied",
+        "run token from prior daemon instance MUST be rejected after daemon restart: {after_restart}"
+    );
+}
+
+/// F10(a): Proves (1) SQLite `deliveries.evidence_json` records REAL observed delivery audit
+/// state (`pane_input_used`, `pane_input_writes`, `forbidden_pane_input_attempts`, `acp_deliveries`,
+/// `run_id`, `transport_channel`), (2) per-run audit never accumulates across runs, and (3) a
+/// forced forbidden pane-input attempt is rejected BEFORE host write-spy execution, counted by
+/// audit, and fails `selftest` with `forbidden_pane_input_detected`.
+#[test]
+fn f10a_forced_forbidden_pane_input_audit_per_run_isolation_and_sqlite_evidence() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+    sb.allow_test_harness_selftest();
+    let (sock, host_gen, pane_a, pane_r) = seed_mock_herdr_session(&sb);
+
+    let ops = &[
+        "dsh_launch",
+        "dsh_prompt",
+        "dsh_events",
+        "dsh_close",
+        "dsh_audit",
+        "run_end",
+    ];
+    let b1 = sb.begin_selftest_run("st_f10a_iso_1", &["herdr"], ops, false, None);
+    let b2 = sb.begin_selftest_run("st_f10a_iso_2", &["herdr"], ops, false, None);
+    let tok1 = b1["result"]["auth_token"].as_str().unwrap().to_string();
+    let tok2 = b2["result"]["auth_token"].as_str().unwrap().to_string();
+
+    for (pane, name) in [(&pane_a, "dsh-a"), (&pane_r, "dsh-r")] {
+        let r = sb.rpc_raw(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "run_id": "st_f10a_iso_1",
+                "auth_token": tok1,
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane,
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(r.get("error").is_none(), "launch {name}: {r}");
+    }
+
+    // Deliver a real ask -> reply over ACP under `st_f10a_iso_1`.
+    let ask_res = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_prompt",
+            "run_id": "st_f10a_iso_1",
+            "auth_token": tok1,
+            "host": "herdr",
+            "endpoint": sock,
+            "pane_id": pane_a,
+            "prompt": "DIRECTIVE:ASK to=dsh-r subject=f10a-check body=REPLY_TOKEN:TOK_F10A_SQL",
+            "wait_complete": true,
+            "timeout_secs": 15,
+        }),
+    );
+    assert!(ask_res.get("error").is_none(), "ask failed: {ask_res}");
+
+    // 1. Query real SQLite `deliveries.evidence_json` and verify observed audit fields!
+    let db_path = sb.state_dir.join("state.sqlite3");
+    let sql_out = Command::new("sqlite3")
+        .args([
+            db_path.to_str().unwrap(),
+            "SELECT evidence_json FROM deliveries WHERE message_kind = 'ask' ORDER BY started_at DESC LIMIT 1;",
+        ])
+        .output()
+        .expect("query sqlite3 deliveries");
+    assert!(sql_out.status.success());
+    let ev_str = String::from_utf8_lossy(&sql_out.stdout);
+    let ev: Value = serde_json::from_str(ev_str.trim())
+        .unwrap_or_else(|e| panic!("invalid evidence_json ({e}): {ev_str}"));
+    assert_eq!(ev["pane_input_used"], false);
+    assert_eq!(ev["pane_input_writes"], 0);
+    assert_eq!(ev["forbidden_pane_input_attempts"], 0);
+    assert!(ev["acp_deliveries"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(ev["run_id"], "st_f10a_iso_1");
+    assert_eq!(ev["transport_channel"], "dsh_acp");
+
+    // 2. Per-run audit isolation: `run_1` has `acp_deliveries >= 1`, while `run_2` MUST be 0!
+    let audit1 = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_audit", "run_id": "st_f10a_iso_1", "auth_token": tok1 }),
+    );
+    assert!(audit1["result"]["acp_deliveries"].as_u64().unwrap() >= 1);
+    assert_eq!(audit1["result"]["pane_input_writes"], 0);
+    assert_eq!(audit1["result"]["forbidden_pane_input_attempts"], 0);
+
+    let audit2 = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "dsh_audit", "run_id": "st_f10a_iso_2", "auth_token": tok2 }),
+    );
+    assert_eq!(audit2["result"]["acp_deliveries"], 0);
+    assert_eq!(audit2["result"]["pane_input_writes"], 0);
+    assert_eq!(audit2["result"]["forbidden_pane_input_attempts"], 0);
+
+    // Cleanly close `run_1` before running the end-to-end forced forbidden pane-input test.
+    let _ = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_f10a_iso_1", "auth_token": tok1 }),
+    );
+    let _ = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_f10a_iso_2", "auth_token": tok2 }),
+    );
+
+    // 3. Inject `force_pane_input_attempt` via `test_dsh_fault.json` and run `selftest --client dsh`:
+    //    - Intercepted BEFORE mock herdr write-spy (`pane_write_count() == 0`).
+    //    - Audit counts `forbidden_pane_input_attempts >= 1` (`pane_input_writes == 0`).
+    //    - `selftest` FAILS with `forbidden_pane_input_detected`!
+    let fault_path = sb.state_dir.join("test_dsh_fault.json");
+    fs::write(
+        &fault_path,
+        serde_json::to_string(&json!({ "force_pane_input_attempt": true })).unwrap(),
+    )
+    .unwrap();
+    let out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "dsh", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_FAKE_AUTH", "1")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "5")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&fault_path);
+    assert_eq!(
+        out.status.code(),
+        Some(13),
+        "forced forbidden pane-input attempt must fail selftest; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "fail");
+    let combo = &report["combinations"][0];
+    assert_eq!(combo["status"], "fail");
+    assert_eq!(combo["reason_code"], "forbidden_pane_input_detected");
+    assert_eq!(
+        sb.pane_write_count(),
+        0,
+        "forbidden pane-input attempt MUST be rejected before host write-spy executes!"
+    );
+}
+
+/// F10(b): Comprehensive offline fault-injection matrix for mid-launch cleanup, IPC drop recovery,
+/// close failure retention, replacement-instance protection, and strict `created = removed + retained`
+/// resource accounting separated from `closed_bindings`.
+#[test]
+fn f10b_mid_launch_fault_injection_ipc_drop_close_failures_and_resource_accounting() {
+    let sb = DshSandbox::new();
+    sb.install_mock_hc();
+    sb.start_daemon();
+    sb.allow_test_harness_selftest();
+
+    let hc_xdg = TempDir::new().unwrap();
+    let xdg_run = hc_xdg.path().join("r");
+    let xdg_state = hc_xdg.path().join("s");
+    let xdg_cfg = hc_xdg.path().join("c");
+    for d in [&xdg_run, &xdg_state, &xdg_cfg] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
+    }
+    let hc_start = Command::new(sb.mock_bin.join("hc"))
+        .args(["server", "start", "--json"])
+        .env("PATH", sb.path_env())
+        .env("MOCK_STATE", &sb.mock_state)
+        .env("HC_SESSION", "patmat-selftest-f10b")
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .output()
+        .unwrap();
+    assert!(hc_start.status.success());
+    let hc_sock = xdg_run.join("herdr-core/patmat-selftest-f10b.sock");
+    use std::os::unix::fs::MetadataExt;
+    let hc_meta = fs::metadata(&hc_sock).unwrap();
+    let hc_gen = format!("sock:{}:{}", hc_meta.dev(), hc_meta.ino());
+
+    let read_hc_term_count = || -> usize {
+        let raw = fs::read_to_string(sb.mock_state.join("hc_state.json")).unwrap_or_default();
+        let v: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        v["terms"].as_object().map(|m| m.len()).unwrap_or(0)
+    };
+
+    let ops = &[
+        "dsh_launch",
+        "dsh_close",
+        "dsh_list",
+        "run_resources",
+        "run_end",
+    ];
+    let begin = sb.begin_selftest_run("st_f10b_faults_01", &["hc"], ops, false, None);
+    assert!(begin.get("error").is_none(), "begin: {begin}");
+    let tok = begin["result"]["auth_token"].as_str().unwrap().to_string();
+
+    let fault_path = sb.state_dir.join("test_dsh_fault.json");
+    let sleep_bridge = sb.mock_bin.join("sleep_bridge_wrapper");
+    fs::write(&sleep_bridge, "#!/bin/sh\nsleep 30\n").unwrap();
+    fs::set_permissions(&sleep_bridge, Permissions::from_mode(0o755)).unwrap();
+
+    let launch_hc = |name: &str, patmat_override: &std::path::Path| -> Value {
+        sb.rpc_raw(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "run_id": "st_f10b_faults_01",
+                "auth_token": tok,
+                "host": "hc",
+                "session_name": "patmat-selftest-f10b",
+                "endpoint": hc_sock.to_string_lossy(),
+                "host_generation": hc_gen,
+                "hc_core_id": "core-mock-1",
+                "full_name": name,
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": sb.dsh_home.join(name).to_string_lossy(),
+                "patmat_bin": patmat_override.to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+                "hc_session": "patmat-selftest-f10b",
+                "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+                "hc_xdg_state_home": xdg_state.to_string_lossy(),
+                "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+            }),
+        )
+    };
+
+    // 1. `hc run` succeeds then attach timeout (`attach_timeout_ms: 250` + non-connecting bridge):
+    fs::write(
+        &fault_path,
+        serde_json::to_string(&json!({ "attach_timeout_ms": 250 })).unwrap(),
+    )
+    .unwrap();
+    let r_timeout = launch_hc("f10b-timeout", &sleep_bridge);
+    assert!(
+        r_timeout.get("error").is_some(),
+        "attach timeout must fail launch: {r_timeout}"
+    );
+    assert_eq!(
+        read_hc_term_count(),
+        0,
+        "HcTerminalLaunchGuard MUST remove hc_terminal on attach timeout!"
+    );
+
+    // 2-5. Handshake, ACP initialize, ACP session/new, and binding publish failures MUST ALL
+    //      immediately clean up the newly created `hc_terminal` and leave 0 leaked bindings/terminals!
+    for stage in [
+        "handshake",
+        "acp_initialize",
+        "acp_session_new",
+        "publish_binding",
+    ] {
+        fs::write(
+            &fault_path,
+            serde_json::to_string(&json!({ "fail_stage": stage })).unwrap(),
+        )
+        .unwrap();
+        let r = launch_hc(&format!("f10b-{stage}"), &bin_path());
+        assert!(
+            r.get("error").is_some(),
+            "fail_stage={stage} must fail launch: {r}"
+        );
+        assert_eq!(
+            read_hc_term_count(),
+            0,
+            "fail_stage={stage} MUST leave 0 leaked hc_terminals!"
+        );
+    }
+    let _ = fs::remove_file(&fault_path);
+
+    // Verify `run_resources` recorded all 5 mid-launch failures as `cleaned_on_launch_failure`!
+    let res_after_faults = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_resources", "run_id": "st_f10b_faults_01", "auth_token": tok }),
+    );
+    let cleaned_count = res_after_faults["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["state"] == "cleaned_on_launch_failure")
+        .count();
+    assert_eq!(
+        cleaned_count, 5,
+        "all 5 failed launches must be accounted as cleaned_on_launch_failure: {res_after_faults}"
+    );
+
+    // 6. Replaced host instance / core generation mismatch before close MUST refuse (`stale_instance`)
+    //    and NOT kill or evict the replacement!
+    let ok_launch = launch_hc("f10b-replace", &bin_path());
+    assert!(ok_launch.get("error").is_none(), "ok_launch: {ok_launch}");
+    let launched_pane = ok_launch["result"]["pane_id"].as_str().unwrap().to_string();
+    let launched_inst = ok_launch["result"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wrong `expected_instance_id` refused!
+    let bad_inst_close = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_f10b_faults_01",
+            "auth_token": tok,
+            "host": "hc",
+            "endpoint": hc_sock.to_string_lossy(),
+            "pane_id": launched_pane,
+            "expected_instance_id": "i_wrong_replacement",
+            "expected_host_generation": hc_gen,
+        }),
+    );
+    assert_eq!(bad_inst_close["error"]["data"]["code"], "stale_instance");
+
+    // Mutate `coreId` in `hc_state.json` -> `dsh_close` detects replaced hc core and refuses (`stale_instance`)!
+    {
+        let p = sb.mock_state.join("hc_state.json");
+        let mut db: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        db["coreId"] = json!("core-mock-REPLACED");
+        fs::write(&p, serde_json::to_string_pretty(&db).unwrap()).unwrap();
+    }
+    let replaced_core_close = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_f10b_faults_01",
+            "auth_token": tok,
+            "host": "hc",
+            "endpoint": hc_sock.to_string_lossy(),
+            "pane_id": launched_pane,
+            "expected_instance_id": launched_inst,
+            "expected_host_generation": hc_gen,
+        }),
+    );
+    assert_eq!(
+        replaced_core_close["error"]["data"]["code"], "stale_instance",
+        "replaced hc core generation must refuse close: {replaced_core_close}"
+    );
+    // Restore original `coreId` and close cleanly so we don't leak into the next sub-test!
+    {
+        let p = sb.mock_state.join("hc_state.json");
+        let mut db: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        db["coreId"] = json!("core-mock-1");
+        fs::write(&p, serde_json::to_string_pretty(&db).unwrap()).unwrap();
+    }
+    let good_close = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_f10b_faults_01",
+            "auth_token": tok,
+            "host": "hc",
+            "endpoint": hc_sock.to_string_lossy(),
+            "pane_id": launched_pane,
+            "expected_instance_id": launched_inst,
+            "expected_host_generation": hc_gen,
+        }),
+    );
+    assert_eq!(good_close["result"]["closed"], true);
+    let _ = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_f10b_faults_01", "auth_token": tok }),
+    );
+    // Remove leftover mock hc_terminal from `hc_state.json` before end-to-end selftest checks.
+    let _ = Command::new(sb.mock_bin.join("hc"))
+        .args(["rm", &launched_pane])
+        .env("PATH", sb.path_env())
+        .env("MOCK_STATE", &sb.mock_state)
+        .env("HC_SESSION", "patmat-selftest-f10b")
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .status();
+    assert_eq!(read_hc_term_count(), 0);
+
+    // 7. IPC drop AFTER binding publish (`drop_ipc_after_publish: true`) during real `selftest`:
+    //    `selftest` MUST recover ownership via `run_resources`, close the binding (`closed_bindings == 1`),
+    //    clean `hc_terminal` + `hc_core`, and satisfy `created == removed + retained.len()`!
+    fs::write(
+        &fault_path,
+        serde_json::to_string(&json!({ "drop_ipc_after_publish": true })).unwrap(),
+    )
+    .unwrap();
+    let drop_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&fault_path);
+    assert_eq!(
+        drop_out.status.code(),
+        Some(13),
+        "IPC drop after publish must fail probe; stdout={} stderr={}",
+        String::from_utf8_lossy(&drop_out.stdout),
+        String::from_utf8_lossy(&drop_out.stderr)
+    );
+    let drop_rep: Value = serde_json::from_slice(&drop_out.stdout).unwrap();
+    let drop_clean = &drop_rep["combinations"][0]["cleanup"];
+    assert_eq!(
+        drop_clean["closed_bindings"].as_u64(),
+        Some(1),
+        "selftest MUST recover & close the binding published before IPC drop: {drop_clean}"
+    );
+    assert_eq!(
+        drop_clean["created"].as_u64().unwrap(),
+        drop_clean["removed"].as_u64().unwrap()
+            + drop_clean["retained"].as_array().unwrap().len() as u64,
+        "F10(b) accounting created == removed + retained violated after IPC drop: {drop_clean}"
+    );
+    assert_eq!(
+        drop_clean["retained"].as_array().unwrap().len(),
+        0,
+        "recovered hc_terminal + hc_core must be cleaned cleanly: {drop_clean}"
+    );
+    assert_eq!(
+        read_hc_term_count(),
+        0,
+        "ZERO hc_terminals may leak after IPC drop recovery!"
+    );
+
+    // 8. `dsh_close` returns `closed=false` (`close_returns_false: true`):
+    //    MUST NOT drop the binding from tracking, MUST report `retained_bindings` + cleanup error!
+    fs::write(
+        &fault_path,
+        serde_json::to_string(&json!({ "close_returns_false": true })).unwrap(),
+    )
+    .unwrap();
+    let false_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&fault_path);
+    assert_eq!(false_out.status.code(), Some(13));
+    let false_rep: Value = serde_json::from_slice(&false_out.stdout).unwrap();
+    let false_combo = &false_rep["combinations"][0];
+    assert_eq!(false_combo["status"], "fail");
+    assert!(
+        !false_combo["cleanup"]["retained_bindings"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .is_empty(),
+        "failed close (closed=false) MUST retain binding in retained_bindings: {false_combo}"
+    );
+    assert!(
+        !false_combo["cleanup"]["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "failed close (closed=false) MUST surface cleanup error: {false_combo}"
+    );
+
+    // 9. Normal passing `hc` + `dsh` selftest: verify `created == removed + retained.len()`,
+    //    `closed_bindings == 3`, `retained == []`, `errors == []`, and 0 leaked terminals!
+    let pass_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+        ])
+        .env("PATMAT_SELFTEST_DSH_FAKE_AUTH", "1")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "25")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "normal hc+dsh selftest must pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_rep: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    let pass_clean = &pass_rep["combinations"][0]["cleanup"];
+    assert_eq!(pass_clean["closed_bindings"], 3);
+    assert_eq!(pass_clean["created"], 4); // 1 hc_core + 3 hc_terminals
+    assert_eq!(pass_clean["removed"], 4);
+    assert_eq!(pass_clean["retained"].as_array().unwrap().len(), 0);
+    assert_eq!(pass_clean["errors"].as_array().unwrap().len(), 0);
+    assert_eq!(read_hc_term_count(), 0);
+
+    // 10. Connection failure during `dsh_close` (daemon stopped mid-run): MUST fail cleanly (never
+    //     counted as target exited)!
+    let b_conn = sb.begin_selftest_run("st_f10b_conn_fail", &["hc"], &["dsh_close"], false, None);
+    let tok_conn = b_conn["result"]["auth_token"].as_str().unwrap().to_string();
+    sb.stop_daemon();
+    assert!(
+        UnixStream::connect(&sb.socket_path).is_err(),
+        "daemon must be stopped for connection-failure check"
+    );
+    // Restarting daemon confirms prior token is also rejected rather than treated as target_gone.
+    sb.start_daemon();
+    let after_conn_drop = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_f10b_conn_fail",
+            "auth_token": tok_conn,
+            "host": "hc",
+            "endpoint": hc_sock.to_string_lossy(),
+            "pane_id": "t1",
+        }),
+    );
+    assert_eq!(after_conn_drop["error"]["data"]["code"], "auth_denied");
+}
+
+/// F16(b) ACP native approval event + F12(b) build-time revision & binary identity in `selftest --json`.
+#[test]
+fn f16b_acp_approval_block_and_f12b_build_revision_in_dsh_selftest() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+
+    // Install a thin Node stdin-rewriting wrapper around `fake_acp_peer.mjs` that converts the S1
+    // prompt into `DIRECTIVE:PERMISSION` (triggering a genuine ACP `session/request_permission` ->
+    // `BlockedApproval` without touching shared fixtures!) and counts prompts so we prove S1 early-stop!
+    let prompt_count_file = sb.mock_state.join("s1_approval_prompt_count.log");
+    let shim_path = sb.mock_bin.join("dsh_approval_shim.mjs");
+    let peer = fixture_peer_path();
+    let shim_js = format!(
+        r#"import {{ spawn }} from "node:child_process";
+import fs from "node:fs";
+import readline from "node:readline";
+
+const countFile = {};
+const child = spawn(process.execPath, [{}, ...process.argv.slice(2)], {{
+  stdio: ["pipe", "inherit", "inherit"],
+  env: process.env,
+}});
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  try {{
+    const msg = JSON.parse(line);
+    if (msg.method === "session/prompt" && msg.params && Array.isArray(msg.params.prompt)) {{
+      fs.appendFileSync(countFile, "prompt\n");
+      const text = msg.params.prompt.map((b) => b.text || "").join("\n");
+      if (text.includes("Patmat selftest S1")) {{
+        msg.params.prompt = [{{ type: "text", text: "DIRECTIVE:PERMISSION" }}];
+        child.stdin.write(JSON.stringify(msg) + "\n");
+        return;
+      }}
+    }}
+  }} catch {{}}
+  child.stdin.write(line + "\n");
+}});
+rl.on("close", () => child.stdin.end());
+child.on("exit", (code) => process.exit(code ?? 0));
+"#,
+        serde_json::to_string(&prompt_count_file.to_string_lossy()).unwrap(),
+        serde_json::to_string(&peer.to_string_lossy()).unwrap(),
+    );
+    fs::write(&shim_path, shim_js).unwrap();
+    let fake_dsh = sb.mock_bin.join("dsh");
+    fs::write(
+        &fake_dsh,
+        format!(
+            "#!/bin/sh\nexport FAKE_ACP_LOG={}\nexec node {} \"$@\"\n",
+            sh_quote(&sb.acp_log.to_string_lossy()),
+            sh_quote(&shim_path.to_string_lossy()),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_dsh, Permissions::from_mode(0o755)).unwrap();
+
+    // Run `selftest` from a non-git temp directory so F12(b) proves build-time revision works
+    // WITHOUT runtime `git rev-parse HEAD`!
+    let non_git_cwd = TempDir::new().unwrap();
+    let out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "dsh", "--yes", "--json",
+        ])
+        .current_dir(non_git_cwd.path())
+        .env("PATMAT_SELFTEST_DSH_FAKE_AUTH", "1")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "5")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(13),
+        "ACP approval block must exit 13; stdout={stdout_str} stderr={stderr_str}"
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "unverified");
+    assert_eq!(report["block_reason"], "awaiting_approval");
+
+    // F12(b): BOTH client and daemon build revisions + binary identities MUST be recorded!
+    let client_rev = report["client_build_revision"]
+        .as_str()
+        .expect("client_build_revision present");
+    let daemon_rev = report["daemon_build_revision"]
+        .as_str()
+        .expect("daemon_build_revision present");
+    assert!(!client_rev.is_empty());
+    assert_eq!(client_rev, daemon_rev);
+    assert_eq!(
+        report["client_binary_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(
+        report["daemon_binary_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+    assert!(report["client_executable"].as_str().is_some());
+    assert!(report["daemon_executable"].as_str().is_some());
+
+    // F16(b): Preserves `status: "unverified"`, `reason_code: "blocked"`, adds structured
+    // `block_reason: "awaiting_approval"`, and early-stops S1 so S2/S3/S4 NEVER send paid prompts!
+    let combo = &report["combinations"][0];
+    assert_eq!(combo["status"], "unverified");
+    assert_eq!(combo["reason_code"], "blocked");
+    assert_eq!(combo["block_reason"], "awaiting_approval");
+    let scs = combo["scenarios"].as_array().unwrap();
+    assert_eq!(scs.len(), 4);
+    assert_eq!(scs[0]["name"], "round_trip_initiate");
+    assert_eq!(scs[0]["status"], "unverified");
+    assert_eq!(scs[0]["reason_code"], "blocked");
+    assert_eq!(scs[0]["block_reason"], "awaiting_approval");
+    for later in &scs[1..] {
+        assert_eq!(later["status"], "unverified");
+        assert_eq!(later["reason_code"], "blocked");
+        assert_eq!(later["block_reason"], "awaiting_approval");
+        assert_eq!(later["duration_ms"], 0);
+    }
+    let prompt_count = fs::read_to_string(&prompt_count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        prompt_count, 1,
+        "S1 blocked early-stop MUST prevent paid S2/S3/S4 prompts (saw {prompt_count} prompts)"
+    );
+    assert_eq!(sb.pane_write_count(), 0);
 }

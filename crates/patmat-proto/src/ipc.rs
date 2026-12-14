@@ -251,6 +251,12 @@ pub struct HelloResult {
     pub daemon_id: String,
     pub pid: u32,
     pub max_frame_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_binary_sha256: Option<String>,
 }
 
 /// Parameters of every ordinary collaboration request: optional mutation `operation_id`, the caller's
@@ -1022,5 +1028,38 @@ mod tests {
                 tty_path: None
             }
         ));
+    }
+
+    #[test]
+    fn hello_result_defaults_build_revision_and_identity_fields() {
+        let legacy: HelloResult = serde_json::from_str(
+            r#"{
+                "proto": 1,
+                "daemon_version": "0.1.0",
+                "schema_version": 1,
+                "daemon_id": "d_test",
+                "pid": 42,
+                "max_frame_bytes": 1048576
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.build_revision, None);
+        assert_eq!(legacy.daemon_executable, None);
+        assert_eq!(legacy.daemon_binary_sha256, None);
+
+        let populated = HelloResult {
+            proto: 1,
+            daemon_version: "0.1.0".into(),
+            schema_version: 1,
+            daemon_id: "d_test".into(),
+            pid: 42,
+            max_frame_bytes: 1_048_576,
+            build_revision: Some("abc1234".into()),
+            daemon_executable: Some("/usr/local/bin/patmat-rs".into()),
+            daemon_binary_sha256: Some("deadbeef".into()),
+        };
+        let encoded = serde_json::to_string(&populated).unwrap();
+        let roundtrip: HelloResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, populated);
     }
 }

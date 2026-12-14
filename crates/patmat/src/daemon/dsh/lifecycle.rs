@@ -45,6 +45,11 @@ use crate::daemon::dsh::acp::{
     AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot, AcpTurnOutcome,
     select_deepseek_account_model_value, verify_selected_model_current_value,
 };
+pub use crate::daemon::dsh::auth::{
+    BoundInstanceGrant, DshDeliveryAudit, LaunchResourceState, ObservedInstanceAudit, SelftestOp,
+    SelftestRunBeginRequest, SelftestRunBeginResult, SelftestRunRegistry,
+    SelftestRunResourcesResult, VerifiedSelftestPeer,
+};
 use crate::daemon::dsh::binding::{
     BindingKey, DshHostBinding, LiveHostProbe, build_ordinary_mcp_server_spec, normalize_endpoint,
     parse_herdr_process_info, validate_dsh_launch_argv, verify_host_terminal_probe,
@@ -52,6 +57,92 @@ use crate::daemon::dsh::binding::{
 };
 use crate::daemon::state::DaemonState;
 use crate::sys::{now_utc_ms, random_16, verify_peer_credentials};
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Default, Deserialize)]
+struct TestDshFaultConfig {
+    #[serde(default)]
+    attach_timeout_ms: Option<u64>,
+    #[serde(default)]
+    fail_stage: Option<String>,
+    #[serde(default)]
+    force_pane_input_attempt: bool,
+    #[serde(default)]
+    close_returns_false: bool,
+}
+
+#[cfg(feature = "test-support")]
+fn read_test_dsh_fault(state_dir: &Path) -> Option<TestDshFaultConfig> {
+    let p = state_dir.join("test_dsh_fault.json");
+    let raw = fs::read_to_string(p).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn test_fault_force_pane_input_attempt(state_dir: &Path) -> bool {
+    read_test_dsh_fault(state_dir).is_some_and(|c| c.force_pane_input_attempt)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn consume_test_fault_drop_ipc_after_publish(state_dir: &Path) -> bool {
+    let p = state_dir.join("test_dsh_fault.json");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return false;
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if val.get("drop_ipc_after_publish").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("drop_ipc_after_publish".into(), Value::Bool(false));
+    }
+    let _ = fs::write(&p, serde_json::to_string(&val).unwrap_or_default());
+    true
+}
+
+#[cfg(feature = "test-support")]
+fn effective_attach_accept_timeout(state: &DaemonState) -> Duration {
+    if state.paths.test_mode {
+        if let Some(ms) =
+            read_test_dsh_fault(&state.paths.state_dir).and_then(|c| c.attach_timeout_ms)
+        {
+            return Duration::from_millis(ms.clamp(25, 20_000));
+        }
+    }
+    ATTACH_ACCEPT_TIMEOUT
+}
+
+#[cfg(not(feature = "test-support"))]
+fn effective_attach_accept_timeout(_state: &DaemonState) -> Duration {
+    ATTACH_ACCEPT_TIMEOUT
+}
+
+#[cfg(feature = "test-support")]
+fn test_fault_fail_stage(state: &DaemonState, stage: &str) -> bool {
+    state.paths.test_mode
+        && read_test_dsh_fault(&state.paths.state_dir)
+            .and_then(|c| c.fail_stage)
+            .as_deref()
+            == Some(stage)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_fault_fail_stage(_state: &DaemonState, _stage: &str) -> bool {
+    false
+}
+
+#[cfg(feature = "test-support")]
+fn test_fault_close_returns_false(state: &DaemonState) -> bool {
+    state.paths.test_mode
+        && read_test_dsh_fault(&state.paths.state_dir).is_some_and(|c| c.close_returns_false)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_fault_close_returns_false(_state: &DaemonState) -> bool {
+    false
+}
 
 const ATTACH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -112,16 +203,6 @@ fn zeroize_string(s: &mut String) {
     s.clear();
 }
 
-/// Real delivery-path proof audit for `dsh` (Codex ruling #184 §1B: `pane_input_writes == 0`
-/// backed by actual delivery counters rather than hardcoded text).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DshDeliveryAudit {
-    /// Count of ACP `session/prompt` deliveries actually dispatched onto the ACP transport
-    /// (excluding pre-write `Busy`/closed rejections).
-    pub acp_deliveries: u64,
-    pub pane_input_writes: u64,
-}
-
 type PublishBoundSessionResult =
     Result<(DshHostBinding, Option<Arc<ManagedDshSession>>), Box<(AcpClient, PatmatError)>>;
 
@@ -129,6 +210,12 @@ type PublishBoundSessionResult =
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DshLaunchRequest {
+    /// Authenticated selftest run ID (F3: required for `Method::Selftest` IPC calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Short-lived selftest run authorization token (F3: redacted in Debug, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
     pub host: HostKind,
     pub session_name: String,
     pub endpoint: String,
@@ -177,6 +264,8 @@ pub struct DshLaunchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_core_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_xdg_runtime_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_xdg_state_home: Option<String>,
@@ -187,6 +276,11 @@ pub struct DshLaunchRequest {
 impl fmt::Debug for DshLaunchRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DshLaunchRequest")
+            .field("run_id", &self.run_id)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("host", &self.host)
             .field("session_name", &self.session_name)
             .field("endpoint", &self.endpoint)
@@ -210,6 +304,7 @@ impl fmt::Debug for DshLaunchRequest {
             )
             .field("dsh_bin_override", &self.dsh_bin_override)
             .field("hc_session", &self.hc_session)
+            .field("hc_core_id", &self.hc_core_id)
             .finish()
     }
 }
@@ -217,10 +312,14 @@ impl fmt::Debug for DshLaunchRequest {
 /// Summary returned after attaching and binding a live `dsh --profile acp` instance.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DshSessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub host: HostKind,
     pub session_name: String,
     pub endpoint: String,
     pub host_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
     pub workspace_session_id: String,
     pub pane_id: String,
     pub full_name: String,
@@ -239,6 +338,8 @@ pub struct DshSessionSummary {
     pub auth_mode: String,
     #[serde(default)]
     pub pane_input_writes: u64,
+    #[serde(default)]
+    pub forbidden_pane_input_attempts: u64,
     pub agent_name: Option<String>,
     pub agent_version: Option<String>,
 }
@@ -352,6 +453,10 @@ pub struct ManagedDshSession {
     pub reply_queue: Arc<DshReplyQueue>,
     /// Optional isolated `hc` XDG overrides remembered so re-verification probes hit the same core.
     pub hc_env: Vec<(String, String)>,
+    /// Authenticated selftest `run_id` that launched & owns this binding (F3 + F10a).
+    pub owner_run_id: Option<String>,
+    /// Verified `hc` core generation ID (for replacement-safe close checks, F10b).
+    pub core_id: Option<String>,
 }
 
 impl ManagedDshSession {
@@ -394,15 +499,27 @@ impl ManagedDshSession {
     }
 }
 
-/// Daemon-wide registry of live host-bound `dsh --profile acp` instances.
+/// Outcome of verified `close_binding_checked` (F10b).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DshCloseOutcome {
+    pub closed: bool,
+    /// `"closed"` or `"already_gone"`.
+    pub status: String,
+    /// Explicitly true ONLY when the exact owned target was closed or verified gone.
+    pub target_gone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+}
+
+/// Daemon-wide registry of live host-bound `dsh --profile acp` instances, authenticated selftest
+/// run contexts (F3), per-run resource ownership (F10b), and real delivery audit (F10a).
 pub struct DshManager {
     sessions: Mutex<HashMap<BindingKey, Arc<ManagedDshSession>>>,
     next_transport_gen: AtomicU64,
     /// Shared host subprocess concurrency limiter (Q1 cap 16; MF-17).
     subprocess_limiter: Arc<SubprocessLimiter>,
-    /// Real delivery-path proof counters (Codex ruling #184 §1B).
-    acp_deliveries: AtomicU64,
-    pane_input_writes: AtomicU64,
+    /// In-memory authenticated selftest run contexts, per-run resources, and delivery audit.
+    runs: Mutex<SelftestRunRegistry>,
 }
 
 impl Default for DshManager {
@@ -421,16 +538,221 @@ impl DshManager {
             sessions: Mutex::new(HashMap::new()),
             next_transport_gen: AtomicU64::new(1),
             subprocess_limiter,
-            acp_deliveries: AtomicU64::new(0),
-            pane_input_writes: AtomicU64::new(0),
+            runs: Mutex::new(SelftestRunRegistry::default()),
         }
     }
 
-    pub fn delivery_audit(&self) -> DshDeliveryAudit {
-        DshDeliveryAudit {
-            acp_deliveries: self.acp_deliveries.load(Ordering::SeqCst),
-            pane_input_writes: self.pane_input_writes.load(Ordering::SeqCst),
+    pub fn delivery_audit_for_run(&self, run_id: &str) -> Option<DshDeliveryAudit> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audit_for_run(run_id)
+    }
+
+    pub fn is_known_dsh_instance(&self, instance_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_known_dsh_instance(instance_id)
+    }
+
+    pub fn record_forbidden_pane_input_attempt(
+        &self,
+        instance_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) {
+        let mut reg = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = reg.owner_run_for_target(instance_id, host, endpoint, pane_id);
+        reg.record_forbidden_pane_input_attempt(
+            owner.as_deref(),
+            host,
+            endpoint,
+            pane_id,
+            instance_id,
+        );
+    }
+
+    #[allow(dead_code)]
+    pub fn record_dsh_pane_input_write(
+        &self,
+        run_id: Option<&str>,
+        instance_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) {
+        let mut reg = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = run_id
+            .map(str::to_string)
+            .or_else(|| reg.owner_run_for_target(instance_id, host, endpoint, pane_id));
+        reg.record_dsh_pane_input_write(resolved.as_deref(), host, endpoint, pane_id, instance_id);
+    }
+
+    pub fn observed_audit_for(&self, run_id: Option<&str>) -> ObservedInstanceAudit {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observed_audit_for(run_id)
+    }
+
+    #[cfg(test)]
+    pub fn record_bound_instance_for_test(&self, run_id: &str, binding: &DshHostBinding) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_bound_instance(run_id, binding, None);
+    }
+
+    pub fn begin_selftest_run(
+        &self,
+        state: &DaemonState,
+        peer: VerifiedSelftestPeer,
+        req: SelftestRunBeginRequest,
+    ) -> Result<SelftestRunBeginResult, PatmatError> {
+        self.prune_inactive_runs(state);
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_run(state, peer, req)
+    }
+
+    pub fn authorize_selftest_op(
+        &self,
+        state: &DaemonState,
+        run_id: Option<&str>,
+        auth_token: Option<&str>,
+        peer: &VerifiedSelftestPeer,
+        op: SelftestOp,
+    ) -> Result<String, PatmatError> {
+        self.prune_inactive_runs(state);
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .authorize_op(run_id, auth_token, peer, op, now_utc_ms())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_selftest_resource(
+        &self,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        host_generation: &str,
+        core_id: Option<String>,
+        pane_id: &str,
+        kind: &str,
+    ) -> Result<(), PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_resource(
+                run_id,
+                host,
+                endpoint,
+                host_generation,
+                core_id,
+                pane_id,
+                kind,
+                now_utc_ms(),
+            )
+    }
+
+    pub fn run_resources(&self, run_id: &str) -> Option<SelftestRunResourcesResult> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resources_for_run(run_id)
+    }
+
+    pub fn require_owned_binding(
+        &self,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) -> Result<BoundInstanceGrant, PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .require_owned_binding(run_id, host, endpoint, pane_id)
+    }
+
+    pub fn require_owned_ordinary_pane(
+        &self,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) -> Result<(), PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .require_owned_ordinary_pane(run_id, host, endpoint, pane_id)
+    }
+
+    pub fn owned_binding_grants(&self, run_id: &str) -> Vec<BoundInstanceGrant> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owned_binding_grants(run_id)
+    }
+
+    pub fn verify_launch_scope_for_run(
+        &self,
+        run_id: &str,
+        req: &DshLaunchRequest,
+    ) -> Result<(), PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verify_launch_scope(
+                run_id,
+                req.host,
+                &req.endpoint,
+                req.pane_id.as_deref(),
+                &req.cwd,
+                &req.dsh_home,
+                req.isolated_home.as_deref(),
+                req.use_existing_auth,
+                now_utc_ms(),
+            )
+    }
+
+    /// Revoke `run_id` and safely close any live `dsh` bindings still owned by that exact run.
+    pub fn revoke_selftest_run(&self, state: &DaemonState, run_id: &str) -> usize {
+        let grants = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_run(run_id);
+        self.evict_matching_grants(state, grants)
+    }
+
+    /// Prune expired selftest runs or runs whose coordinator process exited / changed identity,
+    /// closing any live `dsh` ACP bindings they still owned (never touching replacement sessions).
+    pub fn prune_inactive_runs(&self, state: &DaemonState) {
+        let grants = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .collect_inactive_run_bindings(now_utc_ms());
+        let _ = self.evict_matching_grants(state, grants);
+    }
+
+    fn evict_matching_grants(&self, state: &DaemonState, grants: Vec<BoundInstanceGrant>) -> usize {
+        let mut closed = 0usize;
+        for grant in grants {
+            if let Some(sess) = self.get_session(grant.host, &grant.endpoint, &grant.pane_id) {
+                let live = sess.snapshot_binding();
+                if grant.matches_binding(&live) {
+                    self.evict_session(state, &sess);
+                    closed += 1;
+                }
+            }
         }
+        closed
     }
 
     #[allow(dead_code)]
@@ -827,6 +1149,77 @@ impl DshManager {
             .with_stage("dsh")
         })?;
 
+        /// Ephemeral resource guard created IMMEDIATELY when `hc run --bg` succeeds (F10b).
+        /// Verifies core generation + terminal + process instance before closing on any mid-launch
+        /// failure, and hands off ownership explicitly ONLY after binding publish succeeds.
+        struct HcTerminalLaunchGuard<'a> {
+            state: &'a DaemonState,
+            manager: &'a DshManager,
+            run_id: Option<String>,
+            endpoint: String,
+            host_generation: String,
+            expected_core_id: Option<String>,
+            pane_id: String,
+            hc_env: Vec<(String, String)>,
+            expected_pids: Vec<u32>,
+            disarmed: bool,
+        }
+
+        impl HcTerminalLaunchGuard<'_> {
+            fn record_pid(&mut self, pid: u32) {
+                if pid > 0 && !self.expected_pids.contains(&pid) {
+                    self.expected_pids.push(pid);
+                }
+            }
+
+            fn handoff_to_binding(&mut self) {
+                self.disarmed = true;
+            }
+        }
+
+        impl Drop for HcTerminalLaunchGuard<'_> {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                let res = cleanup_unhanded_hc_terminal(
+                    self.state,
+                    &self.endpoint,
+                    &self.host_generation,
+                    self.expected_core_id.as_deref(),
+                    &self.pane_id,
+                    &self.hc_env,
+                    &self.expected_pids,
+                    &self.manager.subprocess_limiter,
+                );
+                if let Some(ref rid) = self.run_id {
+                    let mut reg = self.manager.runs.lock().unwrap_or_else(|e| e.into_inner());
+                    match res {
+                        Ok(()) => reg.mark_launch_terminal_cleanup(
+                            rid,
+                            HostKind::Hc,
+                            &self.endpoint,
+                            &self.pane_id,
+                            true,
+                            None,
+                        ),
+                        Err(err) => reg.mark_launch_terminal_cleanup(
+                            rid,
+                            HostKind::Hc,
+                            &self.endpoint,
+                            &self.pane_id,
+                            false,
+                            Some(err),
+                        ),
+                    }
+                }
+            }
+        }
+
+        let owner_run_id = req.run_id.clone();
+        let mut resolved_core_id: Option<String> = req.hc_core_id.clone();
+        let mut hc_guard: Option<HcTerminalLaunchGuard<'_>> = None;
+
         let pane_id = match req.host {
             HostKind::Herdr => {
                 let pane = req.pane_id.clone().ok_or_else(|| {
@@ -848,25 +1241,79 @@ impl DshManager {
                     dsh_override.as_deref(),
                     &self.subprocess_limiter,
                 )?;
+                if let Some(ref rid) = owner_run_id {
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_launching_terminal(
+                            rid,
+                            HostKind::Herdr,
+                            &req.endpoint,
+                            &req.host_generation,
+                            None,
+                            &pane,
+                            "herdr_pane",
+                        );
+                }
                 pane
             }
-            HostKind::Hc => launch_bridge_in_hc_terminal(
-                state,
-                &req.endpoint,
-                req.pane_id.as_deref(),
-                &req.full_name,
-                &req.cwd,
-                &current_exe,
-                &attach_sock,
-                &token_file,
-                dsh_override.as_deref(),
-                &hc_env,
-                &self.subprocess_limiter,
-            )?,
+            HostKind::Hc => {
+                if resolved_core_id.is_none() {
+                    resolved_core_id =
+                        probe_hc_core_id(state, &req.endpoint, &hc_env, &self.subprocess_limiter);
+                }
+                let launched = launch_bridge_in_hc_terminal(
+                    state,
+                    &req.endpoint,
+                    req.pane_id.as_deref(),
+                    &req.full_name,
+                    &req.cwd,
+                    &current_exe,
+                    &attach_sock,
+                    &token_file,
+                    dsh_override.as_deref(),
+                    &hc_env,
+                    &self.subprocess_limiter,
+                )?;
+                // F10b: Immediately register terminal ownership under `run_id` AND arm the
+                // ephemeral `HcTerminalLaunchGuard` before attach/handshake can fail or drop!
+                if let Some(ref rid) = owner_run_id {
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_launching_terminal(
+                            rid,
+                            HostKind::Hc,
+                            &req.endpoint,
+                            &req.host_generation,
+                            resolved_core_id.clone(),
+                            &launched.pane_id,
+                            "hc_terminal",
+                        );
+                }
+                let mut guard = HcTerminalLaunchGuard {
+                    state,
+                    manager: self,
+                    run_id: owner_run_id.clone(),
+                    endpoint: req.endpoint.clone(),
+                    host_generation: req.host_generation.clone(),
+                    expected_core_id: resolved_core_id.clone(),
+                    pane_id: launched.pane_id.clone(),
+                    hc_env: hc_env.clone(),
+                    expected_pids: Vec::new(),
+                    disarmed: false,
+                };
+                if let Some(tpid) = launched.terminal_pid {
+                    guard.record_pid(tpid);
+                }
+                hc_guard = Some(guard);
+                launched.pane_id
+            }
         };
 
         // 4. Accept connection from terminal-hosted `dsh-bridge` and authenticate via kernel creds + token.
-        let accept_deadline = Instant::now() + ATTACH_ACCEPT_TIMEOUT;
+        let attach_timeout = effective_attach_accept_timeout(state);
+        let accept_deadline = Instant::now() + attach_timeout;
         let stream = loop {
             match listener.accept() {
                 Ok((s, _)) => break s,
@@ -875,10 +1322,10 @@ impl DshManager {
                         return Err(PatmatError::new(
                             ErrorCode::WaitTimeout,
                             format!(
-                                "dsh-bridge in {} ({}) did not connect within {}s",
+                                "dsh-bridge in {} ({}) did not connect within {}ms",
                                 req.host.as_str(),
                                 pane_id,
-                                ATTACH_ACCEPT_TIMEOUT.as_secs()
+                                attach_timeout.as_millis()
                             ),
                         )
                         .with_stage("dsh")
@@ -918,6 +1365,32 @@ impl DshManager {
             .with_stage("dsh")
             .with_host(req.host.as_str()));
         };
+        if let Some(ref mut guard) = hc_guard {
+            guard.record_pid(wrapper_pid);
+        }
+        if let Some(ref rid) = owner_run_id {
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_launching_terminal_pids(
+                    rid,
+                    req.host,
+                    &req.endpoint,
+                    &pane_id,
+                    Some(wrapper_pid),
+                    Some(wrapper_start_us),
+                    None,
+                    None,
+                );
+        }
+        if test_fault_fail_stage(state, "handshake") {
+            return Err(PatmatError::new(
+                ErrorCode::IpcError,
+                "injected test fault: dsh-bridge handshake failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
 
         let mut reader = BufReader::new(stream.try_clone().map_err(|e| {
             PatmatError::new(ErrorCode::IpcError, format!("stream clone failed: {e}"))
@@ -1084,6 +1557,24 @@ impl DshManager {
             .with_stage("dsh")
             .with_host(req.host.as_str()));
         }
+        if let Some(ref mut guard) = hc_guard {
+            guard.record_pid(dsh_pid);
+        }
+        if let Some(ref rid) = owner_run_id {
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_launching_terminal_pids(
+                    rid,
+                    req.host,
+                    &req.endpoint,
+                    &pane_id,
+                    Some(wrapper_pid),
+                    Some(wrapper_start_us),
+                    Some(dsh_pid),
+                    Some(dsh_start_us),
+                );
+        }
 
         // Step 4d: Independently verify the real host terminal owns `wrapper_pid` / `dsh_pid`!
         let probe = probe_host_terminal_with_retry(
@@ -1145,6 +1636,15 @@ impl DshManager {
         let acp = AcpClient::start(Box::new(reader), Box::new(stream));
 
         // 5. Complete ACP `initialize` and `session/new` mounting ONLY ordinary `patmat-rs mcp`.
+        if test_fault_fail_stage(state, "acp_initialize") {
+            acp.close("", ACP_CLOSE_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "injected test fault: ACP initialize failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
         let init_res = match acp.initialize(ACP_INIT_TIMEOUT) {
             Ok(r) => r,
             Err(e) => {
@@ -1177,6 +1677,15 @@ impl DshManager {
             &pane_id,
             &extra_test_env,
         )?;
+        if test_fault_fail_stage(state, "acp_session_new") {
+            acp.close("", ACP_CLOSE_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "injected test fault: ACP session/new failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
         let session_res = match acp.new_session(&req.cwd, vec![mcp_spec], ACP_SESSION_NEW_TIMEOUT) {
             Ok(r) => r,
             Err(e) => {
@@ -1224,6 +1733,15 @@ impl DshManager {
         // 6. Reconcile workspace session & instance in SQLite AND publish into `self.sessions`
         //    atomically under `session_reconcile_lock` (MF-10 / rulings Q11; lock hierarchy:
         //    `session_reconcile_lock -> state.store() / self.sessions`, NO ACP call held).
+        if test_fault_fail_stage(state, "publish_binding") {
+            acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                "injected test fault: binding publish failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
         let incarnation = DshHostBinding::make_incarnation(
             transport_gen,
             &session_res.session_id,
@@ -1238,6 +1756,8 @@ impl DshManager {
             incarnation,
             acp,
             hc_env,
+            owner_run_id.clone(),
+            resolved_core_id.clone(),
         ) {
             Ok(v) => v,
             Err(boxed) => {
@@ -1246,15 +1766,29 @@ impl DshManager {
                 return Err(err);
             }
         };
+        // F10b: Binding publish succeeded — explicitly hand off terminal cleanup responsibility
+        // from the ephemeral launch guard to the published run/binding registry!
+        if let Some(ref rid) = owner_run_id {
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_bound_instance(rid, &final_binding, resolved_core_id.clone());
+        }
+        if let Some(ref mut guard) = hc_guard {
+            guard.handoff_to_binding();
+        }
         if let Some(prev) = old {
             prev.close_and_drain_notifications(state, "instance_replaced");
         }
 
+        let obs = self.observed_audit_for(owner_run_id.as_deref());
         let summary = DshSessionSummary {
+            run_id: owner_run_id,
             host: final_binding.host,
             session_name: final_binding.session_name.clone(),
             endpoint: final_binding.endpoint.clone(),
             host_generation: final_binding.host_generation.clone(),
+            core_id: resolved_core_id,
             workspace_session_id: final_binding.workspace_session_id.clone(),
             pane_id: final_binding.pane_id.clone(),
             full_name: final_binding.full_name.clone(),
@@ -1269,7 +1803,8 @@ impl DshManager {
             model_options_count: session_res.config_options.len(),
             selected_model,
             auth_mode,
-            pane_input_writes: self.pane_input_writes.load(Ordering::SeqCst),
+            pane_input_writes: obs.pane_input_writes,
+            forbidden_pane_input_attempts: obs.forbidden_pane_input_attempts,
             agent_name: init_res.agent_name,
             agent_version: init_res.agent_version,
         };
@@ -1280,6 +1815,7 @@ impl DshManager {
     /// Atomically reconcile the newly bound `dsh` instance in SQLite and insert it into
     /// `self.sessions` while holding `state.session_reconcile_lock(&ws)` (MF-10 / rulings Q11).
     /// Returns any replaced previous session so the caller closes it AFTER releasing the lock.
+    #[allow(clippy::too_many_arguments)]
     fn publish_bound_session_locked(
         &self,
         state: &DaemonState,
@@ -1288,6 +1824,8 @@ impl DshManager {
         incarnation: Incarnation,
         acp: AcpClient,
         hc_env: Vec<(String, String)>,
+        owner_run_id: Option<String>,
+        core_id: Option<String>,
     ) -> PublishBoundSessionResult {
         let ws = WorkspaceSession {
             host: binding.host,
@@ -1347,6 +1885,8 @@ impl DshManager {
             closed_flag: AtomicBool::new(false),
             reply_queue,
             hc_env,
+            owner_run_id,
+            core_id,
         });
         let old = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1403,9 +1943,28 @@ impl DshManager {
         let outcome =
             sess.acp
                 .deliver_prompt(&binding.acp_session_id, &envelope.text, DELIVERY_TIMEOUT);
-        if !matches!(outcome, AcpPromptDelivery::RejectedBeforeDelivery { .. }) {
-            self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
+        let (outcome_label, dispatched) = match &outcome {
+            AcpPromptDelivery::Delivered { .. } => ("delivered", true),
+            AcpPromptDelivery::RejectedBeforeDelivery { .. } => ("rejected_before_delivery", false),
+            AcpPromptDelivery::DeliveryUnknown { .. } => ("delivery_unknown", true),
+        };
+        {
+            let mut reg = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let run_id = sess.owner_run_id.as_deref();
+            reg.record_acp_delivery(
+                run_id,
+                target.session.host,
+                &binding.endpoint,
+                &binding.pane_id,
+                &binding.instance_id,
+                outcome_label,
+                dispatched,
+            );
         }
+        // F10a: Derive `pane_input_used` from actual observed delivery-boundary audit state
+        // bound to this run/instance (never hardcoded `false`).
+        let obs = self.observed_audit_for(sess.owner_run_id.as_deref());
+        let pane_input_used = obs.pane_input_writes > 0;
         let classification = match outcome {
             AcpPromptDelivery::Delivered {
                 prompt_id,
@@ -1424,14 +1983,20 @@ impl DshManager {
                 next_step: None,
                 evidence: json!({
                     "channel": "dsh_acp",
+                    "transport_channel": "dsh_acp",
+                    "run_id": sess.owner_run_id,
                     "host": target.session.host.as_str(),
                     "pane_id": binding.pane_id,
+                    "instance_id": binding.instance_id,
                     "acp_session_id": binding.acp_session_id,
                     "acp_prompt_id": prompt_id,
                     "dsh_pid": binding.dsh_pid,
                     "stop_reason": stop_reason,
                     "blocked_tool_call_id": blocked_tool_call_id,
-                    "pane_input_used": false,
+                    "pane_input_used": pane_input_used,
+                    "pane_input_writes": obs.pane_input_writes,
+                    "forbidden_pane_input_attempts": obs.forbidden_pane_input_attempts,
+                    "acp_deliveries": obs.acp_deliveries,
                 }),
             },
             AcpPromptDelivery::RejectedBeforeDelivery {
@@ -1453,10 +2018,16 @@ impl DshManager {
                 ),
                 evidence: json!({
                     "channel": "dsh_acp",
+                    "transport_channel": "dsh_acp",
+                    "run_id": sess.owner_run_id,
                     "host": target.session.host.as_str(),
                     "pane_id": binding.pane_id,
+                    "instance_id": binding.instance_id,
                     "acp_session_id": binding.acp_session_id,
-                    "pane_input_used": false,
+                    "pane_input_used": pane_input_used,
+                    "pane_input_writes": obs.pane_input_writes,
+                    "forbidden_pane_input_attempts": obs.forbidden_pane_input_attempts,
+                    "acp_deliveries": obs.acp_deliveries,
                 }),
             },
             AcpPromptDelivery::DeliveryUnknown { host_code, message } => DeliveryClassification {
@@ -1471,10 +2042,16 @@ impl DshManager {
                 ),
                 evidence: json!({
                     "channel": "dsh_acp",
+                    "transport_channel": "dsh_acp",
+                    "run_id": sess.owner_run_id,
                     "host": target.session.host.as_str(),
                     "pane_id": binding.pane_id,
+                    "instance_id": binding.instance_id,
                     "acp_session_id": binding.acp_session_id,
-                    "pane_input_used": false,
+                    "pane_input_used": pane_input_used,
+                    "pane_input_writes": obs.pane_input_writes,
+                    "forbidden_pane_input_attempts": obs.forbidden_pane_input_attempts,
+                    "acp_deliveries": obs.acp_deliveries,
                 }),
             },
         };
@@ -1585,9 +2162,25 @@ impl DshManager {
                         &envelope.text,
                         DELIVERY_TIMEOUT,
                     );
-                    if !matches!(outcome, AcpPromptDelivery::RejectedBeforeDelivery { .. }) {
-                        self.acp_deliveries.fetch_add(1, Ordering::SeqCst);
-                    }
+                    let (outcome_label, dispatched) = match &outcome {
+                        AcpPromptDelivery::Delivered { .. } => ("delivered", true),
+                        AcpPromptDelivery::RejectedBeforeDelivery { .. } => {
+                            ("rejected_before_delivery", false)
+                        }
+                        AcpPromptDelivery::DeliveryUnknown { .. } => ("delivery_unknown", true),
+                    };
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_acp_delivery(
+                            sess.owner_run_id.as_deref(),
+                            binding.host,
+                            &binding.endpoint,
+                            &binding.pane_id,
+                            &binding.instance_id,
+                            outcome_label,
+                            dispatched,
+                        );
                     let (nstate, err_code, detail) = classify_acp_notification_outcome(outcome);
                     {
                         let mut store = state.store();
@@ -1830,7 +2423,176 @@ impl DshManager {
         }
     }
 
-    /// Close and unregister one bound `dsh` session cleanly.
+    /// Close and unregister one bound `dsh` session after verifying run ownership, core/host
+    /// generation, terminal, and process instance (F3 + F10b: NEVER kill replacement resources).
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_binding_checked(
+        &self,
+        state: &DaemonState,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+        expected_instance_id: Option<&str>,
+        expected_host_generation: Option<&str>,
+    ) -> Result<DshCloseOutcome, PatmatError> {
+        let grant = self.require_owned_binding(run_id, host, endpoint, pane_id)?;
+        if let Some(exp_inst) = expected_instance_id.filter(|s| !s.is_empty()) {
+            if grant.instance_id != exp_inst {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): expected instance {exp_inst}, owned instance is {}",
+                        host.as_str(),
+                        grant.instance_id
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+        if let Some(exp_gen) = expected_host_generation.filter(|s| !s.is_empty()) {
+            if grant.host_generation != exp_gen {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): expected host_generation {exp_gen}, owned is {}",
+                        host.as_str(),
+                        grant.host_generation
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+
+        if test_fault_close_returns_false(state) {
+            return Ok(DshCloseOutcome {
+                closed: false,
+                status: "not_closed".to_string(),
+                target_gone: false,
+                instance_id: Some(grant.instance_id),
+            });
+        }
+
+        let Some(sess) = self.get_session(host, endpoint, pane_id) else {
+            // Session was already evicted from `self.sessions`; verify the owned `dsh` process is
+            // truly gone before confirming `already_gone` (F10b: only explicit target-gone counts!).
+            let still_same_proc = process_start_time_and_ppid(grant.dsh_pid as i32)
+                .is_some_and(|(st, _)| st == grant.dsh_start_us);
+            if still_same_proc {
+                return Err(PatmatError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "dsh binding on {} ({pane_id}) missing from registry while owned pid {} is still alive",
+                        host.as_str(),
+                        grant.dsh_pid
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_binding_closed(run_id, host, endpoint, pane_id);
+            return Ok(DshCloseOutcome {
+                closed: false,
+                status: "already_gone".to_string(),
+                target_gone: true,
+                instance_id: Some(grant.instance_id),
+            });
+        };
+
+        let live = sess.snapshot_binding();
+        if !grant.matches_binding(&live) {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "refused close on {} ({pane_id}): binding was replaced (owned {}, live {})",
+                    host.as_str(),
+                    grant.instance_id,
+                    live.instance_id
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        }
+
+        // Verify live host/core generation before closing so replacement host instances are never touched.
+        if host == HostKind::Hc {
+            if let Some(ref exp_core) = sess.core_id {
+                if let Some(live_core) = probe_hc_core_id(
+                    state,
+                    &live.endpoint,
+                    &sess.hc_env,
+                    &self.subprocess_limiter,
+                ) {
+                    if &live_core != exp_core {
+                        return Err(PatmatError::new(
+                            ErrorCode::StaleInstance,
+                            format!(
+                                "refused close on hc ({pane_id}): core generation changed ({exp_core} -> {live_core})"
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host("hc"));
+                    }
+                }
+            }
+        }
+        if !live.endpoint.is_empty()
+            && live.endpoint != "default"
+            && Path::new(&live.endpoint).exists()
+            && live.host_generation.starts_with("sock:")
+        {
+            let live_sock_gen = endpoint_generation(&live.endpoint);
+            if live_sock_gen != live.host_generation {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): host socket generation changed ({} -> {live_sock_gen})",
+                        host.as_str(),
+                        live.host_generation
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+
+        // Verify kernel process identity: if PID was reused by a different process, refuse to signal
+        // the replacement process and surface StaleInstance after detaching only our stale handle.
+        if let Some((cur_start, _)) = process_start_time_and_ppid(live.dsh_pid as i32) {
+            if cur_start != live.dsh_start_us {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): dsh pid {} was replaced (start time changed)",
+                        host.as_str(),
+                        live.dsh_pid
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+
+        self.evict_session(state, &sess);
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_binding_closed(run_id, host, endpoint, pane_id);
+        Ok(DshCloseOutcome {
+            closed: true,
+            status: "closed".to_string(),
+            target_gone: true,
+            instance_id: Some(live.instance_id),
+        })
+    }
+
+    /// Close and unregister one bound `dsh` session cleanly (internal/unscoped helper).
+    #[allow(dead_code)]
     pub fn close_binding(
         &self,
         state: &DaemonState,
@@ -1843,24 +2605,6 @@ impl DshManager {
         };
         self.evict_session(state, &sess);
         Ok(true)
-    }
-
-    /// Return the redacted ACP event snapshot for a bound `dsh` session.
-    pub fn transcript_snapshot(
-        &self,
-        host: HostKind,
-        endpoint: &str,
-        pane_id: &str,
-    ) -> Result<AcpTranscriptSnapshot, PatmatError> {
-        let Some(sess) = self.get_session(host, endpoint, pane_id) else {
-            return Err(PatmatError::new(
-                ErrorCode::TargetNotFound,
-                format!("no bound dsh session on {} ({pane_id})", host.as_str()),
-            )
-            .with_stage("dsh")
-            .with_host(host.as_str()));
-        };
-        Ok(sess.snapshot_with_queue())
     }
 
     /// Update card metadata on a bound `dsh` session (never fakes host `reported=true`).
@@ -2220,9 +2964,25 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
             &item.envelope.text,
             DELIVERY_TIMEOUT,
         );
-        if !matches!(outcome, AcpPromptDelivery::RejectedBeforeDelivery { .. }) {
-            state.dsh.acp_deliveries.fetch_add(1, Ordering::SeqCst);
-        }
+        let (outcome_label, dispatched) = match &outcome {
+            AcpPromptDelivery::Delivered { .. } => ("delivered", true),
+            AcpPromptDelivery::RejectedBeforeDelivery { .. } => ("rejected_before_delivery", false),
+            AcpPromptDelivery::DeliveryUnknown { .. } => ("delivery_unknown", true),
+        };
+        state
+            .dsh
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_acp_delivery(
+                sess.owner_run_id.as_deref(),
+                binding.host,
+                &binding.endpoint,
+                &binding.pane_id,
+                &binding.instance_id,
+                outcome_label,
+                dispatched,
+            );
         let (nstate, err_code, _detail) = classify_acp_notification_outcome(outcome);
         {
             let mut store = state.store();
@@ -2309,6 +3069,206 @@ fn launch_bridge_in_herdr_pane(
     Ok(())
 }
 
+struct HcLaunchedTerminal {
+    pane_id: String,
+    terminal_pid: Option<u32>,
+}
+
+fn probe_hc_core_id(
+    state: &DaemonState,
+    endpoint: &str,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> Option<String> {
+    let bin = state.exec_env.hc_bin.as_ref()?;
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+    let out = run_host_command(
+        bin,
+        &["server", "status", "--json"],
+        &state.exec_env,
+        &extra,
+        None,
+        INSPECT_TIMEOUT,
+        limiter,
+    )
+    .ok()?;
+    if out.status != Some(0) {
+        return None;
+    }
+    let val: Value = serde_json::from_str(out.stdout.trim()).ok()?;
+    val.pointer("/core/id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Cleanup helper invoked by `HcTerminalLaunchGuard::drop` on any mid-launch failure after
+/// `hc run --bg` succeeded (F10b). Verifies core generation + terminal + process instance
+/// before issuing `hc kill` / `hc rm`, so replacement resources are NEVER killed.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_unhanded_hc_terminal(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_host_gen: &str,
+    expected_core_id: Option<&str>,
+    pane_id: &str,
+    hc_env: &[(String, String)],
+    expected_pids: &[u32],
+    limiter: &SubprocessLimiter,
+) -> Result<(), String> {
+    let Some(bin) = state.exec_env.hc_bin.as_ref() else {
+        return Err(format!(
+            "cannot clean up hc terminal {pane_id}: hc binary not found"
+        ));
+    };
+
+    // 1. Verify hc core generation (socket generation + core_id) before touching any terminal.
+    if !endpoint.is_empty()
+        && endpoint != "default"
+        && Path::new(endpoint).exists()
+        && expected_host_gen.starts_with("sock:")
+    {
+        let live_sock_gen = endpoint_generation(endpoint);
+        if live_sock_gen != expected_host_gen {
+            return Err(format!(
+                "refused mid-launch cleanup of hc terminal {pane_id}: socket generation changed ({expected_host_gen} -> {live_sock_gen})"
+            ));
+        }
+    }
+    if let Some(exp_core) = expected_core_id.filter(|s| !s.is_empty() && *s != "unknown") {
+        let live_core = probe_hc_core_id(state, endpoint, hc_env, limiter);
+        if let Some(ref actual) = live_core {
+            if actual != exp_core {
+                return Err(format!(
+                    "refused mid-launch cleanup of hc terminal {pane_id}: core generation changed ({exp_core} -> {actual})"
+                ));
+            }
+        }
+    }
+
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+
+    // 2. Inspect target terminal BEFORE killing/removing to confirm it still belongs to our launch.
+    let get_out = run_host_command(
+        bin,
+        &["get", "--json", pane_id],
+        &state.exec_env,
+        &extra,
+        None,
+        INSPECT_TIMEOUT,
+        limiter,
+    )
+    .map_err(|e| {
+        format!(
+            "hc get {pane_id} during launch cleanup failed: {}",
+            e.message
+        )
+    })?;
+
+    let mut needs_kill = false;
+    if get_out.status != Some(0) {
+        let combined = format!("{} {}", get_out.stdout, get_out.stderr).to_ascii_lowercase();
+        if combined.contains("not_found") || combined.contains("not found") {
+            // Explicit target-gone confirmation.
+            return Ok(());
+        }
+        return Err(format!(
+            "hc get {pane_id} failed during launch cleanup (exit {:?}): {}",
+            get_out.status,
+            get_out.stderr.trim()
+        ));
+    } else if let Ok(val) = serde_json::from_str::<Value>(get_out.stdout.trim()) {
+        let is_live = val.get("state").and_then(Value::as_str) == Some("live");
+        needs_kill = is_live;
+        if is_live && !expected_pids.is_empty() {
+            let mut observed_pids = Vec::new();
+            for ptr in ["/pid", "/foreground/pid", "/program/pid"] {
+                if let Some(p) = val
+                    .pointer(ptr)
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0 && p <= u32::MAX as u64)
+                {
+                    observed_pids.push(p as u32);
+                }
+            }
+            if !observed_pids.is_empty() {
+                let matches = observed_pids.iter().any(|&obs| {
+                    expected_pids.iter().any(|&exp| {
+                        obs == exp
+                            || patmat_host::process::is_process_descendant(obs as i32, exp as i32)
+                            || patmat_host::process::is_process_descendant(exp as i32, obs as i32)
+                    })
+                });
+                if !matches {
+                    return Err(format!(
+                        "refused mid-launch cleanup of hc terminal {pane_id}: terminal process replaced (expected {expected_pids:?}, observed {observed_pids:?})"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Kill (if live) and remove the verified ephemeral hc terminal.
+    if needs_kill {
+        let kill_out = run_host_command(
+            bin,
+            &["kill", pane_id],
+            &state.exec_env,
+            &extra,
+            None,
+            Duration::from_secs(10),
+            limiter,
+        )
+        .map_err(|e| format!("hc kill {pane_id} failed: {}", e.message))?;
+        if kill_out.status != Some(0) {
+            let low = format!("{} {}", kill_out.stdout, kill_out.stderr).to_ascii_lowercase();
+            if !low.contains("not_found") && !low.contains("finished") {
+                return Err(format!(
+                    "hc kill {pane_id} failed (exit {:?}): {}",
+                    kill_out.status,
+                    kill_out.stderr.trim()
+                ));
+            }
+        }
+    }
+
+    let rm_out = run_host_command(
+        bin,
+        &["rm", pane_id],
+        &state.exec_env,
+        &extra,
+        None,
+        Duration::from_secs(10),
+        limiter,
+    )
+    .map_err(|e| format!("hc rm {pane_id} failed: {}", e.message))?;
+    if rm_out.status != Some(0) {
+        let low = format!("{} {}", rm_out.stdout, rm_out.stderr).to_ascii_lowercase();
+        if !low.contains("not_found") {
+            return Err(format!(
+                "hc rm {pane_id} failed (exit {:?}): {}",
+                rm_out.status,
+                rm_out.stderr.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_bridge_in_hc_terminal(
     state: &DaemonState,
@@ -2322,7 +3282,7 @@ fn launch_bridge_in_hc_terminal(
     dsh_override: Option<&str>,
     hc_env: &[(String, String)],
     limiter: &SubprocessLimiter,
-) -> Result<String, PatmatError> {
+) -> Result<HcLaunchedTerminal, PatmatError> {
     if existing_pane.is_some() {
         return Err(PatmatError::new(
             ErrorCode::InvalidArgument,
@@ -2404,7 +3364,8 @@ fn launch_bridge_in_hc_terminal(
         .with_stage("dsh")
         .with_host("hc")
     })?;
-    val.get("address")
+    let pane_id = val
+        .get("address")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -2415,7 +3376,16 @@ fn launch_bridge_in_hc_terminal(
             )
             .with_stage("dsh")
             .with_host("hc")
-        })
+        })?;
+    let terminal_pid = val
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0 && p <= u32::MAX as u64)
+        .map(|p| p as u32);
+    Ok(HcLaunchedTerminal {
+        pane_id,
+        terminal_pid,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3868,6 +4838,8 @@ mod tests {
         let state = test_state_with_mode(tmp.path(), false);
 
         let base_req = DshLaunchRequest {
+            run_id: None,
+            auth_token: Some("secret-run-token-do-not-log".into()),
             host: HostKind::Herdr,
             session_name: "s".into(),
             endpoint: "/tmp/s.sock".into(),
@@ -3885,14 +4857,16 @@ mod tests {
             existing_auth_source_override: None,
             dsh_bin_override: None,
             hc_session: None,
+            hc_core_id: None,
             hc_xdg_runtime_dir: None,
             hc_xdg_state_home: None,
             hc_xdg_config_home: None,
         };
 
-        // Debug redacts deepseek_api_key.
+        // Debug redacts deepseek_api_key AND auth_token.
         let dbg = format!("{base_req:?}");
         assert!(!dbg.contains("sk-secret-do-not-log"));
+        assert!(!dbg.contains("secret-run-token-do-not-log"));
         assert!(dbg.contains("<redacted>"));
 
         // MF-01: `patmat_bin` IPC override MUST be rejected when `!test_mode`.
@@ -3982,6 +4956,8 @@ mod tests {
                 incarnation,
                 acp,
                 Vec::new(),
+                None,
+                None,
             )
         });
 
@@ -4157,6 +5133,8 @@ records:
         let state = test_state_with_mode(tmp.path(), false);
 
         let req = DshLaunchRequest {
+            run_id: None,
+            auth_token: None,
             host: HostKind::Herdr,
             session_name: "s".into(),
             endpoint: "/tmp/s.sock".into(),
@@ -4174,6 +5152,7 @@ records:
             existing_auth_source_override: Some("/tmp/fake.yaml".into()),
             dsh_bin_override: None,
             hc_session: None,
+            hc_core_id: None,
             hc_xdg_runtime_dir: None,
             hc_xdg_state_home: None,
             hc_xdg_config_home: None,
