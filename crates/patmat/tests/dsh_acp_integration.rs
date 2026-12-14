@@ -1289,13 +1289,44 @@ fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pas
     sb.install_mock_herdr();
     sb.start_daemon();
 
-    // 1. Ordinary MCP `spawn.kind.enum` MUST exclude `dsh` (ruling Q25 & #99).
-    let tools_out = sb.cmd(&["mcp-tools"]).output().unwrap();
+    // 1. Ordinary MCP `spawn.kind.enum` MUST exclude `dsh` (ruling Q25 & #99) via formal stdio MCP.
+    let mut mcp_child = sb
+        .cmd(&["mcp"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+        )
+        .unwrap();
+    }
+    let tools_out = mcp_child.wait_with_output().unwrap();
     assert!(tools_out.status.success());
-    let tools: Value = serde_json::from_slice(&tools_out.stdout).unwrap();
+    let mcp_frames: Vec<Value> = String::from_utf8_lossy(&tools_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(mcp_frames.len(), 2);
+    assert_eq!(mcp_frames[0]["id"], 1);
+    assert_eq!(mcp_frames[1]["id"], 2);
+    let tools = mcp_frames[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9, "ordinary MCP must expose 9 tools");
     let spawn_enum = tools
-        .as_array()
-        .unwrap()
         .iter()
         .find(|t| t["name"] == "spawn")
         .unwrap()["inputSchema"]["properties"]["kind"]["enum"]

@@ -1,13 +1,8 @@
 //! CLI subcommand dispatch for `patmat-rs`:
 //! - `who [--json]` (daemon-backed, zero direct-host fallback)
+//! - `card | ask | reply | result | tell | spawn | dismiss | manage | doctor | selftest`
 //! - `daemon run | status [--json] | stop | restart`
-//! - `mcp-tools` (prints the shared Rust ordinary MCP tool registry JSON for the Bash MCP bridge
-//!   and contract tests; board #25 Q2)
-//! - `mcp-who [--json] [--thread-id <id>]` (daemon-backed `who` with `client_kind=mcp`, returning
-//!   one structured Q20 envelope on stdout so the Bash MCP bridge never scrapes English text;
-//!   board #25 Q2)
-//! - `mcp-log --direction <in|out> --method <name> [--error-code <code>] [--byte-count <n>]`
-//!   (writes a Q10 redacted entry to `$PATMAT_MCP_LOG`)
+//! - `mcp [--manage --client <client-id>]` (formal stdio JSON-RPC 2.0 MCP server)
 //! - `version`
 
 use std::io::{Read, Write};
@@ -15,14 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use patmat_core::VERSION;
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
 use patmat_core::roster::render_who_lines;
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
     GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, ReplyArgs, ReplyResult,
-    SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, ordinary_mcp_tools,
+    RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult,
 };
 use serde_json::{Value, json};
 
@@ -31,7 +26,7 @@ use crate::daemon;
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::mcp::{McpMode, run_stdio as run_mcp_stdio};
 use crate::paths::RuntimePaths;
-use crate::sys::{RedactedLogEntry, append_redacted_log, random_16};
+use crate::sys::random_16;
 
 const CARD_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 const ASK_IPC_TIMEOUT: Duration = Duration::from_secs(45);
@@ -96,22 +91,6 @@ pub fn run(args: &[String]) -> i32 {
         "selftest" => crate::selftest::run_selftest_cli(&args[1..]),
         "dsh-bridge" => crate::daemon::dsh::run_dsh_bridge_cli(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
-        "mcp-tools" => {
-            println!(
-                "{}",
-                serde_json::to_string(&ordinary_mcp_tools()).unwrap_or_else(|_| "[]".into())
-            );
-            0
-        }
-        "mcp-who" => run_mcp_who(&args[1..]),
-        "mcp-card" => run_mcp_card(&args[1..]),
-        "mcp-ask" => run_mcp_ask(&args[1..]),
-        "mcp-reply" => run_mcp_reply(&args[1..]),
-        "mcp-tell" => run_mcp_tell(&args[1..]),
-        "mcp-spawn" => run_mcp_spawn(&args[1..]),
-        "mcp-dismiss" => run_mcp_dismiss(&args[1..]),
-        "mcp-doctor" => run_mcp_doctor(&args[1..]),
-        "mcp-log" => run_mcp_log(&args[1..]),
         "version" | "-v" | "-V" | "--version" => {
             println!("patmat {VERSION}");
             0
@@ -240,130 +219,6 @@ fn run_doctor_cli(args: &[String]) -> i32 {
         println!("{}", report.render_text());
     }
     report.exit_code()
-}
-
-/// Bridge helper for `scripts/patmat mcp` `tools/call doctor` (rulings Q20, Q26):
-/// Uses the exact same layered diagnostic engine, text renderer, and JSON envelope as CLI `doctor`.
-fn run_mcp_doctor(args: &[String]) -> i32 {
-    let mut no_start = false;
-    let mut thread_override: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--no-start" => {
-                no_start = true;
-                i += 1;
-            }
-            "--thread-id" => {
-                if i + 1 < args.len() {
-                    if !args[i + 1].is_empty() {
-                        thread_override = Some(args[i + 1].clone());
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("doctor: unknown argument {other}"),
-                )
-                .normalized();
-                emit_mcp_error(&err);
-                return err.exit_code;
-            }
-        }
-    }
-
-    let report = run_doctor(&DoctorOptions {
-        no_start,
-        thread_override,
-        client_kind: Some(ClientKind::Mcp),
-    });
-    let out = json!({
-        "text": report.render_text(),
-        "isError": report.has_failures(),
-        "structuredContent": report.to_json_envelope(),
-    });
-    println!("{}", serde_json::to_string(&out).unwrap_or_default());
-    report.exit_code()
-}
-
-/// Bridge helper for `scripts/patmat mcp` `tools/call who` (board #25 Q2):
-/// Connects with `client_kind = mcp`, passes per-call `_meta` thread ID without caching, and
-/// emits a single JSON document `{text, isError, structuredContent}` on stdout so the Bash MCP
-/// bridge never reconstructs structured errors by scraping English CLI text.
-fn run_mcp_who(args: &[String]) -> i32 {
-    let mut as_json = false;
-    let mut thread_override: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--thread-id" => {
-                if i + 1 < args.len() {
-                    if !args[i + 1].is_empty() {
-                        thread_override = Some(args[i + 1].clone());
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                let err = PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("who: unknown argument {}", args[i]),
-                );
-                emit_mcp_error(&err);
-                return err.exit_code;
-            }
-        }
-    }
-
-    match fetch_who(ClientKind::Mcp, thread_override) {
-        Ok(res) => {
-            let text = format_who_output(&res, as_json);
-            let structured = json!({
-                "ok": true,
-                "data": {
-                    "agents": res.agents,
-                    "me": res.me,
-                    "session": res.session,
-                },
-                "warnings": [],
-            });
-            let out = json!({
-                "text": text,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
-fn emit_mcp_error(err: &PatmatError) {
-    let err = err.clone().normalized();
-    let structured = json!({
-        "ok": false,
-        "error": err,
-    });
-    let out = json!({
-        "text": err.cli_text(),
-        "isError": true,
-        "structuredContent": structured,
-    });
-    println!("{}", serde_json::to_string(&out).unwrap_or_default());
 }
 
 pub(crate) fn call_spawn(
@@ -606,286 +461,6 @@ fn run_dismiss(args: &[String]) -> i32 {
     }
 }
 
-fn parse_mcp_thread_flag(args: &[String]) -> Result<Option<String>, PatmatError> {
-    let mut thread_override: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--thread-id" => {
-                if i + 1 < args.len() {
-                    if !args[i + 1].is_empty() {
-                        thread_override = Some(args[i + 1].clone());
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            other => {
-                return Err(PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("unknown mcp helper argument: {other}"),
-                ));
-            }
-        }
-    }
-    Ok(thread_override)
-}
-
-fn read_mcp_arguments_from_stdin() -> Result<serde_json::Map<String, Value>, PatmatError> {
-    let mut buf = String::new();
-    std::io::stdin().read_to_string(&mut buf).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InvalidArgument,
-            format!("failed to read MCP arguments: {e}"),
-        )
-        .with_stage("mcp")
-    })?;
-    let trimmed = buf.trim();
-    if trimmed.is_empty() {
-        return Ok(serde_json::Map::new());
-    }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::InvalidArgument,
-            format!("invalid arguments JSON: {e}"),
-        )
-        .with_stage("mcp")
-    })?;
-    match val {
-        Value::Object(map) => Ok(map),
-        Value::Null => Ok(serde_json::Map::new()),
-        _ => Err(PatmatError::new(
-            ErrorCode::InvalidArgument,
-            "invalid arguments: expected an object",
-        )
-        .with_stage("mcp")),
-    }
-}
-
-fn run_mcp_spawn(args: &[String]) -> i32 {
-    let thread_override = match parse_mcp_thread_flag(args) {
-        Ok(t) => t,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-    let map = match read_mcp_arguments_from_stdin() {
-        Ok(m) => m,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    const ALLOWED: &[&str] = &["kind", "name", "full_name", "cwd", "role", "args"];
-    for k in map.keys() {
-        if !ALLOWED.contains(&k.as_str()) {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                format!("spawn: unknown argument {k}"),
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    }
-
-    let kind = match map.get("kind").and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                "spawn requires a non-empty string \"kind\"",
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    let opt_str = |key: &str| -> Result<Option<String>, PatmatError> {
-        match map.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) if s.is_empty() => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(PatmatError::new(
-                ErrorCode::InvalidArgument,
-                format!("spawn: {key} must be a string"),
-            )
-            .with_stage("mcp")),
-        }
-    };
-
-    let name = match opt_str("name") {
-        Ok(v) => v,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-    let full_name = match opt_str("full_name") {
-        Ok(v) => v,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-    let cwd = match opt_str("cwd") {
-        Ok(v) => v,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-    let role = match opt_str("role") {
-        Ok(v) => v,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    let cli_args = match map.get("args") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "invalid arguments: args must be an array of strings",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                };
-                out.push(s.to_string());
-            }
-            out
-        }
-        Some(_) => {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                "invalid arguments: args must be an array of strings",
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    let spec = SpawnArgs {
-        kind,
-        name,
-        full_name,
-        cwd,
-        role,
-        args: cli_args,
-    };
-
-    match call_spawn(ClientKind::Mcp, thread_override, spec) {
-        Ok(res) => {
-            let structured = json!({
-                "ok": true,
-                "data": res,
-                "warnings": [],
-            });
-            let out = json!({
-                "text": res.message,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
-fn run_mcp_dismiss(args: &[String]) -> i32 {
-    let thread_override = match parse_mcp_thread_flag(args) {
-        Ok(t) => t,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-    let map = match read_mcp_arguments_from_stdin() {
-        Ok(m) => m,
-        Err(err) => {
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    const ALLOWED: &[&str] = &["full_name", "force"];
-    for k in map.keys() {
-        if !ALLOWED.contains(&k.as_str()) {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                format!("dismiss: unknown argument {k}"),
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    }
-
-    let full_name = match map.get("full_name").and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                "dismiss requires a non-empty string \"full_name\"",
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    let force = match map.get("force") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                "dismiss: force must be a boolean",
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        }
-    };
-
-    let spec = DismissArgs { full_name, force };
-    match call_dismiss(ClientKind::Mcp, thread_override, spec) {
-        Ok(res) => {
-            let structured = json!({
-                "ok": true,
-                "data": res,
-                "warnings": [],
-            });
-            let out = json!({
-                "text": res.message,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
 pub(crate) fn call_card(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -970,6 +545,105 @@ pub(crate) fn call_get_result(
         args,
     };
     client.call_cancellable("get_result", &params, timeout, cancel, is_interrupted)
+}
+
+/// Extract zero-wait `get_result` lookup parameters for MF-19a / F9 / Q20 durable-record recovery
+/// when an admitted `ask` ends in exit 6 (`blocked` / `delivery_failed` / `target_gone`) or exit 7
+/// (`delivery_unknown` / `operation_unknown`).
+///
+/// Returns `None` for non-6/7 errors or pre-persistence failures carrying neither `request_id` nor
+/// `operation_id` so callers never fabricate `"data"`.
+pub(crate) fn durable_ask_lookup_args(err: &PatmatError) -> Option<GetResultArgs> {
+    if !matches!(err.exit_code, 6 | 7) {
+        return None;
+    }
+    let id = err
+        .request_id()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let operation_id = if id.is_none() {
+        err.operation_id()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if id.is_none() && operation_id.is_none() {
+        return None;
+    }
+    Some(GetResultArgs {
+        id,
+        operation_id,
+        wait_seconds: 0,
+    })
+}
+
+/// Shared CLI & MCP zero-wait durable-record recovery helper (MF-19a / F9 / Q20 L1862).
+///
+/// Queries the daemon read-only via `get_result(wait_seconds=0)` using the `request_id` (or
+/// `operation_id` fallback) attached to an exit 6/7 `ask` error. If no ID is present (e.g.,
+/// pre-persistence `blocked`) or if the lookup itself fails, returns `None` so callers preserve
+/// the original `ask` error and NEVER resend `ask`.
+pub(crate) fn lookup_durable_ask_record(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    err: &PatmatError,
+    cancel: Option<&CancelToken>,
+) -> Option<RequestRecord> {
+    let args = durable_ask_lookup_args(err)?;
+    match call_get_result(client_kind, thread_override, args, cancel, || false) {
+        CancellableCall::Ok(res) => Some(res.record),
+        CancellableCall::Err(_) | CancellableCall::Cancelled => None,
+    }
+}
+
+fn parse_delivery_certainty_str(raw: &str) -> Option<DeliveryCertainty> {
+    match raw {
+        "queued" => Some(DeliveryCertainty::Queued),
+        "sending" => Some(DeliveryCertainty::Sending),
+        "delivered" => Some(DeliveryCertainty::Delivered),
+        "failed" => Some(DeliveryCertainty::Failed),
+        "unknown" => Some(DeliveryCertainty::Unknown),
+        _ => None,
+    }
+}
+
+/// Preserve known ask correlation & recovery metadata when a bounded wait on an already-admitted
+/// ask fails at the IPC/daemon layer, without overwriting fields already set by the daemon error
+/// (F9 / Q20 CLI/MCP parity).
+pub(crate) fn enrich_wait_error_for_known_ask(
+    mut err: PatmatError,
+    record: &RequestRecord,
+) -> PatmatError {
+    if err.request_id().is_none() {
+        err = err.with_request_id(&record.id);
+    }
+    if err.operation_id().is_none() {
+        err = err.with_operation_id(&record.operation_id);
+    }
+    if err.host.is_none() {
+        err = err.with_host(record.to.host.as_str());
+    }
+    if err.target.is_none() {
+        err = err.with_target(&record.to.address);
+    }
+    if err.delivery.is_none() {
+        if let Some(cert) = parse_delivery_certainty_str(&record.delivery) {
+            err = err.with_delivery(cert);
+        }
+    }
+    if err.next_step.is_none() {
+        let cmd = if record.from.from_type == "management" {
+            "patmat manage result"
+        } else {
+            "patmat result"
+        };
+        err = err.with_next_step(format!(
+            "The ask remains preserved; run `{cmd} {}` later to check.",
+            record.id
+        ));
+    }
+    err.normalized()
 }
 
 /// Validate a CLI `--wait` / `--timeout` decimal integer in `0..=3600` (rulings Q16).
@@ -1111,34 +785,11 @@ fn run_ask(args: &[String]) -> i32 {
         Ok(res) => res,
         Err(err) => {
             let err = err.normalized();
-            // MF-19a / Q20 L1862: When an ask was admitted and delivery ended in exit 6
-            // (`agent_blocked`) or exit 7 (`delivery_unknown` / `agent_prompt_stalled`), include
-            // the durable `RequestRecord` in `"data"` on `--json`.
-            let durable_record = if as_json && matches!(err.exit_code, 6 | 7) {
-                let lookup_id = err.request_id().map(str::to_string);
-                let lookup_op = if lookup_id.is_none() {
-                    err.operation_id().map(str::to_string)
-                } else {
-                    None
-                };
-                if lookup_id.is_some() || lookup_op.is_some() {
-                    match call_get_result(
-                        ClientKind::Cli,
-                        None,
-                        GetResultArgs {
-                            id: lookup_id,
-                            operation_id: lookup_op,
-                            wait_seconds: 0,
-                        },
-                        None,
-                        || false,
-                    ) {
-                        CancellableCall::Ok(res) => Some(res.record),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
+            // MF-19a / F9 / Q20 L1862: When an ask was admitted and delivery ended in exit 6
+            // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
+            // include the durable `RequestRecord` in `"data"` on `--json`.
+            let durable_record = if as_json {
+                lookup_durable_ask_record(ClientKind::Cli, None, &err, None)
             } else {
                 None
             };
@@ -1184,7 +835,7 @@ fn run_ask(args: &[String]) -> i32 {
     ) {
         CancellableCall::Ok(res) => emit_cli_get_result(&res, as_json),
         CancellableCall::Err(err) => {
-            let err = err.normalized();
+            let err = enrich_wait_error_for_known_ask(err, &ask_res.record);
             if as_json {
                 let doc = json!({ "ok": false, "data": ask_res.record, "error": err });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
@@ -1533,253 +1184,6 @@ fn run_reply(args: &[String]) -> i32 {
     }
 }
 
-fn run_mcp_ask(args: &[String]) -> i32 {
-    let thread_override = match parse_mcp_thread_flag(args) {
-        Ok(t) => t,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-    let obj = match read_mcp_arguments_from_stdin() {
-        Ok(m) => m,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-
-    let mut to: Option<String> = None;
-    let mut subject: Option<String> = None;
-    let mut body: Option<String> = None;
-    for (k, v) in obj {
-        match k.as_str() {
-            "to" => match v.as_str() {
-                Some(s) if !s.is_empty() => to = Some(s.to_string()),
-                _ => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "ask requires a non-empty string \"to\"",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            "subject" => match v {
-                Value::Null => {}
-                Value::String(s) if s.is_empty() => {}
-                Value::String(s) => subject = Some(s),
-                _ => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "ask: subject must be a string",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            "body" => match v.as_str() {
-                Some(s) => body = Some(s.to_string()),
-                None => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "ask requires a string \"body\"",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("ask: unknown argument {other}"),
-                )
-                .with_stage("mcp");
-                emit_mcp_error(&err);
-                return err.exit_code;
-            }
-        }
-    }
-
-    let Some(to) = to else {
-        let err = PatmatError::new(
-            ErrorCode::InvalidArgument,
-            "ask requires a non-empty string \"to\"",
-        )
-        .with_stage("mcp");
-        emit_mcp_error(&err);
-        return err.exit_code;
-    };
-    let Some(body) = body else {
-        let err = PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp");
-        emit_mcp_error(&err);
-        return err.exit_code;
-    };
-
-    match call_ask(
-        ClientKind::Mcp,
-        thread_override,
-        AskArgs { to, subject, body },
-    ) {
-        Ok(res) => {
-            let text = res.cli_line();
-            let structured = json!({
-                "ok": true,
-                "data": res.record,
-                "warnings": [],
-            });
-            let out = json!({
-                "text": text,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
-fn run_mcp_reply(args: &[String]) -> i32 {
-    let thread_override = match parse_mcp_thread_flag(args) {
-        Ok(t) => t,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-    let obj = match read_mcp_arguments_from_stdin() {
-        Ok(m) => m,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-
-    let mut re: Option<String> = None;
-    let mut to: Option<String> = None;
-    let mut body: Option<String> = None;
-    let mut refuse = false;
-    for (k, v) in obj {
-        match k.as_str() {
-            "re" => match v.as_str() {
-                Some(s) if !s.is_empty() => re = Some(s.to_string()),
-                _ => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "reply requires a non-empty string \"re\"",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            "to" => match v {
-                Value::Null => {}
-                Value::String(s) if s.is_empty() => {}
-                Value::String(s) => to = Some(s),
-                _ => {
-                    let err =
-                        PatmatError::new(ErrorCode::InvalidArgument, "reply: to must be a string")
-                            .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            "body" => match v.as_str() {
-                Some(s) => body = Some(s.to_string()),
-                None => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "reply requires a string \"body\"",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            "refuse" => match v {
-                Value::Null => {}
-                Value::Bool(b) => refuse = b,
-                _ => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "reply: refuse must be a boolean",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("reply: unknown argument {other}"),
-                )
-                .with_stage("mcp");
-                emit_mcp_error(&err);
-                return err.exit_code;
-            }
-        }
-    }
-
-    let Some(re) = re else {
-        let err = PatmatError::new(
-            ErrorCode::InvalidArgument,
-            "reply requires a non-empty string \"re\"",
-        )
-        .with_stage("mcp");
-        emit_mcp_error(&err);
-        return err.exit_code;
-    };
-    if let Err(err) = validate_opaque_id(&re) {
-        emit_mcp_error(&err);
-        return err.exit_code;
-    }
-    let Some(body) = body else {
-        let err = PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp");
-        emit_mcp_error(&err);
-        return err.exit_code;
-    };
-
-    match call_reply(
-        ClientKind::Mcp,
-        thread_override,
-        ReplyArgs {
-            re,
-            to,
-            body,
-            refuse,
-        },
-    ) {
-        Ok(res) => {
-            let text = res.cli_line();
-            let structured = json!({
-                "ok": true,
-                "data": res.record,
-                "warnings": res.warnings,
-            });
-            let out = json!({
-                "text": text,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
 pub(crate) fn call_tell(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -1964,227 +1368,6 @@ fn run_tell(args: &[String]) -> i32 {
             err.exit_code
         }
     }
-}
-
-fn run_mcp_card(args: &[String]) -> i32 {
-    let thread_override = match parse_mcp_thread_flag(args) {
-        Ok(t) => t,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-    let obj = match read_mcp_arguments_from_stdin() {
-        Ok(m) => m,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-
-    let mut card_args = CardArgs::default();
-    for (k, v) in obj {
-        if v.is_null() {
-            continue;
-        }
-        let Some(s) = v.as_str() else {
-            let err = PatmatError::new(
-                ErrorCode::InvalidArgument,
-                format!("card: {k} must be a string"),
-            )
-            .with_stage("mcp");
-            emit_mcp_error(&err);
-            return err.exit_code;
-        };
-        match k.as_str() {
-            "name" => card_args.name = Some(s.to_string()),
-            "full_name" => {
-                if !s.is_empty() {
-                    card_args.full_name = Some(s.to_string());
-                }
-            }
-            "role" => card_args.role = Some(s.to_string()),
-            "doing" => card_args.doing = Some(s.to_string()),
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("card: unknown argument {other}"),
-                )
-                .with_stage("mcp");
-                emit_mcp_error(&err);
-                return err.exit_code;
-            }
-        }
-    }
-
-    match call_card(ClientKind::Mcp, thread_override, card_args) {
-        Ok(res) => {
-            let text = res.cli_line();
-            let structured = json!({
-                "ok": true,
-                "data": res,
-                "warnings": [],
-            });
-            let out = json!({
-                "text": text,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
-fn run_mcp_tell(args: &[String]) -> i32 {
-    let thread_override = match parse_mcp_thread_flag(args) {
-        Ok(t) => t,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-    let obj = match read_mcp_arguments_from_stdin() {
-        Ok(m) => m,
-        Err(e) => {
-            emit_mcp_error(&e);
-            return e.exit_code;
-        }
-    };
-
-    let mut to: Option<String> = None;
-    let mut body: Option<String> = None;
-    for (k, v) in obj {
-        match k.as_str() {
-            "to" => match v.as_str() {
-                Some(s) if !s.is_empty() => to = Some(s.to_string()),
-                _ => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "tell requires a non-empty string \"to\"",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            "body" => match v.as_str() {
-                Some(s) => body = Some(s.to_string()),
-                None => {
-                    let err = PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "tell requires a string \"body\"",
-                    )
-                    .with_stage("mcp");
-                    emit_mcp_error(&err);
-                    return err.exit_code;
-                }
-            },
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("tell: unknown argument {other}"),
-                )
-                .with_stage("mcp");
-                emit_mcp_error(&err);
-                return err.exit_code;
-            }
-        }
-    }
-
-    let Some(to) = to else {
-        let err = PatmatError::new(
-            ErrorCode::InvalidArgument,
-            "tell requires a non-empty string \"to\"",
-        )
-        .with_stage("mcp");
-        emit_mcp_error(&err);
-        return err.exit_code;
-    };
-    let Some(body) = body else {
-        let err = PatmatError::new(ErrorCode::InvalidBody, "The body is empty").with_stage("mcp");
-        emit_mcp_error(&err);
-        return err.exit_code;
-    };
-
-    match call_tell(ClientKind::Mcp, thread_override, TellArgs { to, body }) {
-        Ok(res) => {
-            let text = res.cli_line();
-            let structured = json!({
-                "ok": true,
-                "data": res,
-                "warnings": [],
-            });
-            let out = json!({
-                "text": text,
-                "isError": false,
-                "structuredContent": structured,
-            });
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            emit_mcp_error(&err);
-            err.exit_code
-        }
-    }
-}
-
-fn run_mcp_log(args: &[String]) -> i32 {
-    let Ok(log_path) = std::env::var("PATMAT_MCP_LOG") else {
-        return 0;
-    };
-    if log_path.is_empty() {
-        return 0;
-    }
-    let mut direction = String::new();
-    let mut method = String::new();
-    let mut error_code: Option<String> = None;
-    let mut byte_count: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--direction" if i + 1 < args.len() => {
-                direction = args[i + 1].clone();
-                i += 2;
-            }
-            "--method" if i + 1 < args.len() => {
-                method = args[i + 1].clone();
-                i += 2;
-            }
-            "--error-code" if i + 1 < args.len() => {
-                if !args[i + 1].is_empty() {
-                    error_code = Some(args[i + 1].clone());
-                }
-                i += 2;
-            }
-            "--byte-count" if i + 1 < args.len() => {
-                byte_count = args[i + 1].parse().ok();
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-    append_redacted_log(
-        std::path::Path::new(&log_path),
-        false,
-        &RedactedLogEntry {
-            direction: &direction,
-            method: &method,
-            request_id: None,
-            operation_id: None,
-            host: None,
-            stage: Some("mcp"),
-            error_code: error_code.as_deref(),
-            duration_ms: None,
-            byte_count,
-        },
-    );
-    0
 }
 
 fn run_daemon(args: &[String]) -> i32 {
@@ -2376,6 +1559,9 @@ fn print_daemon_err(err: &PatmatError, as_json: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use patmat_core::envelope::SubjectSource;
+    use patmat_core::identity::HostKind;
+    use patmat_proto::{AskFromInfo, AskToInfo};
 
     #[test]
     fn daemon_stop_wait_timeout_covers_full_q7_60s_drain_window() {
@@ -2383,5 +1569,137 @@ mod tests {
             DAEMON_STOP_WAIT_TIMEOUT >= Duration::from_secs(65),
             "MF-16 / Q7: daemon stop/restart wait must exceed 60s drain window"
         );
+    }
+
+    #[test]
+    fn f13_legacy_transitional_mcp_subcommands_are_rejected_in_formal_builds() {
+        for subcmd in [
+            "mcp-tools",
+            "mcp-who",
+            "mcp-card",
+            "mcp-ask",
+            "mcp-reply",
+            "mcp-tell",
+            "mcp-spawn",
+            "mcp-dismiss",
+            "mcp-doctor",
+            "mcp-log",
+        ] {
+            let code = run(&[subcmd.to_string()]);
+            assert_eq!(
+                code, 2,
+                "transitional subcommand `{subcmd}` must be rejected with exit 2 (usage)"
+            );
+        }
+    }
+
+    #[test]
+    fn f9_durable_ask_lookup_args_respects_exit_codes_and_never_fabricates_data() {
+        // Pre-persistence `blocked` (exit 6, no request_id/operation_id) -> None.
+        let pre_blocked = PatmatError::new(ErrorCode::Blocked, "target is blocked")
+            .with_stage("delivery")
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized();
+        assert!(durable_ask_lookup_args(&pre_blocked).is_none());
+
+        // Post-persistence `blocked` (exit 6, request_id + operation_id) -> lookup by id, wait 0.
+        let post_blocked = PatmatError::new(ErrorCode::Blocked, "target blocked on send")
+            .with_request_id("web-0123456789abcdef0123456789abcdef")
+            .with_operation_id("op_0123456789abcdef0123456789abcdef")
+            .normalized();
+        let args = durable_ask_lookup_args(&post_blocked).expect("expected lookup args");
+        assert_eq!(
+            args.id.as_deref(),
+            Some("web-0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(args.operation_id, None);
+        assert_eq!(args.wait_seconds, 0);
+
+        // `operation_unknown` (exit 7, operation_id only) -> lookup by operation_id, wait 0.
+        let op_unknown = PatmatError::new(ErrorCode::OperationUnknown, "ipc dropped")
+            .with_operation_id("op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .normalized();
+        let args = durable_ask_lookup_args(&op_unknown).expect("expected op lookup args");
+        assert_eq!(args.id, None);
+        assert_eq!(
+            args.operation_id.as_deref(),
+            Some("op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(args.wait_seconds, 0);
+
+        // Non-6/7 error (e.g. exit 10 store_failure with request_id) -> None.
+        let store_err = PatmatError::new(ErrorCode::StoreFailure, "disk full")
+            .with_request_id("web-0123456789abcdef0123456789abcdef")
+            .normalized();
+        assert!(durable_ask_lookup_args(&store_err).is_none());
+    }
+
+    #[test]
+    fn f9_enrich_wait_error_for_known_ask_fills_missing_context_without_overwriting_daemon_fields()
+    {
+        let record = RequestRecord {
+            id: "web-0123456789abcdef0123456789abcdef".into(),
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            from: AskFromInfo {
+                from_type: "agent".into(),
+                id: "i_from".into(),
+                connection_id: None,
+                conversation_id: None,
+                address: "web@w1:p1".into(),
+                pane_id: Some("w1:p1".into()),
+                session_id: Some("ws_1".into()),
+            },
+            to: AskToInfo {
+                instance_id: "i_to".into(),
+                host: HostKind::Herdr,
+                session_id: "ws_1".into(),
+                pane_id: "w1:p2".into(),
+                address: "db@w1:p2".into(),
+            },
+            subject: "Check".into(),
+            subject_source: SubjectSource::Explicit,
+            created_at: 1000,
+            delivery: "delivered".into(),
+            execution: "unknown".into(),
+            answer: "pending".into(),
+            acceptance: "unverified".into(),
+            reply: None,
+            notification: None,
+            timed_out: false,
+        };
+
+        // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
+        let ipc = PatmatError::new(ErrorCode::IpcError, "daemon closed socket").with_stage("ipc");
+        let enriched = enrich_wait_error_for_known_ask(ipc, &record);
+        assert_eq!(enriched.code, ErrorCode::IpcError);
+        assert_eq!(enriched.stage.as_deref(), Some("ipc"));
+        assert_eq!(enriched.host.as_deref(), Some("herdr"));
+        assert_eq!(enriched.target.as_deref(), Some("db@w1:p2"));
+        assert_eq!(enriched.request_id(), Some(record.id.as_str()));
+        assert_eq!(enriched.operation_id(), Some(record.operation_id.as_str()));
+        assert_eq!(enriched.delivery, Some(DeliveryCertainty::Delivered));
+        assert!(
+            enriched
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains(&format!("patmat result {}", record.id))
+        );
+
+        // DaemonStopping keeps its own stage/next_step while filling missing operation_id/target/delivery.
+        let stopping = PatmatError::new(ErrorCode::DaemonStopping, "daemon stopping")
+            .with_stage("daemon")
+            .with_host("herdr")
+            .with_request_id(&record.id)
+            .with_next_step("custom stop hint");
+        let enriched_stop = enrich_wait_error_for_known_ask(stopping, &record);
+        assert_eq!(enriched_stop.stage.as_deref(), Some("daemon"));
+        assert_eq!(enriched_stop.next_step.as_deref(), Some("custom stop hint"));
+        assert_eq!(enriched_stop.target.as_deref(), Some("db@w1:p2"));
+        assert_eq!(
+            enriched_stop.operation_id(),
+            Some(record.operation_id.as_str())
+        );
+        assert_eq!(enriched_stop.delivery, Some(DeliveryCertainty::Delivered));
     }
 }

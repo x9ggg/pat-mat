@@ -197,6 +197,12 @@ if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
   fi
 fi
 case "${1:-}" in
+  --version)
+    printf 'herdr 0.9.5-mock\n'
+    ;;
+  integration)
+    printf 'claude: current (/mock)\ncodex: current (/mock)\n'
+    ;;
   session)
     if [ "${2:-}" = list ] && [ -f "$state/sessions.json" ]; then
       cat "$state/sessions.json"
@@ -243,33 +249,87 @@ case "${1:-}" in
             ;;
         esac
         ;;
+      start)
+        name=$1; kind=""; pane=""; shift
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --kind) kind=$2; shift 2 ;;
+            --pane) pane=$2; shift 2 ;;
+            --) shift; break ;;
+            *) shift ;;
+          esac
+        done
+        tab_id=$(cat "$state/tab_for_${pane}" 2>/dev/null || echo "tab-1")
+        tmp=$(mktemp)
+        jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" \
+          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, agent_session:{value:("sess-"+$p), source:"herdr:agent_session"}, tokens:{}}]' \
+          "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
     esac
     ;;
   pane)
     sub=${2:-}; shift 2
-    if [ "$sub" = report-metadata ]; then
-      pane=$1; shift
-      tmp=$(mktemp)
-      cp "$state/agents.json" "$tmp"
-      while [ $# -gt 0 ]; do
-        case "$1" in
-          --token)
-            kv=$2; k=${kv%%=*}; v=${kv#*=}
-            jq --arg p "$pane" --arg k "$k" --arg v "$v" '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
-            mv "$tmp.2" "$tmp"
-            shift 2 ;;
-          --clear-token)
-            k=$2
-            jq --arg p "$pane" --arg k "$k" '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
-            mv "$tmp.2" "$tmp"
-            shift 2 ;;
-          --source | --ttl-ms) shift 2 ;;
-          *) shift ;;
-        esac
-      done
-      mv "$tmp" "$state/agents.json"
-      printf '{"result":{"ok":true}}\n'
-    fi
+    case "$sub" in
+      get)
+        printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$1"
+        ;;
+      report-metadata)
+        pane=$1; shift
+        tmp=$(mktemp)
+        cp "$state/agents.json" "$tmp"
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --token)
+              kv=$2; k=${kv%%=*}; v=${kv#*=}
+              jq --arg p "$pane" --arg k "$k" --arg v "$v" '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
+              mv "$tmp.2" "$tmp"
+              shift 2 ;;
+            --clear-token)
+              k=$2
+              jq --arg p "$pane" --arg k "$k" '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+              mv "$tmp.2" "$tmp"
+              shift 2 ;;
+            --source | --ttl-ms) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      close)
+        pane=$1
+        tmp=$(mktemp)
+        jq --arg p "$pane" '.result.agents |= map(select(.pane_id != $p))' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+  tab)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      create)
+        seq=$(cat "$state/tab_seq" 2>/dev/null || echo 0)
+        seq=$((seq + 1))
+        printf '%s\n' "$seq" >"$state/tab_seq"
+        tab="tab-${seq}"
+        pane="w1:p$((90 + seq))"
+        printf '%s\n' "$tab" >"$state/tab_for_${pane}"
+        printf '{"result":{"tab":{"tab_id":"%s"},"root_pane":{"pane_id":"%s"}}}\n' "$tab" "$pane"
+        ;;
+      get)
+        printf '{"result":{"tab":{"tab_id":"%s","pane_count":1}}}\n' "$1"
+        ;;
+      close)
+        tab=$1
+        tmp=$(mktemp)
+        jq --arg t "$tab" '.result.agents |= map(select(.tab_id != $t))' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
     ;;
 esac
 "#;
@@ -1346,4 +1406,701 @@ fn mf08_result_by_operation_returns_request_expired_during_7_day_tombstone_windo
     assert_eq!(doc["error"]["code"], "request_expired");
     assert_eq!(doc["error"]["request_id"], ask_id);
     assert_eq!(doc["error"]["operation_id"], op_id);
+}
+
+fn kill_daemon_sigkill(sb: &Sandbox) {
+    let pid = sb.daemon_status()["data"]["pid"].as_u64().unwrap() as libc::pid_t;
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_wait_drop_cli_mcp_parity(
+    cli: &Value,
+    mcp_res: &Value,
+    expected_code: &str,
+    expected_stage: &str,
+    label: &str,
+) {
+    assert_eq!(
+        mcp_res["isError"], true,
+        "{label}: MCP isError must be true"
+    );
+    let mcp = &mcp_res["structuredContent"];
+    assert_eq!(cli["ok"], false, "{label}: CLI ok must be false");
+    assert_eq!(mcp["ok"], false, "{label}: MCP ok must be false");
+
+    for (who, doc) in [("CLI", cli), ("MCP", mcp)] {
+        assert_eq!(
+            doc["error"]["code"], expected_code,
+            "{label} ({who}): {doc}"
+        );
+        assert_eq!(doc["error"]["exit_code"], 4, "{label} ({who}): {doc}");
+        assert_eq!(
+            doc["error"]["stage"], expected_stage,
+            "{label} ({who}): {doc}"
+        );
+        assert_eq!(doc["error"]["host"], "herdr", "{label} ({who}): {doc}");
+        assert_eq!(doc["error"]["target"], "db@w1:p2", "{label} ({who}): {doc}");
+        assert_eq!(
+            doc["error"]["delivery"], "delivered",
+            "{label} ({who}): {doc}"
+        );
+        let req_id = doc["error"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label} ({who}): missing error.request_id: {doc}"));
+        let op_id = doc["error"]["operation_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label} ({who}): missing error.operation_id: {doc}"));
+        assert_eq!(
+            doc["data"]["id"], req_id,
+            "{label} ({who}): preserved data.id must match error.request_id"
+        );
+        assert_eq!(
+            doc["data"]["operation_id"], op_id,
+            "{label} ({who}): preserved data.operation_id must match error.operation_id"
+        );
+        assert_eq!(doc["data"]["delivery"], "delivered");
+        assert_eq!(doc["data"]["answer"], "pending");
+        assert_eq!(doc["data"]["to"]["pane_id"], "w1:p2");
+        let next_step = doc["error"]["next_step"].as_str().unwrap_or("");
+        assert!(
+            next_step.contains(&format!("patmat result {req_id}")),
+            "{label} ({who}): expected recovery hint containing ask ID, got {next_step:?}"
+        );
+    }
+
+    // Structural parity across CLI & MCP error metadata and preserved data fields.
+    for field in ["code", "exit_code", "stage", "host", "target", "delivery"] {
+        assert_eq!(
+            cli["error"][field], mcp["error"][field],
+            "{label}: CLI vs MCP mismatch on error.{field}"
+        );
+    }
+    for field in [
+        "delivery",
+        "execution",
+        "answer",
+        "acceptance",
+        "from",
+        "to",
+    ] {
+        assert_eq!(
+            cli["data"][field], mcp["data"][field],
+            "{label}: CLI vs MCP mismatch on data.{field}"
+        );
+    }
+}
+
+#[test]
+fn f9_wait_ipc_error_preserves_known_ask_record_in_cli_and_mcp() {
+    let sb = Arc::new(Sandbox::new());
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    // Warm up daemon.
+    assert!(
+        sb.run_no_stdin(&["who", "--json"], &web_env)
+            .status
+            .success()
+    );
+
+    // --- Part 1: Abrupt daemon death (`SIGKILL` -> genuine `ipc_error`) while waiting ---
+    // 1a. CLI `ask --wait 30 --json`
+    let deliv_before_cli_kill = sb.deliveries().len();
+    let sb_c = Arc::clone(&sb);
+    let cli_handle = thread::spawn(move || {
+        sb_c.run_with_stdin(
+            &["ask", "db", "-s", "IPC drop wait", "--wait", "30", "--json"],
+            &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+            "wait across ipc drop",
+        )
+    });
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(10)),
+        "CLI ask --wait must register waiter"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_cli_kill + 1);
+    kill_daemon_sigkill(&sb);
+    let cli_kill_out = cli_handle.join().unwrap();
+    assert_eq!(
+        cli_kill_out.status.code(),
+        Some(4),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_kill_out.stdout),
+        String::from_utf8_lossy(&cli_kill_out.stderr)
+    );
+    let cli_kill_json: Value = serde_json::from_slice(&cli_kill_out.stdout).unwrap();
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before_cli_kill + 1,
+        "IPC drop during CLI wait must NEVER resend ask"
+    );
+
+    // 1b. Formal stdio MCP `tools/call ask { wait_seconds: 30 }`
+    // Restart a fresh daemon before launching the async MCP wait so `wait_for_waiters` polls a live daemon.
+    assert!(
+        sb.run_no_stdin(&["who", "--json"], &web_env)
+            .status
+            .success()
+    );
+    let deliv_before_mcp_kill = sb.deliveries().len();
+    let mut mcp = sb
+        .cmd(&["mcp"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap());
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+    )
+    .unwrap();
+    mcp_in.flush().unwrap();
+    let mut line = String::new();
+    mcp_out.read_line(&mut line).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(line.trim()).unwrap()["id"], 1);
+
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"IPC drop wait","body":"wait across ipc drop","wait_seconds":30}}})
+    )
+    .unwrap();
+    mcp_in.flush().unwrap();
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(10)),
+        "MCP ask wait must register waiter"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_mcp_kill + 1);
+    kill_daemon_sigkill(&sb);
+
+    line.clear();
+    let n = mcp_out.read_line(&mut line).unwrap();
+    assert!(
+        n > 0,
+        "expected JSON-RPC error response from MCP after SIGKILL"
+    );
+    let mcp_kill_frame: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(mcp_kill_frame["id"], 2);
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before_mcp_kill + 1,
+        "IPC drop during MCP wait must NEVER resend ask"
+    );
+    assert_wait_drop_cli_mcp_parity(
+        &cli_kill_json,
+        &mcp_kill_frame["result"],
+        "ipc_error",
+        "ipc",
+        "SIGKILL ipc_error during ask wait",
+    );
+
+    // Late reply after daemon restart recovers BOTH preserved asks cleanly!
+    let cli_ask_id = cli_kill_json["data"]["id"].as_str().unwrap().to_string();
+    let mcp_ask_id = mcp_kill_frame["result"]["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        sb.run_with_stdin(&["reply", &cli_ask_id], &db_env, "CLI late answer")
+            .status
+            .success()
+    );
+    assert!(
+        sb.run_with_stdin(&["reply", &mcp_ask_id], &db_env, "MCP late answer")
+            .status
+            .success()
+    );
+    let cli_rec = sb.run_no_stdin(&["result", &cli_ask_id, "--json"], &web_env);
+    assert_eq!(cli_rec.status.code(), Some(0));
+    let cli_rec_j: Value = serde_json::from_slice(&cli_rec.stdout).unwrap();
+    assert_eq!(cli_rec_j["data"]["reply"]["body"], "CLI late answer");
+
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_result","arguments":{"id":mcp_ask_id}}})
+    )
+    .unwrap();
+    mcp_in.flush().unwrap();
+    line.clear();
+    mcp_out.read_line(&mut line).unwrap();
+    let mcp_rec_frame: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(mcp_rec_frame["id"], 3);
+    assert_eq!(mcp_rec_frame["result"]["isError"], false);
+    assert_eq!(
+        mcp_rec_frame["result"]["structuredContent"]["data"]["reply"]["body"],
+        "MCP late answer"
+    );
+
+    // --- Part 2: Graceful `daemon stop` (`daemon_stopping`) during bounded wait ---
+    let deliv_before_cli_stop = sb.deliveries().len();
+    let sb_c2 = Arc::clone(&sb);
+    let cli_stop_handle = thread::spawn(move || {
+        sb_c2.run_with_stdin(
+            &["ask", "db", "-s", "Stop wait", "--wait", "30", "--json"],
+            &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
+            "wait across daemon stop",
+        )
+    });
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(10)));
+    sb.stop_daemon();
+    let cli_stop_out = cli_stop_handle.join().unwrap();
+    assert_eq!(cli_stop_out.status.code(), Some(4));
+    let cli_stop_json: Value = serde_json::from_slice(&cli_stop_out.stdout).unwrap();
+    assert_eq!(sb.deliveries().len(), deliv_before_cli_stop + 1);
+
+    assert!(
+        sb.run_no_stdin(&["who", "--json"], &web_env)
+            .status
+            .success()
+    );
+    let deliv_before_mcp_stop = sb.deliveries().len();
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Stop wait","body":"wait across daemon stop","wait_seconds":30}}})
+    )
+    .unwrap();
+    mcp_in.flush().unwrap();
+    assert!(sb.wait_for_waiters(1, Duration::from_secs(10)));
+    sb.stop_daemon();
+    line.clear();
+    mcp_out.read_line(&mut line).unwrap();
+    let mcp_stop_frame: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(mcp_stop_frame["id"], 4);
+    assert_eq!(sb.deliveries().len(), deliv_before_mcp_stop + 1);
+    assert_wait_drop_cli_mcp_parity(
+        &cli_stop_json,
+        &mcp_stop_frame["result"],
+        "daemon_stopping",
+        "daemon",
+        "daemon stop during ask wait",
+    );
+
+    drop(mcp_in);
+    assert!(mcp.wait().unwrap().success());
+}
+
+#[test]
+fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcommands_rejected() {
+    let sb = Arc::new(Sandbox::new());
+    sb.install_mock_herdr();
+
+    // 1. All 10 transitional `mcp-*` subcommands MUST be rejected (exit 2) with zero side effects!
+    let bogus_log = sb.mock_state.join("legacy-mcp.log");
+    for legacy_cmd in [
+        "mcp-tools",
+        "mcp-who",
+        "mcp-card",
+        "mcp-ask",
+        "mcp-reply",
+        "mcp-tell",
+        "mcp-spawn",
+        "mcp-dismiss",
+        "mcp-doctor",
+        "mcp-log",
+    ] {
+        let out = sb.run_no_stdin(
+            &[legacy_cmd],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("PATMAT_MCP_LOG", bogus_log.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "legacy `{legacy_cmd}` must fail with exit 2; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("unknown patmat-rs subcommand: {legacy_cmd}")),
+            "expected unknown subcommand error for `{legacy_cmd}`, got stderr={stderr:?}"
+        );
+    }
+    assert!(
+        !sb.socket_path.exists(),
+        "rejected legacy mcp-* commands must never auto-start the daemon"
+    );
+    assert!(
+        !bogus_log.exists(),
+        "rejected legacy mcp-log must never write PATMAT_MCP_LOG"
+    );
+
+    // Seed two Codex threads sharing one MCP process + a peer `db` pane.
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "alpha", "agent": "codex",
+                        "agent_status": "working", "cwd": "/tmp/alpha", "tab_id": "t1",
+                        "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "kind": "id", "value": "thread-A", "source": "herdr:codex"},
+                        "tokens": {"name": "alpha", "short": "甲", "sid": "thread-A"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "beta", "agent": "codex",
+                        "agent_status": "working", "cwd": "/tmp/beta", "tab_id": "t2",
+                        "state_change_seq": 1,
+                        "agent_session": {"agent": "codex", "kind": "id", "value": "thread-B", "source": "herdr:codex"},
+                        "tokens": {"name": "beta", "short": "乙", "sid": "thread-B"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "db", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp/db", "tab_id": "t3",
+                        "state_change_seq": 1,
+                        "agent_session": {"agent": "claude", "kind": "id", "value": "sess-db-1", "source": "herdr:claude"},
+                        "tokens": {"name": "db", "short": "库"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Launch ONE formal stdio `patmat-rs mcp` process (inheriting HERDR_PANE_ID=w1:p1).
+    let mut mcp = sb
+        .cmd(&["mcp"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap());
+
+    let send_line = |w: &mut std::process::ChildStdin, v: Value| {
+        writeln!(w, "{}", serde_json::to_string(&v).unwrap()).unwrap();
+        w.flush().unwrap();
+    };
+    let read_json = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF from patmat-rs mcp");
+        serde_json::from_str(line.trim()).unwrap()
+    };
+
+    // 2. `initialize` + `tools/list` -> exact 9 ordinary tools.
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    );
+    assert_eq!(read_json(&mut mcp_out)["id"], 1);
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    );
+    let list_resp = read_json(&mut mcp_out);
+    let mut names: Vec<String> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "ask",
+            "card",
+            "dismiss",
+            "doctor",
+            "get_result",
+            "reply",
+            "spawn",
+            "tell",
+            "who"
+        ]
+    );
+
+    // 3. Same MCP process switching Codex `_meta` thread (thread-A -> thread-B -> thread-A -> none).
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"who","arguments":{},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}),
+    );
+    let who_a = read_json(&mut mcp_out);
+    assert_eq!(who_a["result"]["isError"], false, "who_a={who_a}");
+    assert_eq!(who_a["result"]["structuredContent"]["data"]["me"], "w1:p1");
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"who","arguments":{},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let who_b = read_json(&mut mcp_out);
+    assert_eq!(who_b["result"]["isError"], false);
+    assert_eq!(who_b["result"]["structuredContent"]["data"]["me"], "w1:p2");
+
+    // `tell` from thread-B and then from thread-A on the SAME MCP process (proves zero caching).
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"from beta"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let tell_b = read_json(&mut mcp_out);
+    assert_eq!(tell_b["result"]["isError"], false);
+    assert!(
+        sb.deliveries().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("from=beta")
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"from alpha"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}),
+    );
+    let tell_a = read_json(&mut mcp_out);
+    assert_eq!(tell_a["result"]["isError"], false);
+    assert!(
+        sb.deliveries().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("from=alpha")
+    );
+
+    // Omitting `_meta` does NOT bleed `thread-B`; falls back to process pane `w1:p1`.
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"who","arguments":{}}}),
+    );
+    let who_none = read_json(&mut mcp_out);
+    assert_eq!(who_none["result"]["isError"], false);
+    assert_eq!(
+        who_none["result"]["structuredContent"]["data"]["me"],
+        "w1:p1"
+    );
+
+    // F9 + Q12: Durable zero-wait recovery on `delivery_unknown` preserves per-call `thread_override`
+    // (thread-B on w1:p2) instead of misidentifying as process pane w1:p1 (`not_authorized`).
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
+    let deliv_before_tb_unk = sb.deliveries().len();
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Thread-B uncertain","body":"check thread override lookup"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let tb_unk = read_json(&mut mcp_out);
+    assert_eq!(tb_unk["id"], 70);
+    assert_eq!(tb_unk["result"]["isError"], true);
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["data"]["id"],
+        tb_unk["result"]["structuredContent"]["error"]["request_id"],
+        "thread-B durable recovery must succeed with thread_override: {tb_unk}"
+    );
+    assert_eq!(
+        tb_unk["result"]["structuredContent"]["data"]["from"]["pane_id"],
+        "w1:p2"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_tb_unk + 1);
+    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
+
+    // 4. Exercise remaining ordinary tools (`card`, `doctor`, `spawn`, `dismiss`, `ask`, `reply`,
+    //    `get_result`) AND structured error responses!
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"card","arguments":{"name":"主控","role":"lead","doing":"mcp-test"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}),
+    );
+    let card_r = read_json(&mut mcp_out);
+    assert_eq!(card_r["result"]["isError"], false);
+    assert_eq!(
+        card_r["result"]["structuredContent"]["data"]["short"],
+        "主控"
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"doctor","arguments":{"no_start":true}}}),
+    );
+    let doc_r = read_json(&mut mcp_out);
+    assert_eq!(doc_r["id"], 9);
+    assert!(
+        doc_r["result"]["structuredContent"]["data"]["checks"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+    );
+
+    // Spawn child under thread-B, reject non-parent dismiss from thread-A, dismiss from thread-B.
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"claude","cwd":"/tmp","full_name":"beta-helper","name":"助手"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let spawn_r = read_json(&mut mcp_out);
+    assert_eq!(spawn_r["result"]["isError"], false, "spawn_r={spawn_r}");
+    assert_eq!(
+        spawn_r["result"]["structuredContent"]["data"]["full_name"],
+        "beta-helper"
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"beta-helper","force":true},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}),
+    );
+    let bad_dismiss = read_json(&mut mcp_out);
+    assert_eq!(bad_dismiss["result"]["isError"], true);
+    assert_eq!(
+        bad_dismiss["result"]["structuredContent"]["error"]["code"],
+        "not_parent"
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"beta-helper"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}),
+    );
+    let ok_dismiss = read_json(&mut mcp_out);
+    assert_eq!(ok_dismiss["result"]["isError"], false);
+
+    // Error responses: unknown tool (-32602), invalid argument, and unknown target.
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"mcp-who","arguments":{}}}),
+    );
+    let unk_tool = read_json(&mut mcp_out);
+    assert_eq!(unk_tool["error"]["code"], -32602);
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","body":"bad","wait_seconds":99999}}}),
+    );
+    let bad_arg = read_json(&mut mcp_out);
+    assert_eq!(bad_arg["result"]["isError"], true);
+    assert_eq!(
+        bad_arg["result"]["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"ask","arguments":{"to":"ghost","body":"hi"}}}),
+    );
+    let bad_target = read_json(&mut mcp_out);
+    assert_eq!(bad_target["result"]["isError"], true);
+    assert_eq!(
+        bad_target["result"]["structuredContent"]["error"]["code"],
+        "target_not_found"
+    );
+
+    // 5. `ask.wait_seconds` + `notifications/cancelled` + late reply -> `get_result` recovery!
+    let deliv_before_cancel_ask = sb.deliveries().len();
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Cancel ask wait","body":"Will cancel wait","wait_seconds":30},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}),
+    );
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(10)),
+        "ask with wait_seconds must register waiter in daemon"
+    );
+    assert_eq!(sb.deliveries().len(), deliv_before_cancel_ask + 1);
+    let delivered_text = sb.deliveries().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ask_id = delivered_text
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("[pat&mat ask ")
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap()
+        .to_string();
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":16}}),
+    );
+    assert!(
+        sb.wait_for_waiters(0, Duration::from_secs(10)),
+        "cancelling ask.wait_seconds must release daemon waiter immediately"
+    );
+
+    // Send a ping to confirm cancelled ask did not emit a spurious response or wedge MCP.
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":17,"method":"ping"}),
+    );
+    assert_eq!(read_json(&mut mcp_out)["id"], 17);
+
+    // Recipient `db` submits a late reply via formal stdio MCP `tools/call reply`!
+    let mut db_mcp = sb
+        .cmd(&["mcp"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p3")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut w = db_mcp.stdin.take().unwrap();
+        writeln!(
+            w,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+        )
+        .unwrap();
+        writeln!(
+            w,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":{"re":ask_id,"body":"Late reply after ask cancel!"}}})
+        )
+        .unwrap();
+    }
+    let db_out = db_mcp.wait_with_output().unwrap();
+    assert!(db_out.status.success());
+    let db_frames: Vec<Value> = String::from_utf8_lossy(&db_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(db_frames.len(), 2);
+    assert_eq!(db_frames[1]["result"]["isError"], false);
+
+    // Requester recovers the late reply via `get_result` on the original MCP process!
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"get_result","arguments":{"id":ask_id},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}),
+    );
+    let late_res = read_json(&mut mcp_out);
+    assert_eq!(late_res["id"], 18);
+    assert_eq!(late_res["result"]["isError"], false);
+    assert_eq!(
+        late_res["result"]["structuredContent"]["data"]["answer"],
+        "answered"
+    );
+    assert_eq!(
+        late_res["result"]["structuredContent"]["data"]["reply"]["body"],
+        "Late reply after ask cancel!"
+    );
+
+    drop(mcp_in);
+    assert!(mcp.wait().unwrap().success());
 }

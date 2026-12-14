@@ -29,13 +29,15 @@ use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_proto::{
     AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
-    ReplyArgs, SpawnArgs, TellArgs, management_mcp_tools, ordinary_mcp_tools, rpc_code,
+    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, management_mcp_tools, ordinary_mcp_tools,
+    rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
     call_ask, call_card, call_dismiss, call_get_result, call_reply, call_spawn, call_tell,
-    fetch_who, format_who_output,
+    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_who, format_who_output,
+    lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -1554,7 +1556,19 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
         ParsedManagementTool::AskAgent { args, wait_seconds } => {
             let ask_res = match call_desktop_ask_agent(call.auth.clone(), args) {
                 Ok(r) => r,
-                Err(err) => return ToolOutcome::err(&err),
+                Err(err) => {
+                    let err = err.normalized();
+                    if let Some(lookup_args) = durable_ask_lookup_args(&err) {
+                        if let CancellableCall::Ok(res) =
+                            call_desktop_get_result(call.auth, lookup_args, cancel)
+                        {
+                            let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
+                            let text = format!("{}\n{}", res.record.render_text(), err.cli_text());
+                            return ToolOutcome::err_with_data(text, data, &err);
+                        }
+                    }
+                    return ToolOutcome::err(&err);
+                }
             };
             if wait_seconds == 0 {
                 let text = format_manage_ask_line(&ask_res);
@@ -1566,15 +1580,18 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                 operation_id: None,
                 wait_seconds,
             };
-            run_mcp_manage_get_result(call.auth, get_args, cancel)
+            run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
         }
-        ParsedManagementTool::GetResult(args) => run_mcp_manage_get_result(call.auth, args, cancel),
+        ParsedManagementTool::GetResult(args) => {
+            run_mcp_manage_get_result(call.auth, args, None, cancel)
+        }
     }
 }
 
 fn run_mcp_manage_get_result(
     auth: ManagementAuth,
     args: GetResultArgs,
+    known_record: Option<&RequestRecord>,
     cancel: Option<&CancelToken>,
 ) -> ToolOutcome {
     match call_desktop_get_result(auth, args, cancel) {
@@ -1589,7 +1606,15 @@ fn run_mcp_manage_get_result(
                 }
             }
         }
-        CancellableCall::Err(err) => ToolOutcome::err(&err),
+        CancellableCall::Err(err) => match known_record {
+            Some(record) => {
+                let err = enrich_wait_error_for_known_ask(err, record);
+                let data = serde_json::to_value(record).unwrap_or(Value::Null);
+                let text = format!("{}\n{}", record.render_text(), err.cli_text());
+                ToolOutcome::err_with_data(text, data, &err)
+            }
+            None => ToolOutcome::err(&err),
+        },
         CancellableCall::Cancelled => ToolOutcome::err(
             &PatmatError::new(ErrorCode::IpcError, "wait cancelled by client").with_stage("wait"),
         ),
@@ -1621,7 +1646,22 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
         ParsedTool::Ask { args, wait_seconds } => {
             let ask_res = match call_ask(ClientKind::Mcp, call.thread_override.clone(), args) {
                 Ok(r) => r,
-                Err(err) => return ToolOutcome::err(&err),
+                Err(err) => {
+                    let err = err.normalized();
+                    // MF-19a / F9 / Q20 L1862: Match CLI `--json` parity by attaching the durable
+                    // `RequestRecord` in `structuredContent.data` on exit 6/7 persisted failures.
+                    if let Some(record) = lookup_durable_ask_record(
+                        ClientKind::Mcp,
+                        call.thread_override,
+                        &err,
+                        cancel,
+                    ) {
+                        let data = serde_json::to_value(&record).unwrap_or(Value::Null);
+                        let text = format!("{}\n{}", record.render_text(), err.cli_text());
+                        return ToolOutcome::err_with_data(text, data, &err);
+                    }
+                    return ToolOutcome::err(&err);
+                }
             };
             if wait_seconds == 0 {
                 let text = ask_res.cli_line();
@@ -1633,7 +1673,12 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 operation_id: None,
                 wait_seconds,
             };
-            run_mcp_get_result(call.thread_override, get_args, cancel)
+            run_mcp_get_result(
+                call.thread_override,
+                get_args,
+                Some(&ask_res.record),
+                cancel,
+            )
         }
         ParsedTool::Reply(args) => match call_reply(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
@@ -1643,7 +1688,7 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             }
             Err(err) => ToolOutcome::err(&err),
         },
-        ParsedTool::GetResult(args) => run_mcp_get_result(call.thread_override, args, cancel),
+        ParsedTool::GetResult(args) => run_mcp_get_result(call.thread_override, args, None, cancel),
         ParsedTool::Tell(args) => match call_tell(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
                 let text = res.cli_line();
@@ -1697,6 +1742,7 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
 fn run_mcp_get_result(
     thread_override: Option<String>,
     args: GetResultArgs,
+    known_record: Option<&RequestRecord>,
     cancel: Option<&CancelToken>,
 ) -> ToolOutcome {
     match call_get_result(ClientKind::Mcp, thread_override, args, cancel, || false) {
@@ -1711,7 +1757,15 @@ fn run_mcp_get_result(
                 }
             }
         }
-        CancellableCall::Err(err) => ToolOutcome::err(&err),
+        CancellableCall::Err(err) => match known_record {
+            Some(record) => {
+                let err = enrich_wait_error_for_known_ask(err, record);
+                let data = serde_json::to_value(record).unwrap_or(Value::Null);
+                let text = format!("{}\n{}", record.render_text(), err.cli_text());
+                ToolOutcome::err_with_data(text, data, &err)
+            }
+            None => ToolOutcome::err(&err),
+        },
         CancellableCall::Cancelled => ToolOutcome::err(
             &PatmatError::new(ErrorCode::IpcError, "wait cancelled by client").with_stage("wait"),
         ),
