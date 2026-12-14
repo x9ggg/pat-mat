@@ -2,30 +2,64 @@
 
 - **Issue**: `#15` (`[12] DeepSeek CLI 正式接入`)
 - **Client**: `dsh` CLI (`0.2.2-rc.5`, `/opt/homebrew/bin/dsh`, ACP agent `deepseek-harness-acp/0.0.1`)
-- **Latest Live CLI Revision**: `phase1-integration@4395b4b7ff500b088b6d81e99ebe196c76e1690e` (`patmat 0.1.0`, `build_revision="4395b4b"`, release binary SHA-256 `f3c6c531cea688ee855fc476b898abab806e24346ba30923e8e4c49fa81596c4`, resident daemon `d_e2adecf3299b74207a442d658c933e02`, PID `75361`, `test_mode=false`)
-- **Latest `Herdr.app` GUI Exclusion Check Revision**: `phase1-integration@a6cce2f9fa52b82a70d3ca0c1bddb0bcd7606f0a` (`Herdr.app 0.1.21`, `hc 0.1.23`)
-- **Authoritative Rulings**: Codex Rulings `#83` Part 3 (`dsh --profile acp` Daemon-held stdio adapter), `#99` (strict credential isolation), `#184` (read-only in-memory Cordis FD-3 `CredentialProvider` + ACP Flash model selection + 2-stage S3 HOLD/RELEASE), `#205` (B1–B4 async ACP queue), and `#221` (strict 2-stage S4 waiter cancel via `dsh_get_result` `peer_fd` disconnect).
-- **Desktop Independence**: Completely separate from Issue `#18` (`deepseek-desktop`, `/Applications/DeepSeek Harness.app` `0.3.0-rc.1`). DeepSeek Desktop results **never** substitute for `#15`.
-- **Live Safety Compliance**: Zero modifications to `~/.dsh/*`, `~/.dsh/profiles/*`, or `~/.dsh/.credentials.yaml` (all SHA-256 digests verified identical before & after); zero disk secrets written; zero touches to live `herdr` `default` session/panes or default `herdr-core` (PID `23039`); zero pane-input delivery (`pane_input_writes=0`, SQLite `"pane_input_used":false` on 10/10 asks).
+- **Latest Live CLI Revision**: `phase1-integration@5ef039c1b1155e601645dbb1c02caee23c07b4b7` (`patmat 0.1.0`, `build_revision="5ef039c"`, locked release binary SHA-256 `317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`, selftest daemons `d_2bb7a19be7ca31ad7ebd5f86b7b1e6de` & `d_3991ad4f3423cbb60d0df02ad7a21ab6`, `test_mode=false`; supersedes historical `4395b4b` runs below)
+- **Historical Retained `Herdr.app` GUI Exclusion Check Revision**: `phase1-integration@a6cce2f9fa52b82a70d3ca0c1bddb0bcd7606f0a` (`Herdr.app 0.1.21`, `hc 0.1.23`; `mods/patmat/main.js` unchanged since `a6cce2f`)
+- **Authoritative Rulings & Adjudication Hardening**: Codex Rulings `#83` Part 3 (`dsh --profile acp` Daemon-held stdio adapter), `#99` (strict credential isolation), `#184` (read-only in-memory Cordis FD-3 `CredentialProvider` + ACP Flash model selection + 2-stage S3 HOLD/RELEASE), `#205` (B1–B4 async ACP queue), `#221` (strict 2-stage S4 waiter cancel via `dsh_get_result` `peer_fd` disconnect), plus pre-merge adjudication closures **`F3`** (authenticated `SelftestRunAuth` run context & symlink hardening), **`F10(a)`** (real host-boundary pane-input audit separating `forbidden_pane_input_attempts`, `pane_input_writes`, and `acp_deliveries` per run — correcting pre-`F10(a)` `4395b4b`'s unincremented `pane_input_writes=0` field), **`F10(b)`** (mid-launch `hc` terminal cleanup guard, live PID fail-closed checks, and `closed_bindings` separated from host `created/removed/retained`), **`F15`** (`ExecutionState::TurnEnded` production evidence on `dsh` ACP), **`F16(a)`** (`spawn dsh` intentional Phase 1 exit `12` boundary), and **`F16(b)`** (structured `block_reason`).
+- **Desktop Independence**: Completely separate from Issue `#18` (`deepseek-desktop`, `/Applications/DeepSeek Harness.app` `0.3.0-rc.1` / `0.3.0-rc.2`). DeepSeek Desktop results **never** substitute for `#15`.
+- **Live Safety Compliance**: Zero modifications to `~/.dsh/*`, `~/.dsh/profiles/*`, or `~/.dsh/.credentials.yaml` (all SHA-256 digests verified identical before & after); zero disk secrets written; zero touches to live `herdr` `default` session/panes or default `herdr-core` (PID `23039`); zero pane-input delivery (`pane_input_writes=0`, `forbidden_pane_input_attempts=0`, `acp_deliveries=10` per host on `5ef039c`).
 
 ---
 
-## 1. Per-Host Capability & Acceptance Matrix (`4395b4b` & `a6cce2f`)
+## 1. Per-Host Capability & Acceptance Matrix (`5ef039c` & Historical Retained `a6cce2f`)
 
-| Capability / Verification Item | `herdr 0.9.5` (isolated headless session) | `hc 0.1.23` Backend (`herdr-core`) | `Herdr.app 0.1.21` GUI |
+| Capability / Verification Item | `herdr 0.9.5` (isolated headless session) | `hc 0.1.23` Backend (`herdr-core`) | `Herdr.app 0.1.21` GUI *(Historical Retained `a6cce2f`)* |
 |---|---|---|---|
-| ACP `initialize`, `session/new`, ordinary `patmat-rs mcp` mount & live child process | **PASS** (live probe & live S1–S4 PASS) | **PASS** (live probe & live S1–S4 PASS) | N/A (isolated `dsh` selftest runs on `hc` backend) |
-| `#15` Daemon-held host/terminal/wrapper/`dsh`/ACP binding & `who` discovery | **PASS** | **PASS** | **PASS (honestly excluded)** — background `dsh acp` (`t22`, `foreground=node`, `reported=false`) excluded from `patmat who`, native `Agents` sidebar, and `mods/patmat/main.js` (`KNOWN_AGENT_RE`) with zero false card |
-| Zero pane-input delivery invariant (`pane_input_writes=0`) | **PASS** (`10` ACP deliveries, `0` pane writes; SQLite `pane_input_used=false` 5/5) | **PASS** (`10` ACP deliveries on `hc`, `0` pane writes; SQLite `pane_input_used=false` 5/5) | **ENFORCED** |
-| Read-only in-memory Cordis FD-3 existing-auth (zero disk secrets) | **PASS** (`~/.dsh/.credentials.yaml` SHA-256 unchanged; `selected_models=["deepseek-account","deepseek-flash"] × 3`) | **PASS** (`~/.dsh/.credentials.yaml` SHA-256 unchanged; `selected_models=["deepseek-account","deepseek-flash"] × 3`) | N/A |
-| Zero-credential probe fail-closed (`env -u DEEPSEEK_API_KEY`, no `--allow-existing-auth`) | **PASS** (`st_de840e71`, exit `13`, `authentication_unavailable`, `acp_deliveries=0`) | **PASS** (`st_de840e71`, exit `13`, `authentication_unavailable`, `acp_deliveries=0`) | N/A |
-| Live bidirectional Q&A, strict 2-stage S3 reverse order & strict 2-stage S4 `dsh_get_result` `0->1->0` | **PASS (`4/4`, exit `0`)** — `st_c3fe72a2` | **PASS (`4/4`, exit `0`)** — `st_c3fe72a2` | N/A (GUI `KNOWN_AGENT_RE` non-misclassification verified on `a6cce2f`) |
+| ACP `initialize`, `session/new`, ordinary `patmat-rs mcp` mount & live child process (`F3` run auth) | **PASS** (`5ef039c` live probe & S1–S4 PASS) | **PASS** (`5ef039c` live probe & S1–S4 PASS) | N/A (isolated `dsh` selftest runs on `hc` backend) |
+| `#15` Daemon-held host/terminal/wrapper/`dsh`/ACP binding & `who` discovery | **PASS** (`5ef039c`) | **PASS** (`5ef039c`) | **PASS (honestly excluded, retained `a6cce2f`)** — background `dsh acp` (`t22`, `foreground=node`, `reported=false`) excluded from `patmat who`, native `Agents` sidebar, and `mods/patmat/main.js` (`KNOWN_AGENT_RE`) |
+| Real host-boundary zero pane-input delivery audit (`F10(a)`) | **PASS** (`5ef039c` `st_070dfddd…`: `acp_deliveries=10`, `pane_input_writes=0`, `forbidden_pane_input_attempts=0`) | **PASS** (`5ef039c` `st_070dfddd…`: `acp_deliveries=10`, `pane_input_writes=0`, `forbidden_pane_input_attempts=0`) | **ENFORCED** |
+| Read-only in-memory Cordis FD-3 existing-auth (zero disk secrets) | **PASS** (`~/.dsh/.credentials.yaml` SHA-256 unchanged; `deepseek-flash` × 3) | **PASS** (`~/.dsh/.credentials.yaml` SHA-256 unchanged; `deepseek-flash` × 3) | N/A |
+| Zero-credential probe fail-closed (`F16(b)` structured `block_reason`) | **PASS** (`5ef039c` `st_0bd15a73…`, exit `13`, `block_reason="authentication_required"`, `acp_deliveries=0`, `forbidden_pane_input_attempts=0`) | **PASS** (`5ef039c` `st_0bd15a73…`, exit `13`, `block_reason="authentication_required"`, `acp_deliveries=0`, `forbidden_pane_input_attempts=0`) | N/A |
+| Mid-launch failure cleanup (`F10(b)`) | Covered by offline `dsh_acp_integration` (`22/22`) | **PASS LIVE** (`5ef039c` `st_db506a2b…`, exit `13` `stale_instance`, `created=2, removed=2, retained=[], closed_bindings=0, errors=[]`) | N/A |
+| Live bidirectional Q&A, strict S3 reverse order, strict S4 `dsh_get_result` `0->1->0` & `F15` `turn_ended` | **PASS (`4/4`, exit `0`)** — `5ef039c` `st_070dfddd…` (`created=4, removed=4, closed_bindings=3`) | **PASS (`4/4`, exit `0`)** — `5ef039c` `st_070dfddd…` (`created=4, removed=4, closed_bindings=3`) | N/A (`KNOWN_AGENT_RE` verified on `a6cce2f`) |
 | Plain pane-input text delivery (`herdr agent prompt`/`send-keys`, `hc send`/`keys`) | **PERMANENTLY FORBIDDEN** | **PERMANENTLY FORBIDDEN** | **PERMANENTLY FORBIDDEN** |
-| **Production `patmat spawn dsh` & ordinary MCP `spawn.kind.enum`** | **PERMANENTLY DISABLED in Phase 1** (`client_unsupported`, exit `12`) | **PERMANENTLY DISABLED in Phase 1** (`client_unsupported`, exit `12`) | **PERMANENTLY DISABLED in Phase 1** (`client_unsupported`, exit `12`) |
+| **Production `patmat spawn dsh` & ordinary MCP `spawn.kind.enum` (`F16(a)`)** | **PERMANENTLY DISABLED in Phase 1** (`client_unsupported`, exit `12`) | **PERMANENTLY DISABLED in Phase 1** (`client_unsupported`, exit `12`) | **PERMANENTLY DISABLED in Phase 1** (`client_unsupported`, exit `12`) |
 
 ---
 
-## 2. Live Existing-Auth Full S1–S4 Acceptance Evidence (`st_c3fe72a2`, `4395b4b`)
+## 1A. Batch 4 Locked Candidate (`5ef039c`) Same-Version Live Evidence (`F3`, `F10(a/b)`, `F15`, `F16(b)`)
+
+> **Important Historical Audit Note (`F10(a)`)**: On earlier revision `4395b4b` (preserved in Sections 2–3 below), `pane_input_writes=0` did not yet have a production host-boundary increment/rejection hook and could not independently prove zero writes at runtime. In **`5ef039c`**, `F10(a)` added unified host-boundary auditing (`forbidden_pane_input_attempts` + `pane_input_writes` + `acp_deliveries` scoped per `run_id`, verified offline by forcing a forbidden path in `dsh_acp_integration` `22/22`) and `F10(b)` separated `closed_bindings` from host `created`/`removed`/`retained` with mid-launch terminal guards.
+
+### 1A.1 Full ACP S1–S4 Live Run (`st_070dfddd37ba8f049f88395d64532844`, `5ef039c`)
+- **Daemon & Binary**: `d_2bb7a19be7ca31ad7ebd5f86b7b1e6de`, `client_build_revision == daemon_build_revision == "5ef039c"`, `binary_sha256 == 317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`.
+- **Verdict**: **PASS (`8/8`, exit `0`)** in `61,137 ms` (`herdr`: `28,860 ms`, nonce `a36a2aa81a3e77e1`; `hc`: `32,220 ms`, nonce `f546de0e4cc8fc38`).
+- **F10(a) Real Host-Boundary Audit**: Both hosts reported `acp_deliveries=10`, `pane_input_writes=0`, `forbidden_pane_input_attempts=0`, `selected_models=["deepseek-account","deepseek-flash"] × 3`.
+- **F10(b) Cleanup Accounting**: `created=8, removed=8, retained=[], closed_bindings=6, errors=[]` (`created=4, removed=4, closed_bindings=3` per host).
+- **F15 `turn_ended` Evidence**: Live ACP `state_transitions` recorded real `idle -> working -> turn_ended -> idle` transitions on every turn.
+
+| Host | Scenario | Ask ID(s) | Delivery & ACP Evidence | Reply SHA-256 | Duration | Status |
+|---|---|---|---|---|---:|---|
+| `herdr 0.9.5` | S1 `round_trip_initiate` | `selftest-a-a9e4310776099875c02691a15e9ec7c5` | `delivered`, `E1=6`, `E2=7`, `notif=delivered` (`1,227 ms`) | `2ddac463…1a152bc` | `4,844 ms` | **PASS** |
+| `herdr 0.9.5` | S2 `round_trip_receive` | `selftest-r-c6666f9e04e793178d1a7da795704600` | `delivered`, `E1=7`, `E2=8`, `notif=delivered` (`1,171 ms`) | `59329d1a…a87a11e` | `4,924 ms` | **PASS** |
+| `herdr 0.9.5` | S3 `concurrent_reverse_order` | A: `selftest-a-8df54245…`<br>B: `selftest-b-db4beb5f…` | `delivered`, `notif=delivered`, `reply_order=["selftest-b","selftest-a"]` | A: `f47c493c…be03e51`<br>B: `90d2d159…21a51f70` | `8,208 ms` | **PASS** |
+| `herdr 0.9.5` | S4 `stop_waiter_reconnect` | `selftest-a-66a7c969640c63694be52eb2dec41746` | `dsh_get_result` `0->1->0` (`1797243197073 < 1797243197094 < 1797243197703`) | `9f9a5faa…87f09db1` | `4,291 ms` | **PASS** |
+| `hc 0.1.23` | S1 `round_trip_initiate` | `selftest-a-87c59ad22905b1904de2d4f8b6d32733` | `delivered`, `E1=6`, `E2=7`, `notif=delivered` (`1,474 ms`) | `661d9f94…dfeac72b` | `5,861 ms` | **PASS** |
+| `hc 0.1.23` | S2 `round_trip_receive` | `selftest-r-7cf1b42e57fec006cea870b48849dd0c` | `delivered`, `E1=7`, `E2=8`, `notif=delivered` (`1,348 ms`) | `5acacadc…afa48f6e` | `4,978 ms` | **PASS** |
+| `hc 0.1.23` | S3 `concurrent_reverse_order` | A: `selftest-a-e0d94a16…`<br>B: `selftest-b-e3d89633…` | `delivered`, `notif=delivered`, `reply_order=["selftest-b","selftest-a"]` | A: `8b1b02a2…fd4c3e5`<br>B: `22d17c05…21b664c` | `9,469 ms` | **PASS** |
+| `hc 0.1.23` | S4 `stop_waiter_reconnect` | `selftest-a-b49423e3e8145b373f682a41734a6b32` | `dsh_get_result` `0->1->0` (`1797243228596 < 1797243228612 < 1797243229567`) | `7d3e9d98…1de9fd7` | `4,903 ms` | **PASS** |
+
+### 1A.2 Zero-Auth Probe (`st_0bd15a73…`) & Isolated `hc` Mid-Launch Failure Cleanup (`st_db506a2b…`) on `5ef039c`
+- **Zero-Auth Probe (`st_0bd15a73e566eef0640d83a5ff0c8d8c`, `d_2bb7a19b…`) — PASS (exit `13`, `4,984 ms`)**:
+  - Top-level `status="unverified"`, **`block_reason="authentication_required"`** (`F16(b)`); each host entry in `combinations[*]` reports `status="unverified"`, `reason_code="authentication_unavailable"`, **`block_reason="authentication_required"`**.
+  - `acp_binding_and_mcp_probe` PASS on both `herdr` (`2,377 ms`, `acp_session_id=506ab54b…`) and `hc` (`1,748 ms`, `acp_session_id=f6742971…`) with `mcp_mounted=true`, `mcp_child_verified=true`, `post_exit_excluded=true`, `acp_deliveries=0`, `pane_input_writes=0`, `forbidden_pane_input_attempts=0`; cleanup `created=4, removed=4, retained=[], closed_bindings=0, errors=[]`.
+- **Isolated `hc` Mid-Launch Failure Cleanup (`st_db506a2bdfd7feadbbfbafd4bec0e429`, `d_3991ad4f…`) — PASS (exit `13`, `1,271 ms`, zero spend)**:
+  - Shim traced `[--version, --profile acp]` and exited `42` during ACP `initialize` (`reason_code="stale_instance"`, `"ACP transport closed during initialize: EOF on ACP stream"`).
+  - Cleanup proved **`created=2, removed=2, retained=[], closed_bindings=0, errors=[]`**; `hc` processes, `/tmp` selftest paths, and default `hc ls` (`terminals: []`) were strictly identical before and after.
+- **Dotfile Integrity (`5ef039c`)**: `~/.dsh/.credentials.yaml` (`7f3ce883…`) and `~/.dsh/profiles/{desktop,web}/cordis.patch.yml` (`0e56f8ac…`, `29d79784…`) verified byte-for-byte identical across all 11/11 dotfiles.
+
+---
+
+## 2. Historical Phase B v3 Live Existing-Auth Evidence (`st_c3fe72a2`, `4395b4b`, Superseded by `5ef039c` Above)
 
 - **Command**:
   ```bash
@@ -81,7 +115,7 @@
 
 ---
 
-## 3. Zero-Credential Fail-Closed Probe (`st_de840e71`, `4395b4b`)
+## 3. Historical Zero-Credential Probe (`st_de840e71`, `4395b4b`, Superseded by `st_0bd15a73` on `5ef039c`)
 
 Executed with `env -u DEEPSEEK_API_KEY` and **without** `--allow-existing-auth` (zero paid API calls, zero touches to `~/.dsh/.credentials.yaml`):
 
@@ -98,7 +132,7 @@ env -u DEEPSEEK_API_KEY ./scripts/patmat selftest --host all --client dsh --yes 
 
 ---
 
-## 4. `Herdr.app 0.1.21` GUI `KNOWN_AGENT_RE` Non-Misclassification Evidence (`a6cce2f`)
+## 4. Historical Retained `Herdr.app 0.1.21` GUI `KNOWN_AGENT_RE` Non-Misclassification Evidence (`a6cce2f`)
 
 During live `Herdr.app 0.1.21` GUI verification (space `pm-gui-verify`, `sp63d67b94fd5083675b2a918143d7336d`), `dsh acp` was launched via `hc run --bg` (`t22`, isolated `HOME`/`DSH_HOME`) with `patmat.name=gui-dsh-probe`, `patmat.short=DSH探针`, `patmat.role=非误判验证`:
 - `hc get t22 --json` confirmed `reported: false`, `status: null`, `foreground.name: "node"`.
@@ -108,7 +142,7 @@ During live `Herdr.app 0.1.21` GUI verification (space `pm-gui-verify`, `sp63d67
 
 ## 5. Architecture, Hard Constraints & Permanent Phase 1 Boundaries
 
-Dedicated module ownership under `crates/patmat/src/daemon/dsh/` (`binding.rs`, `acp.rs`, `lifecycle.rs`, `mod.rs`):
+Dedicated module ownership under `crates/patmat/src/daemon/dsh/` (`auth.rs`, `binding.rs`, `acp.rs`, `lifecycle.rs`, `mod.rs`):
 - **Unconditional kernel caller provenance (`MF-01`)**: `verify_caller_provenance` unconditionally enforces `LOCAL_PEERPID` descendant ancestry under `binding.dsh_pid` for all `client_kind`, and rejects IPC-supplied `patmat_bin` / `dsh_bin_override` outside `test_mode`.
 - **ACP-only delivery (`deliver_or_host`)**: Permanently forbids pane-input fallback on all `dsh` targets; never holds SQLite transactions across ACP calls; shares `DaemonState`'s 16-subprocess limiter (`MF-17`); never auto-approves `session/request_permission`.
 - **Async ACP delivery queue (`32c5fb8`, Rulings `#205` B1–B4)**: Eliminates `acp_session_busy` races on reply notifications and enforces correlated `session/update` turn-progress verification (`MF-17`).

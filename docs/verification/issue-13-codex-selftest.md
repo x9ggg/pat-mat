@@ -1,9 +1,9 @@
 # Issue #13 · Codex CLI (`codex 0.177.3`) Real Selftest Verification Report
 
 > **Scope**: Implement `patmat selftest` (rulings Q20, Q25, Q27; rulings `#82`, `#147`, `#184`, `#205`, `#221`) and execute real Codex CLI (`codex-cli 0.177.3`) bidirectional, concurrent, and waiter-cancellation/reconnect verification on both `herdr 0.9.5` and `hc 0.1.23` (`herdr-core` backend), plus live `Herdr.app 0.1.21` GUI surface verification using isolated spaces/sessions and zero user-dotfile mutations.
-> **Latest Live CLI Revision**: `phase1-integration@4395b4b7ff500b088b6d81e99ebe196c76e1690e` (`patmat 0.1.0`, `build_revision="4395b4b"`, release binary SHA-256 `f3c6c531cea688ee855fc476b898abab806e24346ba30923e8e4c49fa81596c4`, resident daemon `d_e2adecf3299b74207a442d658c933e02`, PID `75361`, `test_mode=false`)
-> **Latest Live `Herdr.app` GUI Revision**: `phase1-integration@a6cce2f9fa52b82a70d3ca0c1bddb0bcd7606f0a` (`Herdr.app 0.1.21`, `hc 0.1.23`, candidate binary SHA-256 `df8947b019f77b4b246f35a22845288e1c7bb3b7a6d8dc1bfb4c5b2d334facd3`)
-> **Date**: 2026-12-13 (final Phase B v3 live CLI run & live `Herdr.app` GUI verification)
+> **Latest Live CLI & `spawn`/`dismiss` Revision**: `phase1-integration@5ef039c1b1155e601645dbb1c02caee23c07b4b7` (`patmat 0.1.0`, `build_revision="5ef039c"`, locked release binary SHA-256 `317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`, selftest daemon `d_2bb7a19be7ca31ad7ebd5f86b7b1e6de`, `spawn`/`dismiss` resident daemon `d_50f0945c27c0b05eb76b04b8a430b01c`, `test_mode=false`)
+> **Historical Retained `Herdr.app` GUI Revision**: `phase1-integration@a6cce2f9fa52b82a70d3ca0c1bddb0bcd7606f0a` (`Herdr.app 0.1.21`, `hc 0.1.23`, candidate binary SHA-256 `df8947b019f77b4b246f35a22845288e1c7bb3b7a6d8dc1bfb4c5b2d334facd3`; `mods/patmat/main.js` unchanged since `a6cce2f`)
+> **Date**: `2026-12-14` (UTC, Batch 4 locked candidate `5ef039c` live CLI + dual-host `spawn`/`dismiss` verification; historical `Herdr.app` GUI surface retained from `2026-12-13` UTC on `a6cce2f`)
 > **Secrets / raw screens**: Redacted; only structured Q27 metadata, markers, ask IDs, locations, SQLite timestamps, durations, SHA-256 digests, and cleanup counts are recorded.
 
 ---
@@ -12,17 +12,46 @@
 
 | Host / Surface | Client | Candidate Revision | Overall Status | Scenarios Passed | Total Duration | Cleanup |
 | --- | --- | --- | --- | --- | --- | --- |
-| `herdr 0.9.5` (isolated headless session) | `codex-cli 0.177.3` | `4395b4b` | **PASS** (exit `0`) | **4 / 4** (strict S1–S4, zero fallback) | `115,091 ms` | `created=4, removed=4, retained=0, errors=0` |
-| `hc 0.1.23` (isolated `herdr-core` backend) | `codex-cli 0.177.3` | `4395b4b` | **PASS** (exit `0`) | **4 / 4** (strict S1–S4, zero fallback) | `121,710 ms` | `created=4, removed=4, retained=0, errors=0` |
-| Combined live selftest (`--host all --client codex`) | `codex-cli 0.177.3` | `4395b4b` | **PASS** (exit `0`) | **8 / 8** | `236,830 ms` | `created=8, removed=8, retained=0, errors=0` |
-| **`Herdr.app 0.1.21` Live GUI** (isolated unfocused space `pm-gui-verify`) | `codex-cli 0.177.3` | `a6cce2f` | **PASS** | **8 / 8 GUI checks** (`who`/sidebar/overlay parity, Chinese cards, `--doing ""`, live `ask`/`reply`/`result`, `spawn`/`dismiss`, `pane.focus`/`terminal.peek`, `dsh` exclusion, `/exit` shell exclusion) | Live GUI session | Reverse-order teardown clean; `mods/patmat` restored (exact SHA-256) |
+| `herdr 0.9.5` (isolated headless session) | `codex-cli 0.177.3` | `5ef039c` | **PASS** (exit `0`) | **4 / 4** (strict S1–S4, zero fallback, `F3` authenticated run context) | `105,197 ms` | `created=4, removed=4, retained=0, errors=0` |
+| `hc 0.1.23` (isolated `herdr-core` backend) | `codex-cli 0.177.3` | `5ef039c` | **PASS** (exit `0`) | **4 / 4** (strict S1–S4, zero fallback, `F3` authenticated run context) | `124,422 ms` | `created=4, removed=4, retained=0, errors=0` |
+| Combined live selftest (`--host all --client codex`, `st_2204b371…`) | `codex-cli 0.177.3` | `5ef039c` | **PASS** (exit `0`) | **8 / 8** | `229,669 ms` | `created=8, removed=8, retained=0, errors=0` |
+| Dual-host live `spawn`/`dismiss` (`herdr` F8 + Option A; `hc` F6 busy protection) | `codex-cli 0.177.3` | `5ef039c` | **PASS** | `herdr` unnamed auto-claim + pre-turn-1 `host_terminal` -> turn-1 in-place `host_session` + immediate pre-turn-1 `dismiss`; `hc` live `working` exit `11` -> idle exit `0` | Live isolated sessions | Both isolated session/core torn down cleanly |
+| **`Herdr.app 0.1.21` Live GUI** *(Historical Retained; `mods/patmat/main.js` unchanged)* | `codex-cli 0.177.3` | `a6cce2f` | **PASS (RETAINED)** | **8 / 8 GUI checks** (`who`/sidebar/overlay parity, Chinese cards, `--doing ""`, live `ask`/`reply`/`result`, `spawn`/`dismiss`, `pane.focus`/`terminal.peek`, `dsh` exclusion, `/exit` shell exclusion) | Live GUI session | Reverse-order teardown clean; `mods/patmat` restored (exact SHA-256) |
 
 > [!NOTE]
-> **Historical progression**: The initial `#13` ticket pass (`st_6b55a65f09931f6192ae4e03a352f4d9` on `db2050d` + `ticket-13`, `8/8` in `158,014 ms`), post-review refresh (`st_ca2cdf1f154061cc20b1aae54ea125be` on `d4bbfc1`, `8/8`), and Phase B v2 run (`st_84bd5a89b11939d71f9442cedb520873` on `cfff25c`, `8/8`, which proved the wrap-resilient S3-A receipt fix) are superseded by the final hardened Phase B v3 run (`st_9b7644444930bd3f1fc12f2123e6a2b7` on `4395b4b`) recorded below, which additionally enforces strict 2-stage HOLD/RELEASE in S3 and strict 2-stage waiter cancellation (`0 -> 1 -> 0`) with zero fallback in S4.
+> **Latest Same-Version Candidate Refresh (`5ef039c`)**: After pre-merge adjudication hardening (`F1`–`F16` + Option A `fix/herdr-spawn-codex` in `5ef039c`), full Codex dual-host S1–S4 selftest was re-executed live on locked candidate **`5ef039c1b1155e601645dbb1c02caee23c07b4b7`** (`st_2204b371e073a46ad9fc38c7b6e6c956`, `client_build_revision == daemon_build_revision == "5ef039c"`, binary SHA-256 `317b9a11…ebb553`, `8/8` PASS in `229,669 ms`), along with live dual-host `spawn`/`dismiss` verification on `5ef039c`. Earlier runs (`st_6b55a65f…`, `st_ca2cdf1f…`, `st_84bd5a89…`, and Phase B v3 `st_9b764444…` on `4395b4b`) are preserved below as historical reference; `Herdr.app 0.1.21` GUI `8/8` on `a6cce2f` is explicitly retained (`mods/patmat/main.js` unchanged since `a6cce2f`).
 
 ---
 
-## 2. Latest Live Execution Command & Isolation Guardrails (`4395b4b`)
+## 1A. Batch 4 Locked Candidate (`5ef039c`) Live Refresh — Codex S1–S4 & Dual-Host `spawn`/`dismiss`
+
+### 1A.1 Live Codex Dual-Host S1–S4 (`st_2204b371e073a46ad9fc38c7b6e6c956`, `5ef039c`)
+- **Daemon**: `d_2bb7a19be7ca31ad7ebd5f86b7b1e6de` (`patmat 0.1.0`, `build_revision="5ef039c"`, `client_binary_sha256 == daemon_binary_sha256 == 317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`).
+- **Duration & Cleanup**: `229,669 ms` total (`herdr`: `105,197 ms`, `hc`: `124,422 ms`); cleanup `created=8, removed=8, retained=[], closed_bindings=0, errors=[]`.
+
+| Host (Nonce) | Scenario | Status | Ask ID(s) | Delivery State | Reply SHA-256 | Duration |
+| --- | --- | --- | --- | --- | --- | ---: |
+| `herdr 0.9.5` (`17e2aa4821efa5ae`) | S1 `round_trip_initiate` | **PASS** | `selftest-a-76bccc377059a2c27c5e412b7bfbb03a` | `unknown` | `55c635de811bd016744b652676893bf21f4a447efd4faf7099c2d20f8d1996b2` | `25,383 ms` |
+| `herdr 0.9.5` | S2 `round_trip_receive` | **PASS** | `selftest-r-ab750dfb09f87615cdc89434bc5969b9` | `sending` | `1285a77f4a27d10a5c0d1b4f070952aa64d71342c2a88d32422341e289b04418` | `21,276 ms` |
+| `herdr 0.9.5` | S3 `concurrent_reverse_order` | **PASS** | A: `selftest-a-0ebc8e1f52d2ebc5509d3df1113bd2cc`<br>B: `selftest-b-d71d00146c8eb7758daccd580e322503` | `unknown`; `reply_order=["selftest-b","selftest-a"]` | A: `829667ce…267c49`<br>B: `afa45c9c…786721` | `19,243 ms` |
+| `herdr 0.9.5` | S4 `stop_waiter_reconnect` | **PASS** | `selftest-a-d61ecae84547e734dfdb31e07cac42f0` | `unknown`; `selftest_unknown_wait` `0->1->0` (`1797243009559 < 1797243009592 < 1797243013576`) | `ebcb93b0e62a0050e78e68c8bc39909a713c8673f8eb4f5b42b0af0f18063b33` | `11,243 ms` |
+| `hc 0.1.23` (`e64b75febf431318`) | S1 `round_trip_initiate` | **PASS** | `selftest-a-c8209b6880bea34e0271c12754efb3b6` | `delivered` | `045ad9ff37acaacad2a53c04a8f7127b0082da35d22359a4af97cbe86da39eb1` | `54,726 ms` |
+| `hc 0.1.23` | S2 `round_trip_receive` | **PASS** | `selftest-r-1162a6df577d281af9a8bdb2bd083c36` | `delivered` | `8854d73a7b92299999517a04dc9777fc04f99d3e844f7407c8f681ebf949fab5` | `31,117 ms` |
+| `hc 0.1.23` | S3 `concurrent_reverse_order` | **PASS** | A: `selftest-a-c51bc65eb0e7a6809de66c443f384128`<br>B: `selftest-b-76fd597729dc46f3ebf83374ebbd90f8` | `delivered`; `reply_order=["selftest-b","selftest-a"]` | A: `f8aacb44…25c6b8`<br>B: `75060d03…8b5d6` | `22,903 ms` |
+| `hc 0.1.23` | S4 `stop_waiter_reconnect` | **PASS** | `selftest-a-be90a8c86404504c2a9d1a7da7c5f7a4` | `delivered`; `ordinary_get_result` `0->1->0` (`1797243130689 < 1797243130706 < 1797243136579`) | `0822c0edb95171e6ae651662b95765ce3367e0d708a590a7b9b566a895dc4142` | `11,795 ms` |
+
+### 1A.2 Dual-Host Live `spawn`/`dismiss` Verification (`5ef039c`, Daemon `d_50f0945c27c0b05eb76b04b8a430b01c`)
+- **`herdr 0.9.5` (`ws_9d66c33f4bd9df358b318742607ced4b`, F8 + Option A `5ef039c`) — PASS**:
+  - Unnamed Codex parent `w1:p1` called MCP `spawn` as its first `patmat` call -> auto-claimed `name="b4parent"` and `tokens.sid="01a27412-89b0-7491-966b-188ea8e31d26"` (**F8**).
+  - Child `b4child` (`w1:p2`/`w1:t2`, `op_2abd0003…`, `i_e6551c0bcf07684f57504e5bc8ed7815`) bound pre-turn-1 as `host_terminal` (`term_66295690c0ec52`), upgraded **in place** on turn 1 to the exact same `instance_id` (`host_session`, `v1:term_66295690c0ec52:01a27412-bd38-7481-83de-bdb3782b4150`), and dismissed cleanly (`op_1b932e43…`, exit `0`, `closed_tab=true`).
+  - Second child `b4child2` (`w1:p3`/`w1:t3`, `op_1cbf06d7…`, `i_aaf6a094b73bb3014fbcc4d09ad8b702`) dismissed **immediately pre-turn-1** with zero warmup prompts (`op_be4fabf2…`, exit `0`, `closed_tab=true`).
+- **`hc 0.1.23` (`ws_5595dfafe05b5ddb19ce0c1d1fa83476`, isolated core `5ccd2ff1…`, F6 Busy Protection) — PASS**:
+  - Spawned child `t2` (`b4child`, `i_920411187ba5dab84099c3a1496f3b3e`); while genuinely `working` (polls `1..32`), `patmat dismiss b4child` (no `--force`) rejected with exit **`11`** (`child_working`, `stage="protection"`); after returning to `done` (poll `33`), normal `patmat dismiss b4child` succeeded exit **`0`** (`op_d01dc4f6…`) and disappeared from both `patmat who` and `hc ls`.
+- **Dotfile & Cleanup Integrity**: `11/11` monitored user dotfiles SHA-256 identical pre vs post (see [issue-20-phase1-acceptance.md](./issue-20-phase1-acceptance.md)); `herdr` only `default`; default `herdr-core` PID `23039` untouched.
+
+---
+
+## 2. Historical Phase B v3 Live Execution Command & Isolation Guardrails (`4395b4b`, Superseded by `5ef039c` Above)
 
 - **Command**:
   ```bash
@@ -39,7 +68,7 @@
 
 ---
 
-## 3. Latest Live Scenario Evidence (`st_9b7644444930bd3f1fc12f2123e6a2b7`, `4395b4b`)
+## 3. Historical Phase B v3 Scenario Evidence (`st_9b7644444930bd3f1fc12f2123e6a2b7`, `4395b4b`)
 
 ### 3.1 `herdr 0.9.5` × `codex-cli 0.177.3` — **PASS (4 / 4)**
 
@@ -90,7 +119,7 @@
 
 ---
 
-## 4. Live `Herdr.app 0.1.21` GUI Verification (`a6cce2f`)
+## 4. Historical Retained `Herdr.app 0.1.21` GUI Verification (`a6cce2f`; `mods/patmat/main.js` Unchanged Since `a6cce2f`)
 
 Executed against the running `Herdr.app 0.1.21` GUI (PID `82087`) and default `herdr-core` (`hc 0.1.23`, PID `23039`, `core.id = 7fc56237800ad9be2241337f9e185e84`) in an isolated unfocused space `pm-gui-verify` (`sp63d67b94fd5083675b2a918143d7336d`) using per-invocation `-c mcp_servers.patmat.*` overrides (zero edits to `~/.codex/config.toml` or `~/.local/bin/patmat`):
 

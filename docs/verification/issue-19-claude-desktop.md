@@ -2,14 +2,34 @@
 
 - **Issue**：`#19 [16] Claude Desktop 接入`（`crates/patmat/src/desktop/claude.rs`、`crates/patmat/tests/desktop_claude.rs`、`docs/desktop/claude.md`）
 - **客户端 ID**：`claude-desktop`（独立管理服务器名 `patmat-manage`，身份 `mgr:claude-desktop`，`pane_id=null`、`session_id=null`）
-- **应用包**：`/Applications/Claude.app`（`18.19841.1`、`com.anthropic.claudefordesktop`、Team `Q6L2SF6YDW`）
-- **开发与演进修订**：初版策略 v1 `c40f5aa`（`direct_only`，在 Phase C `4395b4b` 如实 fail-closed 拦截真实 `Contents/Helpers/disclaimer` 单跳启动链）→ 裁决 #234 策略 v2 实现 **`f10507fe87457ad9d491d49402c82da427a1ba44`**（`c977a1b`，生产发布二进制 SHA-256 `c25a2176c04fa67a076d1a8a12d34582bb45a458ccd265733950dd5a8e54840b`，常驻 Daemon `d_aa8bf37114020950026953adad1b84ad` PID `92770`，用户本人 Touch ID 重新配对 `paired_at=1797187858623`, `policy_version=2`）。
-- **验证日期**：`2026-12-13`（UTC；本地 CST `2026-12-14 02:52–03:11`）
-- **总体结论**：**PASS（策略 v2 真实 GUI 双宿主问答、实机单跳 `Contents/Helpers/disclaimer --pgroup` 8 参数 + peer 绑定 provenance、完整 `0 -> 1 -> 0 -> 1 -> 0` 连接生命周期、离线 `+7.5s` 迟到回复与重连新对话 `get_result` 恢复、双负测边界拒绝与配置清理全部通过）**。
+- **应用包**：`/Applications/Claude.app`（Phase C `18.19841.1`；Batch 4 锁定候选 `5ef039c` 实机 **`19.9903.1`**，`com.anthropic.claudefordesktop`，Team `Q6L2SF6YDW`）
+- **开发与演进修订**：初版策略 v1 `c40f5aa` → 裁决 #234 策略 v2 历史实机 `f10507f` → 预合入评审加固 `a936f1f` / `90cdbbc`（`F4` 直连 IPC peer 实时身份 + `macos_auth.m` fail-closed、`F5` 规范 `patmat-rs` 路径、`F7` 原子配对/轮换与旧连接即时失效）→ **最新同版本锁定候选实机验收 `5ef039c1b1155e601645dbb1c02caee23c07b4b7`**（锁定发布二进制 SHA-256 `317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`，常驻 Daemon `d_50f0945c27c0b05eb76b04b8a430b01c` PID `42211`）。
+- **验证日期**：`2026-12-15`（CST / Batch 4 `5ef039c` 同版本复验；历史 Phase C v2 基线 `2026-12-13` UTC）
+- **总体结论**：**PASS（`5ef039c` 同版本原样 `F5` 配对配置、3/3 负测拒绝、`F4` 单跳 `disclaimer` 链、Chat 1 双宿主问答与退出后 `+6.8s` 离线迟到回复、Session 2 重连全量 `get_result` 恢复、**`F7` 在线凭据轮换与仍打开旧连接即时 `auth_denied` 拒绝**及逐字节配置恢复全部通过）**。
 - **诚实范围边界与残余风险**：
-  1. **并发 `Claude Code`（`claude` CLI）发送者分离**：**`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件 `desktop_claude` 已验证）。
-  2. **在线 `patmat manage revoke claude-desktop` Touch ID 撤销**：已在隔离 Daemon 套件 `desktop_claude` 验证，未在 Phase C 实机单独执行 Touch ID 撤销点击。
+  1. **并发 `Claude Code`（`claude` CLI）发送者分离**：**`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件 `desktop_claude` `7/7` 已验证）。
+  2. **在线 `patmat manage revoke claude-desktop` Touch ID 撤销**：隔离 Daemon 套件 `desktop_claude`（`7/7`）已验证；Batch 4 在真实运行态的 `Claude.app` 上实机验证了等效的 **`F7` 在线重新配对轮换 + 活跃连接原子失效 + 旧连接实时 `auth_denied`**。
   3. **Artifact `full-access` 共用 `disclaimer` 残余风险（裁决 #234）**：详见第 4 节。
+
+---
+
+## 0. Batch 4 锁定候选（`5ef039c`）同版本实机复验摘要（`Claude.app 19.9903.1`）
+
+- **`F5` 原样配对与 3/3 自动负测**：
+  - `manage pair claude-desktop --app /Applications/Claude.app --json`（`op_ae7830bd7bd17111acd0bb47b6330e2c`，`paired_at=1797268201577`，零 secret 输出），生成片段 `command == <locked patmat-rs>`（`5ef039c`）、`args == ["mcp", "--manage", "--client", "claude-desktop"]`、零 `env`；**原样未改动**合并至 `~/Library/Application Support/Claude/claude_desktop_config.json`（SHA-256 `42323eee…601add`，`0600`）。
+  - **3/3 负测 PASS**：直接 shell、shell 经 `/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- ...`、及经 `disclaimer` 传入错误客户端 `antigravity-desktop` 全部返回 `tools: []` 与 `auth_denied`。
+- **实机单跳 `disclaimer` 启动链**：`patmat-rs <- /Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- <locked patmat-rs> mcp --manage --client claude-desktop <- /Applications/Claude.app/Contents/MacOS/Claude <- launchd`。
+- **Chat 1 双宿主问答与退出后 `+6.8s`（`+6,814 ms`）离线迟到回复**：
+  - Session 1：`c_d18bef6a4d540bf3f88a233d741eb809`（`v_48ec4cea88ded8d8215239b8aad4dada`），`connected_at=1797269307962`，退出 `disconnected_at=1797269380799`（`0` 进程、`0 active connection(s)`）。
+  - 全部 3 条问答记录 `from_type="management"`, `from_id="mgr:claude-desktop"`, `from_connection_id="c_d18bef6a…"`, `from_pane_id=null`, `from_session_id=null`：
+    1. `mgr-eb3720992b5bb97ab91eb34a2b2111b7`（`herdr`）：`CLAUDE-5EF039C-HERDR-A`，`saved_at=1797269336709`（SHA-256 `18e93a81…866fbc0`）。
+    2. `mgr-121cd2403dfb6f685be045ffd1115269`（`hc`）：`CLAUDE-5EF039C-HC-B`，`saved_at=1797269356117`（SHA-256 `950c7d4b…4babbd95c4`）。
+    3. `mgr-d4fca389e74c7dbd255d91c592257758`（`hc` 20s 延迟 HOLD）：`CLAUDE-5EF039C-LATE-C`，`saved_at=1797269387613` — **`saved_at - disconnected_at = +6,814 ms`**（离线落盘）。
+- **Session 2 重连跨会话恢复**：重新打开 `Claude.app`（PID `7063`）建立新连接 `c_a41c332e94c21e3cf8209ba589720ad1`（`v_08ee27b91b75da1b0bf1d9461f39ad52`，`connected_at=1797269634539`），Chat 2 经 `get_result` 完整取回全部 3 条答复（含离线迟到回复 `CLAUDE-5EF039C-LATE-C`）。
+- **`F7` 在线凭据轮换与仍打开旧连接即时拒绝（实机证明）**：
+  - 在 `Claude.app`（PID `7063`）及 `c_a41c332e…` 保持在线期间执行重新配对：`op_574e751033cc64b4a2426a2d0f439022`，`paired_at` 由 `1797268201577` 更新至 `1797269717772`，`~/.local/state/patmat/credentials/claude-desktop.token` SHA-256 由 `f558abb9…` 原子轮换至 `43e15fb2…`（`0600`，`0` 残留 `.tmp`/`.prev`），旧连接 `c_a41c332e…` 立即被原子置为 `disconnected_at=1797269717772`（`doctor` 在应用仍打开时由 `1 -> 0 active connection(s)`）。
+  - 在未重启的 Chat 2 中调用一次 `list_agents`：客户端立即收到 `patmat: auth_denied: invalid credential for desktop client claude-desktop [stage=auth]`，`daemon.log` 记录 `1797269832303` `method="list_agents"` `error_code="auth_denied"` `duration_ms=0`。
+- **配置逐字节恢复**：退出 `Claude.app` 后，原子恢复 `~/Library/Application Support/Claude/claude_desktop_config.json` 至原 SHA-256 `a17877b12cd8dc2070a78a7e8e7234f028237c516f5423de7bf78bd337af94c2`（`0600`）。
 
 ---
 
@@ -19,13 +39,13 @@
 | --- | --- | --- |
 | Code implementation | **PASS**（`crates/patmat/src/desktop/claude.rs` `policy_version = 2`、`allow_direct_launch = false`、唯一允许单跳 `Contents/Helpers/disclaimer` + 精确 8 参数 `KERN_PROCARGS2` 与 IPC peer 绑定） | **PASS**（同左） |
 | Offline contract tests | **PASS**（`desktop::claude`、`provenance`、`manage` 裸 Mach-O 验签与 8 参数 argv 单元测试） | **PASS**（同左） |
-| Isolated daemon + MCP | **ISOLATED MCP PASS**（`desktop_claude` 集成套件，含单跳 v2、旧 v1 配对拒绝、断开/迟到回复/重连、Claude Code 并发分离与在线撤销） | **ISOLATED MCP PASS**（同左） |
-| Native application signature | **PASS**（`/Applications/Claude.app` `18.19841.1` 与裸 Mach-O `Contents/Helpers/disclaimer` `codesign --verify --strict` valid on disk，Team `Q6L2SF6YDW`） | **PASS**（同左） |
-| Real launcher provenance | **PASS**（`f10507f` 实机：`pid=402 patmat-rs <- pid=388 Contents/Helpers/disclaimer --pgroup -- <patmat-rs> mcp --manage --client claude-desktop <- pid=273 Contents/MacOS/Claude`；双负测 `direct shell` 与 `shell via disclaimer` 均返回 `[]` / `auth_denied` exit `9`） | **PASS**（同左） |
-| Real Desktop roundtrip & `get_result` | **PASS**（`herdr/patmat-claude-verify/herdr-c19@w1:p1`，`mgr-e675c01e5f3b99da1abe2a60096425a4`，nonce `CLAUDE-V2-HERDR-20261214-0255A`，`herdr` `delivery_unknown` 后 `get_result` 精确取回） | **PASS**（`hc/app/hc-c19@t24`，`mgr-cdc70d4fdce2e801dd1f75357b835ea7`，nonce `CLAUDE-V2-HC-20261214-0255B`，`delivered` + `execution=started`） |
-| Real disconnect / late reply / reconnect / disable | **PASS**（精确连接生命周期 **`0 -> 1 -> 0 -> 1 -> 0`**；退出后 `+7.5s` 离线迟到回复 `mgr-3cca6e985ff2328c7ca5217a168ae7b2` 在重连新对话 Chat 2 经 `get_result` 精确恢复且保留原 `from: mgr:claude-desktop#c_850cae6ffa0817014482f70badee9f78`；恢复配置退出后归零；实机 `manage revoke` 由隔离套件覆盖） | **PASS**（同左） |
-| Concurrent `Claude Code` CLI separation | **`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件已验证） | **`DEFERRED BY USER`**（同左） |
-| Ticket acceptance | **PASS（附裁决 #234 Artifact `full-access` 残余风险与 `Claude Code` 延期说明）** | **PASS（同左）** |
+| Isolated daemon + MCP | **ISOLATED MCP PASS**（`desktop_claude` `7/7`，含 `F4` peer 校验、单跳 v2、旧 v1 配对拒绝、断开/迟到回复/重连、Claude Code 并发分离与在线撤销） | **ISOLATED MCP PASS**（同左） |
+| Native application signature | **PASS**（`/Applications/Claude.app` `18.19841.1` / `19.9903.1` 与裸 Mach-O `Contents/Helpers/disclaimer` `codesign --verify --strict` valid on disk，Team `Q6L2SF6YDW`） | **PASS**（同左） |
+| Real launcher provenance | **PASS**（`5ef039c` 实机：`patmat-rs <- Contents/Helpers/disclaimer --pgroup -- <locked patmat-rs> mcp --manage --client claude-desktop <- Contents/MacOS/Claude`；3/3 负测 `direct shell`、`shell via disclaimer`、错误客户端均返回 `[]` / `auth_denied`） | **PASS**（同左） |
+| Real Desktop roundtrip & `get_result` | **PASS**（`5ef039c` 实机：`herdr/patmat-b4-desk/desk-herdr@w1:p1`，`mgr-eb3720992b5bb97ab91eb34a2b2111b7`，回复 `CLAUDE-5EF039C-HERDR-A`，Chat 2 `get_result` 精确复查） | **PASS**（`5ef039c` 实机：`hc/app/desk-hc@t25`，`mgr-121cd2403dfb6f685be045ffd1115269`，回复 `CLAUDE-5EF039C-HC-B`，Chat 2 `get_result` 精确复查） |
+| Real disconnect / late reply / reconnect / F7 live rotation | **PASS**（`5ef039c`：退出后 **`+6,814 ms`** 离线迟到回复 `mgr-d4fca389e74c7dbd255d91c592257758` 在 Session 2 `c_a41c332e…` 经 `get_result` 完整恢复；**`F7` 在线轮换** `op_574e7510…` 使仍打开旧连接立即 `1 -> 0` 且实时 `list_agents` 返回 `auth_denied`；配置逐字节恢复 `a17877b1…`） | **PASS**（同左） |
+| Concurrent `Claude Code` CLI separation | **`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件 `desktop_claude` `7/7` 已验证） | **`DEFERRED BY USER`**（同左） |
+| Ticket acceptance | **PASS（`5ef039c` 同版本验收通过；附裁决 #234 Artifact `full-access` 残余风险与 `Claude Code` 延期说明）** | **PASS（同左）** |
 
 ---
 
@@ -41,7 +61,7 @@
 
 ---
 
-## 3. 策略 v2 真实 GUI 端到端实测证据（`f10507f`）
+## 3. 历史策略 v2 真实 GUI 实测证据（`f10507f`，`Claude.app 18.19841.1`，已被第 0 节 `5ef039c` 复验更新）
 
 ### 3.1 实机单跳进程链与 `0 -> 1 -> 0 -> 1 -> 0` 连接生命周期
 
