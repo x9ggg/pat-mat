@@ -25,7 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::ids::{IdKind, format_id, hex};
@@ -40,7 +39,9 @@ use sha2::{Digest, Sha256};
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::daemon::dsh::acp::{AcpStateTransition, AcpTranscriptSnapshot};
 use crate::daemon::dsh::lifecycle::{
-    DshDeliveryAudit, DshLaunchRequest, DshSessionSummary, extract_readonly_account_credentials,
+    DshCloseOutcome, DshDeliveryAudit, DshLaunchRequest, DshSessionSummary, LaunchResourceState,
+    SelftestOp, SelftestRunBeginResult, SelftestRunResourcesResult,
+    extract_readonly_account_credentials,
 };
 use crate::paths::{RuntimePaths, ensure_private_dir};
 use crate::sys::{now_utc_ms, random_16};
@@ -235,6 +236,40 @@ impl SelftestStatus {
     }
 }
 
+/// Structured sub-reason when a selftest scenario or combination is blocked (`status="unverified"`,
+/// preserving top-level `reason_code="blocked"` / exit 13 compatibility; F16b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelftestBlockReason {
+    AuthenticationRequired,
+    Billing,
+    QuotaOrRateLimit,
+    AwaitingApproval,
+    UnsafeConfiguration,
+    Unknown,
+}
+
+impl SelftestBlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthenticationRequired => "authentication_required",
+            Self::Billing => "billing",
+            Self::QuotaOrRateLimit => "quota_or_rate_limit",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::UnsafeConfiguration => "unsafe_configuration",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Typed runtime block classification returned by [`detect_client_runtime_block`] and
+/// [`detect_acp_blocked_approval`] (F16b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientRuntimeBlock {
+    pub reason: SelftestBlockReason,
+    pub message: String,
+}
+
 /// Parsed CLI options for `patmat selftest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelftestOptions {
@@ -261,6 +296,8 @@ pub struct ResourceRecord {
     pub host_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_pid: Option<u32>,
     pub created_at_ms: i64,
 }
 
@@ -284,12 +321,20 @@ impl ResourceManifest {
     }
 }
 
-/// Cleanup summary per Q27.
+/// Cleanup summary per Q27 & F10b.
+///
+/// Host resources (`created`, `removed`, `retained`) are tracked separately from daemon-held ACP
+/// bindings (`closed_bindings`, `retained_bindings`) so `created == removed + retained.len()` holds
+/// cleanly whenever host cleanup succeeds or retains under `--keep-on-fail`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupReport {
     pub created: usize,
     pub removed: usize,
     pub retained: Vec<String>,
+    #[serde(default)]
+    pub closed_bindings: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_bindings: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -298,6 +343,9 @@ impl CleanupReport {
         self.created += other.created;
         self.removed += other.removed;
         self.retained.extend(other.retained.iter().cloned());
+        self.closed_bindings += other.closed_bindings;
+        self.retained_bindings
+            .extend(other.retained_bindings.iter().cloned());
         self.errors.extend(other.errors.iter().cloned());
     }
 }
@@ -360,13 +408,15 @@ pub struct S4ScenarioEvidence {
     pub daemon_id_after: Option<String>,
 }
 
-/// Per-scenario structured evidence report (rulings Q27).
+/// Per-scenario structured evidence report (rulings Q27 & F16b).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioReport {
     pub name: String,
     pub status: SelftestStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<SelftestBlockReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub marker: String,
@@ -409,6 +459,8 @@ pub struct CombinationReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<SelftestBlockReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub isolation: String,
     pub transport: String,
@@ -428,6 +480,8 @@ pub struct SelftestReport {
     pub run_id: String,
     pub status: SelftestStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<SelftestBlockReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_version: Option<String>,
@@ -440,6 +494,18 @@ pub struct SelftestReport {
     pub daemon_version: String,
     pub daemon_id: String,
     pub build_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_build_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_build_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_binary_sha256: Option<String>,
     pub duration_ms: u64,
     pub cost_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,8 +549,14 @@ impl SelftestReport {
             self.duration_ms
         ));
         lines.push(format!(
-            "  daemon: {} ({})  rev: {}  cost_confirmed: {}",
-            self.daemon_version, self.daemon_id, self.build_revision, self.cost_confirmed
+            "  daemon: {} ({})  client_rev: {}  daemon_rev: {}  cost_confirmed: {}",
+            self.daemon_version,
+            self.daemon_id,
+            self.client_build_revision
+                .as_deref()
+                .unwrap_or(&self.build_revision),
+            self.daemon_build_revision.as_deref().unwrap_or("unknown"),
+            self.cost_confirmed
         ));
         for combo in &self.combinations {
             lines.push(format!(
@@ -505,8 +577,12 @@ impl SelftestReport {
                 lines.push(format!("  host_surface: {surface}"));
             }
             if let Some(code) = &combo.reason_code {
+                let block_suffix = combo
+                    .block_reason
+                    .map(|br| format!(" [block_reason={}]", br.as_str()))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "  reason: {code}{}",
+                    "  reason: {code}{block_suffix}{}",
                     combo
                         .message
                         .as_deref()
@@ -1094,43 +1170,223 @@ pub fn normalize_ws(text: &str) -> String {
     out
 }
 
+/// Return `true` when `line` belongs to message/reply prose, JSON payload fields, or selftest
+/// protocol text rather than an authentic client CLI runtime banner/error (F16b).
+fn is_non_runtime_prose_or_payload_line(raw_line: &str, norm_lower: &str) -> bool {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Never classify selftest prompt/reply tokens or patmat/JSON payload lines as runtime blocks.
+    if trimmed.contains("PM1-")
+        || trimmed.contains("PM1R-")
+        || trimmed.contains("REQUERY_OK")
+        || trimmed.contains("HOLD_ACK")
+        || trimmed.contains("Selftest ")
+        || trimmed.contains("[pat&mat ")
+        || trimmed.contains("[acp_delivered_prompt]")
+        || trimmed.contains("[tool ")
+    {
+        return true;
+    }
+    // Skip quoted speech or JSON body/message fields.
+    if trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('「')
+        || trimmed.starts_with('『')
+        || trimmed.starts_with('“')
+        || norm_lower.contains("\"body\"")
+        || norm_lower.contains("\"reply\"")
+        || norm_lower.contains("\"text\"")
+        || norm_lower.contains("\"assistant_text\"")
+    {
+        return true;
+    }
+    // Skip conversational reply prefixes or prose discussing errors/login in body text.
+    for prefix in [
+        "reply:",
+        "answer:",
+        "response:",
+        "assistant:",
+        "note:",
+        "summary:",
+        "example:",
+        "body:",
+        "message:",
+        "回复",
+        "回答",
+    ] {
+        if norm_lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `needle` appears inside `norm_lower` OUTSIDE quotation marks (`"..."`, `'...'`, `` `...` ``).
+fn contains_unquoted_phrase(norm_lower: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = norm_lower[start..].find(needle) {
+        let idx = start + rel;
+        let before = &norm_lower[..idx];
+        let dq_odd = before.bytes().filter(|&b| b == b'"').count() % 2 == 1;
+        let bt_odd = before.bytes().filter(|&b| b == b'`').count() % 2 == 1;
+        // Single-quote count ignores contractions like "can't" / "you've" by only counting
+        // quote marks adjacent to whitespace or start/end of line.
+        let sq_odd = before
+            .char_indices()
+            .filter(|&(i, c)| {
+                if c != '\'' {
+                    return false;
+                }
+                let prev_ws = i == 0
+                    || before[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|p| !p.is_ascii_alphanumeric());
+                let next_ws = before[i + 1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|n| !n.is_ascii_alphanumeric());
+                prev_ws || next_ws
+            })
+            .count()
+            % 2
+            == 1;
+        if !dq_odd && !bt_odd && !sq_odd {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
 /// Detect unambiguous client-side runtime billing, quota, rate-limit, or authentication blocks
 /// displayed in a terminal delta so selftest exits promptly with Q27 `unverified / blocked` (exit 13)
-/// rather than misreporting a billing outage as a protocol failure (ruling #80 §7.4 & #106 §3).
-pub fn detect_client_runtime_block(screen_delta: &str) -> Option<String> {
-    let norm = normalize_ws(screen_delta).to_ascii_lowercase();
-    if norm.contains("can't use your claude subscription")
-        || norm.contains("payment is past due")
-        || norm.contains("credit balance is too low")
-        || norm.contains("billing") && norm.contains("past due")
-    {
-        return Some(
-            "client runtime billing/subscription block detected (subscription payment past due or insufficient credits)".to_string(),
-        );
+/// and structured `block_reason` (ruling #80 §7.4, #106 §3, F16b).
+///
+/// Explicitly ignores patmat message envelopes, ACP delivered prompt blocks, tool-call payloads,
+/// quoted snippets, and normal conversational/reply prose (including Chinese prose such as
+/// `"请登录..."`) so ordinary reply bodies never false-positive.
+pub fn detect_client_runtime_block(screen_delta: &str) -> Option<ClientRuntimeBlock> {
+    let clean = strip_ansi_csi(screen_delta);
+    let mut in_payload_block = false;
+
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_payload_block = false;
+            continue;
+        }
+        if trimmed.starts_with("[acp_delivered_prompt]")
+            || trimmed.starts_with("[pat&mat ")
+            || trimmed.starts_with("[tool ")
+        {
+            in_payload_block = true;
+            continue;
+        }
+        if in_payload_block {
+            continue;
+        }
+        let norm = normalize_ws(trimmed).to_ascii_lowercase();
+        if is_non_runtime_prose_or_payload_line(trimmed, &norm) {
+            continue;
+        }
+        // Runtime block banners/errors are concise diagnostic lines, not multi-sentence prose.
+        if norm.len() > 260 {
+            continue;
+        }
+        // Never classify Chinese prose sentences (e.g. "请登录平台查看详情") as runtime blocks.
+        if trimmed
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        {
+            continue;
+        }
+
+        // 1. Billing / subscription block.
+        if contains_unquoted_phrase(&norm, "can't use your claude subscription")
+            || contains_unquoted_phrase(&norm, "payment is past due")
+            || contains_unquoted_phrase(&norm, "credit balance is too low")
+            || contains_unquoted_phrase(&norm, "402 payment required")
+            || (contains_unquoted_phrase(&norm, "billing")
+                && (contains_unquoted_phrase(&norm, "past due")
+                    || contains_unquoted_phrase(&norm, "suspended")
+                    || contains_unquoted_phrase(&norm, "insufficient credits")))
+            || (contains_unquoted_phrase(&norm, "insufficient balance")
+                && (norm.starts_with("error")
+                    || norm.contains("402")
+                    || norm.contains("billing")
+                    || norm.contains("payment")))
+        {
+            return Some(ClientRuntimeBlock {
+                reason: SelftestBlockReason::Billing,
+                message: "client runtime billing/subscription block detected (subscription payment past due or insufficient credits)".to_string(),
+            });
+        }
+
+        // 2. Quota / rate-limit block.
+        if contains_unquoted_phrase(&norm, "insufficient_quota")
+            || contains_unquoted_phrase(&norm, "quota exceeded")
+            || contains_unquoted_phrase(&norm, "usage limit reached")
+            || contains_unquoted_phrase(&norm, "reached your usage limit")
+            || contains_unquoted_phrase(&norm, "hit your usage limit")
+            || contains_unquoted_phrase(&norm, "resource-exhausted")
+            || contains_unquoted_phrase(&norm, "resource_exhausted")
+            || contains_unquoted_phrase(&norm, "rate_limit_exceeded")
+            || contains_unquoted_phrase(&norm, "too many requests")
+            || contains_unquoted_phrase(&norm, "upgrade to supergrok")
+            || (norm.contains("429") && contains_unquoted_phrase(&norm, "rate limit"))
+        {
+            return Some(ClientRuntimeBlock {
+                reason: SelftestBlockReason::QuotaOrRateLimit,
+                message: "client runtime quota/rate-limit block detected (quota exhausted, upgrade required, or too many requests)".to_string(),
+            });
+        }
+
+        // 3. Authentication required / expired login block.
+        if contains_unquoted_phrase(&norm, "not logged in")
+            || contains_unquoted_phrase(&norm, "please log in")
+            || contains_unquoted_phrase(&norm, "authentication failed")
+            || contains_unquoted_phrase(&norm, "invalid api key")
+            || contains_unquoted_phrase(&norm, "invalid_api_key")
+            || contains_unquoted_phrase(&norm, "sign in to continue")
+            || contains_unquoted_phrase(&norm, "login required")
+            || ((contains_unquoted_phrase(&norm, "token expired")
+                || contains_unquoted_phrase(&norm, "session expired")
+                || contains_unquoted_phrase(&norm, "401 unauthorized"))
+                && (norm.starts_with("error")
+                    || norm.contains("401")
+                    || norm.contains("auth")
+                    || norm.contains("login")
+                    || norm.contains("log in")))
+        {
+            return Some(ClientRuntimeBlock {
+                reason: SelftestBlockReason::AuthenticationRequired,
+                message: "client runtime authentication block detected (client requires login/re-authentication)".to_string(),
+            });
+        }
     }
-    if norm.contains("insufficient_quota")
-        || norm.contains("quota exceeded")
-        || norm.contains("usage limit reached")
-        || norm.contains("reached your usage limit")
-        || norm.contains("resource-exhausted")
-        || norm.contains("too many requests")
-        || norm.contains("upgrade to supergrok")
-    {
-        return Some(
-            "client runtime quota/rate-limit block detected (quota exhausted, upgrade required, or too many requests)"
-                .to_string(),
-        );
-    }
-    if norm.contains("not logged in")
-        || norm.contains("please log in")
-        || norm.contains("authentication failed")
-        || norm.contains("invalid api key")
-        || norm.contains("sign in to continue")
-    {
-        return Some(
-            "client runtime authentication block detected (client requires login/re-authentication)"
-                .to_string(),
-        );
+    None
+}
+
+/// Detect an authoritative ACP `BlockedApproval` state from a live `AcpTranscriptSnapshot` (F16b).
+/// Requires BOTH `status == "blocked"` AND an actual `blocked_tool_call_id` emitted by ACP
+/// `session/request_permission` (never inferred from prose keywords).
+pub fn detect_acp_blocked_approval(snap: &AcpTranscriptSnapshot) -> Option<ClientRuntimeBlock> {
+    if snap.status == "blocked" {
+        if let Some(ref tc_id) = snap.blocked_tool_call_id {
+            if !tc_id.is_empty() {
+                return Some(ClientRuntimeBlock {
+                    reason: SelftestBlockReason::AwaitingApproval,
+                    message: format!(
+                        "dsh ACP session {} is blocked awaiting manual approval (toolCallId={tc_id})",
+                        snap.session_id
+                    ),
+                });
+            }
+        }
     }
     None
 }
@@ -1502,6 +1758,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         name: input.scenario_name.to_string(),
         status: SelftestStatus::Fail,
         reason_code: Some(code.to_string()),
+        block_reason: None,
         message: Some(msg),
         marker: input.marker.to_string(),
         ask_id: input.daemon_record.map(|r| r.id.clone()),
@@ -1717,6 +1974,7 @@ pub fn evaluate_round_trip(input: &RoundTripCheckInput<'_>) -> ScenarioReport {
         name: input.scenario_name.to_string(),
         status: SelftestStatus::Pass,
         reason_code: None,
+        block_reason: None,
         message: None,
         marker: input.marker.to_string(),
         ask_id: Some(rec.id.clone()),
@@ -1802,9 +2060,21 @@ fn execute_selftest(
     let client = DaemonClient::connect_or_start(paths, ClientKind::Selftest)?;
     let daemon_version = client.hello().daemon_version.clone();
     let daemon_id = client.hello().daemon_id.clone();
+    let daemon_build_revision = Some(
+        client
+            .hello()
+            .build_revision
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string()),
+    );
+    let daemon_executable = client.hello().daemon_executable.clone();
+    let daemon_binary_sha256 = client.hello().daemon_binary_sha256.clone();
     drop(client);
 
-    let build_revision = detect_git_revision();
+    let build_revision = embedded_build_revision();
+    let client_build_revision = Some(build_revision.clone());
+    let (client_executable, client_binary_sha256) = crate::daemon::current_binary_identity();
     let hosts = opts.host.expand();
     let clients = opts.client.expand();
 
@@ -1828,10 +2098,14 @@ fn execute_selftest(
     } else {
         None
     };
+    let top_block_reason = single
+        .and_then(|c| c.block_reason)
+        .or_else(|| combinations.iter().find_map(|c| c.block_reason));
 
     let mut report = SelftestReport {
         run_id: run_id.clone(),
         status: overall_status,
+        block_reason: top_block_reason,
         host: single.map(|c| c.host.clone()),
         host_version: single.map(|c| c.host_version.clone()),
         host_surface: single.and_then(|c| c.host_surface.clone()),
@@ -1840,6 +2114,12 @@ fn execute_selftest(
         daemon_version,
         daemon_id,
         build_revision,
+        client_build_revision,
+        client_executable,
+        client_binary_sha256,
+        daemon_build_revision,
+        daemon_executable,
+        daemon_binary_sha256,
         duration_ms,
         cost_confirmed: true,
         isolation: single.map(|c| c.isolation.clone()),
@@ -1913,6 +2193,7 @@ fn run_combination(
             client_version,
             status: SelftestStatus::Skip,
             reason_code: Some("host_not_installed".to_string()),
+            block_reason: None,
             message: Some(format!("{host_bin_name} is not installed on PATH.")),
             isolation: "none".to_string(),
             transport: transport.as_str().to_string(),
@@ -1935,6 +2216,7 @@ fn run_combination(
             client_version,
             status: SelftestStatus::Skip,
             reason_code: Some("not_installed".to_string()),
+            block_reason: None,
             message: Some(format!("{} is not installed on PATH.", client.bin_name())),
             isolation: "none".to_string(),
             transport: transport.as_str().to_string(),
@@ -2007,6 +2289,7 @@ fn run_combination(
                     client_version,
                     status: SelftestStatus::Unverified,
                     reason_code: Some("blocked".to_string()),
+                    block_reason: Some(SelftestBlockReason::UnsafeConfiguration),
                     message: Some(reason),
                     isolation: "none".to_string(),
                     transport: transport.as_str().to_string(),
@@ -2048,6 +2331,7 @@ fn run_combination(
                 client_version,
                 status: SelftestStatus::Fail,
                 reason_code: Some("workspace_setup_failed".to_string()),
+                block_reason: None,
                 message: Some(e.message),
                 isolation: "none".to_string(),
                 transport: transport.as_str().to_string(),
@@ -2071,17 +2355,40 @@ fn run_combination(
         "isolated_workdir_with_existing_auth".to_string()
     };
 
+    // F3: Mint a short-lived authenticated selftest run context bound to this combination's
+    // host, isolated workspace root, and minimal S4 observation ops (never granting `dsh_launch`).
+    let combo_auth_id = format!("{run_id}-{}-{}", host.as_str(), client.as_str());
+    let run_auth = SelftestRunAuth::begin(
+        paths,
+        &combo_auth_id,
+        host,
+        vec![
+            SelftestOp::RegisterResource,
+            SelftestOp::AskWaiterCount,
+            SelftestOp::ObservePendingWait,
+            SelftestOp::RunResources,
+            SelftestOp::RunEnd,
+        ],
+        Some(&ws.root),
+        false,
+        opts.timeout_secs.saturating_mul(2).clamp(300, 1800),
+    )
+    .ok();
+
     let mut manifest = ResourceManifest::new(run_id);
     let mut env_handle: Box<dyn IsolatedHostEnv> = match host {
         HostKind::Herdr => Box::new(HerdrSelftestEnv::new(
-            run_id, host_bin, &ws, paths, &path_env,
+            run_id, host_bin, &ws, paths, &path_env, run_auth,
         )),
-        HostKind::Hc => Box::new(HcSelftestEnv::new(run_id, host_bin, &ws, paths, &path_env)),
+        HostKind::Hc => Box::new(HcSelftestEnv::new(
+            run_id, host_bin, &ws, paths, &path_env, run_auth,
+        )),
     };
 
     let setup_res = env_handle.setup_three_agents(client, &mut manifest, &ws.manifest_path);
     let mut scenarios = Vec::new();
     let mut top_reason: Option<String> = None;
+    let mut top_block_reason: Option<SelftestBlockReason> = None;
     let mut top_message: Option<String> = None;
 
     match setup_res {
@@ -2127,6 +2434,7 @@ fn run_combination(
     if top_reason.is_none() && status != SelftestStatus::Pass {
         if let Some(first_issue) = scenarios.iter().find(|s| s.status == status) {
             top_reason = first_issue.reason_code.clone();
+            top_block_reason = first_issue.block_reason;
             top_message = first_issue.message.clone();
         }
     }
@@ -2138,6 +2446,8 @@ fn run_combination(
         created: manifest.resources.len(),
         removed: 0,
         retained: Vec::new(),
+        closed_bindings: 0,
+        retained_bindings: Vec::new(),
         errors: Vec::new(),
     };
     let mut workspace_retained = None;
@@ -2154,6 +2464,8 @@ fn run_combination(
         let teardown = env_handle.cleanup(&manifest, run_id);
         cleanup.removed = teardown.removed;
         cleanup.retained.extend(teardown.retained);
+        cleanup.closed_bindings += teardown.closed_bindings;
+        cleanup.retained_bindings.extend(teardown.retained_bindings);
         cleanup.errors.extend(teardown.errors);
         if let Err(e) = ws.remove(paths.uid) {
             cleanup
@@ -2164,6 +2476,7 @@ fn run_combination(
         if !cleanup.errors.is_empty() && status != SelftestStatus::Fail {
             status = SelftestStatus::Fail;
             top_reason = Some("cleanup_failed".to_string());
+            top_block_reason = None;
             top_message = Some(cleanup.errors.join("; "));
         }
     }
@@ -2179,6 +2492,7 @@ fn run_combination(
             if status != SelftestStatus::Fail {
                 status = SelftestStatus::Fail;
                 top_reason = Some("repo_modified".to_string());
+                top_block_reason = None;
                 top_message = Some(diff_msg);
             }
         }
@@ -2192,6 +2506,7 @@ fn run_combination(
         client_version,
         status,
         reason_code: top_reason,
+        block_reason: top_block_reason,
         message: top_message,
         isolation,
         transport: transport.as_str().to_string(),
@@ -2233,8 +2548,110 @@ struct AskWaiterCountSnapshot {
     has_reply: bool,
 }
 
+/// Authenticated selftest run context held by the coordinator for one combination (F3).
+/// Automatically revokes the daemon grant on drop so credentials/scopes never outlive the run.
+struct SelftestRunAuth {
+    paths: RuntimePaths,
+    run_id: String,
+    auth_token: String,
+    revoked: AtomicBool,
+}
+
+impl SelftestRunAuth {
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        paths: &RuntimePaths,
+        run_id: &str,
+        host: HostKind,
+        allowed_ops: Vec<SelftestOp>,
+        workspace_root: Option<&Path>,
+        allow_existing_auth: bool,
+        ttl_secs: u64,
+    ) -> Result<Self, PatmatError> {
+        let mut client = DaemonClient::connect_or_start(paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "run_begin",
+            "run_id": run_id,
+            "allowed_hosts": [host],
+            "allowed_ops": allowed_ops,
+            "workspace_root": workspace_root.map(|p| p.to_string_lossy().into_owned()),
+            "allow_existing_auth": allow_existing_auth,
+            "ttl_secs": ttl_secs,
+        });
+        let res: SelftestRunBeginResult =
+            client.call_with_timeout("selftest", &params, Duration::from_secs(10))?;
+        Ok(SelftestRunAuth {
+            paths: paths.clone(),
+            run_id: res.run_id,
+            auth_token: res.auth_token,
+            revoked: AtomicBool::new(false),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_resource(
+        &self,
+        host: HostKind,
+        endpoint: &str,
+        host_generation: &str,
+        core_id: Option<&str>,
+        pane_id: &str,
+        kind: &str,
+    ) -> Result<(), PatmatError> {
+        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "run_register_resource",
+            "run_id": self.run_id,
+            "auth_token": self.auth_token,
+            "host": host,
+            "endpoint": endpoint,
+            "host_generation": host_generation,
+            "core_id": core_id,
+            "pane_id": pane_id,
+            "kind": kind,
+        });
+        let _: Value = client.call_with_timeout("selftest", &params, Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    fn fetch_resources(&self) -> Result<SelftestRunResourcesResult, PatmatError> {
+        let mut client = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest)?;
+        let params = json!({
+            "action": "run_resources",
+            "run_id": self.run_id,
+            "auth_token": self.auth_token,
+        });
+        client.call_with_timeout("selftest", &params, Duration::from_secs(10))
+    }
+
+    fn revoke(&self) {
+        if self.revoked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut client) = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest) {
+            let params = json!({
+                "action": "run_end",
+                "run_id": self.run_id,
+                "auth_token": self.auth_token,
+            });
+            let _ =
+                client.call_with_timeout::<_, Value>("selftest", &params, Duration::from_secs(5));
+        }
+    }
+}
+
+impl Drop for SelftestRunAuth {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
 /// Host-specific lifecycle & screen inspection interface implemented for `herdr`, `hc`, and `dsh`.
 trait IsolatedHostEnv: Sync {
+    fn selftest_run_auth(&self) -> Option<&SelftestRunAuth> {
+        None
+    }
+
     fn setup_three_agents(
         &mut self,
         client: SelftestClient,
@@ -2309,16 +2726,25 @@ trait IsolatedHostEnv: Sync {
         )
     }
 
-    /// Read-only per-`ask_id` waiter-count observation for S4 (Codex ruling #221).
+    /// Read-only per-`ask_id` waiter-count observation for S4 (Codex ruling #221, F3).
     fn observe_ask_waiter_count(
         &self,
         paths: &RuntimePaths,
         slot: &AgentSlot,
         ask_id: &str,
     ) -> Result<AskWaiterCountSnapshot, PatmatError> {
+        let auth = self.selftest_run_auth().ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                "missing authenticated selftest run context for ask_waiter_count",
+            )
+            .with_stage("auth")
+        })?;
         let mut client = DaemonClient::connect_existing(paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "ask_waiter_count",
+            "run_id": auth.run_id,
+            "auth_token": auth.auth_token,
             "ask_id": ask_id,
             "caller": slot.claims,
         });
@@ -2327,7 +2753,7 @@ trait IsolatedHostEnv: Sync {
 
     /// Selftest-only participant-authenticated cancellable wait observation for an ask whose
     /// delivery was `unknown` AFTER attributed receipt was verified on the responder (Codex ruling
-    /// #221). Ordinary `get_result` keeps its immediate-return `delivery=unknown` semantics.
+    /// #221, F3). Ordinary `get_result` keeps its immediate-return `delivery=unknown` semantics.
     fn observe_unknown_wait_cancellable(
         &self,
         paths: &RuntimePaths,
@@ -2337,12 +2763,23 @@ trait IsolatedHostEnv: Sync {
         attributed_receipt_verified: bool,
         cancel: &CancelToken,
     ) -> CancellableCall<GetResultResult> {
+        let Some(auth) = self.selftest_run_auth() else {
+            return CancellableCall::Err(
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "missing authenticated selftest run context for observe_pending_wait",
+                )
+                .with_stage("auth"),
+            );
+        };
         let mut client = match DaemonClient::connect_existing(paths, ClientKind::Selftest) {
             Ok(c) => c,
             Err(e) => return CancellableCall::Err(e),
         };
         let params = json!({
             "action": "observe_pending_wait",
+            "run_id": auth.run_id,
+            "auth_token": auth.auth_token,
             "ask_id": ask_id,
             "wait_seconds": wait_seconds,
             "attributed_receipt_verified": attributed_receipt_verified,
@@ -2466,6 +2903,7 @@ fn run_four_scenarios(
             name: name.to_string(),
             status: SelftestStatus::Fail,
             reason_code: Some("prior_scenario_session_not_idle".to_string()),
+            block_reason: None,
             message: Some(format!(
                 "Aborted before starting {name}: session did not return to idle after {prior} ({err_detail}); refused to submit to a busy/blocked/closed session."
             )),
@@ -2508,17 +2946,24 @@ fn run_four_scenarios(
         paths,
         timeout,
     );
-    // If Scenario 1 hit an unambiguous client billing/quota/auth runtime block, don't waste
-    // timeouts retrying 3 more scenarios against the same blocked account (rulings #80 §7.4 & #106 §3).
+    // If Scenario 1 hit an unambiguous client billing/quota/auth/approval runtime block, don't
+    // waste timeouts or paid calls retrying 3 more scenarios against the same blocked account
+    // (rulings #80 §7.4, #106 §3, F16b).
     if s1.status == SelftestStatus::Unverified && s1.reason_code.as_deref() == Some("blocked") {
         let note = s1.message.clone().unwrap_or_else(|| {
             "Skipped after Scenario 1 observed client runtime billing/quota/auth block.".to_string()
         });
+        let propagated_block_reason = s1.block_reason.or(Some(SelftestBlockReason::Unknown));
+        let propagated_obs = s1
+            .observation_source
+            .clone()
+            .unwrap_or_else(|| "verified_host_screen_runtime_block".to_string());
         let blocked_stub =
             |name: &str, sc_tag: &str, dir: &str, target: &AgentSlot| ScenarioReport {
                 name: name.to_string(),
                 status: SelftestStatus::Unverified,
                 reason_code: Some("blocked".to_string()),
+                block_reason: propagated_block_reason,
                 message: Some(note.clone()),
                 marker: make_marker(run_id, sc_tag, dir, nonce),
                 ask_id: None,
@@ -2536,7 +2981,7 @@ fn run_four_scenarios(
                 reply_sha256: None,
                 secondary_reply_sha256: None,
                 reply_order: None,
-                observation_source: Some("verified_host_screen_runtime_block".to_string()),
+                observation_source: Some(propagated_obs.clone()),
                 acp_evidence: None,
                 s4_evidence: None,
                 duration_ms: 0,
@@ -2771,6 +3216,7 @@ fn run_real_bidirectional_scenario(
                 name: scenario_name.to_string(),
                 status: SelftestStatus::Fail,
                 reason_code: Some("session_not_idle_before_scenario".to_string()),
+                block_reason: None,
                 message: Some(format!("Cannot start {scenario_name}: {detail}")),
                 marker,
                 ask_id: None,
@@ -2814,10 +3260,59 @@ fn run_real_bidirectional_scenario(
     );
 
     if let Err(err) = env.send_user_prompt(requester, &prompt) {
+        if err.code == ErrorCode::Blocked {
+            let acp_block = env
+                .acp_snapshot(paths, requester)
+                .and_then(|s| detect_acp_blocked_approval(&s))
+                .or_else(|| {
+                    env.acp_snapshot(paths, target)
+                        .and_then(|s| detect_acp_blocked_approval(&s))
+                });
+            let (br, msg, obs) = match acp_block {
+                Some(b) => (b.reason, b.message, "daemon_dsh_acp_blocked_approval"),
+                None => (
+                    SelftestBlockReason::Unknown,
+                    format!(
+                        "Requester {} is blocked before submitting prompt: {}",
+                        requester.name, err.message
+                    ),
+                    if is_acp {
+                        "daemon_dsh_acp"
+                    } else {
+                        "verified_host_screen_runtime_block"
+                    },
+                ),
+            };
+            return ScenarioReport {
+                name: scenario_name.to_string(),
+                status: SelftestStatus::Unverified,
+                reason_code: Some("blocked".to_string()),
+                block_reason: Some(br),
+                message: Some(msg),
+                marker,
+                ask_id: None,
+                secondary_ask_id: None,
+                expected_target: Some(expected_target_label),
+                observed_target: None,
+                delivery_state: None,
+                first_reply_location: None,
+                requery_location: None,
+                secondary_first_reply_location: None,
+                secondary_requery_location: None,
+                reply_sha256: None,
+                secondary_reply_sha256: None,
+                reply_order: None,
+                observation_source: Some(obs.to_string()),
+                acp_evidence: None,
+                s4_evidence: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+        }
         return ScenarioReport {
             name: scenario_name.to_string(),
             status: SelftestStatus::Fail,
             reason_code: Some(err.code.as_str().to_string()),
+            block_reason: None,
             message: Some(format!(
                 "Failed to prompt requester {}: {}",
                 requester.name, err.message
@@ -2850,8 +3345,44 @@ fn run_real_bidirectional_scenario(
     let mut found_ask_id: Option<String> = None;
     let mut attempted_ask_ids: Vec<String> = Vec::new();
 
-    // Poll screens of `requester` and `target` until the real client creates an ask ID verified in daemon.
+    // Poll screens (and ACP state when backed by dsh) until the real client creates an ask ID
+    // verified in daemon or enters an authoritative blocked state (F16b).
     while Instant::now() < deadline {
+        if is_acp {
+            if let Some(acp_block) = env
+                .acp_snapshot(paths, requester)
+                .and_then(|s| detect_acp_blocked_approval(&s))
+                .or_else(|| {
+                    env.acp_snapshot(paths, target)
+                        .and_then(|s| detect_acp_blocked_approval(&s))
+                })
+            {
+                return ScenarioReport {
+                    name: scenario_name.to_string(),
+                    status: SelftestStatus::Unverified,
+                    reason_code: Some("blocked".to_string()),
+                    block_reason: Some(acp_block.reason),
+                    message: Some(acp_block.message),
+                    marker,
+                    ask_id: None,
+                    secondary_ask_id: None,
+                    expected_target: Some(expected_target_label),
+                    observed_target: None,
+                    delivery_state: None,
+                    first_reply_location: None,
+                    requery_location: None,
+                    secondary_first_reply_location: None,
+                    secondary_requery_location: None,
+                    reply_sha256: None,
+                    secondary_reply_sha256: None,
+                    reply_order: None,
+                    observation_source: Some("daemon_dsh_acp_blocked_approval".to_string()),
+                    acp_evidence: None,
+                    s4_evidence: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+        }
         let delta_req = screen_delta(
             &screen_req_before,
             &env.read_screen(requester).unwrap_or_default(),
@@ -2860,14 +3391,15 @@ fn run_real_bidirectional_scenario(
             &screen_tgt_before,
             &env.read_screen(target).unwrap_or_default(),
         );
-        if let Some(block_reason) = detect_client_runtime_block(&delta_req)
+        if let Some(runtime_block) = detect_client_runtime_block(&delta_req)
             .or_else(|| detect_client_runtime_block(&delta_tgt))
         {
             return ScenarioReport {
                 name: scenario_name.to_string(),
                 status: SelftestStatus::Unverified,
                 reason_code: Some("blocked".to_string()),
-                message: Some(block_reason),
+                block_reason: Some(runtime_block.reason),
+                message: Some(runtime_block.message),
                 marker,
                 ask_id: None,
                 secondary_ask_id: None,
@@ -2930,9 +3462,48 @@ fn run_real_bidirectional_scenario(
         });
     };
 
-    // Wait for explicit answer from the real target (fails fast on deterministic `delivery=failed`;
-    // delivery receipt alone MUST NOT pass!).
-    let record = wait_for_answer(env, paths, requester, &ask_id, deadline);
+    // Wait for explicit answer from the real target (fails fast on deterministic `delivery=failed`
+    // or authoritative ACP `BlockedApproval`; delivery receipt alone MUST NOT pass!).
+    let record = wait_for_answer(env, paths, requester, Some(target), &ask_id, deadline);
+    if is_acp
+        && record
+            .as_ref()
+            .is_none_or(|r| r.answer != "answered" || r.reply.is_none())
+    {
+        if let Some(acp_block) = env
+            .acp_snapshot(paths, target)
+            .and_then(|s| detect_acp_blocked_approval(&s))
+            .or_else(|| {
+                env.acp_snapshot(paths, requester)
+                    .and_then(|s| detect_acp_blocked_approval(&s))
+            })
+        {
+            return ScenarioReport {
+                name: scenario_name.to_string(),
+                status: SelftestStatus::Unverified,
+                reason_code: Some("blocked".to_string()),
+                block_reason: Some(acp_block.reason),
+                message: Some(acp_block.message),
+                marker,
+                ask_id: Some(ask_id),
+                secondary_ask_id: None,
+                expected_target: Some(expected_target_label),
+                observed_target: record.as_ref().map(format_observed_target),
+                delivery_state: record.as_ref().map(|r| r.delivery.clone()),
+                first_reply_location: None,
+                requery_location: None,
+                secondary_first_reply_location: None,
+                secondary_requery_location: None,
+                reply_sha256: None,
+                secondary_reply_sha256: None,
+                reply_order: None,
+                observation_source: Some("daemon_dsh_acp_blocked_approval".to_string()),
+                acp_evidence: None,
+                s4_evidence: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    }
     let reply_saved_at_ms = record
         .as_ref()
         .and_then(|r| r.reply.as_ref())
@@ -3368,6 +3939,7 @@ fn run_scenario_3_concurrent(
             name: "concurrent_reverse_order".to_string(),
             status: SelftestStatus::Fail,
             reason_code: Some(reason.to_string()),
+            block_reason: None,
             message: Some(msg),
             marker: format!("{marker_a},{marker_b}"),
             ask_id,
@@ -3584,7 +4156,14 @@ fn run_scenario_3_concurrent(
     };
 
     // Wait for B's real persisted reply.
-    let rec_b = wait_for_answer(env, paths, &agents.init_b, &id_b, deadline);
+    let rec_b = wait_for_answer(
+        env,
+        paths,
+        &agents.init_b,
+        Some(&agents.resp),
+        &id_b,
+        deadline,
+    );
 
     // Re-check A IMMEDIATELY after B is answered (BEFORE sending Stage C release!).
     let rec_a_before_release = env
@@ -3715,7 +4294,14 @@ fn run_scenario_3_concurrent(
         );
     }
 
-    let rec_a = wait_for_answer(env, paths, &agents.init_a, &id_a, deadline);
+    let rec_a = wait_for_answer(
+        env,
+        paths,
+        &agents.init_a,
+        Some(&agents.resp),
+        &id_a,
+        deadline,
+    );
 
     let screen_a_delta = if let Some(ref a_before) = acp_a_before {
         let ev_dl = deadline.min(Instant::now() + Duration::from_secs(25));
@@ -3910,6 +4496,7 @@ fn run_scenario_3_concurrent(
         name: "concurrent_reverse_order".to_string(),
         status: combined_status,
         reason_code: reason,
+        block_reason: None,
         message: msg,
         marker: format!("{marker_a},{marker_b}"),
         ask_id: Some(id_a),
@@ -4112,6 +4699,7 @@ fn run_scenario_4_stop_waiter(
             name: "stop_waiter_reconnect".to_string(),
             status: SelftestStatus::Fail,
             reason_code: Some(reason.to_string()),
+            block_reason: None,
             message: Some(msg),
             marker: marker.clone(),
             ask_id,
@@ -4654,7 +5242,14 @@ fn run_scenario_4_stop_waiter(
     }
 
     // Reconnect with a fresh IPC connection and wait for the saved reply!
-    let record = wait_for_answer(env, paths, &agents.init_a, &ask_id, deadline);
+    let record = wait_for_answer(
+        env,
+        paths,
+        &agents.init_a,
+        Some(&agents.resp),
+        &ask_id,
+        deadline,
+    );
 
     let mut event1_prompt_id: Option<u64> = None;
     let screen_a_delta = if let Some(ref a_before) = acp_a_before {
@@ -5335,10 +5930,12 @@ fn wait_for_answer(
     env: &dyn IsolatedHostEnv,
     paths: &RuntimePaths,
     slot: &AgentSlot,
+    target_slot: Option<&AgentSlot>,
     ask_id: &str,
     deadline: Instant,
 ) -> Option<RequestRecord> {
     let mut last_record = None;
+    let is_acp = env.is_single_inflight();
     while Instant::now() < deadline {
         // Check immediate state first so deterministic `delivery=failed` fails fast without
         // blocking for even one `wait_seconds` slice (#205 B3). On `delivery=unknown`, continue
@@ -5351,10 +5948,24 @@ fn wait_for_answer(
                 return last_record;
             }
         }
+        if is_acp {
+            let approval_blocked = target_slot
+                .and_then(|t| env.acp_snapshot(paths, t))
+                .and_then(|s| detect_acp_blocked_approval(&s))
+                .is_some()
+                || env
+                    .acp_snapshot(paths, slot)
+                    .and_then(|s| detect_acp_blocked_approval(&s))
+                    .is_some();
+            if approval_blocked {
+                return last_record;
+            }
+        }
+        let max_slice = if is_acp { 1 } else { 5 };
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_secs()
-            .clamp(1, 5);
+            .clamp(1, max_slice);
         if let Ok(res) = env.observe_get_result(paths, slot, ask_id, remaining) {
             let answered = res.record.answer == "answered" && res.record.reply.is_some();
             let delivery_failed = res.record.delivery == "failed";
@@ -7518,6 +8129,7 @@ struct HerdrSelftestEnv {
     paths: RuntimePaths,
     socket_path: Option<String>,
     server_child: Option<Child>,
+    run_auth: Option<SelftestRunAuth>,
 }
 
 impl HerdrSelftestEnv {
@@ -7527,6 +8139,7 @@ impl HerdrSelftestEnv {
         ws: &SelftestWorkspace,
         paths: &RuntimePaths,
         orig_path: &str,
+        run_auth: Option<SelftestRunAuth>,
     ) -> Self {
         let short = &run_id[3..run_id.len().min(11)];
         let session_name = format!("patmat-selftest-{short}");
@@ -7542,6 +8155,7 @@ impl HerdrSelftestEnv {
             paths: paths.clone(),
             socket_path: None,
             server_child: None,
+            run_auth,
         }
     }
 
@@ -7594,6 +8208,10 @@ impl HerdrSelftestEnv {
 }
 
 impl IsolatedHostEnv for HerdrSelftestEnv {
+    fn selftest_run_auth(&self) -> Option<&SelftestRunAuth> {
+        self.run_auth.as_ref()
+    }
+
     fn setup_three_agents(
         &mut self,
         client: SelftestClient,
@@ -7686,6 +8304,7 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
                 endpoint: Some(socket_path.clone()),
                 host_generation: Some(host_gen.clone()),
                 instance_id: None,
+                process_pid: None,
                 created_at_ms: now_utc_ms(),
             },
         );
@@ -7826,9 +8445,20 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
                     endpoint: Some(socket_path.clone()),
                     host_generation: Some(host_gen.clone()),
                     instance_id: None,
+                    process_pid: None,
                     created_at_ms: now_utc_ms(),
                 },
             );
+            if let Some(ref auth) = self.run_auth {
+                let _ = auth.register_resource(
+                    HostKind::Herdr,
+                    &socket_path,
+                    &host_gen,
+                    None,
+                    pane,
+                    "herdr_pane",
+                );
+            }
             let mut sargs: Vec<&str> = vec![
                 "agent",
                 "start",
@@ -8048,6 +8678,8 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
             created: manifest.resources.len(),
             removed: 0,
             retained: Vec::new(),
+            closed_bindings: 0,
+            retained_bindings: Vec::new(),
             errors: Vec::new(),
         };
 
@@ -8141,6 +8773,7 @@ struct HcSelftestEnv {
     paths: RuntimePaths,
     socket_path: Option<String>,
     core_id: Option<String>,
+    run_auth: Option<SelftestRunAuth>,
 }
 
 impl HcSelftestEnv {
@@ -8150,6 +8783,7 @@ impl HcSelftestEnv {
         ws: &SelftestWorkspace,
         paths: &RuntimePaths,
         orig_path: &str,
+        run_auth: Option<SelftestRunAuth>,
     ) -> Self {
         let short = &run_id[3..run_id.len().min(11)];
         let session_name = format!("patmat-selftest-{short}");
@@ -8171,6 +8805,7 @@ impl HcSelftestEnv {
             paths: paths.clone(),
             socket_path: None,
             core_id: None,
+            run_auth,
         }
     }
 
@@ -8225,6 +8860,10 @@ impl HcSelftestEnv {
 }
 
 impl IsolatedHostEnv for HcSelftestEnv {
+    fn selftest_run_auth(&self) -> Option<&SelftestRunAuth> {
+        self.run_auth.as_ref()
+    }
+
     fn setup_three_agents(
         &mut self,
         client: SelftestClient,
@@ -8286,6 +8925,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
                 endpoint: Some(socket_str.clone()),
                 host_generation: Some(core_id.clone()),
                 instance_id: None,
+                process_pid: None,
                 created_at_ms: now_utc_ms(),
             },
         );
@@ -8336,6 +8976,11 @@ impl IsolatedHostEnv for HcSelftestEnv {
                     .with_host("hc")
                 })?
                 .to_string();
+            let process_pid = val
+                .get("pid")
+                .or_else(|| val.pointer("/process/pid"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
             manifest.push_and_save(
                 manifest_path,
                 ResourceRecord {
@@ -8346,9 +8991,20 @@ impl IsolatedHostEnv for HcSelftestEnv {
                     endpoint: Some(socket_str.clone()),
                     host_generation: Some(core_id.clone()),
                     instance_id: None,
+                    process_pid,
                     created_at_ms: now_utc_ms(),
                 },
             );
+            if let Some(ref auth) = self.run_auth {
+                let _ = auth.register_resource(
+                    HostKind::Hc,
+                    &socket_str,
+                    &socket_generation(&socket_str),
+                    Some(&core_id),
+                    &addr,
+                    "hc_terminal",
+                );
+            }
             addrs.insert(name, addr);
         }
 
@@ -8433,6 +9089,8 @@ impl IsolatedHostEnv for HcSelftestEnv {
             created: manifest.resources.len(),
             removed: 0,
             retained: Vec::new(),
+            closed_bindings: 0,
+            retained_bindings: Vec::new(),
             errors: Vec::new(),
         };
 
@@ -8447,7 +9105,8 @@ impl IsolatedHostEnv for HcSelftestEnv {
                     .map(str::to_string)
             });
 
-        // 1. Kill and remove each terminal owned by this run.
+        // 1. Kill and remove each terminal owned by this run, verifying core generation +
+        //    terminal + process instance BEFORE closing (F10b: never kill replacement resources).
         for rec in &manifest.resources {
             if rec.kind != "hc_terminal" {
                 continue;
@@ -8458,6 +9117,26 @@ impl IsolatedHostEnv for HcSelftestEnv {
                 report.errors.push(reason);
                 report.retained.push(format!("hc:hc_terminal:{}", rec.id));
                 continue;
+            }
+            if let Some(expected_pid) = rec.process_pid {
+                if let Ok(raw) = self.run_hc(&["get", "--json", &rec.id], PROBE_TIMEOUT) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(live_pid) = v
+                            .get("pid")
+                            .or_else(|| v.pointer("/process/pid"))
+                            .and_then(Value::as_u64)
+                        {
+                            if live_pid != expected_pid as u64 {
+                                report.errors.push(format!(
+                                    "refused cleanup of hc_terminal {}: process instance replaced (pid {} -> {})",
+                                    rec.id, expected_pid, live_pid
+                                ));
+                                report.retained.push(format!("hc:hc_terminal:{}", rec.id));
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             let kill_res = self.run_hc(
                 &["kill", &rec.id],
@@ -8566,6 +9245,7 @@ fn run_dsh_combination(
                 client_version,
                 status: SelftestStatus::Fail,
                 reason_code: Some("workspace_setup_failed".to_string()),
+                block_reason: None,
                 message: Some(e.message),
                 isolation: "temporary_home".to_string(),
                 transport: "acp_stdio_mcp".to_string(),
@@ -8598,6 +9278,7 @@ fn run_dsh_combination(
                 client_version,
                 status: SelftestStatus::Fail,
                 reason_code: Some("workspace_setup_failed".to_string()),
+                block_reason: None,
                 message: Some(format!("failed to create isolated dsh_home: {e}")),
                 isolation: "temporary_home".to_string(),
                 transport: "acp_stdio_mcp".to_string(),
@@ -8656,26 +9337,6 @@ fn run_dsh_combination(
     };
     let has_safe_auth = deepseek_api_key.is_some() || use_existing_auth || fake_auth;
 
-    let mut manifest = ResourceManifest::new(run_id);
-    let mut dsh_env = DshSelftestEnv::new(
-        run_id,
-        host,
-        host_bin,
-        &ws,
-        dsh_home,
-        deepseek_api_key,
-        use_existing_auth,
-        existing_auth_source_override.clone(),
-        dsh_bin_override,
-        paths,
-        path_env,
-    );
-
-    let mut scenarios = Vec::new();
-    let mut top_reason: Option<String> = None;
-    let mut top_message: Option<String> = None;
-    let mut status;
-
     // If the user explicitly selected the read-only existing-auth account path, pre-validate that
     // the local credentials source exists, has owner-only permissions, no symlinks, and contains a
     // valid official `deepseek-account-platform/default` grant BEFORE launching host sessions.
@@ -8698,13 +9359,129 @@ fn run_dsh_combination(
     };
 
     if let Some(auth_err) = existing_auth_precheck_err {
-        status = SelftestStatus::Unverified;
-        top_reason = Some("authentication_unavailable".to_string());
-        top_message = Some(format!(
-            "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
-            auth_err.message
-        ));
-    } else if !has_safe_auth {
+        let mut cleanup = CleanupReport::default();
+        let mut workspace_retained = None;
+        if opts.keep_on_fail {
+            workspace_retained = Some(ws.root.to_string_lossy().into_owned());
+        } else if let Err(e) = ws.remove(paths.uid) {
+            cleanup
+                .errors
+                .push(format!("failed to remove temp workspace: {e}"));
+        }
+        return CombinationReport {
+            host: host.as_str().to_string(),
+            host_version,
+            host_surface,
+            client: "dsh".to_string(),
+            client_version,
+            status: SelftestStatus::Unverified,
+            reason_code: Some("authentication_unavailable".to_string()),
+            block_reason: Some(SelftestBlockReason::AuthenticationRequired),
+            message: Some(format!(
+                "Read-only existing DeepSeek account auth unavailable: {} (no paid scenarios started; ~/.dsh/.credentials.yaml was never modified).",
+                auth_err.message
+            )),
+            isolation: isolation_label.to_string(),
+            transport: "acp_stdio_mcp".to_string(),
+            mcp_status: "isolated_mcp_configured".to_string(),
+            workspace_strategy: ws.workspace_strategy.to_string(),
+            nonce,
+            duration_ms: combo_start.elapsed().as_millis() as u64,
+            scenarios: Vec::new(),
+            cleanup,
+            workspace_retained,
+        };
+    }
+
+    // F3: Mint a short-lived authenticated selftest run context bound to this coordinator
+    // process, isolated workspace root, host, and exact minimal op set.
+    let combo_auth_id = format!("{run_id}-{}-dsh", host.as_str());
+    let allowed_ops = if !has_safe_auth {
+        vec![
+            SelftestOp::RegisterResource,
+            SelftestOp::DshLaunch,
+            SelftestOp::DshClose,
+            SelftestOp::DshList,
+            SelftestOp::DshWho,
+            SelftestOp::DshAudit,
+            SelftestOp::RunResources,
+            SelftestOp::RunEnd,
+        ]
+    } else {
+        vec![
+            SelftestOp::RegisterResource,
+            SelftestOp::DshLaunch,
+            SelftestOp::DshPrompt,
+            SelftestOp::DshEvents,
+            SelftestOp::DshClose,
+            SelftestOp::DshList,
+            SelftestOp::DshWho,
+            SelftestOp::DshAudit,
+            SelftestOp::DshGetResult,
+            SelftestOp::AskWaiterCount,
+            SelftestOp::ObservePendingWait,
+            SelftestOp::RunResources,
+            SelftestOp::RunEnd,
+        ]
+    };
+    let run_auth = match SelftestRunAuth::begin(
+        paths,
+        &combo_auth_id,
+        host,
+        allowed_ops,
+        Some(&ws.root),
+        use_existing_auth,
+        opts.timeout_secs.saturating_mul(2).clamp(300, 1800),
+    ) {
+        Ok(auth) => auth,
+        Err(e) => {
+            let _ = ws.remove(paths.uid);
+            return CombinationReport {
+                host: host.as_str().to_string(),
+                host_version,
+                host_surface,
+                client: "dsh".to_string(),
+                client_version,
+                status: SelftestStatus::Fail,
+                reason_code: Some(e.code.as_str().to_string()),
+                block_reason: None,
+                message: Some(e.message),
+                isolation: isolation_label.to_string(),
+                transport: "acp_stdio_mcp".to_string(),
+                mcp_status: "isolated_mcp_configured".to_string(),
+                workspace_strategy: ws.workspace_strategy.to_string(),
+                nonce,
+                duration_ms: combo_start.elapsed().as_millis() as u64,
+                scenarios: Vec::new(),
+                cleanup: CleanupReport::default(),
+                workspace_retained: None,
+            };
+        }
+    };
+
+    let mut manifest = ResourceManifest::new(run_id);
+    let mut dsh_env = DshSelftestEnv::new(
+        run_id,
+        host,
+        host_bin,
+        &ws,
+        dsh_home,
+        deepseek_api_key,
+        use_existing_auth,
+        existing_auth_source_override.clone(),
+        dsh_bin_override,
+        paths,
+        path_env,
+        run_auth,
+    );
+
+    let mut scenarios = Vec::new();
+    let mut top_reason: Option<String> = None;
+    let mut top_block_reason: Option<SelftestBlockReason> = None;
+    let mut top_message: Option<String> = None;
+    let mut status;
+
+    if !has_safe_auth {
         // Ruling #99 & #184 §1.2: run real zero-credential, zero-paid-call isolated ACP probe
         // against real `dsh --profile acp`, prove MCP mount + binding + exit/shell exclusion, and
         // honestly report `status = "unverified"`, `reason_code = "authentication_unavailable"`.
@@ -8716,6 +9493,7 @@ fn run_dsh_combination(
                     name: "acp_binding_and_mcp_probe".to_string(),
                     status: SelftestStatus::Pass,
                     reason_code: None,
+                    block_reason: None,
                     message: Some(probe_note),
                     marker: probe_marker,
                     ask_id: None,
@@ -8743,6 +9521,7 @@ fn run_dsh_combination(
                         name: sc_name.to_string(),
                         status: SelftestStatus::Unverified,
                         reason_code: Some("authentication_unavailable".to_string()),
+                        block_reason: Some(SelftestBlockReason::AuthenticationRequired),
                         message: Some(
                             "DEEPSEEK_API_KEY is not set and --allow-existing-auth was not passed; ~/.dsh/.credentials.yaml was never read, copied, or linked."
                                 .to_string(),
@@ -8768,6 +9547,7 @@ fn run_dsh_combination(
                 }
                 status = SelftestStatus::Unverified;
                 top_reason = Some("authentication_unavailable".to_string());
+                top_block_reason = Some(SelftestBlockReason::AuthenticationRequired);
                 top_message = Some(
                     "Zero-credential ACP initialize + session/new + ordinary patmat mcp mount + host binding + post-exit exclusion PASSED; bidirectional model Q&A is UNVERIFIED without authorized DEEPSEEK_API_KEY or --allow-existing-auth (ruling #184)."
                         .to_string(),
@@ -8810,22 +9590,33 @@ fn run_dsh_combination(
                 );
                 let sc_statuses: Vec<SelftestStatus> = scenarios.iter().map(|s| s.status).collect();
                 status = aggregate_status(&sc_statuses);
+                if status != SelftestStatus::Pass {
+                    if let Some(first_issue) = scenarios.iter().find(|s| s.status == status) {
+                        top_reason = first_issue.reason_code.clone();
+                        top_block_reason = first_issue.block_reason;
+                        top_message = first_issue.message.clone();
+                    }
+                }
 
-                // Ruling #184 §1B: verify real daemon delivery-path audit (`pane_input_writes == 0`).
+                // F10(a) & Ruling #184 §1B: verify real per-run daemon delivery-path audit
+                // (`pane_input_writes == 0 && forbidden_pane_input_attempts == 0`).
                 match dsh_env.dsh_audit() {
                     Ok(audit) => {
-                        if audit.pane_input_writes != 0 {
+                        if audit.pane_input_writes != 0 || audit.forbidden_pane_input_attempts != 0
+                        {
                             status = SelftestStatus::Fail;
                             top_reason = Some("forbidden_pane_input_detected".to_string());
+                            top_block_reason = None;
                             top_message = Some(format!(
-                                "dsh delivery audit recorded {} forbidden pane-input writes (expected 0)",
-                                audit.pane_input_writes
+                                "dsh delivery audit recorded {} pane-input writes and {} forbidden pane-input attempts (expected 0)",
+                                audit.pane_input_writes, audit.forbidden_pane_input_attempts
                             ));
                         } else if status == SelftestStatus::Pass {
                             top_message = Some(format!(
-                                "acp_deliveries={} pane_input_writes={} selected_models={}",
+                                "acp_deliveries={} pane_input_writes={} forbidden_pane_input_attempts={} selected_models={}",
                                 audit.acp_deliveries,
                                 audit.pane_input_writes,
+                                audit.forbidden_pane_input_attempts,
                                 dsh_env.selected_models.join(","),
                             ));
                         }
@@ -8833,6 +9624,7 @@ fn run_dsh_combination(
                     Err(e) if status == SelftestStatus::Pass => {
                         status = SelftestStatus::Fail;
                         top_reason = Some("audit_unavailable".to_string());
+                        top_block_reason = None;
                         top_message = Some(format!(
                             "failed to verify dsh delivery audit counter: {}",
                             e.message
@@ -8845,6 +9637,7 @@ fn run_dsh_combination(
                 if use_existing_auth && err.code == ErrorCode::AuthDenied {
                     status = SelftestStatus::Unverified;
                     top_reason = Some("authentication_unavailable".to_string());
+                    top_block_reason = Some(SelftestBlockReason::AuthenticationRequired);
                     top_message = Some(err.message);
                 } else {
                     status = SelftestStatus::Fail;
@@ -8855,21 +9648,33 @@ fn run_dsh_combination(
         }
     }
 
+    // F10(b): Recover any daemon-side resources/bindings created before an RPC error or IPC drop
+    // so both cleanup and `--keep-on-fail` account for 100% of host resources & live bindings.
+    dsh_env.reconcile_run_resources(&mut manifest, &ws.manifest_path);
+
     let mut cleanup = CleanupReport {
-        created: manifest.resources.len(),
+        created: manifest.resources.len() + dsh_env.launch_failure_cleaned.len(),
         removed: 0,
         retained: Vec::new(),
+        closed_bindings: 0,
+        retained_bindings: Vec::new(),
         errors: Vec::new(),
     };
     let mut workspace_retained = None;
 
     if status != SelftestStatus::Pass && opts.keep_on_fail {
-        // Ruling #184 §1.1 item 7: NEVER retain live authenticated `dsh` ACP sessions or in-memory
-        // credentials under `--keep-on-fail`. Unconditionally close all daemon-held `dsh` ACP
-        // bindings first while retaining non-secret host diagnostics/workspace.
-        let (closed_bindings, close_errors) = dsh_env.close_all_dsh_bindings();
-        cleanup.removed += closed_bindings;
+        // Ruling #184 §1.1 item 7 (MF-D3) & F10(b): NEVER retain live authenticated `dsh` ACP
+        // sessions or in-memory credentials under `--keep-on-fail`. Unconditionally close all
+        // daemon-held `dsh` ACP bindings first while retaining non-secret host resources, and
+        // track `closed_bindings` separately from host `removed` so `created = removed + retained`.
+        let (closed_bindings, retained_bindings, close_errors) = dsh_env.close_all_dsh_bindings();
+        cleanup.closed_bindings = closed_bindings;
+        cleanup.retained_bindings = retained_bindings;
+        cleanup.removed = dsh_env.launch_failure_cleaned.len();
         cleanup.errors.extend(close_errors);
+        cleanup
+            .errors
+            .extend(dsh_env.launch_cleanup_errors.iter().cloned());
         for rec in &manifest.resources {
             cleanup
                 .retained
@@ -8880,13 +9685,19 @@ fn run_dsh_combination(
         if !cleanup.errors.is_empty() && status != SelftestStatus::Fail {
             status = SelftestStatus::Fail;
             top_reason = Some("cleanup_failed".to_string());
+            top_block_reason = None;
             top_message = Some(cleanup.errors.join("; "));
         }
     } else {
         let teardown = dsh_env.cleanup(&manifest, run_id);
-        cleanup.removed = teardown.removed;
+        cleanup.removed = teardown.removed + dsh_env.launch_failure_cleaned.len();
         cleanup.retained.extend(teardown.retained);
+        cleanup.closed_bindings = teardown.closed_bindings;
+        cleanup.retained_bindings.extend(teardown.retained_bindings);
         cleanup.errors.extend(teardown.errors);
+        cleanup
+            .errors
+            .extend(dsh_env.launch_cleanup_errors.iter().cloned());
         if let Err(e) = ws.remove(paths.uid) {
             cleanup
                 .errors
@@ -8895,6 +9706,7 @@ fn run_dsh_combination(
         if !cleanup.errors.is_empty() && status != SelftestStatus::Fail {
             status = SelftestStatus::Fail;
             top_reason = Some("cleanup_failed".to_string());
+            top_block_reason = None;
             top_message = Some(cleanup.errors.join("; "));
         }
     }
@@ -8908,6 +9720,7 @@ fn run_dsh_combination(
             if status != SelftestStatus::Fail {
                 status = SelftestStatus::Fail;
                 top_reason = Some("repo_modified".to_string());
+                top_block_reason = None;
                 top_message = Some(diff_msg);
             }
         }
@@ -8921,6 +9734,7 @@ fn run_dsh_combination(
         client_version,
         status,
         reason_code: top_reason,
+        block_reason: top_block_reason,
         message: top_message,
         isolation: isolation_label.to_string(),
         transport: "acp_stdio_mcp".to_string(),
@@ -8932,6 +9746,16 @@ fn run_dsh_combination(
         cleanup,
         workspace_retained,
     }
+}
+
+#[derive(Clone, Debug)]
+struct BoundDshTracking {
+    endpoint: String,
+    host_generation: String,
+    #[allow(dead_code)]
+    core_id: Option<String>,
+    pane_id: String,
+    instance_id: String,
 }
 
 struct DshSelftestEnv {
@@ -8948,8 +9772,11 @@ struct DshSelftestEnv {
     existing_auth_source_override: Option<String>,
     dsh_bin_override: Option<String>,
     paths: RuntimePaths,
-    bound_panes: Vec<(String, String)>, // (endpoint, pane_id)
+    bound_panes: Vec<BoundDshTracking>,
+    launch_failure_cleaned: Vec<String>,
+    launch_cleanup_errors: Vec<String>,
     selected_models: Vec<String>,
+    run_auth: SelftestRunAuth,
 }
 
 impl DshSelftestEnv {
@@ -8966,18 +9793,21 @@ impl DshSelftestEnv {
         dsh_bin_override: Option<String>,
         paths: &RuntimePaths,
         orig_path: &str,
+        run_auth: SelftestRunAuth,
     ) -> Self {
         let patmat_exe = std::env::current_exe().unwrap_or_else(|_| ws.patmat_wrapper.clone());
         let (herdr, hc) = match host {
             HostKind::Herdr => (
                 Some(HerdrSelftestEnv::new(
-                    run_id, host_bin, ws, paths, orig_path,
+                    run_id, host_bin, ws, paths, orig_path, None,
                 )),
                 None,
             ),
             HostKind::Hc => (
                 None,
-                Some(HcSelftestEnv::new(run_id, host_bin, ws, paths, orig_path)),
+                Some(HcSelftestEnv::new(
+                    run_id, host_bin, ws, paths, orig_path, None,
+                )),
             ),
         };
         DshSelftestEnv {
@@ -8995,7 +9825,85 @@ impl DshSelftestEnv {
             dsh_bin_override,
             paths: paths.clone(),
             bound_panes: Vec::new(),
+            launch_failure_cleaned: Vec::new(),
+            launch_cleanup_errors: Vec::new(),
             selected_models: Vec::new(),
+            run_auth,
+        }
+    }
+
+    /// Reconcile daemon-tracked run resources & live bindings into local tracking + manifest
+    /// (F10b: recovers ownership after mid-launch failure or IPC drop after binding publish).
+    fn reconcile_run_resources(&mut self, manifest: &mut ResourceManifest, manifest_path: &Path) {
+        let Ok(res) = self.run_auth.fetch_resources() else {
+            return;
+        };
+        for r in res.resources {
+            if r.state == LaunchResourceState::Bound {
+                if let Some(ref inst) = r.instance_id {
+                    if !self
+                        .bound_panes
+                        .iter()
+                        .any(|x| x.endpoint == r.endpoint && x.pane_id == r.pane_id)
+                    {
+                        self.bound_panes.push(BoundDshTracking {
+                            endpoint: r.endpoint.clone(),
+                            host_generation: r.host_generation.clone(),
+                            core_id: r.core_id.clone(),
+                            pane_id: r.pane_id.clone(),
+                            instance_id: inst.clone(),
+                        });
+                    }
+                }
+            }
+            if r.host != HostKind::Hc || r.kind != "hc_terminal" {
+                continue;
+            }
+            let already_in_manifest = manifest
+                .resources
+                .iter()
+                .any(|m| m.host == "hc" && m.kind == "hc_terminal" && m.id == r.pane_id);
+            match r.state {
+                LaunchResourceState::CleanedOnLaunchFailure => {
+                    if !already_in_manifest
+                        && !self.launch_failure_cleaned.iter().any(|p| p == &r.pane_id)
+                    {
+                        self.launch_failure_cleaned.push(r.pane_id);
+                    }
+                }
+                LaunchResourceState::Launching
+                | LaunchResourceState::Bound
+                | LaunchResourceState::Closed
+                | LaunchResourceState::CleanupFailedRetained => {
+                    if !already_in_manifest {
+                        manifest.push_and_save(
+                            manifest_path,
+                            ResourceRecord {
+                                run_id: self.run_id.clone(),
+                                kind: "hc_terminal".to_string(),
+                                host: "hc".to_string(),
+                                id: r.pane_id.clone(),
+                                endpoint: Some(r.endpoint.clone()),
+                                host_generation: Some(
+                                    r.core_id
+                                        .clone()
+                                        .unwrap_or_else(|| r.host_generation.clone()),
+                                ),
+                                instance_id: r.instance_id.clone(),
+                                process_pid: r.wrapper_pid,
+                                created_at_ms: now_utc_ms(),
+                            },
+                        );
+                    }
+                    if r.state == LaunchResourceState::CleanupFailedRetained {
+                        if let Some(err) = r.cleanup_error {
+                            if !self.launch_cleanup_errors.contains(&err) {
+                                self.launch_cleanup_errors.push(err);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -9090,6 +9998,7 @@ impl DshSelftestEnv {
                         endpoint: Some(socket_path.clone()),
                         host_generation: Some(host_gen.clone()),
                         instance_id: None,
+                        process_pid: None,
                         created_at_ms: now_utc_ms(),
                     },
                 );
@@ -9179,9 +10088,18 @@ impl DshSelftestEnv {
                             endpoint: Some(socket_path.clone()),
                             host_generation: Some(host_gen.clone()),
                             instance_id: None,
+                            process_pid: None,
                             created_at_ms: now_utc_ms(),
                         },
                     );
+                    self.run_auth.register_resource(
+                        HostKind::Herdr,
+                        &socket_path,
+                        &host_gen,
+                        None,
+                        &pane,
+                        "herdr_pane",
+                    )?;
                     panes.push(pane);
                 }
                 Ok((h.session_name.clone(), socket_path, host_gen, panes))
@@ -9239,6 +10157,7 @@ impl DshSelftestEnv {
                         endpoint: Some(socket_str.clone()),
                         host_generation: Some(core_id),
                         instance_id: None,
+                        process_pid: None,
                         created_at_ms: now_utc_ms(),
                     },
                 );
@@ -9280,11 +10199,15 @@ impl DshSelftestEnv {
         } else {
             None
         };
+        let hc_core_id = self.hc.as_ref().and_then(|h| h.core_id.clone());
         let req = DshLaunchRequest {
+            run_id: Some(self.run_auth.run_id.clone()),
+            auth_token: Some(self.run_auth.auth_token.clone()),
             host: self.host,
             session_name: session_name.to_string(),
             endpoint: endpoint.to_string(),
             host_generation: host_gen.to_string(),
+            hc_core_id,
             pane_id,
             full_name: full_name.to_string(),
             short_label: Some(full_name.to_string()),
@@ -9313,15 +10236,28 @@ impl DshSelftestEnv {
             obj.insert("action".into(), json!("dsh_launch"));
         }
         let summary: DshSessionSummary =
-            client.call_with_timeout("selftest", &params, Duration::from_secs(60))?;
-        self.bound_panes
-            .push((summary.endpoint.clone(), summary.pane_id.clone()));
+            match client.call_with_timeout("selftest", &params, Duration::from_secs(60)) {
+                Ok(s) => s,
+                Err(err) => {
+                    // F10(b): Immediately recover resource/binding ownership via run registration
+                    // if the RPC failed or the IPC connection dropped mid-launch / after publish.
+                    self.reconcile_run_resources(manifest, manifest_path);
+                    return Err(err);
+                }
+            };
+        self.bound_panes.push(BoundDshTracking {
+            endpoint: summary.endpoint.clone(),
+            host_generation: host_gen.to_string(),
+            core_id: summary.core_id.clone(),
+            pane_id: summary.pane_id.clone(),
+            instance_id: summary.instance_id.clone(),
+        });
 
         if self.host == HostKind::Hc {
-            let core_id = self
-                .hc
-                .as_ref()
-                .and_then(|h| h.core_id.clone())
+            let core_id = summary
+                .core_id
+                .clone()
+                .or_else(|| self.hc.as_ref().and_then(|h| h.core_id.clone()))
                 .unwrap_or_else(|| host_gen.to_string());
             manifest.push_and_save(
                 manifest_path,
@@ -9333,6 +10269,7 @@ impl DshSelftestEnv {
                     endpoint: Some(endpoint.to_string()),
                     host_generation: Some(core_id),
                     instance_id: Some(summary.instance_id.clone()),
+                    process_pid: Some(summary.wrapper_pid),
                     created_at_ms: now_utc_ms(),
                 },
             );
@@ -9341,43 +10278,73 @@ impl DshSelftestEnv {
         Ok(summary)
     }
 
-    fn close_one_dsh(&self, endpoint: &str, pane_id: &str) -> Result<(), String> {
-        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)
+    fn close_one_dsh(&self, target: &BoundDshTracking) -> Result<(), String> {
+        let mut client = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest)
             .map_err(|e| {
                 format!(
-                    "failed connecting to daemon to close dsh ACP binding {pane_id}: {}",
-                    e.message
+                    "failed connecting to daemon to close dsh ACP binding {}: {}",
+                    target.pane_id, e.message
                 )
             })?;
         let params = json!({
             "action": "dsh_close",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
-            "endpoint": endpoint,
-            "pane_id": pane_id,
+            "endpoint": target.endpoint,
+            "pane_id": target.pane_id,
+            "expected_instance_id": target.instance_id,
+            "expected_host_generation": target.host_generation,
         });
-        client
-            .call_with_timeout::<_, Value>("selftest", &params, Duration::from_secs(10))
-            .map(|_| ())
-            .map_err(|e| format!("failed closing dsh ACP binding {pane_id}: {}", e.message))
+        let outcome: DshCloseOutcome = client
+            .call_with_timeout("selftest", &params, Duration::from_secs(10))
+            .map_err(|e| {
+                format!(
+                    "failed closing dsh ACP binding {}: {}",
+                    target.pane_id, e.message
+                )
+            })?;
+        if outcome.closed || (outcome.target_gone && outcome.status == "already_gone") {
+            Ok(())
+        } else {
+            Err(format!(
+                "dsh_close did not close binding {} (closed={}, target_gone={}, status={})",
+                target.pane_id, outcome.closed, outcome.target_gone, outcome.status
+            ))
+        }
     }
 
-    fn close_all_dsh_bindings(&mut self) -> (usize, Vec<String>) {
-        let panes = std::mem::take(&mut self.bound_panes);
+    fn close_all_dsh_bindings(&mut self) -> (usize, Vec<String>, Vec<String>) {
+        let existing = std::mem::take(&mut self.bound_panes);
+        let mut still_bound = Vec::new();
         let mut closed = 0usize;
+        let mut retained_bindings = Vec::new();
         let mut errors = Vec::new();
-        for (ep, pane) in panes {
-            match self.close_one_dsh(&ep, &pane) {
+        for target in existing {
+            match self.close_one_dsh(&target) {
                 Ok(()) => closed += 1,
-                Err(e) => errors.push(e),
+                Err(e) => {
+                    retained_bindings.push(format!(
+                        "{}:dsh_binding:{}",
+                        self.host.as_str(),
+                        target.pane_id
+                    ));
+                    errors.push(e);
+                    // F10(b): NEVER drop failed closes from the tracking set!
+                    still_bound.push(target);
+                }
             }
         }
-        (closed, errors)
+        self.bound_panes = still_bound;
+        (closed, retained_bindings, errors)
     }
 
     fn dsh_who(&self, endpoint: &str, pane_id: &str) -> Result<WhoResult, PatmatError> {
-        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let mut client = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_who",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": pane_id,
@@ -9386,9 +10353,11 @@ impl DshSelftestEnv {
     }
 
     fn dsh_audit(&self) -> Result<DshDeliveryAudit, PatmatError> {
-        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let mut client = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_audit",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
         });
         client.call_with_timeout("selftest", &params, Duration::from_secs(10))
     }
@@ -9456,17 +10425,46 @@ impl DshSelftestEnv {
         }
 
         // Close cleanly via ACP `session/close` + EOF and verify immediate post-exit exclusion!
-        let _ = self.close_one_dsh(&summary.endpoint, &summary.pane_id);
+        // F10(b): failed closes must NOT be dropped from tracking; only explicit target-gone /
+        // stale-instance counts as exited (never connection/auth failures!).
+        let target_tracking = self
+            .bound_panes
+            .iter()
+            .find(|b| b.endpoint == summary.endpoint && b.pane_id == summary.pane_id)
+            .cloned()
+            .unwrap_or(BoundDshTracking {
+                endpoint: summary.endpoint.clone(),
+                host_generation: host_gen.clone(),
+                core_id: summary.core_id.clone(),
+                pane_id: summary.pane_id.clone(),
+                instance_id: summary.instance_id.clone(),
+            });
+        if let Err(close_err) = self.close_one_dsh(&target_tracking) {
+            return Err(PatmatError::new(ErrorCode::InternalError, close_err)
+                .with_stage("selftest")
+                .with_host(self.host.as_str()));
+        }
         self.bound_panes
-            .retain(|(ep, p)| !(ep == &summary.endpoint && p == &summary.pane_id));
+            .retain(|b| !(b.endpoint == summary.endpoint && b.pane_id == summary.pane_id));
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         let mut excluded = false;
         while Instant::now() < exit_deadline {
             match self.dsh_who(&summary.endpoint, &summary.pane_id) {
-                Err(_) => {
+                Err(e)
+                    if matches!(
+                        e.code,
+                        ErrorCode::StaleInstance
+                            | ErrorCode::TargetNotFound
+                            | ErrorCode::TargetGone
+                    ) =>
+                {
                     // Expected once binding is evicted and host terminal returned to shell/finished!
                     excluded = true;
                     break;
+                }
+                Err(e) => {
+                    // Connection failure / AuthDenied / HostUnavailable MUST NOT count as exited!
+                    return Err(e);
                 }
                 Ok(after) => {
                     if !after.agents.iter().any(|a| {
@@ -9492,12 +10490,12 @@ impl DshSelftestEnv {
         }
 
         let audit = self.dsh_audit()?;
-        if audit.pane_input_writes != 0 {
+        if audit.pane_input_writes != 0 || audit.forbidden_pane_input_attempts != 0 {
             return Err(PatmatError::new(
                 ErrorCode::InternalError,
                 format!(
-                    "dsh delivery audit recorded {} forbidden pane-input writes during probe (expected 0)",
-                    audit.pane_input_writes
+                    "dsh delivery audit recorded {} pane-input writes and {} forbidden pane-input attempts during probe (expected 0)",
+                    audit.pane_input_writes, audit.forbidden_pane_input_attempts
                 ),
             )
             .with_stage("selftest")
@@ -9505,7 +10503,7 @@ impl DshSelftestEnv {
         }
 
         Ok(format!(
-            "acp_session_id={} agent={}/{} pane={} wrapper_pid={} dsh_pid={} mcp_mounted={} mcp_child_verified={} model_options={} post_exit_excluded=true acp_deliveries={} pane_input_writes={}",
+            "acp_session_id={} agent={}/{} pane={} wrapper_pid={} dsh_pid={} mcp_mounted={} mcp_child_verified={} model_options={} post_exit_excluded=true acp_deliveries={} pane_input_writes={} forbidden_pane_input_attempts={}",
             summary.acp_session_id,
             summary.agent_name.as_deref().unwrap_or("unknown"),
             summary.agent_version.as_deref().unwrap_or("unknown"),
@@ -9517,11 +10515,16 @@ impl DshSelftestEnv {
             summary.model_options_count,
             audit.acp_deliveries,
             audit.pane_input_writes,
+            audit.forbidden_pane_input_attempts,
         ))
     }
 }
 
 impl IsolatedHostEnv for DshSelftestEnv {
+    fn selftest_run_auth(&self) -> Option<&SelftestRunAuth> {
+        Some(&self.run_auth)
+    }
+
     fn setup_three_agents(
         &mut self,
         _client: SelftestClient,
@@ -9634,9 +10637,11 @@ impl IsolatedHostEnv for DshSelftestEnv {
         prompt: &str,
     ) -> Result<Option<u64>, PatmatError> {
         let endpoint = self.slot_endpoint(slot);
-        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let mut client = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_prompt",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": slot.pane_id,
@@ -9655,9 +10660,11 @@ impl IsolatedHostEnv for DshSelftestEnv {
         slot: &AgentSlot,
     ) -> Option<AcpTranscriptSnapshot> {
         let endpoint = self.slot_endpoint(slot);
-        let mut client = DaemonClient::connect_or_start(paths, ClientKind::Selftest).ok()?;
+        let mut client = DaemonClient::connect_existing(paths, ClientKind::Selftest).ok()?;
         let params = json!({
             "action": "dsh_events",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": slot.pane_id,
@@ -9669,9 +10676,11 @@ impl IsolatedHostEnv for DshSelftestEnv {
 
     fn read_screen(&self, slot: &AgentSlot) -> Result<String, PatmatError> {
         let endpoint = self.slot_endpoint(slot);
-        let mut client = DaemonClient::connect_or_start(&self.paths, ClientKind::Selftest)?;
+        let mut client = DaemonClient::connect_existing(&self.paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_events",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": slot.pane_id,
@@ -9711,9 +10720,11 @@ impl IsolatedHostEnv for DshSelftestEnv {
         wait_seconds: u64,
     ) -> Result<GetResultResult, PatmatError> {
         let endpoint = self.slot_endpoint(slot);
-        let mut client = DaemonClient::connect_or_start(paths, ClientKind::Selftest)?;
+        let mut client = DaemonClient::connect_existing(paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "dsh_get_result",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": slot.pane_id,
@@ -9733,12 +10744,14 @@ impl IsolatedHostEnv for DshSelftestEnv {
         cancel: &CancelToken,
     ) -> CancellableCall<GetResultResult> {
         let endpoint = self.slot_endpoint(slot);
-        let mut client = match DaemonClient::connect_or_start(paths, ClientKind::Selftest) {
+        let mut client = match DaemonClient::connect_existing(paths, ClientKind::Selftest) {
             Ok(c) => c,
             Err(e) => return CancellableCall::Err(e),
         };
         let params = json!({
             "action": "dsh_get_result",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "host": self.host,
             "endpoint": endpoint,
             "pane_id": slot.pane_id,
@@ -9764,6 +10777,8 @@ impl IsolatedHostEnv for DshSelftestEnv {
         let mut client = DaemonClient::connect_existing(paths, ClientKind::Selftest)?;
         let params = json!({
             "action": "ask_waiter_count",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "ask_id": ask_id,
             "host": self.host,
             "endpoint": endpoint,
@@ -9788,6 +10803,8 @@ impl IsolatedHostEnv for DshSelftestEnv {
         };
         let params = json!({
             "action": "observe_pending_wait",
+            "run_id": self.run_auth.run_id,
+            "auth_token": self.run_auth.auth_token,
             "ask_id": ask_id,
             "wait_seconds": wait_seconds,
             "attributed_receipt_verified": attributed_receipt_verified,
@@ -10000,9 +11017,11 @@ impl IsolatedHostEnv for DshSelftestEnv {
     ) -> bool {
         let ep = self.slot_endpoint(slot);
         while Instant::now() < deadline {
-            if let Ok(mut client) = DaemonClient::connect_or_start(paths, ClientKind::Selftest) {
+            if let Ok(mut client) = DaemonClient::connect_existing(paths, ClientKind::Selftest) {
                 let params = json!({
                     "action": "dsh_events",
+                    "run_id": self.run_auth.run_id,
+                    "auth_token": self.run_auth.auth_token,
                     "host": self.host,
                     "endpoint": ep,
                     "pane_id": slot.pane_id,
@@ -10027,7 +11046,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport {
         // Close all daemon-held ACP sessions first so `dsh` & `dsh-bridge` exit cleanly.
-        let (_, close_errors) = self.close_all_dsh_bindings();
+        let (closed_bindings, retained_bindings, close_errors) = self.close_all_dsh_bindings();
         let mut report = if let Some(ref mut h) = self.herdr {
             h.cleanup(manifest, expected_run_id)
         } else if let Some(ref mut hc) = self.hc {
@@ -10035,6 +11054,8 @@ impl IsolatedHostEnv for DshSelftestEnv {
         } else {
             CleanupReport::default()
         };
+        report.closed_bindings = closed_bindings;
+        report.retained_bindings = retained_bindings;
         report.errors.extend(close_errors);
         report
     }
@@ -10242,30 +11263,8 @@ fn detect_host_surface(host: HostKind, host_version: &str, path_env: &str) -> St
     }
 }
 
-fn detect_git_revision() -> String {
-    let Ok(exe) = std::env::current_exe() else {
-        return VERSION.to_string();
-    };
-    let mut cur = exe.parent();
-    while let Some(dir) = cur {
-        if dir.join(".git").exists() {
-            if let Ok(out) = Command::new("git")
-                .args(["-C", &dir.to_string_lossy(), "rev-parse", "--short", "HEAD"])
-                .stdin(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    let rev = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !rev.is_empty() {
-                        return rev;
-                    }
-                }
-            }
-            break;
-        }
-        cur = dir.parent();
-    }
-    VERSION.to_string()
+fn embedded_build_revision() -> String {
+    crate::daemon::BUILD_REVISION.to_string()
 }
 
 fn socket_generation(path: &str) -> String {
@@ -10798,6 +11797,7 @@ mod tests {
             endpoint: Some("/tmp/s.sock".into()),
             host_generation: Some("sock:1:100".into()),
             instance_id: None,
+            process_pid: None,
             created_at_ms: 1,
         };
         assert!(verify_cleanup_ownership(&rec, &rec.run_id, Some("sock:1:100")).is_ok());
@@ -10813,16 +11813,62 @@ mod tests {
 
     #[test]
     fn detects_client_runtime_billing_quota_and_auth_blocks() {
-        assert!(
+        assert_eq!(
             detect_client_runtime_block(
                 "Claude Code can't use your Claude subscription, usually because a payment is past due"
             )
-            .is_some()
+            .map(|b| b.reason),
+            Some(SelftestBlockReason::Billing)
         );
-        assert!(detect_client_runtime_block("Error: insufficient_quota for model").is_some());
-        assert!(detect_client_runtime_block("1 (○) Upgrade to SuperGrok").is_some());
-        assert!(detect_client_runtime_block("Please log in to continue").is_some());
+        assert_eq!(
+            detect_client_runtime_block("Error: insufficient_quota for model").map(|b| b.reason),
+            Some(SelftestBlockReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            detect_client_runtime_block("1 (○) Upgrade to SuperGrok").map(|b| b.reason),
+            Some(SelftestBlockReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            detect_client_runtime_block("Please log in to continue").map(|b| b.reason),
+            Some(SelftestBlockReason::AuthenticationRequired)
+        );
+        assert_eq!(
+            detect_client_runtime_block("Session expired. Please run `codex login`.")
+                .map(|b| b.reason),
+            Some(SelftestBlockReason::AuthenticationRequired)
+        );
+        assert_eq!(
+            detect_client_runtime_block("Error: HTTP 429 rate_limit_exceeded").map(|b| b.reason),
+            Some(SelftestBlockReason::QuotaOrRateLimit)
+        );
+        // Normal output & reply prose containing login/billing/approval keywords MUST NOT trigger!
         assert!(detect_client_runtime_block("Normal agent output READY").is_none());
+        assert!(
+            detect_client_runtime_block(
+                "[pat&mat reply a-1] from=selftest-r\n请登录后再重试，token=PM1R-1234"
+            )
+            .is_none()
+        );
+        assert!(
+            detect_client_runtime_block(
+                "[acp_delivered_prompt]\nPlease log in or check payment is past due before testing"
+            )
+            .is_none()
+        );
+        assert!(
+            detect_client_runtime_block(
+                "Ack PM1R-1234: docs say \"Please log in\" or \"请登录\" when expired."
+            )
+            .is_none()
+        );
+        assert!(
+            detect_client_runtime_block("请登录系统并确认权限").is_none(),
+            "ordinary Chinese prose containing '请登录' must not false-positive"
+        );
+        assert!(
+            detect_client_runtime_block("Awaiting approval from reviewer in PR #42").is_none(),
+            "prose containing approval words must not false-positive without reliable approval signal"
+        );
     }
 
     #[test]
@@ -11485,7 +12531,7 @@ mod tests {
             "toolPermission": "always-proceed",
             "allowNonWorkspaceAccess": true,
             "agentMode": "auto",
-            "trustedWorkspaces": ["/Users/nineofour/other-project"],
+            "trustedWorkspaces": ["/Users/example/other-project"],
             "statusLine": { "enabled": true, "command": "echo hi" },
             "title": { "enabled": true },
             "permissions": {
@@ -11601,7 +12647,7 @@ mod tests {
         assert_eq!(
             evaluate_agy_permission_decision(
                 &eff_explicit,
-                &AgyAction::ReadFile(PathBuf::from("/Users/nineofour/other-project/secret.txt")),
+                &AgyAction::ReadFile(PathBuf::from("/Users/example/other-project/secret.txt")),
                 &work_dir
             ),
             AgyPermissionDecision::Deny
@@ -12741,5 +13787,58 @@ mod tests {
             "a-123",
             "PM1R-12345678"
         ));
+    }
+
+    #[test]
+    fn f12b_embedded_build_revision_and_binary_identity_do_not_require_git() {
+        let rev = embedded_build_revision();
+        assert!(!rev.is_empty());
+        assert_eq!(rev, crate::daemon::BUILD_REVISION);
+        let (exe, sha) = crate::daemon::current_binary_identity();
+        assert!(exe.is_some());
+        assert_eq!(sha.as_deref().map(str::len), Some(64));
+    }
+
+    #[test]
+    fn f16b_acp_blocked_approval_requires_reliable_acp_signal_not_prose() {
+        let base = AcpTranscriptSnapshot {
+            status: "idle".into(),
+            session_id: "acp-1".into(),
+            state_change_seq: 1,
+            prompt_count: 1,
+            tool_calls: vec![],
+            assistant_text: "I am awaiting approval from the user; 请登录 if needed.".into(),
+            delivered_prompts: vec![],
+            delivered_prompt_records: vec![],
+            state_transitions: vec![AcpStateTransition {
+                seq: 1,
+                state: "turn_ended".into(),
+                prompt_id: Some(1),
+                at_ms: 100,
+            }],
+            pending_notifications: 0,
+            last_prompt_id: Some(1),
+            inflight_prompt_id: None,
+            blocked_tool_call_id: None,
+            last_stop_reason: Some("end_turn".into()),
+            last_error: None,
+        };
+        // Normal prose mentioning approval or login MUST NOT trigger `detect_acp_blocked_approval`.
+        assert!(detect_acp_blocked_approval(&base).is_none());
+
+        // Reliable ACP `BlockedApproval` status + blocked_tool_call_id MUST trigger `AwaitingApproval`.
+        let mut blocked = base.clone();
+        blocked.status = "blocked".into();
+        blocked.blocked_tool_call_id = Some("tc-perm-1".into());
+        let detected = detect_acp_blocked_approval(&blocked).expect("blocked approval detected");
+        assert_eq!(detected.reason, SelftestBlockReason::AwaitingApproval);
+        assert!(detected.message.contains("tc-perm-1"));
+
+        // `status == "blocked"` WITHOUT a `blocked_tool_call_id` (non-approval block) MUST NOT
+        // falsely classify as `AwaitingApproval`!
+        let mut blocked_no_tc = base;
+        blocked_no_tc.status = "blocked".into();
+        blocked_no_tc.blocked_tool_call_id = None;
+        assert!(detect_acp_blocked_approval(&blocked_no_tc).is_none());
     }
 }

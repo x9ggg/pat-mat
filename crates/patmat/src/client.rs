@@ -194,6 +194,9 @@ impl DaemonClient {
                 daemon_id: String::new(),
                 pid: 0,
                 max_frame_bytes: MAX_FRAME_BYTES,
+                build_revision: None,
+                daemon_executable: None,
+                daemon_binary_sha256: None,
             },
             next_id: 1,
         };

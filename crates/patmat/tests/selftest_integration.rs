@@ -176,6 +176,15 @@ case "${{1:-}}" in
     ;;
   workspace)
     if [ "${{2:-}}" = "create" ]; then
+      mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
+      if [ "$mode" = "host_unavailable" ]; then
+        printf '{{"error":{{"code":"host_unavailable","message":"mock herdr workspace create failed"}}}}\n' >&2
+        exit 1
+      fi
+      if [ "$mode" = "host_unsupported" ]; then
+        printf '{{}}\n'
+        exit 0
+      fi
       echo 1 >"$state/pane_seq_${{cur_sess}}"
       printf '{{"result":{{"workspace":{{"workspace_id":"w1"}},"tab":{{"tab_id":"w1:t1"}},"root_pane":{{"pane_id":"w1:p1"}}}}}}\n'
     fi
@@ -280,6 +289,20 @@ case "${{1:-}}" in
 
         # If this is Scenario 1 or Scenario 2 prompt, simulate real client calling `patmat ask`!
         if grep -qE 'Patmat selftest S[12]' <<<"$text"; then
+          printf '%s\n' "$text" >>"$state/scenario_prompts.log"
+          if [ "$mode" = "runtime_block_auth" ]; then
+            printf 'Session expired. Please log in to continue.\n' >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+            printf '{{"result":{{"ok":true,"agent_status":"idle"}}}}\n'
+            exit 0
+          elif [ "$mode" = "runtime_block_billing" ]; then
+            printf "Claude Code can't use your Claude subscription, usually because a payment is past due\n" >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+            printf '{{"result":{{"ok":true,"agent_status":"idle"}}}}\n'
+            exit 0
+          elif [ "$mode" = "runtime_block_quota" ]; then
+            printf 'Error: insufficient_quota (HTTP 429 rate_limit_exceeded)\n' >>"$state/screens/herdr_${{cur_sess}}_${{pane}}.txt"
+            printf '{{"result":{{"ok":true,"agent_status":"idle"}}}}\n'
+            exit 0
+          fi
           marker=$(printf '%s' "$text" | sed -n 's/.*\(PM1-[A-Za-z0-9_-]*\).*/\1/p')
           rtok=$(printf '%s' "$text" | sed -n 's/.*\(PM1R-[A-Za-z0-9_-]*\).*/\1/p')
           subj=$(printf '%s' "$text" | sed -n 's/.*subject="\([^"]*\)".*/\1/p')
@@ -373,7 +396,12 @@ case "${{1:-}}" in
             if [ -n "$ask_id" ] && [ -n "$rtok" ]; then
               (
                 sleep "$delay"
-                printf 'Verified answer %s' "$rtok" \
+                if [ "$mode" = "reply_contains_block_keywords" ]; then
+                  reply_body="Verified answer $rtok — normal prose mentioning 请登录 / Please log in / payment is past due / insufficient_quota"
+                else
+                  reply_body="Verified answer $rtok"
+                fi
+                printf '%s' "$reply_body" \
                   | PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="{state_dir}" PATMAT_SOCKET="{socket_path}" \
                     HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_SOCKET_PATH="$HERDR_SOCKET_PATH" \
                     "$pm_cmd" reply "$ask_id" >/dev/null 2>&1 || true
@@ -1834,7 +1862,7 @@ fn issue_a_agy_1530_effective_permissions_allows_replaced_settings_and_blocks_sh
         "toolPermission": "always-proceed",
         "allowNonWorkspaceAccess": true,
         "agentMode": "auto",
-        "trustedWorkspaces": ["/Users/nineofour/other"],
+        "trustedWorkspaces": ["/Users/example/other"],
         "statusLine": { "enabled": true, "command": "echo status" },
         "permissions": {
             "allow": [
@@ -2262,6 +2290,70 @@ fn ruling_221_ordinary_get_result_socket_drop_and_delivery_unknown_semantics() {
     // Upsert `selftest-b` instance into store via `who` so Q16 participant auth tests a live non-participant.
     let _ = rpc("who", json!({ "caller": claims_for("w1:p2"), "args": {} }));
 
+    // F3: Direct `selftest` RPC without policy + authenticated run MUST be rejected (`auth_denied`)!
+    let unauth_direct = rpc(
+        "selftest",
+        json!({
+            "action": "ask_waiter_count",
+            "ask_id": "dummy",
+            "caller": claims_for("w1:p1"),
+        }),
+    );
+    assert_eq!(unauth_direct["error"]["data"]["code"], "auth_denied");
+
+    // Allowlist this Cargo test harness binary in isolated test_mode and mint an F3 run grant.
+    let harness_exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let policy_path = sb.state_dir.join("test_selftest_policy.json");
+    fs::write(
+        &policy_path,
+        serde_json::to_string_pretty(&json!({
+            "allowed_executables": [harness_exe.to_string_lossy()],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let begin_resp = rpc(
+        "selftest",
+        json!({
+            "action": "run_begin",
+            "run_id": "st_s4waiter00000000000000000001",
+            "allowed_hosts": ["herdr"],
+            "allowed_ops": ["register_resource", "ask_waiter_count", "observe_pending_wait", "run_end"],
+            "allow_existing_auth": false,
+            "ttl_secs": 300,
+        }),
+    );
+    assert!(
+        begin_resp.get("error").is_none(),
+        "run_begin failed: {begin_resp}"
+    );
+    let run_id = begin_resp["result"]["run_id"].as_str().unwrap().to_string();
+    let auth_token = begin_resp["result"]["auth_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for pane in ["w1:p1", "w1:p2"] {
+        let reg = rpc(
+            "selftest",
+            json!({
+                "action": "run_register_resource",
+                "run_id": run_id,
+                "auth_token": auth_token,
+                "host": "herdr",
+                "endpoint": sock_path.to_string_lossy(),
+                "host_generation": "sock:test",
+                "pane_id": pane,
+                "kind": "herdr_pane",
+            }),
+        );
+        assert!(
+            reg.get("error").is_none(),
+            "register_resource {pane} failed: {reg}"
+        );
+    }
+
     // 1. Submit delivered pending ask (`Selftest S4-HOLD` -> mock herdr holds without replying!).
     let ask_deliv_resp = rpc(
         "ask",
@@ -2325,6 +2417,8 @@ fn ruling_221_ordinary_get_result_socket_drop_and_delivery_unknown_semantics() {
                 "selftest",
                 json!({
                     "action": "ask_waiter_count",
+                    "run_id": run_id,
+                    "auth_token": auth_token,
                     "ask_id": ask_id,
                     "caller": claims_for("w1:p1"),
                 }),
@@ -2392,6 +2486,8 @@ fn ruling_221_ordinary_get_result_socket_drop_and_delivery_unknown_semantics() {
         "selftest",
         json!({
             "action": "observe_pending_wait",
+            "run_id": run_id,
+            "auth_token": auth_token,
             "ask_id": ask_unk,
             "wait_seconds": 5,
             "attributed_receipt_verified": false,
@@ -2404,6 +2500,8 @@ fn ruling_221_ordinary_get_result_socket_drop_and_delivery_unknown_semantics() {
         "selftest",
         json!({
             "action": "observe_pending_wait",
+            "run_id": run_id,
+            "auth_token": auth_token,
             "ask_id": ask_unk,
             "wait_seconds": 5,
             "attributed_receipt_verified": true,
@@ -2441,6 +2539,8 @@ fn ruling_221_ordinary_get_result_socket_drop_and_delivery_unknown_semantics() {
                 "method": "selftest",
                 "params": {
                     "action": "observe_pending_wait",
+                    "run_id": run_id,
+                    "auth_token": auth_token,
                     "ask_id": ask_unk,
                     "wait_seconds": 25,
                     "attributed_receipt_verified": true,
@@ -2590,4 +2690,195 @@ fn ruling_221_agy_1530_nested_user_settings_blocks_zero_resources_even_with_allo
         "expected userSettings.globalPermissionGrants.allow in {gj}"
     );
     assert_eq!(fs::read_to_string(&shared_cfg_path).unwrap(), grants_raw);
+}
+
+/// F16(b) + F12(b) offline integration matrix:
+/// - Expired auth -> `status="unverified"`, `reason_code="blocked"`, `block_reason="authentication_required"`, exit 13, S1 early-stop (zero S2/S3/S4 prompts)
+/// - Billing -> `block_reason="billing"`, exit 13, S1 early-stop
+/// - Quota/rate-limit -> `block_reason="quota_or_rate_limit"`, exit 13, S1 early-stop
+/// - `agy` unsafe configuration -> `block_reason="unsafe_configuration"`, exit 13, 0 resources
+/// - Host unavailable vs host unsupported -> distinct `reason_code` (`host_unavailable` vs `host_unsupported`), `block_reason=null`
+/// - No-reply (`receipt_only_not_answered`) & wrong-window (`cross_wire_detected`) -> `status="fail"`, `block_reason=null` (never misclassified as blocked)
+/// - Keyword-in-body (`"请登录"` / `"Please log in"` / `"payment is past due"` inside normal reply body) -> PASSES with zero false positive!
+/// - F12(b) build-time revision & binary identities recorded even outside any git repo!
+#[test]
+fn f16b_structured_block_reasons_early_stop_host_distinction_and_keyword_in_body_non_trigger() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_client("codex", "0.177.3");
+    sb.install_mock_client("agy", "1.5.30");
+    let non_git_cwd = TempDir::new().unwrap();
+
+    // 1. Expired auth, billing, and quota/rate-limit -> exact `block_reason`, exit 13, and S1
+    //    early-stop proving ZERO paid later scenarios (`scenario_prompts.log` has ONLY 1 S1 prompt)!
+    for (mode, expected_block_reason) in [
+        ("runtime_block_auth", "authentication_required"),
+        ("runtime_block_billing", "billing"),
+        ("runtime_block_quota", "quota_or_rate_limit"),
+    ] {
+        let _ = fs::remove_file(sb.mock_state.join("scenario_prompts.log"));
+        fs::write(sb.mock_state.join("mock_mode"), mode).unwrap();
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+            ])
+            .current_dir(non_git_cwd.path())
+            .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "15")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "mode={mode} must exit 13; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["status"], "unverified", "mode={mode}: {doc}");
+        assert_eq!(
+            doc["block_reason"], expected_block_reason,
+            "top-level block_reason for mode={mode}: {doc}"
+        );
+        let combo = &doc["combinations"][0];
+        assert_eq!(combo["status"], "unverified");
+        assert_eq!(combo["reason_code"], "blocked");
+        assert_eq!(combo["block_reason"], expected_block_reason);
+        let scs = combo["scenarios"].as_array().unwrap();
+        assert_eq!(scs.len(), 4);
+        for sc in scs {
+            assert_eq!(sc["status"], "unverified");
+            assert_eq!(sc["reason_code"], "blocked");
+            assert_eq!(sc["block_reason"], expected_block_reason);
+        }
+        for later in &scs[1..] {
+            assert_eq!(
+                later["duration_ms"], 0,
+                "S1-blocked early-stop must skip later scenario {later}"
+            );
+        }
+        let prompts =
+            fs::read_to_string(sb.mock_state.join("scenario_prompts.log")).unwrap_or_default();
+        assert_eq!(
+            prompts.lines().count(),
+            1,
+            "S1 early-stop for mode={mode} MUST prevent S2/S3/S4 prompts; saw:\n{prompts}"
+        );
+
+        // F12(b): Build revision + client/daemon binary identities present outside any git repo!
+        let crev = doc["client_build_revision"].as_str().unwrap_or("");
+        let drev = doc["daemon_build_revision"].as_str().unwrap_or("");
+        assert!(!crev.is_empty());
+        assert_eq!(crev, drev);
+        assert_eq!(doc["client_binary_sha256"].as_str().map(str::len), Some(64));
+        assert_eq!(doc["daemon_binary_sha256"].as_str().map(str::len), Some(64));
+    }
+
+    // 2. `agy` unsafe configuration -> `block_reason="unsafe_configuration"`, `reason_code="blocked"`, exit 13, 0 resources!
+    fs::create_dir_all(sb.home_dir.join(".gemini/config")).unwrap();
+    fs::write(
+        sb.home_dir.join(".gemini/config/config.json"),
+        r#"{"userSettings":{"permissionPreset":"AGENT_PERMISSION_PRESET_TURBO"}}"#,
+    )
+    .unwrap();
+    let agy_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(agy_out.status.code(), Some(13));
+    let agy_doc: Value = serde_json::from_slice(&agy_out.stdout).unwrap();
+    assert_eq!(agy_doc["status"], "unverified");
+    assert_eq!(agy_doc["block_reason"], "unsafe_configuration");
+    assert_eq!(agy_doc["combinations"][0]["reason_code"], "blocked");
+    assert_eq!(
+        agy_doc["combinations"][0]["block_reason"],
+        "unsafe_configuration"
+    );
+    assert_eq!(agy_doc["cleanup"]["created"], 0);
+
+    // 3. Host unavailable vs host unsupported produce distinct `reason_code` and `block_reason: null`.
+    for (mode, expected_reason) in [
+        ("host_unavailable", "host_unavailable"),
+        ("host_unsupported", "host_unsupported"),
+    ] {
+        fs::write(sb.mock_state.join("mock_mode"), mode).unwrap();
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(13));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["status"], "fail");
+        assert_eq!(doc["combinations"][0]["reason_code"], expected_reason);
+        assert!(
+            doc["combinations"][0].get("block_reason").is_none()
+                || doc["combinations"][0]["block_reason"].is_null(),
+            "host error {mode} must not carry block_reason: {doc}"
+        );
+    }
+
+    // 4. No-reply (`receipt_only`) & wrong-window (`cross_wire`) stay `fail` with `block_reason: null`.
+    for (mode, expected_reason) in [
+        ("receipt_only", "receipt_only_not_answered"),
+        ("cross_wire", "cross_wire_detected"),
+    ] {
+        fs::write(sb.mock_state.join("mock_mode"), mode).unwrap();
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+            ])
+            .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "5")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(13));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["status"], "fail", "mode={mode}: {doc}");
+        assert!(
+            doc["combinations"][0]["scenarios"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["reason_code"] == expected_reason),
+            "expected {expected_reason} for mode={mode}: {doc}"
+        );
+        assert!(
+            doc["combinations"][0].get("block_reason").is_none()
+                || doc["combinations"][0]["block_reason"].is_null(),
+            "failure {mode} must not misclassify as block_reason: {doc}"
+        );
+    }
+
+    // 5. Normal reply body containing `"请登录"` / `"Please log in"` / `"payment is past due"` MUST
+    //    NOT false-positive — all 4 scenarios PASS (exit 0, `block_reason: null`)!
+    fs::write(
+        sb.mock_state.join("mock_mode"),
+        "reply_contains_block_keywords",
+    )
+    .unwrap();
+    let prose_out = sb
+        .cmd(&[
+            "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
+        ])
+        .current_dir(non_git_cwd.path())
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "20")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        prose_out.status.code(),
+        Some(0),
+        "reply body containing login/billing prose MUST pass without false-positive block; stdout={} stderr={}",
+        String::from_utf8_lossy(&prose_out.stdout),
+        String::from_utf8_lossy(&prose_out.stderr)
+    );
+    let prose_doc: Value = serde_json::from_slice(&prose_out.stdout).unwrap();
+    assert_eq!(prose_doc["status"], "pass");
+    assert!(prose_doc.get("block_reason").is_none() || prose_doc["block_reason"].is_null());
 }

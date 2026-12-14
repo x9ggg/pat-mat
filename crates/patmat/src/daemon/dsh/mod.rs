@@ -14,6 +14,7 @@
 //!   only; NEVER exposed as an MCP tool) for `dsh` launch, prompt, event inspection, list, close.
 
 pub mod acp;
+pub mod auth;
 pub mod binding;
 pub mod lifecycle;
 
@@ -34,7 +35,8 @@ use patmat_store::{InstanceRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::daemon::dsh::binding::{normalize_endpoint, verify_caller_provenance};
+use crate::daemon::dsh::auth::{SelftestOp, SelftestRunBeginRequest, verify_selftest_peer};
+use crate::daemon::dsh::binding::{DshHostBinding, normalize_endpoint, verify_caller_provenance};
 use crate::daemon::dsh::lifecycle::DshLaunchRequest;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
@@ -157,10 +159,47 @@ pub fn inspect_if_dsh(state: &DaemonState, target: &HostAddress) -> Option<HostR
     }
 }
 
-/// HARD SAFETY GATE (Codex ruling #83 §8.6):
+/// Single host pane-input delivery boundary (F10a).
+///
+/// Independently rejects ANY `dsh` target BEFORE `adapter.deliver` can ever execute, recording
+/// every intercepted forbidden pane-input attempt against the owning `(run_id, host, instance)`
+/// in the daemon's real delivery audit while keeping `pane_input_writes == 0`.
+pub fn attempt_host_pane_delivery_checked(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    target: &VerifiedInstance,
+    envelope: &Envelope,
+) -> HostResult<DeliveryEvidence> {
+    let is_dsh = target.kind.eq_ignore_ascii_case("dsh")
+        || target.incarnation.kind == "dsh_acp"
+        || state.dsh.has_binding_for(&target.session, &target.pane_id)
+        || state.dsh.is_known_dsh_instance(&target.instance_id);
+    if is_dsh {
+        state.dsh.record_forbidden_pane_input_attempt(
+            &target.instance_id,
+            target.session.host,
+            &target.session.endpoint,
+            &target.pane_id,
+        );
+        return Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            format!(
+                "forbidden pane-input delivery attempt to dsh target {} ({}) rejected before host execution",
+                target.pane_id,
+                target.session.host.as_str()
+            ),
+        )
+        .with_stage("delivery")
+        .with_host(target.session.host.as_str())
+        .with_target(&envelope.target_label));
+    }
+    adapter.deliver(target, envelope)
+}
+
+/// HARD SAFETY GATE (Codex ruling #83 §8.6, F10a):
 /// Permanently forbids pane-input delivery (`herdr agent prompt`/`send-keys`, `hc send`/`keys`)
 /// for any `dsh` target. Routes `dsh` targets exclusively through the Daemon-held ACP stdio
-/// transport; delegates non-`dsh` targets to `adapter.deliver`.
+/// transport; delegates non-`dsh` targets through `attempt_host_pane_delivery_checked`.
 pub fn deliver_or_host(
     state: &DaemonState,
     adapter: &dyn HostAdapter,
@@ -169,11 +208,18 @@ pub fn deliver_or_host(
 ) -> HostResult<DeliveryEvidence> {
     let is_dsh = target.kind.eq_ignore_ascii_case("dsh")
         || target.incarnation.kind == "dsh_acp"
-        || state.dsh.has_binding_for(&target.session, &target.pane_id);
+        || state.dsh.has_binding_for(&target.session, &target.pane_id)
+        || state.dsh.is_known_dsh_instance(&target.instance_id);
     if is_dsh {
+        #[cfg(feature = "test-support")]
+        if state.paths.test_mode
+            && lifecycle::test_fault_force_pane_input_attempt(&state.paths.state_dir)
+        {
+            return attempt_host_pane_delivery_checked(state, adapter, target, envelope);
+        }
         return state.dsh.deliver_acp(state, target, envelope);
     }
-    adapter.deliver(target, envelope)
+    attempt_host_pane_delivery_checked(state, adapter, target, envelope)
 }
 
 /// If the original requester is a `dsh` instance, deliver immediately when idle+empty OR enqueue
@@ -227,14 +273,51 @@ pub fn update_card_if_dsh(
     ))
 }
 
-/// Internal `Method::Selftest` RPC actions for Daemon-held `dsh` lifecycle orchestration.
-/// Restricted strictly to `ClientKind::Selftest` and NEVER exposed as an MCP tool (rulings Q5).
+/// Internal `Method::Selftest` RPC actions for Daemon-held `dsh` and S4 selftest orchestration.
+/// Restricted strictly to kernel-verified `patmat-rs` selftest coordinators holding an active
+/// short-lived run authorization (F3; NEVER exposed as an MCP tool).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::enum_variant_names)]
 pub enum SelftestDshAction {
+    /// Mint a short-lived selftest run authorization bound to `run_id`, kernel-verified
+    /// coordinator process, allowed hosts/ops, and verified isolated workspace root (F3).
+    RunBegin(Box<SelftestRunBeginRequest>),
+    /// Explicitly revoke a selftest run authorization and close any bindings still owned by it.
+    RunEnd {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
+    /// Register an isolated host pane/resource created by the coordinator under `run_id`.
+    RunRegisterResource {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+        host: HostKind,
+        endpoint: String,
+        host_generation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        core_id: Option<String>,
+        pane_id: String,
+        #[serde(default = "default_resource_kind")]
+        kind: String,
+    },
+    /// Recover full resource ownership and per-run delivery audit for `run_id` (F10b).
+    RunResources {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
     DshLaunch(Box<DshLaunchRequest>),
     DshPrompt {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         host: HostKind,
         endpoint: String,
         pane_id: String,
@@ -245,29 +328,58 @@ pub enum SelftestDshAction {
         timeout_secs: u64,
     },
     DshEvents {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         host: HostKind,
         endpoint: String,
         pane_id: String,
     },
     DshClose {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         host: HostKind,
         endpoint: String,
         pane_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_instance_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_host_generation: Option<String>,
     },
-    DshList {},
-    /// Strictly read-only roster observation for a bound `dsh` test pane (MF-01: avoids any
-    /// `ClientKind::Selftest` provenance bypass on ordinary handlers).
+    DshList {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
+    /// Strictly read-only roster observation for a bound `dsh` test pane owned by `run_id` (MF-01, F3).
     DshWho {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         host: HostKind,
         endpoint: String,
         pane_id: String,
     },
-    /// Strictly read-only delivery audit returning real ACP delivery & pane-input write counters
-    /// (Codex ruling #184 §1B: `pane_input_writes == 0` proven by delivery path counter).
-    DshAudit {},
-    /// Strictly read-only request result observation for a bound `dsh` test pane enforcing Q16
-    /// participant authorization (MF-01).
+    /// Strictly read-only per-run delivery audit returning real ACP delivery, forbidden
+    /// pane-input attempt, and pane-input write counters scoped to `run_id` (F10a).
+    DshAudit {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
+    /// Strictly read-only request result observation for a bound `dsh` test pane enforcing BOTH
+    /// run/instance ownership (F3) AND Q16 participant authorization (MF-01).
     DshGetResult {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         host: HostKind,
         endpoint: String,
         pane_id: String,
@@ -276,8 +388,12 @@ pub enum SelftestDshAction {
         wait_seconds: u64,
     },
     /// Strictly read-only per-`ask_id` waiter-count observation for selftest S4 verification
-    /// (Codex ruling #221). Enforces Q16 participant authorization (requester or recipient only).
+    /// (Codex ruling #221, F3). Enforces run ownership + bound instance + Q16 participant auth.
     AskWaiterCount {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         ask_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<CallerClaims>,
@@ -290,8 +406,12 @@ pub enum SelftestDshAction {
     },
     /// Selftest-only participant-authenticated wait observation for an ask whose host delivery
     /// was `unknown` AFTER attributed receipt was already verified on the responder (Codex ruling
-    /// #221). Ordinary `get_result` retains its immediate-return `delivery=unknown` semantics.
+    /// #221, F3). Ordinary `get_result` retains its immediate-return `delivery=unknown` semantics.
     ObservePendingWait {
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        auth_token: Option<String>,
         ask_id: String,
         wait_seconds: u64,
         attributed_receipt_verified: bool,
@@ -308,6 +428,62 @@ pub enum SelftestDshAction {
 
 fn default_prompt_timeout_secs() -> u64 {
     60
+}
+
+fn default_resource_kind() -> String {
+    "ordinary_pane".to_string()
+}
+
+/// Verify that `run_id` owns the bound `dsh` instance on `(host, endpoint, pane_id)`, that the
+/// live session is still the EXACT same bound instance (not replaced), and that the binding passes
+/// live kernel/host verification.
+fn require_verified_owned_dsh_session(
+    state: &DaemonState,
+    run_id: &str,
+    host: HostKind,
+    endpoint: &str,
+    pane_id: &str,
+    verify_host_live: bool,
+) -> Result<(Arc<lifecycle::ManagedDshSession>, DshHostBinding), RpcError> {
+    let grant = state
+        .dsh
+        .require_owned_binding(run_id, host, endpoint, pane_id)
+        .map_err(|e| RpcError::application(&e))?;
+    let Some(sess) = state.dsh.get_session(host, endpoint, pane_id) else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "no live bound dsh instance on {} ({pane_id})",
+                    host.as_str()
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host.as_str()),
+        ));
+    };
+    let binding = if verify_host_live {
+        state
+            .dsh
+            .verify_live(state, &sess)
+            .map_err(|e| RpcError::application(&e))?
+    } else {
+        sess.snapshot_binding()
+    };
+    if !grant.matches_binding(&binding) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "bound dsh instance on {} ({pane_id}) was replaced; run {run_id} is not authorized for the replacement instance",
+                    host.as_str()
+                ),
+            )
+            .with_stage("auth")
+            .with_host(host.as_str()),
+        ));
+    }
+    Ok((sess, binding))
 }
 
 pub fn handle_selftest_dsh_rpc(
@@ -327,6 +503,10 @@ pub fn handle_selftest_dsh_rpc(
         ));
     }
 
+    // F3: Verify kernel peer UID + PID + process creation time + trusted `patmat-rs` executable
+    // identity BEFORE parsing action parameters or executing ANY selftest operation.
+    let verified_peer = verify_selftest_peer(state, peer).map_err(|e| RpcError::application(&e))?;
+
     let action: SelftestDshAction = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
@@ -335,7 +515,107 @@ pub fn handle_selftest_dsh_rpc(
     })?;
 
     match action {
-        SelftestDshAction::DshLaunch(req) => {
+        SelftestDshAction::RunBegin(req) => {
+            let res = state
+                .dsh
+                .begin_selftest_run(state, verified_peer, *req)
+                .map_err(|e| RpcError::application(&e))?;
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        SelftestDshAction::RunEnd { run_id, auth_token } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::RunEnd,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            let closed_bindings = state.dsh.revoke_selftest_run(state, &authorized_run);
+            Ok(json!({
+                "revoked": true,
+                "run_id": authorized_run,
+                "closed_bindings": closed_bindings,
+            }))
+        }
+        SelftestDshAction::RunRegisterResource {
+            run_id,
+            auth_token,
+            host,
+            endpoint,
+            host_generation,
+            core_id,
+            pane_id,
+            kind,
+        } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::RegisterResource,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            state
+                .dsh
+                .register_selftest_resource(
+                    &authorized_run,
+                    host,
+                    &endpoint,
+                    &host_generation,
+                    core_id,
+                    &pane_id,
+                    &kind,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            Ok(json!({ "registered": true, "run_id": authorized_run }))
+        }
+        SelftestDshAction::RunResources { run_id, auth_token } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::RunResources,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            let res = state.dsh.run_resources(&authorized_run).ok_or_else(|| {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("selftest run {authorized_run} is not active"),
+                    )
+                    .with_stage("auth"),
+                )
+            })?;
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        SelftestDshAction::DshLaunch(mut req) => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    req.run_id.as_deref(),
+                    req.auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshLaunch,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            // F3: Validate isolated workspace root, host scope, existing-auth permission, and
+            // cross-run pane exclusivity BEFORE entering mutation or launching any host command!
+            state
+                .dsh
+                .verify_launch_scope_for_run(&authorized_run, &req)
+                .map_err(|e| RpcError::application(&e))?;
+            req.run_id = Some(authorized_run);
             let _guard = state
                 .try_enter_mutation()
                 .map_err(|e| RpcError::application(&e))?;
@@ -347,6 +627,8 @@ pub fn handle_selftest_dsh_rpc(
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
         SelftestDshAction::DshPrompt {
+            run_id,
+            auth_token,
             host,
             endpoint,
             pane_id,
@@ -354,6 +636,24 @@ pub fn handle_selftest_dsh_rpc(
             wait_complete,
             timeout_secs,
         } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshPrompt,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            let _ = require_verified_owned_dsh_session(
+                state,
+                &authorized_run,
+                host,
+                &endpoint,
+                &pane_id,
+                false,
+            )?;
             let _guard = state
                 .try_enter_mutation()
                 .map_err(|e| RpcError::application(&e))?;
@@ -373,97 +673,219 @@ pub fn handle_selftest_dsh_rpc(
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
         SelftestDshAction::DshEvents {
+            run_id,
+            auth_token,
             host,
             endpoint,
             pane_id,
         } => {
-            let snap = state
+            let authorized_run = state
                 .dsh
-                .transcript_snapshot(host, &endpoint, &pane_id)
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshEvents,
+                )
                 .map_err(|e| RpcError::application(&e))?;
-            serde_json::to_value(snap)
+            let (sess, _binding) = require_verified_owned_dsh_session(
+                state,
+                &authorized_run,
+                host,
+                &endpoint,
+                &pane_id,
+                false,
+            )?;
+            serde_json::to_value(sess.snapshot_with_queue())
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
         SelftestDshAction::DshClose {
+            run_id,
+            auth_token,
             host,
             endpoint,
             pane_id,
+            expected_instance_id,
+            expected_host_generation,
         } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshClose,
+                )
+                .map_err(|e| RpcError::application(&e))?;
             let _guard = state
                 .try_enter_mutation()
                 .map_err(|e| RpcError::application(&e))?;
-            let closed = state
+            let outcome = state
                 .dsh
-                .close_binding(state, host, &endpoint, &pane_id)
+                .close_binding_checked(
+                    state,
+                    &authorized_run,
+                    host,
+                    &endpoint,
+                    &pane_id,
+                    expected_instance_id.as_deref(),
+                    expected_host_generation.as_deref(),
+                )
                 .map_err(|e| RpcError::application(&e))?;
-            Ok(json!({ "closed": closed }))
+            serde_json::to_value(outcome)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
-        SelftestDshAction::DshList {} => {
+        SelftestDshAction::DshList { run_id, auth_token } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshList,
+                )
+                .map_err(|e| RpcError::application(&e))?;
             let mut live = Vec::new();
-            for sess in state.dsh.list_all() {
-                if let Ok(b) = state.dsh.verify_live(state, &sess) {
-                    live.push(json!({
-                        "host": b.host.as_str(),
-                        "session_name": b.session_name,
-                        "endpoint": normalize_endpoint(&b.endpoint),
-                        "pane_id": b.pane_id,
-                        "full_name": b.full_name,
-                        "instance_id": b.instance_id,
-                        "acp_session_id": b.acp_session_id,
-                        "dsh_pid": b.dsh_pid,
-                        "status": sess.acp.status().roster_status(),
-                        "pending_notifications": sess.reply_queue.pending_count(),
-                    }));
+            for grant in state.dsh.owned_binding_grants(&authorized_run) {
+                if let Some(sess) =
+                    state
+                        .dsh
+                        .get_session(grant.host, &grant.endpoint, &grant.pane_id)
+                {
+                    if let Ok(b) = state.dsh.verify_live(state, &sess) {
+                        if grant.matches_binding(&b) {
+                            live.push(json!({
+                                "run_id": authorized_run,
+                                "host": b.host.as_str(),
+                                "session_name": b.session_name,
+                                "endpoint": normalize_endpoint(&b.endpoint),
+                                "pane_id": b.pane_id,
+                                "full_name": b.full_name,
+                                "instance_id": b.instance_id,
+                                "acp_session_id": b.acp_session_id,
+                                "dsh_pid": b.dsh_pid,
+                                "status": sess.acp.status().roster_status(),
+                                "pending_notifications": sess.reply_queue.pending_count(),
+                            }));
+                        }
+                    }
                 }
             }
-            let audit = state.dsh.delivery_audit();
+            let audit = state
+                .dsh
+                .delivery_audit_for_run(&authorized_run)
+                .unwrap_or_default();
             Ok(json!({
+                "run_id": authorized_run,
                 "bindings": live,
                 "acp_deliveries": audit.acp_deliveries,
                 "pane_input_writes": audit.pane_input_writes,
+                "forbidden_pane_input_attempts": audit.forbidden_pane_input_attempts,
             }))
         }
-        SelftestDshAction::DshAudit {} => {
-            let audit = state.dsh.delivery_audit();
+        SelftestDshAction::DshAudit { run_id, auth_token } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshAudit,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            let audit = state
+                .dsh
+                .delivery_audit_for_run(&authorized_run)
+                .unwrap_or_default();
             serde_json::to_value(audit)
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
         }
         SelftestDshAction::DshWho {
+            run_id,
+            auth_token,
             host,
             endpoint,
             pane_id,
-        } => handle_dsh_who_readonly(state, host, &endpoint, &pane_id),
+        } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshWho,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            handle_dsh_who_readonly(state, &authorized_run, host, &endpoint, &pane_id)
+        }
         SelftestDshAction::DshGetResult {
+            run_id,
+            auth_token,
             host,
             endpoint,
             pane_id,
             ask_id,
             wait_seconds,
-        } => handle_dsh_get_result_readonly(
-            state,
-            host,
-            &endpoint,
-            &pane_id,
-            &ask_id,
-            wait_seconds,
-            peer_fd,
-        ),
+        } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::DshGetResult,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            handle_dsh_get_result_readonly(
+                state,
+                &authorized_run,
+                host,
+                &endpoint,
+                &pane_id,
+                &ask_id,
+                wait_seconds,
+                peer_fd,
+            )
+        }
         SelftestDshAction::AskWaiterCount {
+            run_id,
+            auth_token,
             ask_id,
             caller,
             host,
             endpoint,
             pane_id,
-        } => handle_selftest_ask_waiter_count(
-            state,
-            peer,
-            &ask_id,
-            caller.as_ref(),
-            host,
-            endpoint.as_deref(),
-            pane_id.as_deref(),
-        ),
+        } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::AskWaiterCount,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            handle_selftest_ask_waiter_count(
+                state,
+                &authorized_run,
+                peer,
+                &ask_id,
+                caller.as_ref(),
+                host,
+                endpoint.as_deref(),
+                pane_id.as_deref(),
+            )
+        }
         SelftestDshAction::ObservePendingWait {
+            run_id,
+            auth_token,
             ask_id,
             wait_seconds,
             attributed_receipt_verified,
@@ -471,44 +893,43 @@ pub fn handle_selftest_dsh_rpc(
             host,
             endpoint,
             pane_id,
-        } => handle_selftest_observe_pending_wait(
-            state,
-            peer,
-            peer_fd,
-            &ask_id,
-            wait_seconds,
-            attributed_receipt_verified,
-            caller.as_ref(),
-            host,
-            endpoint.as_deref(),
-            pane_id.as_deref(),
-        ),
+        } => {
+            let authorized_run = state
+                .dsh
+                .authorize_selftest_op(
+                    state,
+                    run_id.as_deref(),
+                    auth_token.as_deref(),
+                    &verified_peer,
+                    SelftestOp::ObservePendingWait,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            handle_selftest_observe_pending_wait(
+                state,
+                &authorized_run,
+                peer,
+                peer_fd,
+                &ask_id,
+                wait_seconds,
+                attributed_receipt_verified,
+                caller.as_ref(),
+                host,
+                endpoint.as_deref(),
+                pane_id.as_deref(),
+            )
+        }
     }
 }
 
 fn handle_dsh_who_readonly(
     state: &DaemonState,
+    run_id: &str,
     host: HostKind,
     endpoint: &str,
     pane_id: &str,
 ) -> Result<Value, RpcError> {
-    let Some(sess) = state.dsh.get_session(host, endpoint, pane_id) else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "no live bound dsh instance on {} ({pane_id})",
-                    host.as_str()
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host.as_str()),
-        ));
-    };
-    let binding = state
-        .dsh
-        .verify_live(state, &sess)
-        .map_err(|e| RpcError::application(&e))?;
+    let (_sess, binding) =
+        require_verified_owned_dsh_session(state, run_id, host, endpoint, pane_id, true)?;
     let ws = WorkspaceSession {
         host: binding.host,
         session_name: binding.session_name.clone(),
@@ -537,8 +958,10 @@ fn handle_dsh_who_readonly(
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_dsh_get_result_readonly(
     state: &DaemonState,
+    run_id: &str,
     host: HostKind,
     endpoint: &str,
     pane_id: &str,
@@ -547,23 +970,8 @@ fn handle_dsh_get_result_readonly(
     peer_fd: RawFd,
 ) -> Result<Value, RpcError> {
     validate_opaque_id(ask_id).map_err(|e| RpcError::application(&e))?;
-    let Some(sess) = state.dsh.get_session(host, endpoint, pane_id) else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::StaleInstance,
-                format!(
-                    "no live bound dsh instance on {} ({pane_id})",
-                    host.as_str()
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host.as_str()),
-        ));
-    };
-    let binding = state
-        .dsh
-        .verify_live(state, &sess)
-        .map_err(|e| RpcError::application(&e))?;
+    let (_sess, binding) =
+        require_verified_owned_dsh_session(state, run_id, host, endpoint, pane_id, true)?;
     let caller_instance_id = binding.instance_id.clone();
 
     let initial = {
@@ -701,10 +1109,12 @@ fn handle_dsh_get_result_readonly(
     }
 }
 
-/// Resolve an authenticated selftest participant (`instance_id`, `HostKind`) strictly read-only:
-/// either via a live daemon-held `dsh` binding OR via host adapter caller verification.
+/// Resolve an authenticated selftest participant (`instance_id`, `HostKind`) strictly read-only,
+/// enforcing BOTH run/resource ownership (F3) AND exact live instance verification.
+#[allow(clippy::too_many_arguments)]
 fn resolve_selftest_participant_readonly(
     state: &DaemonState,
+    run_id: &str,
     peer: PeerCreds,
     caller: Option<&CallerClaims>,
     host: Option<HostKind>,
@@ -712,20 +1122,8 @@ fn resolve_selftest_participant_readonly(
     pane_id: Option<&str>,
 ) -> Result<(String, HostKind), RpcError> {
     if let (Some(h), Some(ep), Some(pane)) = (host, endpoint, pane_id) {
-        let Some(sess) = state.dsh.get_session(h, ep, pane) else {
-            return Err(RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::StaleInstance,
-                    format!("no live bound dsh instance on {} ({pane})", h.as_str()),
-                )
-                .with_stage("identity")
-                .with_host(h.as_str()),
-            ));
-        };
-        let binding = state
-            .dsh
-            .verify_live(state, &sess)
-            .map_err(|e| RpcError::application(&e))?;
+        let (_sess, binding) =
+            require_verified_owned_dsh_session(state, run_id, h, ep, pane, true)?;
         return Ok((binding.instance_id, h));
     }
 
@@ -744,6 +1142,25 @@ fn resolve_selftest_participant_readonly(
             .with_stage("identity"),
         ));
     };
+    let Some(claimed_pane) = claims.pane_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                "caller claims missing pane_id for selftest observation",
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let claimed_ep = match host_kind {
+        HostKind::Herdr => claims.socket_path.as_deref().unwrap_or(""),
+        HostKind::Hc => claims.hc_terminal_socket.as_deref().unwrap_or("default"),
+    };
+    // F3: Verify `run_id` explicitly owns this isolated host pane before querying host/store!
+    state
+        .dsh
+        .require_owned_ordinary_pane(run_id, host_kind, claimed_ep, claimed_pane)
+        .map_err(|e| RpcError::application(&e))?;
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
     let identified = match identify_caller_if_dsh(state, claims, peer.pid, ClientKind::Selftest) {
@@ -761,6 +1178,16 @@ fn resolve_selftest_participant_readonly(
             .with_host(host_kind.as_str()),
         ));
     };
+    // Re-verify canonical identified endpoint & pane match run ownership too.
+    state
+        .dsh
+        .require_owned_ordinary_pane(
+            run_id,
+            identified.session.host,
+            &identified.session.endpoint,
+            &caller_pane,
+        )
+        .map_err(|e| RpcError::application(&e))?;
     let Some(caller_agent) = identified.agent.clone() else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -811,8 +1238,10 @@ fn resolve_selftest_participant_readonly(
     Ok((inst.instance_id, host_kind))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_selftest_ask_waiter_count(
     state: &DaemonState,
+    run_id: &str,
     peer: PeerCreds,
     ask_id: &str,
     caller: Option<&CallerClaims>,
@@ -821,8 +1250,9 @@ fn handle_selftest_ask_waiter_count(
     pane_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     validate_opaque_id(ask_id).map_err(|e| RpcError::application(&e))?;
-    let (caller_instance_id, host_kind) =
-        resolve_selftest_participant_readonly(state, peer, caller, host, endpoint, pane_id)?;
+    let (caller_instance_id, host_kind) = resolve_selftest_participant_readonly(
+        state, run_id, peer, caller, host, endpoint, pane_id,
+    )?;
 
     let ask = {
         let store = state.store();
@@ -878,6 +1308,7 @@ fn handle_selftest_ask_waiter_count(
 #[allow(clippy::too_many_arguments)]
 fn handle_selftest_observe_pending_wait(
     state: &DaemonState,
+    run_id: &str,
     peer: PeerCreds,
     peer_fd: RawFd,
     ask_id: &str,
@@ -910,8 +1341,9 @@ fn handle_selftest_observe_pending_wait(
         ));
     }
 
-    let (caller_instance_id, host_kind) =
-        resolve_selftest_participant_readonly(state, peer, caller, host, endpoint, pane_id)?;
+    let (caller_instance_id, host_kind) = resolve_selftest_participant_readonly(
+        state, run_id, peer, caller, host, endpoint, pane_id,
+    )?;
 
     let initial = {
         let store = state.store();
@@ -1084,19 +1516,36 @@ mod tests {
             hc_bin: None,
         };
         let state = DaemonState::new("d_guard".into(), now, paths, store, exec_env);
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+        let begin = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "run_begin",
+                "run_id": "st_stopping_guard_test",
+                "allowed_hosts": ["herdr"],
+                "allowed_ops": ["dsh_close"],
+            }),
+        )
+        .unwrap();
+        let auth_token = begin["auth_token"].as_str().unwrap().to_string();
         state.request_stop();
 
         let err = handle_selftest_dsh_rpc(
             &state,
             ClientKind::Selftest,
-            PeerCreds {
-                uid: unsafe { libc::geteuid() },
-                gid: unsafe { libc::getegid() },
-                pid: Some(std::process::id()),
-            },
+            peer,
             -1,
             json!({
                 "action": "dsh_close",
+                "run_id": "st_stopping_guard_test",
+                "auth_token": auth_token,
                 "host": "herdr",
                 "endpoint": "/tmp/s.sock",
                 "pane_id": "w1:p1",
@@ -1116,5 +1565,419 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    #[test]
+    fn f3_production_policy_enforces_workspace_isolation_ttl_and_existing_auth_scope() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        let fake_home = tmp.path().join("real_home");
+        let ws_root = tmp.path().join("iso_ws");
+        let ws_work = ws_root.join("work");
+        let outside = tmp.path().join("outside");
+        let loose_ws = tmp.path().join("loose_ws");
+        for d in [
+            &state_dir,
+            &runtime_dir,
+            &fake_home,
+            &ws_root,
+            &ws_work,
+            &outside,
+            &loose_ws,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::set_permissions(&loose_ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link_ws = tmp.path().join("link_ws");
+        std::os::unix::fs::symlink(&ws_root, &link_ws).unwrap();
+        let link_escape = ws_root.join("escape_link");
+        std::os::unix::fs::symlink(&outside, &link_escape).unwrap();
+
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: false, // PRODUCTION MODE!
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some(fake_home.to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let state = DaemonState::new("d_prod_f3".into(), now, paths, store, exec_env);
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        // 1. Non-selftest ClientKind rejected even before param parsing.
+        let wrong_kind = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Cli,
+            peer,
+            -1,
+            json!({ "action": "dsh_list" }),
+        )
+        .unwrap_err();
+        assert_eq!(wrong_kind.data.unwrap()["code"], "auth_denied");
+
+        // 2. Production mode rejects test-only `ttl_ms` override!
+        let ttl_err = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "run_begin",
+                "run_id": "st_prod_ttl_ms_reject",
+                "allowed_hosts": ["herdr"],
+                "allowed_ops": ["dsh_list"],
+                "ttl_ms": 500,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(ttl_err.data.unwrap()["code"], "invalid_argument");
+
+        // 3. `validate_isolated_workspace_root` rejects symlinks, non-0700 dirs, broad dirs, real HOME, ~/.dsh!
+        assert!(
+            auth::validate_isolated_workspace_root(&state, &link_ws.to_string_lossy()).is_err()
+        );
+        assert!(
+            auth::validate_isolated_workspace_root(&state, &loose_ws.to_string_lossy()).is_err()
+        );
+        assert!(auth::validate_isolated_workspace_root(&state, "/tmp").is_err());
+        assert!(
+            auth::validate_isolated_workspace_root(&state, &fake_home.to_string_lossy()).is_err()
+        );
+        let user_dsh = fake_home.join(".dsh");
+        std::fs::create_dir_all(&user_dsh).unwrap();
+        std::fs::set_permissions(&user_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            auth::validate_isolated_workspace_root(&state, &user_dsh.to_string_lossy()).is_err()
+        );
+        let canon_ws =
+            auth::validate_isolated_workspace_root(&state, &ws_root.to_string_lossy()).unwrap();
+
+        // 4. `verify_path_within_workspace` rejects `..`, symlink escape, and outside paths!
+        assert!(
+            auth::verify_path_within_workspace(
+                &canon_ws,
+                &format!("{}/../outside", ws_root.display()),
+                "cwd",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            auth::verify_path_within_workspace(
+                &canon_ws,
+                &link_escape.to_string_lossy(),
+                "cwd",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            auth::verify_path_within_workspace(&canon_ws, &outside.to_string_lossy(), "cwd", true)
+                .is_err()
+        );
+
+        // 5. Grant without `allow_existing_auth` rejects `use_existing_auth=true` & unauthorized ops!
+        let begin = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "run_begin",
+                "run_id": "st_prod_scope_check",
+                "allowed_hosts": ["herdr"],
+                "allowed_ops": ["dsh_launch", "dsh_audit"],
+                "workspace_root": ws_root.to_string_lossy(),
+                "allow_existing_auth": false,
+            }),
+        )
+        .unwrap();
+        let token = begin["auth_token"].as_str().unwrap().to_string();
+
+        // Wrong token rejected.
+        let bad_tok = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_audit",
+                "run_id": "st_prod_scope_check",
+                "auth_token": "00000000000000000000000000000000",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_tok.data.unwrap()["code"], "auth_denied");
+
+        // Unlisted op (`dsh_list`) rejected.
+        let bad_op = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_list",
+                "run_id": "st_prod_scope_check",
+                "auth_token": token,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_op.data.unwrap()["code"], "auth_denied");
+
+        // `use_existing_auth=true` rejected before any credential read or host launch.
+        let bad_auth = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_launch",
+                "run_id": "st_prod_scope_check",
+                "auth_token": token,
+                "host": "herdr",
+                "session_name": "patmat-selftest-prod",
+                "endpoint": "/tmp/fake.sock",
+                "host_generation": "sock:1:1",
+                "pane_id": "w1:p1",
+                "full_name": "dsh-a",
+                "cwd": ws_work.to_string_lossy(),
+                "dsh_home": ws_root.join("dsh_home").to_string_lossy(),
+                "use_existing_auth": true,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_auth.data.unwrap()["code"], "auth_denied");
+
+        // Host not in `allowed_hosts` (`hc`) rejected before launch.
+        let bad_host = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_launch",
+                "run_id": "st_prod_scope_check",
+                "auth_token": token,
+                "host": "hc",
+                "session_name": "patmat-selftest-prod",
+                "endpoint": "/tmp/fake-hc.sock",
+                "host_generation": "sock:1:1",
+                "full_name": "dsh-a",
+                "cwd": ws_work.to_string_lossy(),
+                "dsh_home": ws_root.join("dsh_home").to_string_lossy(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_host.data.unwrap()["code"], "auth_denied");
+    }
+
+    #[test]
+    fn f10a_attempt_host_pane_delivery_checked_blocks_bound_dsh_before_adapter_and_isolates_per_run()
+     {
+        use patmat_core::identity::Incarnation;
+        use patmat_host::{
+            CallerEvidence, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
+            HostResult, VerifiedInstance, WorkspaceSession,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyAdapter {
+            deliver_calls: AtomicUsize,
+        }
+        impl HostAdapter for SpyAdapter {
+            fn host_kind(&self) -> HostKind {
+                HostKind::Herdr
+            }
+            fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>> {
+                Ok(vec![])
+            }
+            fn roster(&self, _: &WorkspaceSession, _: i64) -> HostResult<Vec<HostAgent>> {
+                Ok(vec![])
+            }
+            fn inspect(&self, _: &HostAddress, _: i64) -> HostResult<HostAgent> {
+                unreachable!()
+            }
+            fn identify_caller(
+                &self,
+                _: &CallerClaims,
+                _: Option<u32>,
+                _: i64,
+            ) -> HostResult<CallerEvidence> {
+                unreachable!()
+            }
+            fn deliver(&self, _: &VerifiedInstance, _: &Envelope) -> HostResult<DeliveryEvidence> {
+                self.deliver_calls.fetch_add(1, Ordering::SeqCst);
+                Err(PatmatError::new(ErrorCode::DeliveryFailed, "spy_invoked"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: None,
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let state = DaemonState::new("d_f10a".into(), now, paths, store, exec_env);
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        // Start two independent runs (`run_1` and `run_2`) to prove strict per-run audit isolation.
+        for rid in ["st_f10a_run_1", "st_f10a_run_2"] {
+            handle_selftest_dsh_rpc(
+                &state,
+                ClientKind::Selftest,
+                peer,
+                -1,
+                json!({
+                    "action": "run_begin",
+                    "run_id": rid,
+                    "allowed_hosts": ["herdr"],
+                    "allowed_ops": ["dsh_audit"],
+                }),
+            )
+            .unwrap();
+        }
+
+        // Register a bound `dsh` instance owned by `st_f10a_run_1`.
+        let inc = Incarnation {
+            kind: "dsh_acp".into(),
+            source: "dsh:acp".into(),
+            value: "acp-f10a-1".into(),
+        };
+        let dsh_binding = DshHostBinding {
+            host: HostKind::Herdr,
+            session_name: "patmat-selftest-f10a".into(),
+            workspace_session_id: "ws_f10a".into(),
+            endpoint: "/tmp/f10a.sock".into(),
+            host_generation: "sock:1:1".into(),
+            pane_id: "w1:p1".into(),
+            instance_id: "i_f10a_dsh_target".into(),
+            acp_session_id: "acp-f10a-1".into(),
+            wrapper_pid: std::process::id(),
+            wrapper_start_us: 100,
+            dsh_pid: std::process::id(),
+            dsh_start_us: 100,
+            full_name: "dsh-target".into(),
+            short_label: Some("dsh-target".into()),
+            role: None,
+            doing: None,
+            cwd: "/tmp".into(),
+            executable: "/usr/local/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            incarnation: inc.clone(),
+        };
+        state
+            .dsh
+            .record_bound_instance_for_test("st_f10a_run_1", &dsh_binding);
+
+        let target = VerifiedInstance {
+            instance_id: "i_f10a_dsh_target".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "patmat-selftest-f10a".into(),
+                endpoint: "/tmp/f10a.sock".into(),
+                host_generation: "sock:1:1".into(),
+            },
+            pane_id: "w1:p1".into(),
+            kind: "dsh".into(),
+            incarnation: inc,
+        };
+        let env = Envelope {
+            marker: "m1".into(),
+            text: "hello forbidden".into(),
+            seq_before: None,
+            target_label: "dsh-target@w1:p1".into(),
+        };
+        let spy = SpyAdapter {
+            deliver_calls: AtomicUsize::new(0),
+        };
+
+        // Calling the host pane delivery boundary on a `dsh` target MUST reject BEFORE `adapter.deliver`!
+        let err = attempt_host_pane_delivery_checked(&state, &spy, &target, &env).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CapabilityUnverified);
+        assert_eq!(
+            spy.deliver_calls.load(Ordering::SeqCst),
+            0,
+            "spy adapter must NEVER receive pane-input writes for dsh targets"
+        );
+
+        // `st_f10a_run_1` MUST record 1 forbidden attempt, 0 pane writes, 0 ACP deliveries, bound to run/host/instance/channel!
+        let audit_1 = state.dsh.delivery_audit_for_run("st_f10a_run_1").unwrap();
+        assert_eq!(audit_1.run_id.as_deref(), Some("st_f10a_run_1"));
+        assert_eq!(audit_1.forbidden_pane_input_attempts, 1);
+        assert_eq!(audit_1.pane_input_writes, 0);
+        assert_eq!(audit_1.acp_deliveries, 0);
+        assert_eq!(audit_1.records.len(), 1);
+        assert_eq!(audit_1.records[0].instance_id, "i_f10a_dsh_target");
+        assert_eq!(audit_1.records[0].channel, "pane_input_rejected");
+        assert_eq!(audit_1.records[0].outcome, "forbidden_pane_input_rejected");
+        assert!(!audit_1.records[0].pane_input_used);
+
+        // `st_f10a_run_2` MUST remain strictly isolated at 0 across all counters!
+        let audit_2 = state.dsh.delivery_audit_for_run("st_f10a_run_2").unwrap();
+        assert_eq!(audit_2.forbidden_pane_input_attempts, 0);
+        assert_eq!(audit_2.pane_input_writes, 0);
+        assert_eq!(audit_2.acp_deliveries, 0);
+
+        // Observed SQLite evidence helper reflects actual recorded writes (not hardcoded false!).
+        let obs_before = state.dsh.observed_audit_for(Some("st_f10a_run_1"));
+        assert_eq!(obs_before.forbidden_pane_input_attempts, 1);
+        assert_eq!(obs_before.pane_input_writes, 0);
+        state.dsh.record_dsh_pane_input_write(
+            Some("st_f10a_run_1"),
+            "i_f10a_dsh_target",
+            HostKind::Herdr,
+            "/tmp/f10a.sock",
+            "w1:p1",
+        );
+        let obs_after = state.dsh.observed_audit_for(Some("st_f10a_run_1"));
+        assert_eq!(obs_after.pane_input_writes, 1);
+        let audit_1_after = state.dsh.delivery_audit_for_run("st_f10a_run_1").unwrap();
+        assert_eq!(audit_1_after.pane_input_writes, 1);
     }
 }

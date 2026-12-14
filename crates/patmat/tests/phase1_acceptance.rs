@@ -72,6 +72,7 @@ struct AcceptanceSandbox {
     _sock_dir: TempDir,
     bin_dir: PathBuf,
     home_dir: PathBuf,
+    selftest_ws: PathBuf,
     work_dir: PathBuf,
     dsh_home: PathBuf,
     mock_state: PathBuf,
@@ -92,14 +93,16 @@ impl AcceptanceSandbox {
 
         let bin_dir = root.path().join("bin");
         let home_dir = root.path().join("home");
-        let work_dir = root.path().join("work");
-        let dsh_home = root.path().join("dsh_home");
+        let selftest_ws = root.path().join("selftest_ws");
+        let work_dir = selftest_ws.join("work");
+        let dsh_home = selftest_ws.join("dsh_home");
         let mock_state = root.path().join("mock-state");
         let state_dir = root.path().join("daemon-state");
         let apps_dir = root.path().join("Applications");
         for dir in [
             &bin_dir,
             &home_dir,
+            &selftest_ws,
             &work_dir,
             &dsh_home,
             &mock_state,
@@ -116,6 +119,7 @@ impl AcceptanceSandbox {
             _sock_dir: sock_dir,
             bin_dir,
             home_dir,
+            selftest_ws,
             work_dir,
             dsh_home,
             mock_state,
@@ -123,6 +127,52 @@ impl AcceptanceSandbox {
             socket_path,
             apps_dir,
         }
+    }
+
+    fn allow_test_selftest_harness(&self) {
+        let exe = fs::canonicalize(std::env::current_exe().expect("current_exe"))
+            .expect("canonicalize test harness exe");
+        let policy_path = self.state_dir.join("test_selftest_policy.json");
+        fs::write(
+            &policy_path,
+            serde_json::to_string_pretty(&json!({
+                "allowed_executables": [exe.to_string_lossy()],
+            }))
+            .unwrap(),
+        )
+        .expect("write test_selftest_policy.json");
+        fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 test_selftest_policy.json");
+    }
+
+    fn begin_selftest_run(
+        &self,
+        run_id: &str,
+        host: &str,
+        allowed_ops: &[&str],
+    ) -> (String, String) {
+        self.allow_test_selftest_harness();
+        let resp = self.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "run_begin",
+                "run_id": run_id,
+                "allowed_hosts": [host],
+                "allowed_ops": allowed_ops,
+                "workspace_root": self.selftest_ws.to_string_lossy(),
+                "allow_existing_auth": false,
+                "ttl_secs": 300,
+            }),
+        );
+        assert!(
+            resp.get("error").is_none(),
+            "selftest run_begin failed: {resp}"
+        );
+        (
+            resp["result"]["run_id"].as_str().unwrap().to_string(),
+            resp["result"]["auth_token"].as_str().unwrap().to_string(),
+        )
     }
 
     fn patmat_bin(&self) -> PathBuf {
@@ -908,12 +958,20 @@ fn phase1_concurrent_multi_client_daemon_sharing_ordering_and_validation() {
     );
     let shared_daemon_id = sb.daemon_id();
 
-    // Launch a real `dsh --profile acp` peer (`dsh-acp@w1:p4`) attached to the SAME daemon!
+    // Launch a real `dsh --profile acp` peer (`dsh-acp@w1:p4`) attached to the SAME daemon
+    // using an authenticated F3 selftest run context bound to the isolated workspace!
+    let (selftest_run_id, selftest_token) = sb.begin_selftest_run(
+        "st_phase1acceptance000000000001",
+        "herdr",
+        &["dsh_launch", "dsh_close", "run_end"],
+    );
     let launch_dsh = sb.rpc(
         "selftest",
         "selftest",
         json!({
             "action": "dsh_launch",
+            "run_id": selftest_run_id,
+            "auth_token": selftest_token,
             "host": "herdr",
             "session_name": "alpha",
             "endpoint": sock_a,
@@ -1364,9 +1422,25 @@ fn phase1_concurrent_multi_client_daemon_sharing_ordering_and_validation() {
     let close_dsh = sb.rpc(
         "selftest",
         "selftest",
-        json!({ "action": "dsh_close", "host": "herdr", "endpoint": sock_a, "pane_id": "w1:p4" }),
+        json!({
+            "action": "dsh_close",
+            "run_id": selftest_run_id,
+            "auth_token": selftest_token,
+            "host": "herdr",
+            "endpoint": sock_a,
+            "pane_id": "w1:p4",
+        }),
     );
     assert!(close_dsh.get("error").is_none());
+    let _ = sb.rpc(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "run_end",
+            "run_id": selftest_run_id,
+            "auth_token": selftest_token,
+        }),
+    );
     assert_eq!(sb.daemon_id(), shared_daemon_id);
     assert_eq!(sb.dsh_pane_write_count(), 0);
 }

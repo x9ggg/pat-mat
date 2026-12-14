@@ -10,20 +10,56 @@ use std::io::{BufReader, BufWriter};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::ids::{IdKind, format_id};
+use patmat_core::ids::{IdKind, format_id, hex};
 use patmat_host::process::HostExecEnv;
 use patmat_proto::{
     FrameError, HelloParams, HelloResult, MAX_FRAME_BYTES, PROTO_VERSION, RpcError, RpcResponse,
     parse_request, read_frame, rpc_code, write_frame,
 };
 use patmat_store::Store;
+use sha2::{Digest, Sha256};
+
+const fn resolve_build_revision(raw: Option<&'static str>) -> &'static str {
+    match raw {
+        Some(rev) => {
+            if rev.is_empty() {
+                "unknown"
+            } else {
+                rev
+            }
+        }
+        None => "unknown",
+    }
+}
+
+/// Compile-time git revision embedded by `build.rs` (fallback `"unknown"`).
+pub const BUILD_REVISION: &str = resolve_build_revision(option_env!("PATMAT_BUILD_REVISION"));
+
+/// Cached immutable identity `(canonical_executable, sha256_hex)` of the currently running
+/// `patmat-rs` binary, computed once so client and daemon identities are reported consistently.
+pub fn current_binary_identity() -> (Option<String>, Option<String>) {
+    static CACHED: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let Ok(exe) = std::env::current_exe() else {
+                return (None, None);
+            };
+            let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+            let exe_str = canonical.to_string_lossy().into_owned();
+            let sha = fs::read(&canonical)
+                .ok()
+                .map(|bytes| hex(&Sha256::digest(&bytes)));
+            (Some(exe_str), sha)
+        })
+        .clone()
+}
 
 use crate::daemon::state::{DaemonState, MAX_IPC_CONNECTIONS};
 use crate::paths::{RuntimePaths, open_private_lock_file, set_private_umask};
@@ -266,6 +302,7 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     );
 
     let mut last_cleanup = Instant::now();
+    let mut last_selftest_prune = Instant::now();
 
     // 6. Accept loop: non-blocking poll so SIGTERM/SIGINT and `daemon_stop` wake cleanly.
     while !state.is_stopping() && !SIGNAL_STOP.load(Ordering::SeqCst) {
@@ -306,6 +343,10 @@ pub fn run_foreground() -> Result<(), PatmatError> {
                 if last_cleanup.elapsed() >= CLEANUP_INTERVAL {
                     let _ = state.store().run_cleanup(now_utc_ms());
                     last_cleanup = Instant::now();
+                }
+                if last_selftest_prune.elapsed() >= Duration::from_secs(2) {
+                    state.dsh.prune_inactive_runs(&state);
+                    last_selftest_prune = Instant::now();
                 }
                 thread::sleep(Duration::from_millis(15));
             }
@@ -359,6 +400,7 @@ impl Drop for ConnGuard {
             let mut store = self.state.store();
             let _ = store.close_management_connection(&mgmt_conn_id, now_utc_ms());
         }
+        self.state.dsh.prune_inactive_runs(&self.state);
         self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -474,6 +516,7 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
     }
 
     let schema_version = state.store().schema_version();
+    let (daemon_executable, daemon_binary_sha256) = current_binary_identity();
     let hello_res = HelloResult {
         proto: PROTO_VERSION,
         daemon_version: VERSION.to_string(),
@@ -481,6 +524,9 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
         daemon_id: state.daemon_id.clone(),
         pid: state.pid,
         max_frame_bytes: MAX_FRAME_BYTES,
+        build_revision: Some(BUILD_REVISION.to_string()),
+        daemon_executable,
+        daemon_binary_sha256,
     };
     let ok_hello = RpcResponse::ok(
         hello_req.id,
@@ -541,6 +587,8 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
             }
         };
         let method_name = req.method.clone();
+        let is_dsh_launch = method_name == "selftest"
+            && req.params.get("action").and_then(serde_json::Value::as_str) == Some("dsh_launch");
         let peer_fd = reader.get_ref().as_raw_fd();
         let resp = handlers::dispatch(
             &state,
@@ -550,6 +598,16 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
             peer_fd,
             req,
         );
+        #[cfg(feature = "test-support")]
+        if is_dsh_launch
+            && resp.error.is_none()
+            && state.paths.test_mode
+            && dsh::lifecycle::consume_test_fault_drop_ipc_after_publish(&state.paths.state_dir)
+        {
+            return;
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = is_dsh_launch;
         let err_code = resp
             .error
             .as_ref()
