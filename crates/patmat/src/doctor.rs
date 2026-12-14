@@ -22,12 +22,14 @@ use std::time::{Duration, Instant};
 use patmat_core::VERSION;
 use patmat_core::doctor::{
     CheckStatus, CompatStatus, DoctorCheck, DoctorLayer, DoctorReport, LoginStatus,
+    evaluate_component_version,
 };
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, select_entry};
 use patmat_proto::{ClientKind, DoctorDaemonResult, DoctorParams, PROTO_VERSION};
 
 use crate::client::DaemonClient;
+use crate::daemon::handlers::doctor::DoctorDaemonPayload;
 use crate::paths::RuntimePaths;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -82,6 +84,8 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let home_path = PathBuf::from(&home);
     let paths_res = RuntimePaths::resolve();
     let test_mode = paths_res.as_ref().is_ok_and(|p| p.test_mode);
+    let test_mode_requested = std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
+    let prod_runtime_isolated = opts.no_start && test_mode_requested && !test_mode;
     let mock_state = if test_mode {
         std::env::var("MOCK_STATE").ok()
     } else {
@@ -122,15 +126,18 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     );
 
     // -------------------------------------------------------------------------
-    // Layer 2 (part A): local versions (patmat shim/binary, hosts, CLIs)
+    // Layer 2 (part A): local versions (patmat shim/binary, hosts, Herdr.app GUI, CLIs)
     // -------------------------------------------------------------------------
     check_local_versions(
         &mut checks,
         &path_env,
+        &home_path,
         shim_path.as_deref(),
         herdr_bin.as_deref(),
         hc_bin.as_deref(),
         mock_state.as_deref(),
+        test_mode,
+        test_mode_requested,
     );
 
     // -------------------------------------------------------------------------
@@ -142,18 +149,19 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         caller_claims.as_ref(),
         opts.no_start,
         opts.client_kind.unwrap_or(ClientKind::Doctor),
+        prod_runtime_isolated,
     );
 
     // Add daemon version check into Layer 2 when daemon responded.
-    if let Some(ref dr) = daemon_res {
-        check_daemon_version(&mut checks, dr);
+    if let Some(ref payload) = daemon_res {
+        check_daemon_version(&mut checks, &payload.base);
     }
 
     // -------------------------------------------------------------------------
     // Layer 4: host connectivity
     // -------------------------------------------------------------------------
-    if let Some(ref dr) = daemon_res {
-        checks.extend(dr.host_checks.iter().cloned());
+    if let Some(ref payload) = daemon_res {
+        checks.extend(payload.base.host_checks.iter().cloned());
     } else {
         check_host_fallback(
             &mut checks,
@@ -166,7 +174,12 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     // -------------------------------------------------------------------------
     // Layer 5: identity (ONLY in host context; `not_applicable` in ordinary terminal)
     // -------------------------------------------------------------------------
-    check_identity_layer(&mut checks, &entry_res, daemon_res.as_ref(), opts.no_start);
+    check_identity_layer(
+        &mut checks,
+        &entry_res,
+        daemon_res.as_ref().map(|p| &p.base),
+        opts.no_start,
+    );
 
     // -------------------------------------------------------------------------
     // Layer 6: login (honest non-billable status; NEVER invokes paid models)
@@ -176,12 +189,12 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     // -------------------------------------------------------------------------
     // Layer 7: management (paired/revoked state + shared config hygiene)
     // -------------------------------------------------------------------------
-    check_management_layer(
-        &mut checks,
-        &home_path,
-        paths_res.as_ref().ok(),
-        daemon_res.as_ref(),
-    );
+    let mgmt_paths = if prod_runtime_isolated {
+        None
+    } else {
+        paths_res.as_ref().ok()
+    };
+    check_management_layer(&mut checks, &home_path, mgmt_paths, daemon_res.as_ref());
 
     // MF-20 / Q26: Enforce strict 7-layer ordering (`install`, `version`, `daemon`, `host`,
     // `identity`, `login`, `management`). Stable sort keeps intra-layer order intact while placing
@@ -680,16 +693,18 @@ fn check_install_layer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_local_versions(
     checks: &mut Vec<DoctorCheck>,
     path_env: &str,
+    home: &Path,
     shim_path: Option<&Path>,
     herdr_bin: Option<&Path>,
     hc_bin: Option<&Path>,
     mock_state: Option<&str>,
+    test_mode: bool,
+    test_mode_requested: bool,
 ) {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-
     // Shim vs Rust binary version check
     let shim_ver = shim_path.and_then(read_shim_version);
     match shim_ver {
@@ -723,27 +738,16 @@ fn check_local_versions(
         }
     }
 
-    // Host versions (unverified until behavioral round-trip evidence exists per Q26)
+    // Host versions compared against static Phase 1 tested-version baselines (F14, Q26).
     if let Some(herdr) = herdr_bin {
-        let ver = run_probe_cmd(herdr, &["--version"], path_env, &home, mock_state)
+        let ver = run_probe_cmd(herdr, &["--version"], path_env, home, mock_state)
             .map(|s| first_non_empty_line(&s))
             .filter(|s| !s.is_empty());
-        let label = ver.as_deref().unwrap_or("unknown");
-        checks.push(
-            DoctorCheck::new(
-                DoctorLayer::Version,
-                "herdr",
-                CheckStatus::Warn,
-                format!(
-                    "herdr: {label} (unverified compatibility; version alone does not prove round-trip support)"
-                ),
-            )
-            .with_code("version_unverified")
-            .with_version(label)
-            .with_path(herdr.to_string_lossy().into_owned())
-            .with_compatibility(CompatStatus::Unverified)
-            .with_next_step("Run patmat selftest --host herdr --client <client> when authorized."),
-        );
+        checks.push(evaluate_component_version(
+            "herdr",
+            ver.as_deref(),
+            Some(herdr.to_string_lossy().into_owned()),
+        ));
     } else {
         checks.push(
             DoctorCheck::new(
@@ -757,25 +761,14 @@ fn check_local_versions(
     }
 
     if let Some(hc) = hc_bin {
-        let ver = run_probe_cmd(hc, &["--version"], path_env, &home, mock_state)
+        let ver = run_probe_cmd(hc, &["--version"], path_env, home, mock_state)
             .map(|s| first_non_empty_line(&s))
             .filter(|s| !s.is_empty());
-        let label = ver.as_deref().unwrap_or("unknown");
-        checks.push(
-            DoctorCheck::new(
-                DoctorLayer::Version,
-                "hc",
-                CheckStatus::Warn,
-                format!(
-                    "Herdr app backend: {label} (unverified compatibility; version alone does not prove round-trip support)"
-                ),
-            )
-            .with_code("version_unverified")
-            .with_version(label)
-            .with_path(hc.to_string_lossy().into_owned())
-            .with_compatibility(CompatStatus::Unverified)
-            .with_next_step("Run patmat selftest --host hc --client <client> when authorized."),
-        );
+        checks.push(evaluate_component_version(
+            "hc",
+            ver.as_deref(),
+            Some(hc.to_string_lossy().into_owned()),
+        ));
     } else {
         checks.push(
             DoctorCheck::new(
@@ -788,49 +781,54 @@ fn check_local_versions(
         );
     }
 
-    // Installed CLI client versions (ONLY local `--version` metadata; NEVER invokes paid models)
-    for cli in ["claude", "codex", "grok", "agy", "dsh"] {
+    // Herdr.app GUI version is tracked separately from the `hc` backend (F14).
+    if let Some(app_path) = resolve_herdr_app_bundle(home, test_mode, test_mode_requested) {
+        let ver = read_bundle_plist_version(&app_path, path_env, home, mock_state);
+        checks.push(evaluate_component_version(
+            "herdr_app",
+            ver.as_deref(),
+            Some(app_path.to_string_lossy().into_owned()),
+        ));
+    } else {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Version,
+                "herdr_app",
+                CheckStatus::NotApplicable,
+                "Herdr.app GUI is not installed.",
+            )
+            .with_compatibility(CompatStatus::Unknown),
+        );
+    }
+
+    // Installed CLI client versions (ONLY local `--version` metadata; NEVER invokes paid models).
+    for cli in ["claude", "codex", "grok", "agy", "dsh", "kimi", "gemini"] {
         let Some(bin) = find_on_path(path_env, cli) else {
             continue;
         };
-        let ver = run_probe_cmd(&bin, &["--version"], path_env, &home, mock_state)
+        let bin_str = bin.to_string_lossy().into_owned();
+        let ver = run_probe_cmd(&bin, &["--version"], path_env, home, mock_state)
             .map(|s| first_non_empty_line(&s))
             .filter(|s| !s.is_empty());
-        let ver_str = ver.as_deref().unwrap_or("unknown");
         if cli == "dsh" {
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Version,
-                    "dsh",
-                    CheckStatus::Warn,
-                    format!(
-                        "dsh: {ver_str} (pane-input delivery permanently forbidden; daemon-held ACP stdio adapter available for selftest, ordinary spawn disabled per Q25)"
-                    ),
-                )
-                .with_code("client_unsupported")
-                .with_version(ver_str)
-                .with_path(bin.to_string_lossy().into_owned())
-                .with_compatibility(CompatStatus::Unsupported)
-                .with_next_step(
-                    "Run patmat selftest --host <herdr|hc> --client dsh with authorized DEEPSEEK_API_KEY; ordinary `spawn dsh` remains disabled until host roundtrip is verified.",
-                ),
-            );
+            // Separate ordinary `spawn dsh` / pane-input (`unsupported`) from the daemon-held
+            // ACP selftest adapter (`dsh_acp`, compared against tested `0.2.2-rc.5`).
+            checks.push(evaluate_component_version(
+                "dsh",
+                ver.as_deref(),
+                Some(bin_str.clone()),
+            ));
+            checks.push(evaluate_component_version(
+                "dsh_acp",
+                ver.as_deref(),
+                Some(bin_str),
+            ));
         } else {
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Version,
-                    cli,
-                    CheckStatus::Warn,
-                    format!("{cli}: {ver_str} (unverified compatibility)"),
-                )
-                .with_code("version_unverified")
-                .with_version(ver_str)
-                .with_path(bin.to_string_lossy().into_owned())
-                .with_compatibility(CompatStatus::Unverified)
-                .with_next_step(format!(
-                    "Run patmat selftest --host <herdr|hc> --client {cli} when authorized."
-                )),
-            );
+            checks.push(evaluate_component_version(
+                cli,
+                ver.as_deref(),
+                Some(bin_str),
+            ));
         }
     }
 }
@@ -891,7 +889,23 @@ fn check_daemon_layer(
     caller_claims: Option<&CallerClaims>,
     no_start: bool,
     client_kind: ClientKind,
-) -> Option<DoctorDaemonResult> {
+    prod_runtime_isolated: bool,
+) -> Option<DoctorDaemonPayload> {
+    if prod_runtime_isolated {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "daemon",
+                CheckStatus::Unknown,
+                "Production daemon inspection skipped under --no-start because PATMAT_TEST_MODE=1 was requested on a binary built without test-support.",
+            )
+            .with_code("test_mode_isolated")
+            .with_reason("production_daemon_isolated")
+            .with_wakes_service(false),
+        );
+        return None;
+    }
+
     let paths = match paths_res {
         Ok(p) => p,
         Err(err) => {
@@ -1009,7 +1023,7 @@ fn check_daemon_layer(
         caller: caller_claims.cloned(),
         no_start,
     };
-    let dr: DoctorDaemonResult = match client.call("doctor", &params) {
+    let payload: DoctorDaemonPayload = match client.call("doctor", &params) {
         Ok(r) => r,
         Err(err) => {
             let norm = err.normalized();
@@ -1029,6 +1043,7 @@ fn check_daemon_layer(
             return None;
         }
     };
+    let dr = &payload.base;
 
     checks.push(
         DoctorCheck::new(
@@ -1045,8 +1060,28 @@ fn check_daemon_layer(
         .with_wakes_service(!no_start),
     );
 
-    // Distinct presentation of `delivery_unknown` records in the daemon store (Issue #12 AC1 & Q17).
-    if dr.delivery_summary.unknown_deliveries > 0 || dr.delivery_summary.unknown_notifications > 0 {
+    // Distinct presentation of SQL query failures vs `delivery_unknown` records vs clean 0 rows
+    // (Issue #12 AC1, Q17, P2 risk #2).
+    if let Some(ref sql_err) = payload.delivery_query_error {
+        checks.push(
+            DoctorCheck::new(
+                DoctorLayer::Daemon,
+                "delivery_state",
+                CheckStatus::Fail,
+                format!(
+                    "Failed to query delivery/notification state from daemon SQLite store: {sql_err}"
+                ),
+            )
+            .with_code("store_query_failed")
+            .with_reason("sqlite_query_error")
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_next_step(
+                "Inspect daemon SQLite store integrity and daemon logs; delivery status cannot be confirmed.",
+            ),
+        );
+    } else if dr.delivery_summary.unknown_deliveries > 0
+        || dr.delivery_summary.unknown_notifications > 0
+    {
         checks.push(
             DoctorCheck::new(
                 DoctorLayer::Daemon,
@@ -1071,7 +1106,7 @@ fn check_daemon_layer(
         ));
     }
 
-    Some(dr)
+    Some(payload)
 }
 
 fn inspect_runtime_paths_readonly(paths: &RuntimePaths) -> Result<(), PatmatError> {
@@ -1323,10 +1358,27 @@ fn check_management_layer(
     checks: &mut Vec<DoctorCheck>,
     home: &Path,
     paths: Option<&RuntimePaths>,
-    daemon_res: Option<&DoctorDaemonResult>,
+    daemon_res: Option<&DoctorDaemonPayload>,
 ) {
-    if let Some(dr) = daemon_res {
-        if dr.management_clients.is_empty() {
+    if let Some(payload) = daemon_res {
+        let dr = &payload.base;
+        if let Some(ref sql_err) = payload.management_query_error {
+            checks.push(
+                DoctorCheck::new(
+                    DoctorLayer::Management,
+                    "desktop_clients",
+                    CheckStatus::Fail,
+                    format!(
+                        "Failed to query paired management clients from daemon SQLite store: {sql_err}"
+                    ),
+                )
+                .with_code("store_query_failed")
+                .with_reason("sqlite_query_error")
+                .with_next_step(
+                    "Inspect daemon SQLite store integrity and daemon logs before trusting management client state.",
+                ),
+            );
+        } else if dr.management_clients.is_empty() {
             checks.push(DoctorCheck::new(
                 DoctorLayer::Management,
                 "desktop_clients",
@@ -1625,6 +1677,79 @@ fn run_probe_cmd(
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn resolve_herdr_app_bundle(
+    home: &Path,
+    test_mode: bool,
+    test_mode_requested: bool,
+) -> Option<PathBuf> {
+    if test_mode {
+        if let Ok(raw) = std::env::var("PATMAT_HERDR_APP_PATH") {
+            if !raw.is_empty() {
+                let p = PathBuf::from(raw);
+                if p.is_dir() {
+                    return Some(p);
+                }
+                return None;
+            }
+        }
+        let user_app = home.join("Applications/Herdr.app");
+        return user_app.is_dir().then_some(user_app);
+    }
+    if test_mode_requested {
+        let user_app = home.join("Applications/Herdr.app");
+        return user_app.is_dir().then_some(user_app);
+    }
+    [
+        PathBuf::from("/Applications/Herdr.app"),
+        home.join("Applications/Herdr.app"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_dir())
+}
+
+/// Read `CFBundleShortVersionString` (falling back to `CFBundleVersion`) from `<App.app>/Contents/Info.plist`
+/// purely read-only without launching the application. Supports XML plists directly and macOS
+/// binary plists via read-only `/usr/bin/plutil -convert xml1 -o -`.
+fn read_bundle_plist_version(
+    app_path: &Path,
+    path_env: &str,
+    home: &Path,
+    mock_state: Option<&str>,
+) -> Option<String> {
+    let plist_path = app_path.join("Contents/Info.plist");
+    let raw_bytes = fs::read(&plist_path).ok()?;
+    let xml = if raw_bytes.starts_with(b"bplist") {
+        let plutil = Path::new("/usr/bin/plutil");
+        let plist_str = plist_path.to_str()?;
+        run_probe_cmd(
+            plutil,
+            &["-convert", "xml1", "-o", "-", plist_str],
+            path_env,
+            home,
+            mock_state,
+        )?
+    } else {
+        String::from_utf8(raw_bytes).ok()?
+    };
+
+    extract_plist_string_value(&xml, "CFBundleShortVersionString")
+        .or_else(|| extract_plist_string_value(&xml, "CFBundleVersion"))
+}
+
+fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let key_tag = format!("<key>{key}</key>");
+    let start = xml.find(&key_tag)? + key_tag.len();
+    let after_key = xml[start..].trim_start();
+    let rest = after_key.strip_prefix("<string>")?;
+    let end = rest.find("</string>")?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1648,5 +1773,27 @@ mod tests {
         let sec = extract_toml_section(cfg, "[mcp_servers.patmat]");
         assert!(sec.contains("HERDR_ENV"));
         assert!(!sec.contains("HC_TERMINAL_ID"));
+    }
+
+    #[test]
+    fn plist_version_extraction_handles_inline_and_multiline_xml() {
+        let inline = "<plist><dict><key>CFBundleShortVersionString</key><string>0.1.21</string></dict></plist>";
+        assert_eq!(
+            extract_plist_string_value(inline, "CFBundleShortVersionString").as_deref(),
+            Some("0.1.21")
+        );
+
+        let multiline = "<plist>\n<dict>\n  <key>CFBundleShortVersionString</key>\n  <string>0.1.22-rc.1</string>\n</dict>\n</plist>";
+        assert_eq!(
+            extract_plist_string_value(multiline, "CFBundleShortVersionString").as_deref(),
+            Some("0.1.22-rc.1")
+        );
+
+        let wrong_type =
+            "<plist><dict><key>CFBundleShortVersionString</key><integer>1</integer></dict></plist>";
+        assert_eq!(
+            extract_plist_string_value(wrong_type, "CFBundleShortVersionString"),
+            None
+        );
     }
 }

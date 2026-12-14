@@ -18,10 +18,10 @@ grok: current (/mock)
 antigravity-cli: current (/mock)
 EOF
   cat >"$MOCK_STATE/agents.json" <<'EOF'
-{"result":{"agents":[{"pane_id":"w1:p1","name":"dev","agent":"claude","agent_status":"working","cwd":"/tmp","tokens":{"name":"dev"}}]}}
+{"result":{"agents":[{"pane_id":"w1:p1","name":"dev","agent":"claude","agent_status":"working","cwd":"/tmp","agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-dev-1"},"tokens":{"name":"dev"}}]}}
 EOF
   cat >"$MOCK_STATE/terminals.json" <<'EOF'
-{"result":{"terminals":[{"address":"t1","name":"t1","state":"live","reported":true,"turn":1,"cwd":"/tmp","foreground":{"name":"claude"},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"dev"}}]}}
+{"result":{"terminals":[{"address":"t1","name":"t1","state":"live","reported":true,"turn":1,"pid":4201,"created_ms":1700000000001,"cwd":"/tmp","foreground":{"name":"claude","pid":4201},"status":{"app":"claude","state":"working"},"labels":{"patmat.name":"dev"}}]}}
 EOF
   mkdir -p "$MOCK_HOME/.config/herdr-app"
 }
