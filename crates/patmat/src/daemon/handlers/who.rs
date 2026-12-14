@@ -6,14 +6,94 @@
 //! baseline host-normalized agent objects.
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
+use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
     ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoResult, rpc_code,
 };
+use patmat_store::Store;
 use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
+
+/// Return pane IDs of currently live SQLite instances in `session_id` that are missing from the
+/// visible roster ONLY because their verified original agent process is transiently invisible
+/// (e.g. temporarily running a foreground shell command on `hc`).
+///
+/// Confirmed exits (exited terminal, dead original PID, or foreground shell no longer descending
+/// from the original agent PID) are NEVER returned here so `mark_missing_instances_ended` marks
+/// them ended immediately.
+pub(crate) fn collect_transient_live_panes(
+    store: &Store,
+    session_id: &str,
+    agents: &[HostAgent],
+    transient_live: &[TransientLiveAgent],
+) -> Vec<String> {
+    if transient_live.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(mut stmt) = store.connection().prepare(
+        "SELECT pane_id, kind, incarnation_kind, incarnation_value
+         FROM instances
+         WHERE session_id = ?1 AND ended_at IS NULL",
+    ) else {
+        return Vec::new();
+    };
+    let rows = match stmt.query_map([session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    }) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut preserved = Vec::new();
+    for row in rows.flatten() {
+        let (pane_id, inst_kind, inc_kind, inc_val) = row;
+        if agents.iter().any(|a| a.pane_id == pane_id) {
+            continue;
+        }
+        let Some(transient) = transient_live.iter().find(|t| t.pane_id == pane_id) else {
+            continue;
+        };
+
+        if let Some(t_inc) = &transient.incarnation {
+            let kind_matches = transient.kind.as_deref().is_none_or(|k| k == inst_kind);
+            if kind_matches && t_inc.kind == inc_kind && t_inc.value == inc_val {
+                preserved.push(pane_id);
+            }
+            continue;
+        }
+
+        if let Some(fg_pid) = transient.foreground_pid {
+            if inc_kind == "process" {
+                if let Some((pid_str, start_str)) = inc_val.split_once(':') {
+                    if let (Ok(agent_pid), Ok(expected_start_us)) =
+                        (pid_str.parse::<i32>(), start_str.parse::<u64>())
+                    {
+                        let still_alive = agent_pid > 0
+                            && matches!(
+                                process_start_time_and_ppid(agent_pid),
+                                Some((live_start_us, _)) if live_start_us == expected_start_us
+                            );
+                        if still_alive && is_process_descendant(fg_pid as i32, agent_pid) {
+                            preserved.push(pane_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    preserved
+}
 
 pub fn handle_who(
     state: &DaemonState,
@@ -65,10 +145,10 @@ pub fn handle_who(
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let host_agents = adapter
-            .roster(&caller.session, now)
+        let snapshot = adapter
+            .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let agents = dsh::augment_roster(state, &caller.session, host_agents);
+        let agents = dsh::augment_roster(state, &caller.session, snapshot.agents);
 
         let mut store = state.store();
         if let Ok(sess_rec) = store.upsert_workspace_session(
@@ -79,7 +159,18 @@ pub fn handle_who(
             now,
             random_16,
         ) {
+            let preserved_panes = collect_transient_live_panes(
+                &store,
+                &sess_rec.session_id,
+                &agents,
+                &snapshot.transient_live,
+            );
             let mut live_panes: Vec<&str> = agents.iter().map(|a| a.pane_id.as_str()).collect();
+            for p in &preserved_panes {
+                if !live_panes.contains(&p.as_str()) {
+                    live_panes.push(p.as_str());
+                }
+            }
             if let Some((caller_pane, _, _)) = transient_shell_caller {
                 if !live_panes.contains(&caller_pane) {
                     live_panes.push(caller_pane);
@@ -513,6 +604,288 @@ esac
         assert!(
             ended_at.is_none(),
             "MF-10: who MUST include hc:agent_ancestry_pid caller_pane in live_panes; ended_at={ended_at:?}"
+        );
+    }
+
+    #[test]
+    fn p1_hc_peer_who_preserves_transient_shell_agent_and_marks_confirmed_exit_ended() {
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let mock_state = tmp.path().join("mock");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+
+        let hc_sock = tmp.path().join("hc.sock");
+        fs::write(&hc_sock, "").unwrap();
+        let canon_hc_sock = fs::canonicalize(&hc_sock)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Spawn a real 2-level process tree (simulated shell-launched agent `sh` -> child `sleep`)
+        // so kernel `process_start_time_and_ppid` + `is_process_descendant` verify BOTH direct
+        // `program.pid` agents (`t1`) AND shell-launched agents (`t3`)!
+        let pid_file = tmp.path().join("grandchild.pid");
+        let mut sh_agent = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sh_agent_pid = sh_agent.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let child_cmd_pid: u32 = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                if let Ok(p) = raw.trim().parse::<u32>() {
+                    break p;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild pid never appeared");
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        let my_pid = std::process::id();
+        let hc_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+while [ "${{#}}" -gt 0 ]; do
+  case "${{1:-}}" in
+    --socket) shift 2 ;;
+    *) break ;;
+  esac
+done
+case "${{1:-}}" in
+  connect)
+    cat >/dev/null
+    cat "$state/terminals.json"
+    ;;
+  get)
+    addr=$2
+    jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0]' "$state/terminals.json"
+    ;;
+  server)
+    printf '{{"pid":5555,"socket":"{sock}"}}\n'
+    ;;
+esac
+"#,
+            sock = canon_hc_sock
+        );
+        let hc_bin = bin_dir.join("hc");
+        fs::write(&hc_bin, hc_script).unwrap();
+        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Phase 1: All 4 agents live and visible on roster (`t1` direct codex, `t2` peer caller,
+        // `t3` shell-launched claude with PID `sh_agent_pid`, `t4` peer that will later exit).
+        let phase1 = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1", "state": "live", "reported": true,
+                        "program": {"name": "codex", "pid": my_pid},
+                        "foreground": {"name": "codex", "pid": my_pid},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "alpha"}
+                    },
+                    {
+                        "address": "t2", "state": "live", "reported": true,
+                        "pid": 2002, "created_ms": 1700000002000u64,
+                        "foreground": {"name": "codex"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "beta"}
+                    },
+                    {
+                        "address": "t3", "state": "live", "reported": true,
+                        "program": {"name": "zsh", "pid": 1},
+                        "foreground": {"name": "claude", "pid": sh_agent_pid},
+                        "status": {"app": "claude", "state": "idle"},
+                        "labels": {"patmat.name": "gamma"}
+                    },
+                    {
+                        "address": "t4", "state": "live", "reported": true,
+                        "pid": 2004, "created_ms": 1700000004000u64,
+                        "foreground": {"name": "claude"},
+                        "status": {"app": "claude", "state": "idle"},
+                        "labels": {"patmat.name": "delta"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("terminals.json"), phase1.to_string()).unwrap();
+
+        let state = make_state(tmp.path(), &bin_dir, &mock_state);
+        let peer_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            pane_id: Some("t2".into()),
+            hc_terminal_socket: Some(canon_hc_sock.clone()),
+            ..CallerClaims::default()
+        };
+        let call_who_as_t2 = || -> WhoResult {
+            let params = serde_json::to_value(OrdinaryParams {
+                caller: peer_claims.clone(),
+                operation_id: None,
+                args: WhoArgs {},
+            })
+            .unwrap();
+            let val = handle_who(
+                &state,
+                ClientKind::Cli,
+                PeerCreds {
+                    uid: unsafe { libc::geteuid() },
+                    gid: unsafe { libc::getegid() },
+                    pid: Some(my_pid),
+                },
+                params,
+            )
+            .unwrap();
+            serde_json::from_value(val).unwrap()
+        };
+
+        let r1 = call_who_as_t2();
+        assert_eq!(r1.agents.len(), 4);
+
+        let query_inst = |pane: &str| -> (String, Option<i64>) {
+            let store = state.store();
+            store
+                .connection()
+                .query_row(
+                    "SELECT instance_id, ended_at FROM instances WHERE pane_id = ?1 ORDER BY first_seen_at DESC LIMIT 1",
+                    [pane],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        let (t1_id_before, t1_end_1) = query_inst("t1");
+        let (t3_id_before, t3_end_1) = query_inst("t3");
+        let (_t4_id_before, t4_end_1) = query_inst("t4");
+        assert!(t1_end_1.is_none() && t3_end_1.is_none() && t4_end_1.is_none());
+
+        // Phase 2: `t1` and `t3` temporarily spawn foreground shells (`zsh`/`sh`), while `t4`
+        // EXITS (`state = "exited"`). Peer `t2` refreshes `who`!
+        let phase2 = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1", "state": "live", "reported": true,
+                        "program": {"name": "codex", "pid": my_pid},
+                        "foreground": {"name": "zsh", "pid": my_pid},
+                        "status": {"app": "codex", "state": "working"},
+                        "labels": {"patmat.name": "alpha"}
+                    },
+                    {
+                        "address": "t2", "state": "live", "reported": true,
+                        "pid": 2002, "created_ms": 1700000002000u64,
+                        "foreground": {"name": "codex"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "beta"}
+                    },
+                    {
+                        "address": "t3", "state": "live", "reported": true,
+                        "program": {"name": "zsh", "pid": 1},
+                        "foreground": {"name": "sh", "pid": child_cmd_pid},
+                        "status": {"app": "claude", "state": "working"},
+                        "labels": {"patmat.name": "gamma"}
+                    },
+                    {
+                        "address": "t4", "state": "exited", "reported": true,
+                        "pid": 2004, "created_ms": 1700000004000u64,
+                        "foreground": {"name": "claude"},
+                        "status": {"app": "claude", "state": "idle"},
+                        "labels": {"patmat.name": "delta"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("terminals.json"), phase2.to_string()).unwrap();
+
+        let r2 = call_who_as_t2();
+        // Neither `t1` nor `t3` is listed on `who` while running a shell (safe against `hc send`),
+        // ONLY `t2` is visible!
+        assert_eq!(r2.agents.len(), 1);
+        assert_eq!(r2.agents[0]["pane_id"], "t2");
+
+        // `t1` and `t3` MUST remain live (`ended_at IS NULL`) in SQLite, while confirmed-exited
+        // `t4` MUST be marked ended!
+        let (_, t1_end_2) = query_inst("t1");
+        let (_, t3_end_2) = query_inst("t3");
+        let (_, t4_end_2) = query_inst("t4");
+        assert!(
+            t1_end_2.is_none(),
+            "peer who must NOT mark direct-program transient-shell t1 ended"
+        );
+        assert!(
+            t3_end_2.is_none(),
+            "peer who must NOT mark shell-launched transient-shell t3 ended"
+        );
+        assert!(
+            t4_end_2.is_some(),
+            "peer who MUST mark confirmed-exited t4 ended"
+        );
+
+        // Phase 3: `t1` and `t3` finish their shell commands and return to foreground agents ->
+        // peer `who` reconciles them back to the EXACT SAME `instance_id`s (zero orphaned asks!).
+        fs::write(mock_state.join("terminals.json"), phase1.to_string()).unwrap();
+        let _ = call_who_as_t2();
+        let (t1_id_after, t1_end_3) = query_inst("t1");
+        let (t3_id_after, t3_end_3) = query_inst("t3");
+        assert_eq!(
+            t1_id_after, t1_id_before,
+            "t1 must retain identical instance_id after transient shell"
+        );
+        assert_eq!(
+            t3_id_after, t3_id_before,
+            "t3 must retain identical instance_id after transient shell"
+        );
+        assert!(t1_end_3.is_none() && t3_end_3.is_none());
+
+        // Phase 4: Kill the shell-launched agent (`sh_agent`) so `t3` genuinely exits back to
+        // plain `zsh` (`foreground.pid = my_pid` which is NOT a descendant of dead `sh_agent_pid`)!
+        let _ = unsafe { libc::kill(child_cmd_pid as i32, libc::SIGKILL) };
+        let _ = sh_agent.kill();
+        let _ = sh_agent.wait();
+
+        let phase4 = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1", "state": "live", "reported": true,
+                        "program": {"name": "codex", "pid": my_pid},
+                        "foreground": {"name": "codex", "pid": my_pid},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "alpha"}
+                    },
+                    {
+                        "address": "t2", "state": "live", "reported": true,
+                        "pid": 2002, "created_ms": 1700000002000u64,
+                        "foreground": {"name": "codex"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "beta"}
+                    },
+                    {
+                        "address": "t3", "state": "live", "reported": true,
+                        "program": {"name": "zsh", "pid": my_pid},
+                        "foreground": {"name": "zsh", "pid": my_pid},
+                        "status": {"app": "claude", "state": "idle"},
+                        "labels": {"patmat.name": "gamma"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("terminals.json"), phase4.to_string()).unwrap();
+        let _ = call_who_as_t2();
+        let (_, t3_end_4) = query_inst("t3");
+        assert!(
+            t3_end_4.is_some(),
+            "once shell-launched agent genuinely exits back to zsh, t3 MUST be marked ended"
         );
     }
 }

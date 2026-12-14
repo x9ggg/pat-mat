@@ -19,6 +19,7 @@ use patmat_proto::{OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnRes
 use patmat_store::OperationReservation;
 use serde_json::{Value, json};
 
+use crate::daemon::handlers::ask::project_codex_caller_identity;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -149,7 +150,8 @@ pub fn handle_spawn(
         .identify_caller(&parsed.caller, peer.pid, now)
         .map_err(|e| RpcError::application(&e))?;
 
-    let (Some(caller_pane), Some(caller_agent)) = (caller.pane_id.clone(), caller.agent.clone())
+    let (Some(caller_pane), Some(mut caller_agent)) =
+        (caller.pane_id.clone(), caller.agent.clone())
     else {
         return Err(RpcError::application(
             &PatmatError::new(
@@ -236,6 +238,58 @@ pub fn handle_spawn(
     let canonical_bytes = serde_json::to_vec(&canonical_args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
+    // Check idempotent replay BEFORE projecting Codex metadata (F8) so replays never mutate
+    // host cards again.
+    {
+        let store = state.store();
+        if let Some(OperationReservation::Replay {
+            state: op_state,
+            outcome_json,
+            ..
+        }) = store
+            .check_operation_replay(
+                &operation_id,
+                &parent_rec.instance_id,
+                "spawn",
+                &canonical_bytes,
+            )
+            .map_err(|e| RpcError::application(&e))?
+        {
+            return replay_spawn_outcome(
+                &operation_id,
+                &op_state,
+                outcome_json.as_deref(),
+                host_kind,
+            );
+        }
+    }
+
+    // 4b. Project verified Codex thread claim (`sid` + auto-name) on herdr before spawning (F8).
+    let prev_name = caller_agent.name.clone();
+    caller_agent = project_codex_caller_identity(
+        adapter,
+        host_kind,
+        &caller.session,
+        &caller_pane,
+        caller_agent,
+        &caller_incarnation,
+        &parsed.caller,
+        now,
+    )
+    .map_err(|e| RpcError::application(&e))?;
+    if caller_agent.name != prev_name {
+        let mut store = state.store();
+        let _ = store.reconcile_instance(
+            &sess_rec.session_id,
+            &caller_pane,
+            &caller_agent.kind,
+            &caller_incarnation,
+            caller_agent.name.as_deref(),
+            now,
+            random_16,
+        );
+    }
+
     let reservation = {
         let mut store = state.store();
         store
@@ -255,31 +309,7 @@ pub fn handle_spawn(
         ..
     } = reservation
     {
-        if op_state == "completed" {
-            if let Some(ref raw) = outcome_json {
-                if let Ok(val) = serde_json::from_str::<Value>(raw) {
-                    return Ok(val);
-                }
-            }
-        }
-        if op_state == "failed" {
-            if let Some(ref raw) = outcome_json {
-                if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
-                    return Err(RpcError::application(&err));
-                }
-            }
-        }
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::OperationUnknown,
-                format!(
-                    "spawn operation {operation_id} is already in state '{op_state}'; inspect the roster before retrying."
-                ),
-            )
-            .with_stage("admission")
-            .with_host(host_kind.as_str())
-            .with_operation_id(&operation_id),
-        ));
+        return replay_spawn_outcome(&operation_id, &op_state, outcome_json.as_deref(), host_kind);
     }
 
     // 5. Launch child on host (NO SQLite lock held during host subprocesses!).
@@ -461,6 +491,39 @@ pub fn handle_spawn(
 
     let result = final_result.expect("commit_spawn_child invoked outcome closure");
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+fn replay_spawn_outcome(
+    operation_id: &str,
+    op_state: &str,
+    outcome_json: Option<&str>,
+    host_kind: HostKind,
+) -> Result<Value, RpcError> {
+    if op_state == "completed" {
+        if let Some(raw) = outcome_json {
+            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                return Ok(val);
+            }
+        }
+    }
+    if op_state == "failed" {
+        if let Some(raw) = outcome_json {
+            if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
+                return Err(RpcError::application(&err));
+            }
+        }
+    }
+    Err(RpcError::application(
+        &PatmatError::new(
+            ErrorCode::OperationUnknown,
+            format!(
+                "spawn operation {operation_id} is already in state '{op_state}'; inspect the roster before retrying."
+            ),
+        )
+        .with_stage("admission")
+        .with_host(host_kind.as_str())
+        .with_operation_id(operation_id),
+    ))
 }
 
 /// Resolve `cwd` per rulings Q24:

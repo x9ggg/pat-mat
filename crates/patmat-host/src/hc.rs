@@ -10,7 +10,8 @@ use patmat_core::address::{is_hc_reserved_name, validate_full_name_for_host};
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{HcDeliveryObservation, HcFollowupObservation, classify_hc_delivery};
 use patmat_core::identity::{
-    CallerClaims, HostKind, Incarnation, classify_hc_terminal, is_shell_name, recognize_agent_name,
+    CallerClaims, HostKind, Incarnation, classify_hc_terminal_with_status,
+    corroborated_reported_agent_kind, is_shell_name, normalize_process_name, recognize_agent_name,
 };
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::{Map, Value, json};
@@ -22,8 +23,8 @@ use crate::process::{
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, SpawnEvidence, SpawnSpec,
-    VerifiedInstance, WorkspaceSession,
+    HostAddress, HostAgent, HostResult, HostSpawnReadiness, RosterSnapshot, SpawnEvidence,
+    SpawnSpec, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
 };
 
 pub struct HcAdapter {
@@ -228,6 +229,14 @@ impl HostAdapter for HcAdapter {
     }
 
     fn roster(&self, session: &WorkspaceSession, now_ms: i64) -> HostResult<Vec<HostAgent>> {
+        Ok(self.roster_snapshot(session, now_ms)?.agents)
+    }
+
+    fn roster_snapshot(
+        &self,
+        session: &WorkspaceSession,
+        now_ms: i64,
+    ) -> HostResult<RosterSnapshot> {
         let resp = self.call_connect(
             session,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"terminal.list\",\"params\":{}}\n",
@@ -244,11 +253,21 @@ impl HostAdapter for HcAdapter {
             .with_stage("host")
             .with_host("hc"));
         };
-        Ok(terms
-            .iter()
-            .filter_map(|t| normalize_hc_terminal(t, now_ms))
-            .filter(|a| a.listed)
-            .collect())
+        let mut agents = Vec::new();
+        let mut transient_live = Vec::new();
+        for t in terms {
+            if let Some(agent) = normalize_hc_terminal(t, now_ms) {
+                if agent.listed {
+                    agents.push(agent);
+                } else if let Some(transient) = extract_hc_transient_live(t, self.test_mode) {
+                    transient_live.push(transient);
+                }
+            }
+        }
+        Ok(RosterSnapshot {
+            agents,
+            transient_live,
+        })
     }
 
     fn inspect(&self, target: &HostAddress, now_ms: i64) -> HostResult<HostAgent> {
@@ -360,14 +379,15 @@ impl HostAdapter for HcAdapter {
                 .with_stage("identity")
                 .with_host("hc"));
             }
-        } else if !reported {
-            // Non-reporting hc callers must be an exact known agent name/alias (board #24 Q1 / #42 Q2).
-            // Reject non-agent processes (e.g. `node`, `dsh`, `python3`, or empty foreground/program).
+        } else if !agent.delivery_eligible {
+            // Non-reporting hc callers (and terminals with stale/uncorroborated `reported=true` +
+            // stale `status.app` after terminal reuse) MUST be an exact known agent name/alias
+            // (board #24 Q1 / #42 Q2). Reject non-agent processes (`node`, `dsh`, `python3`, empty).
             let Some(known_kind) = effective_fg.and_then(recognize_agent_name) else {
                 return Err(PatmatError::new(
                     ErrorCode::IdentityUnverified,
                     format!(
-                        "hc terminal {term_id} is not running a verified coding agent (reported=false, process={})",
+                        "hc terminal {term_id} is not running a verified coding agent (reported={reported}, process={})",
                         effective_fg.unwrap_or("unknown")
                     ),
                 )
@@ -512,8 +532,10 @@ impl HostAdapter for HcAdapter {
         target: &VerifiedInstance,
         envelope: &Envelope,
     ) -> HostResult<DeliveryEvidence> {
-        // R1 defense-in-depth (board #25 Q1): verify live terminal is delivery_eligible
-        // (reported=true & non-shell) immediately before invoking `hc send`.
+        // R1 + F6 defense-in-depth (board #25 Q1): verify live terminal is still the exact same
+        // listed, delivery-eligible agent instance (`kind` AND `incarnation`) immediately before
+        // invoking `hc send`, guaranteeing 0 deliveries if the terminal was externally replaced,
+        // exited, or reverted to a shell/unmanaged process.
         let live_check = self
             .inspect(
                 &HostAddress {
@@ -523,6 +545,39 @@ impl HostAdapter for HcAdapter {
                 0,
             )
             .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        if live_check.listed && !live_check.delivery_eligible {
+            return Err(PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!(
+                    "{} is not a verified delivery-eligible agent (terminal {}); the message was not delivered.",
+                    envelope.target_label, target.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host("hc")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed));
+        }
+        let same_incarnation = live_check.incarnation.as_ref().is_some_and(|inc| {
+            inc.kind == target.incarnation.kind && inc.value == target.incarnation.value
+        });
+        if !live_check.listed
+            || !live_check.identity_verified
+            || live_check.kind != target.kind
+            || !same_incarnation
+        {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{} (terminal {}) was replaced or is no longer the verified target instance before delivery; the message was not delivered.",
+                    envelope.target_label, target.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host("hc")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed));
+        }
         if !live_check.delivery_eligible {
             return Err(PatmatError::new(
                 ErrorCode::CapabilityUnverified,
@@ -1039,10 +1094,16 @@ fn verify_hc_transient_shell_caller(
         .get("reported")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let status_app = term
+        .get("status")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("app"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let canonical_kind = if let Some(known) = recognize_agent_name(prog_name) {
         known.to_string()
     } else if reported {
-        prog_name.to_string()
+        corroborated_reported_agent_kind(prog_name, status_app)?
     } else {
         return None;
     };
@@ -1099,17 +1160,24 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
 
+    let status_obj = term.get("status").and_then(Value::as_object);
+    let status_app = status_obj
+        .and_then(|s| s.get("app"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
     let raw_incarnation = extract_hc_incarnation(term);
-    let class = classify_hc_terminal(
+    let class = classify_hc_terminal_with_status(
         state,
         reported,
         fg_name,
         prog_name,
         patmat_name,
+        status_app,
         raw_incarnation.is_some(),
     );
-    // MF-04: never leak a verified incarnation when `classify_hc_terminal` rejected the terminal
-    // (non-agent, plain shell, or non-live state).
+    // MF-04: never leak a verified incarnation when `classify_hc_terminal_with_status` rejected the
+    // terminal (non-agent, plain shell, stale reported/status.app, or non-live state).
     let incarnation = if class.identity_verified {
         raw_incarnation
     } else {
@@ -1124,23 +1192,35 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
         })
         .map(str::to_string);
 
-    let status_obj = term.get("status").and_then(Value::as_object);
-    let kind = status_obj
-        .and_then(|s| s.get("app"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            fg_name
-                .or(prog_name)
-                .map(|p| recognize_agent_name(p).unwrap_or(p))
+    // Derive `kind` from live process evidence FIRST so stale `status.app` left behind after an old
+    // agent exits can NEVER misidentify a newly launched unmanaged process (e.g. `node`/`dsh`) or
+    // different agent in a reused terminal.
+    let kind = fg_name
+        .or(prog_name)
+        .map(|p| {
+            recognize_agent_name(p)
+                .map(str::to_string)
+                .unwrap_or_else(|| normalize_process_name(p))
         })
-        .unwrap_or("agent")
-        .to_string();
-    let agent_status = status_obj
-        .and_then(|s| s.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
+        .or_else(|| {
+            status_app.map(|app| {
+                recognize_agent_name(app)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| normalize_process_name(app))
+            })
+        })
+        .unwrap_or_else(|| "agent".to_string());
+    // Only trust `status.state` when `reported=true` is corroborated with the live process;
+    // otherwise stale status from a previously exited agent must report `"unknown"`.
+    let agent_status = if class.delivery_eligible {
+        status_obj
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string()
+    } else {
+        "unknown".to_string()
+    };
 
     let cwd = term
         .get("foreground")
@@ -1224,16 +1304,175 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
     })
 }
 
-/// Extract incarnation evidence for an `hc` terminal (rulings Q11):
-/// 1. Foreground process PID + kernel creation time (if PID is live on this host), else
-/// 2. Terminal `(pid, created_ms)` when both are present (mock / headless core).
-fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
-    if let Some(fg_pid) = term
+/// Return the canonical verified agent kind when `term.program.name` itself is a non-shell agent
+/// (either a known coding agent/alias, or a corroborated `reported=true` custom reporter).
+fn verified_hc_agent_program_kind(term: &Value) -> Option<String> {
+    let prog_name = term
+        .get("program")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    if is_shell_name(prog_name) {
+        return None;
+    }
+    if let Some(known) = recognize_agent_name(prog_name) {
+        return Some(known.to_string());
+    }
+    let reported = term
+        .get("reported")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if reported {
+        let status_app = term
+            .get("status")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("app"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        return corroborated_reported_agent_kind(prog_name, status_app);
+    }
+    None
+}
+
+/// Extract transient-invisibility evidence for a live, currently unlisted `hc` terminal so
+/// `who`/`ask`/`tell`/`reply` refreshes do not falsely mark a still-live agent ended when it
+/// temporarily spawns a foreground shell or subprocess, while still marking confirmed exits ended.
+fn extract_hc_transient_live(term: &Value, test_mode: bool) -> Option<TransientLiveAgent> {
+    if term.get("state").and_then(Value::as_str) != Some("live") {
+        return None;
+    }
+    let address = term.get("address")?.as_str()?.to_string();
+    let fg_pid = term
         .get("foreground")
         .and_then(|f| f.get("pid"))
         .and_then(Value::as_i64)
         .filter(|&p| p > 0)
-    {
+        .map(|p| p as u32);
+
+    // Path A: Terminal's own `program` is a verified non-shell agent (e.g. `hc run -- codex`).
+    if let Some(prog_kind) = verified_hc_agent_program_kind(term) {
+        let prog_pid = term
+            .get("program")
+            .and_then(|p| p.get("pid"))
+            .and_then(Value::as_i64)
+            .filter(|&p| p > 0);
+        let term_pid = term.get("pid").and_then(Value::as_i64).filter(|&p| p > 0);
+        let agent_pid = prog_pid.or(term_pid);
+
+        if let Some(apid) = agent_pid {
+            if let Some((start_us, _)) = process_start_time_and_ppid(apid as i32) {
+                // If foreground.pid is also a live OS process, verify it descends from `apid`.
+                let fg_ok = match fg_pid {
+                    Some(f) if process_start_time_and_ppid(f as i32).is_some() => {
+                        is_process_descendant(f as i32, apid as i32)
+                    }
+                    _ => true,
+                };
+                if fg_ok {
+                    return Some(TransientLiveAgent {
+                        pane_id: address,
+                        kind: Some(prog_kind),
+                        incarnation: Some(Incarnation {
+                            kind: "process".into(),
+                            value: format!("{apid}:{start_us}"),
+                            source: "hc:program_pid".into(),
+                        }),
+                        foreground_pid: fg_pid,
+                    });
+                }
+                return None;
+            }
+            // In isolated mock tests, synthetic PIDs are corroborated by `created_ms`.
+            if test_mode {
+                if let Some(created_ms) = term.get("created_ms").and_then(Value::as_u64) {
+                    let inc = if prog_pid.is_some() {
+                        Incarnation {
+                            kind: "process".into(),
+                            value: format!("{apid}:{created_ms}"),
+                            source: "hc:program_pid_created".into(),
+                        }
+                    } else {
+                        Incarnation {
+                            kind: "terminal".into(),
+                            value: format!("{apid}:{created_ms}"),
+                            source: "hc:terminal_pid_created".into(),
+                        }
+                    };
+                    return Some(TransientLiveAgent {
+                        pane_id: address,
+                        kind: Some(prog_kind),
+                        incarnation: Some(inc),
+                        foreground_pid: fg_pid,
+                    });
+                }
+            }
+        }
+        return None;
+    }
+
+    // Path B: Shell-launched agent (e.g. `claude` started inside `zsh`) temporarily running a
+    // foreground command; pass the live foreground PID so daemon reconciliation can corroborate
+    // against the original recorded agent PID via kernel start time and ancestry.
+    if let Some(fpid) = fg_pid {
+        if process_start_time_and_ppid(fpid as i32).is_some() {
+            return Some(TransientLiveAgent {
+                pane_id: address,
+                kind: None,
+                incarnation: None,
+                foreground_pid: Some(fpid),
+            });
+        }
+    }
+
+    None
+}
+
+/// Extract incarnation evidence for an `hc` terminal (rulings Q11):
+/// 1. When `program` is a verified non-shell agent with a live OS `program.pid` (and foreground is
+///    either the same process, absent, or a descendant subprocess), preserve the original agent
+///    process identity `{program.pid}:{start_us}` so foreground child commands never churn identity.
+/// 2. Foreground process PID + kernel creation time (if PID is live on this host), else
+///    `{foreground.pid}:{created_ms}` or `{program.pid}:{created_ms}` in mock fixtures.
+/// 3. Terminal `(pid, created_ms)` when both are present (mock / headless core).
+fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
+    let fg_pid = term
+        .get("foreground")
+        .and_then(|f| f.get("pid"))
+        .and_then(Value::as_i64)
+        .filter(|&p| p > 0);
+    let has_agent_program = verified_hc_agent_program_kind(term).is_some();
+    let prog_pid = if has_agent_program {
+        term.get("program")
+            .and_then(|p| p.get("pid"))
+            .and_then(Value::as_i64)
+            .filter(|&p| p > 0)
+    } else {
+        None
+    };
+
+    if let Some(ppid) = prog_pid {
+        if let Some((start_us, _)) = process_start_time_and_ppid(ppid as i32) {
+            let preserve_prog = match fg_pid {
+                None => true,
+                Some(fp) if fp == ppid => true,
+                Some(fp) => is_process_descendant(fp as i32, ppid as i32),
+            };
+            if preserve_prog {
+                let source = if fg_pid == Some(ppid) {
+                    "hc:foreground_pid"
+                } else {
+                    "hc:program_pid"
+                };
+                return Some(Incarnation {
+                    kind: "process".into(),
+                    value: format!("{ppid}:{start_us}"),
+                    source: source.into(),
+                });
+            }
+        }
+    }
+
+    if let Some(fg_pid) = fg_pid {
         if let Some((start_us, _)) = process_start_time_and_ppid(fg_pid as i32) {
             return Some(Incarnation {
                 kind: "process".into(),
@@ -1247,6 +1486,15 @@ fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
                 kind: "process".into(),
                 value: format!("{fg_pid}:{created_ms}"),
                 source: "hc:foreground_pid_created".into(),
+            });
+        }
+    }
+    if let Some(ppid) = prog_pid {
+        if let Some(created_ms) = term.get("created_ms").and_then(Value::as_u64) {
+            return Some(Incarnation {
+                kind: "process".into(),
+                value: format!("{ppid}:{created_ms}"),
+                source: "hc:program_pid_created".into(),
             });
         }
     }
@@ -1532,5 +1780,319 @@ mod tests {
         let spawn_err = missing_adapter.deliver(&target, &envl).unwrap_err();
         assert_eq!(spawn_err.code, ErrorCode::HostUnavailable);
         assert_eq!(spawn_err.delivery, Some(DeliveryCertainty::Failed));
+    }
+
+    #[test]
+    fn f6_hc_deliver_final_check_rejects_replaced_incarnation_and_kind_with_zero_sends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let get_json_file = dir.path().join("get.json");
+        let send_log = dir.path().join("send.log");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  get)
+    cat '{}'
+    ;;
+  send)
+    printf '%s\n' "$*" >> '{}'
+    printf '{{"started":true}}\n'
+    ;;
+esac
+"#,
+            get_json_file.display(),
+            send_log.display(),
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let session = adapter.resolve_session(None).unwrap();
+        let target = VerifiedInstance {
+            instance_id: "inst_target".into(),
+            session,
+            pane_id: "t2".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "terminal".into(),
+                value: "124:1000".into(),
+                source: "hc:terminal_pid_created".into(),
+            },
+        };
+        let envl = Envelope {
+            marker: "[pat&mat ask a1]".into(),
+            text: "hello".into(),
+            seq_before: None,
+            target_label: "c1".into(),
+        };
+
+        // 1. Replaced incarnation (still live + reported + delivery_eligible=true, same kind="claude",
+        //    different pid/created_ms) -> MUST fail with StaleInstance and ZERO hc send calls!
+        std::fs::write(
+            &get_json_file,
+            r#"{"address":"t2","state":"live","reported":true,"pid":999,"created_ms":2000,"foreground":{"name":"claude"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"c1"}}"#,
+        )
+        .unwrap();
+        let err_inc = adapter.deliver(&target, &envl).unwrap_err();
+        assert_eq!(err_inc.code, ErrorCode::StaleInstance);
+        assert_eq!(err_inc.delivery, Some(DeliveryCertainty::Failed));
+
+        // 2. Replaced kind (same pid/created_ms, delivery_eligible=true, but kind changed to codex)
+        //    -> MUST fail with StaleInstance and ZERO hc send calls!
+        std::fs::write(
+            &get_json_file,
+            r#"{"address":"t2","state":"live","reported":true,"pid":124,"created_ms":1000,"foreground":{"name":"codex"},"status":{"app":"codex","state":"idle"},"labels":{"patmat.name":"c1"}}"#,
+        )
+        .unwrap();
+        let err_kind = adapter.deliver(&target, &envl).unwrap_err();
+        assert_eq!(err_kind.code, ErrorCode::StaleInstance);
+        assert_eq!(err_kind.delivery, Some(DeliveryCertainty::Failed));
+
+        // 3. Reverted to shell or reused by unmanaged node with stale reported+status.app
+        //    -> MUST fail with StaleInstance and ZERO hc send calls!
+        for stale_term in [
+            r#"{"address":"t2","state":"live","reported":true,"pid":124,"created_ms":1000,"foreground":{"name":"zsh"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"c1"}}"#,
+            r#"{"address":"t2","state":"live","reported":true,"pid":124,"created_ms":1000,"foreground":{"name":"node"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"c1"}}"#,
+        ] {
+            std::fs::write(&get_json_file, stale_term).unwrap();
+            let err_stale = adapter.deliver(&target, &envl).unwrap_err();
+            assert_eq!(err_stale.code, ErrorCode::StaleInstance);
+            assert_eq!(err_stale.delivery, Some(DeliveryCertainty::Failed));
+        }
+
+        // 4. Non-reporting listed agent (`kimi`) -> CapabilityUnverified and ZERO hc send calls!
+        std::fs::write(
+            &get_json_file,
+            r#"{"address":"t2","state":"live","reported":false,"pid":124,"created_ms":1000,"foreground":{"name":"kimi"},"status":null,"labels":{"patmat.name":"c1"}}"#,
+        )
+        .unwrap();
+        let err_cap = adapter.deliver(&target, &envl).unwrap_err();
+        assert_eq!(err_cap.code, ErrorCode::CapabilityUnverified);
+        assert_eq!(err_cap.delivery, Some(DeliveryCertainty::Failed));
+
+        assert!(
+            !send_log.exists(),
+            "ZERO hc send calls permitted when final check detects replacement or ineligibility"
+        );
+
+        // 5. Exact matching kind & incarnation succeeds with exactly 1 hc send call.
+        std::fs::write(
+            &get_json_file,
+            r#"{"address":"t2","state":"live","reported":true,"pid":124,"created_ms":1000,"foreground":{"name":"claude"},"status":{"app":"claude","state":"idle"},"labels":{"patmat.name":"c1"}}"#,
+        )
+        .unwrap();
+        let ok = adapter.deliver(&target, &envl).unwrap();
+        assert_eq!(
+            ok.classification.delivery,
+            patmat_core::evidence::DeliveryState::Delivered
+        );
+        let sends = std::fs::read_to_string(&send_log).unwrap();
+        assert_eq!(sends.lines().count(), 1);
+    }
+
+    #[test]
+    fn p1_hc_stale_reported_and_status_app_rejects_reused_terminal_node_and_dsh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let now = 1_700_000_000_000i64;
+        // Reused terminal: old claude exited leaving stale reported=true + status.app="claude",
+        // now running unmanaged `node` (e.g. `node /opt/homebrew/bin/dsh`).
+        let reused_node = json!({
+            "address": "t1", "name": "t1", "state": "live", "reported": true, "turn": 3,
+            "pid": 5001, "created_ms": 1700000001000u64,
+            "program": {"name": "zsh", "pid": 5001},
+            "foreground": {"name": "node", "argv": ["node", "/opt/homebrew/bin/dsh", "--profile", "acp"]},
+            "status": {"app": "claude", "state": "idle"},
+            "labels": {"patmat.name": "app"}
+        });
+        let a_node = normalize_hc_terminal(&reused_node, now).unwrap();
+        assert!(!a_node.listed && !a_node.identity_verified && !a_node.delivery_eligible);
+        assert!(a_node.incarnation.is_none());
+        assert_eq!(
+            a_node.kind, "node",
+            "stale status.app must not misidentify node as claude"
+        );
+        assert_eq!(a_node.status, "unknown");
+
+        // Reused terminal running unmanaged `dsh` directly (both with stale status.app="codex"
+        // and self-matching status.app="dsh").
+        for stale_app in ["codex", "dsh"] {
+            let reused_dsh = json!({
+                "address": "t2", "name": "t2", "state": "live", "reported": true, "turn": 2,
+                "pid": 5002, "created_ms": 1700000002000u64,
+                "foreground": {"name": "dsh"},
+                "status": {"app": stale_app, "state": "idle"},
+                "labels": {"patmat.name": "dsh-dev"}
+            });
+            let a_dsh = normalize_hc_terminal(&reused_dsh, now).unwrap();
+            assert!(!a_dsh.listed && !a_dsh.identity_verified && !a_dsh.delivery_eligible);
+            assert!(a_dsh.incarnation.is_none());
+            assert_eq!(a_dsh.kind, "dsh");
+            assert_eq!(a_dsh.status, "unknown");
+        }
+
+        // Reused terminal running unreported `kimi` after old `claude` exited leaving stale
+        // reported=true + status={"app":"claude","state":"idle"}: MUST list read-only as `kimi`
+        // (`delivery_eligible=false`, `status="unknown"`), NEVER as delivery-eligible `claude`!
+        let reused_kimi = json!({
+            "address": "t3", "name": "t3", "state": "live", "reported": true, "turn": 5,
+            "pid": 5003, "created_ms": 1700000003000u64,
+            "program": {"name": "zsh", "pid": 5003},
+            "foreground": {"name": "kimi"},
+            "status": {"app": "claude", "state": "idle"},
+            "labels": {"patmat.name": "app"}
+        });
+        let a_kimi = normalize_hc_terminal(&reused_kimi, now).unwrap();
+        assert!(a_kimi.listed && a_kimi.identity_verified && !a_kimi.delivery_eligible);
+        assert_eq!(a_kimi.kind, "kimi");
+        assert_eq!(a_kimi.status, "unknown");
+
+        // `identify_caller` MUST also reject reused terminals running `node`, `dsh`, or a `node`
+        // program spawning a transient `bash` wrapper even when stale `reported=true` is present!
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let get_json_file = dir.path().join("get.json");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = get ]; then cat '{}'; fi\n",
+            get_json_file.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let my_pid = std::process::id();
+
+        let node_transient_shell = json!({
+            "address": "t4", "state": "live", "reported": true, "pid": my_pid,
+            "program": {"name": "node", "pid": my_pid},
+            "foreground": {"name": "bash", "pid": my_pid},
+            "status": {"app": "claude", "state": "idle"},
+            "labels": {"patmat.name": "app"}
+        });
+        for term in [reused_node, node_transient_shell] {
+            let addr = term["address"].as_str().unwrap().to_string();
+            std::fs::write(&get_json_file, term.to_string()).unwrap();
+            let claims = CallerClaims {
+                host: Some(HostKind::Hc),
+                pane_id: Some(addr),
+                ..CallerClaims::default()
+            };
+            let err = adapter
+                .identify_caller(&claims, Some(my_pid), now)
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::IdentityUnverified,
+                "stale reported=true must NOT authorize unmanaged node caller: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_hc_roster_snapshot_distinguishes_transient_shell_from_confirmed_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let my_pid = std::process::id();
+        let (my_start_us, _) = process_start_time_and_ppid(my_pid as i32)
+            .expect("current test process must have kernel start time on macOS");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let list_json = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t_live_agent",
+                        "state": "live",
+                        "reported": true,
+                        "program": {"name": "codex", "pid": my_pid},
+                        "foreground": {"name": "codex"},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "live-cx"}
+                    },
+                    {
+                        "address": "t_transient_shell",
+                        "state": "live",
+                        "reported": true,
+                        "program": {"name": "codex", "pid": my_pid},
+                        "foreground": {"name": "zsh", "pid": my_pid},
+                        "status": {"app": "codex", "state": "working"},
+                        "labels": {"patmat.name": "busy-cx"}
+                    },
+                    {
+                        "address": "t_exited",
+                        "state": "exited",
+                        "reported": true,
+                        "program": {"name": "codex", "pid": my_pid},
+                        "foreground": {"name": "zsh", "pid": my_pid},
+                        "status": {"app": "codex", "state": "idle"},
+                        "labels": {"patmat.name": "gone-cx"}
+                    },
+                    {
+                        "address": "t_dead_shell_program",
+                        "state": "live",
+                        "reported": false,
+                        "program": {"name": "zsh", "pid": 999998},
+                        "foreground": {"name": "zsh", "pid": 999999},
+                        "status": null,
+                        "labels": {"patmat.name": "dead-sh"}
+                    }
+                ]
+            }
+        });
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = connect ]; then cat >/dev/null; printf '%s\\n' '{}'; fi\n",
+            list_json
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let snap = adapter.roster_snapshot(&session, 0).unwrap();
+
+        // Only `t_live_agent` is listed on the ordinary roster, and its incarnation uses the
+        // original `program.pid` (`{my_pid}:{my_start_us}`) even when `foreground.pid` is absent!
+        assert_eq!(snap.agents.len(), 1);
+        assert_eq!(snap.agents[0].pane_id, "t_live_agent");
+        assert_eq!(
+            snap.agents[0].incarnation.as_ref().unwrap().value,
+            format!("{my_pid}:{my_start_us}")
+        );
+
+        // `t_transient_shell` is unlisted (not deliverable into zsh) but preserved in
+        // `transient_live` with the exact original `{my_pid}:{my_start_us}` process identity!
+        // `t_exited` and `t_dead_shell_program` are NOT in `transient_live`!
+        assert_eq!(snap.transient_live.len(), 1);
+        assert_eq!(snap.transient_live[0].pane_id, "t_transient_shell");
+        assert_eq!(snap.transient_live[0].kind.as_deref(), Some("codex"));
+        assert_eq!(
+            snap.transient_live[0].incarnation.as_ref().unwrap().value,
+            format!("{my_pid}:{my_start_us}")
+        );
     }
 }

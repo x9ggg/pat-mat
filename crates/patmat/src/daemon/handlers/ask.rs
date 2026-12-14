@@ -15,9 +15,11 @@ use patmat_core::envelope::{
 };
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, ExecutionState};
-use patmat_core::identity::HostKind;
+use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
-use patmat_host::{CardPatch, Envelope, HostAddress, VerifiedInstance};
+use patmat_host::{
+    CardPatch, Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
+};
 use patmat_proto::{
     AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, RequestRecord,
     RpcError, rpc_code,
@@ -26,8 +28,199 @@ use patmat_store::{AskAdmission, InstanceRecord, NewAskParams, OperationReservat
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::who::collect_transient_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
+
+/// Extract the verified native `herdr:codex` session UUID when present on a raw `herdr` agent JSON.
+fn herdr_codex_native_session_id(raw: &Value) -> Option<&str> {
+    if raw.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    let sess = raw.get("agent_session")?.as_object()?;
+    if sess.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    if sess.get("source").and_then(Value::as_str) != Some("herdr:codex") {
+        return None;
+    }
+    if sess.get("kind").and_then(Value::as_str) != Some("id") {
+        return None;
+    }
+    sess.get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn check_codex_projection_conflicts<'a>(
+    agent: &'a HostAgent,
+    caller_pane: &str,
+    tid: &str,
+) -> Result<(&'a str, &'a str, &'a str), PatmatError> {
+    if let Some(native_sess) = herdr_codex_native_session_id(&agent.raw) {
+        if native_sess != tid {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "pane {caller_pane} reports native herdr:codex session {native_sess}, contradicting Codex thread {tid}"
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr")
+            .with_target(caller_pane));
+        }
+    }
+    let sid = agent
+        .raw
+        .get("tokens")
+        .and_then(|t| t.get("sid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !sid.is_empty() && sid != tid {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityAmbiguous,
+            format!(
+                "pane {caller_pane} is already claimed by Codex thread {sid}; refusing to overwrite with {tid}"
+            ),
+        )
+        .with_stage("identity")
+        .with_host("herdr")
+        .with_target(caller_pane));
+    }
+    let tname = agent
+        .raw
+        .get("tokens")
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let name = agent.name.as_deref().unwrap_or("");
+    Ok((sid, tname, name))
+}
+
+/// Shared Codex identity/sid projection helper reused by `ask`, `tell`, `reply`, `spawn`, and
+/// `dismiss` (F8; rulings Q12):
+/// - Applies ONLY to `HostKind::Herdr` + `caller_agent.kind == "codex"` + non-empty `thread_id`.
+/// - `hc` NEVER writes herdr metadata.
+/// - Verifies live native instance before projecting `sid` and `name`.
+/// - NEVER overwrites another thread's existing `tokens.sid` or contradicts a native `herdr:codex`
+///   `agent_session`.
+/// - Callers check/skip on idempotent replays so replayed operations never mutate the host card.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_codex_caller_identity(
+    adapter: &dyn HostAdapter,
+    host_kind: HostKind,
+    session: &WorkspaceSession,
+    caller_pane: &str,
+    caller_agent: HostAgent,
+    caller_inc: &Incarnation,
+    caller_claims: &CallerClaims,
+    now_ms: i64,
+) -> Result<HostAgent, PatmatError> {
+    if host_kind != HostKind::Herdr || !caller_agent.kind.eq_ignore_ascii_case("codex") {
+        return Ok(caller_agent);
+    }
+    let Some(tid) = caller_claims.thread_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(caller_agent);
+    };
+    if !caller_agent.identity_verified || caller_agent.incarnation.as_ref() != Some(caller_inc) {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            format!("caller Codex agent at {caller_pane} lacks verified incarnation evidence"),
+        )
+        .with_stage("identity")
+        .with_host("herdr")
+        .with_target(caller_pane));
+    }
+
+    let (cur_sid, cur_tname, cur_name) =
+        check_codex_projection_conflicts(&caller_agent, caller_pane, tid)?;
+    if !cur_name.is_empty() && cur_sid == tid && cur_tname == cur_name {
+        return Ok(caller_agent);
+    }
+
+    // Re-verify the live native instance on the host immediately before projecting `sid` & `name`.
+    let mut live = adapter
+        .inspect(
+            &HostAddress {
+                session: session.clone(),
+                pane_id: caller_pane.to_string(),
+            },
+            now_ms,
+        )
+        .map_err(|e| {
+            if e.code == ErrorCode::TargetNotFound {
+                PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "caller Codex pane {caller_pane} disappeared before identity projection"
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("herdr")
+                .with_target(caller_pane)
+            } else {
+                e
+            }
+        })?;
+    if !live.listed
+        || !live.identity_verified
+        || !live.kind.eq_ignore_ascii_case("codex")
+        || live.incarnation.as_ref() != Some(caller_inc)
+    {
+        return Err(PatmatError::new(
+            ErrorCode::StaleInstance,
+            format!("caller Codex pane {caller_pane} changed instance before identity projection"),
+        )
+        .with_stage("identity")
+        .with_host("herdr")
+        .with_target(caller_pane));
+    }
+
+    let (live_sid, live_tname, live_name) =
+        check_codex_projection_conflicts(&live, caller_pane, tid)?;
+    if !live_name.is_empty() && live_sid == tid && live_tname == live_name {
+        return Ok(live);
+    }
+
+    let temp_verified = VerifiedInstance {
+        instance_id: String::new(),
+        session: session.clone(),
+        pane_id: caller_pane.to_string(),
+        kind: live.kind.clone(),
+        incarnation: caller_inc.clone(),
+    };
+
+    if live_name.is_empty() {
+        let home = std::env::var("HOME").ok();
+        let cwd = live
+            .raw
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(caller_claims.cwd.as_deref());
+        let patch = CardPatch {
+            current_name: None,
+            auto_name_candidates: auto_name_candidates(cwd, home.as_deref(), &live.kind),
+            codex_thread_id: Some(tid.to_string()),
+            now_ms,
+            ..CardPatch::default()
+        };
+        adapter.update_card(&temp_verified, &patch)
+    } else {
+        let live_name_owned = live_name.to_string();
+        adapter.claim_codex_thread(&temp_verified, tid, &live_name_owned)?;
+        if let Some(obj) = live.raw.as_object_mut() {
+            let tokens = obj
+                .entry("tokens")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(tok_map) = tokens.as_object_mut() {
+                tok_map.insert("sid".into(), Value::String(tid.to_string()));
+                tok_map.insert("name".into(), Value::String(live_name_owned));
+            }
+        }
+        Ok(live)
+    }
+}
 
 /// Determine whether an `Err(PatmatError)` returned by `dsh::deliver_or_host` is a definitive
 /// pre-dispatch refusal (`DeliveryState::Failed`) vs uncertain (`DeliveryState::Unknown`).
@@ -159,58 +352,24 @@ pub fn handle_ask(
         ));
     };
 
-    // 3. Codex thread initial claim projection on herdr when needed (rulings Q12 L1165).
-    if host_kind == HostKind::Herdr {
-        if let Some(tid) = parsed.caller.thread_id.as_deref().filter(|s| !s.is_empty()) {
-            let cur_sid = caller_agent
-                .raw
-                .get("tokens")
-                .and_then(|t| t.get("sid"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cur_tname = caller_agent
-                .raw
-                .get("tokens")
-                .and_then(|t| t.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cur_name = caller_agent.name.as_deref().unwrap_or("");
-            if cur_name.is_empty() || cur_sid != tid || cur_tname != cur_name {
-                let home = std::env::var("HOME").ok();
-                let cwd = caller_agent
-                    .raw
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .or(parsed.caller.cwd.as_deref());
-                let temp_verified = VerifiedInstance {
-                    instance_id: String::new(),
-                    session: caller.session.clone(),
-                    pane_id: caller_pane.clone(),
-                    kind: caller_agent.kind.clone(),
-                    incarnation: caller_inc.clone(),
-                };
-                if cur_name.is_empty() {
-                    let patch = CardPatch {
-                        current_name: None,
-                        auto_name_candidates: auto_name_candidates(
-                            cwd,
-                            home.as_deref(),
-                            &caller_agent.kind,
-                        ),
-                        codex_thread_id: Some(tid.to_string()),
-                        now_ms: now,
-                        ..CardPatch::default()
-                    };
-                    caller_agent = adapter
-                        .update_card(&temp_verified, &patch)
-                        .map_err(|e| RpcError::application(&e))?;
-                } else {
-                    adapter
-                        .claim_codex_thread(&temp_verified, tid, cur_name)
-                        .map_err(|e| RpcError::application(&e))?;
-                }
-            }
-        }
+    // 3. Codex thread initial claim projection on herdr when needed (F8; rulings Q12 L1165).
+    //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
+    let op_already_recorded = {
+        let store = state.store();
+        store.get_operation(op_id).ok().flatten().is_some()
+    };
+    if !op_already_recorded {
+        caller_agent = project_codex_caller_identity(
+            adapter,
+            host_kind,
+            &caller.session,
+            &caller_pane,
+            caller_agent,
+            &caller_inc,
+            &parsed.caller,
+            now,
+        )
+        .map_err(|e| RpcError::application(&e))?;
     }
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
@@ -226,10 +385,10 @@ pub fn handle_ask(
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let host_roster = adapter
-            .roster(&caller.session, now)
+        let snapshot = adapter
+            .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let roster = dsh::augment_roster(state, &caller.session, host_roster);
+        let roster = dsh::augment_roster(state, &caller.session, snapshot.agents);
         if let Some(fresh_caller) = roster.iter().find(|a| a.pane_id == caller_pane) {
             if fresh_caller.kind != caller_agent.kind
                 || fresh_caller.incarnation.as_ref() != Some(&caller_inc)
@@ -269,7 +428,18 @@ pub fn handle_ask(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        let preserved_panes = collect_transient_live_panes(
+            &store,
+            &sess_rec.session_id,
+            &roster,
+            &snapshot.transient_live,
+        );
         let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        for p in &preserved_panes {
+            if !live_panes.contains(&p.as_str()) {
+                live_panes.push(p.as_str());
+            }
+        }
         if !live_panes.contains(&caller_pane.as_str()) {
             live_panes.push(caller_pane.as_str());
         }
@@ -418,6 +588,30 @@ pub fn handle_ask(
     // 7. Serialize deliveries targeting the same instance (never hold SQLite tx across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
+    //     this target instance before we waited on `_target_guard`.
+    {
+        let store = state.store();
+        let still_live = store
+            .get_instance(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some_and(|rec| rec.ended_at.is_none());
+        if !still_live {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "{} (pane {}) is no longer live; the message was not delivered.",
+                        parsed.args.to, target_host_agent.pane_id
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to),
+            ));
+        }
+    }
 
     // 8. Re-inspect target live immediately before Transaction A (catch replacement/exit/blocked).
     let target_addr = HostAddress {
@@ -850,4 +1044,218 @@ fn replay_ask_outcome(
         err = err.with_request_id(rid);
     }
     Err(RpcError::application(&err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use patmat_host::{CallerEvidence, HostResult};
+    use serde_json::json;
+
+    struct SpyAdapter {
+        inspect_agent: HostAgent,
+        writes: AtomicUsize,
+    }
+
+    impl HostAdapter for SpyAdapter {
+        fn host_kind(&self) -> HostKind {
+            HostKind::Herdr
+        }
+        fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>> {
+            Ok(Vec::new())
+        }
+        fn roster(&self, _session: &WorkspaceSession, _now_ms: i64) -> HostResult<Vec<HostAgent>> {
+            Ok(Vec::new())
+        }
+        fn inspect(&self, _target: &HostAddress, _now_ms: i64) -> HostResult<HostAgent> {
+            Ok(self.inspect_agent.clone())
+        }
+        fn identify_caller(
+            &self,
+            _claims: &CallerClaims,
+            _peer_pid: Option<u32>,
+            _now_ms: i64,
+        ) -> HostResult<CallerEvidence> {
+            unreachable!()
+        }
+        fn update_card(
+            &self,
+            _target: &VerifiedInstance,
+            _card: &CardPatch,
+        ) -> HostResult<HostAgent> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(self.inspect_agent.clone())
+        }
+        fn claim_codex_thread(
+            &self,
+            _target: &VerifiedInstance,
+            _thread_id: &str,
+            _full_name: &str,
+        ) -> HostResult<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn mk_codex_agent(
+        name: Option<&str>,
+        inc_val: &str,
+        sid: Option<&str>,
+        native: &str,
+    ) -> HostAgent {
+        let mut tokens = serde_json::Map::new();
+        if let Some(s) = sid {
+            tokens.insert("sid".into(), json!(s));
+        }
+        if let Some(n) = name {
+            tokens.insert("name".into(), json!(n));
+        }
+        HostAgent {
+            pane_id: "w1:p1".into(),
+            name: name.map(str::to_string),
+            kind: "codex".into(),
+            status: "working".into(),
+            incarnation: Some(Incarnation {
+                kind: "host_session".into(),
+                value: inc_val.into(),
+                source: "herdr:codex".into(),
+            }),
+            listed: true,
+            identity_verified: true,
+            delivery_eligible: true,
+            raw: json!({
+                "pane_id": "w1:p1",
+                "name": name,
+                "agent": "codex",
+                "agent_status": "working",
+                "agent_session": {
+                    "agent": "codex",
+                    "source": "herdr:codex",
+                    "kind": "id",
+                    "value": native,
+                },
+                "tokens": Value::Object(tokens),
+            }),
+        }
+    }
+
+    #[test]
+    fn f8_project_codex_never_overwrites_other_thread_sid_and_verifies_live_instance() {
+        let ws = WorkspaceSession {
+            host: HostKind::Herdr,
+            session_name: "default".into(),
+            endpoint: "/tmp/h.sock".into(),
+            host_generation: "gen1".into(),
+        };
+        let inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:t1:uuid-owner".into(),
+            source: "herdr:codex".into(),
+        };
+        let intruder_claims = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            thread_id: Some("uuid-intruder".into()),
+            ..CallerClaims::default()
+        };
+
+        // 1. Existing `tokens.sid` belonging to another thread -> rejected with 0 host writes!
+        let caller_other_sid = mk_codex_agent(
+            Some("cx"),
+            "v1:t1:uuid-owner",
+            Some("uuid-owner"),
+            "uuid-owner",
+        );
+        let spy = SpyAdapter {
+            inspect_agent: caller_other_sid.clone(),
+            writes: AtomicUsize::new(0),
+        };
+        let err = project_codex_caller_identity(
+            &spy,
+            HostKind::Herdr,
+            &ws,
+            "w1:p1",
+            caller_other_sid,
+            &inc,
+            &intruder_claims,
+            1000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IdentityAmbiguous);
+        assert_eq!(spy.writes.load(Ordering::SeqCst), 0);
+
+        // 2. TOCTOU race: caller looked unclaimed, but live `inspect` now holds another thread's `sid`
+        //    -> rejected with 0 host writes!
+        let caller_unclaimed =
+            mk_codex_agent(Some("cx"), "v1:t1:uuid-intruder", None, "uuid-intruder");
+        let live_claimed_by_other = mk_codex_agent(
+            Some("cx"),
+            "v1:t1:uuid-intruder",
+            Some("uuid-other"),
+            "uuid-intruder",
+        );
+        let inc_intruder = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:t1:uuid-intruder".into(),
+            source: "herdr:codex".into(),
+        };
+        let spy_race = SpyAdapter {
+            inspect_agent: live_claimed_by_other,
+            writes: AtomicUsize::new(0),
+        };
+        let err_race = project_codex_caller_identity(
+            &spy_race,
+            HostKind::Herdr,
+            &ws,
+            "w1:p1",
+            caller_unclaimed.clone(),
+            &inc_intruder,
+            &intruder_claims,
+            1000,
+        )
+        .unwrap_err();
+        assert_eq!(err_race.code, ErrorCode::IdentityAmbiguous);
+        assert_eq!(spy_race.writes.load(Ordering::SeqCst), 0);
+
+        // 3. Live `inspect` detects replaced instance before projection -> StaleInstance, 0 writes!
+        let live_replaced =
+            mk_codex_agent(Some("cx"), "v1:t1:uuid-replaced", None, "uuid-replaced");
+        let spy_stale = SpyAdapter {
+            inspect_agent: live_replaced,
+            writes: AtomicUsize::new(0),
+        };
+        let err_stale = project_codex_caller_identity(
+            &spy_stale,
+            HostKind::Herdr,
+            &ws,
+            "w1:p1",
+            caller_unclaimed.clone(),
+            &inc_intruder,
+            &intruder_claims,
+            1000,
+        )
+        .unwrap_err();
+        assert_eq!(err_stale.code, ErrorCode::StaleInstance);
+        assert_eq!(spy_stale.writes.load(Ordering::SeqCst), 0);
+
+        // 4. `HostKind::Hc` is strictly a no-op with 0 host writes!
+        let spy_hc = SpyAdapter {
+            inspect_agent: caller_unclaimed.clone(),
+            writes: AtomicUsize::new(0),
+        };
+        let _ = project_codex_caller_identity(
+            &spy_hc,
+            HostKind::Hc,
+            &ws,
+            "t1",
+            caller_unclaimed,
+            &inc_intruder,
+            &intruder_claims,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(spy_hc.writes.load(Ordering::SeqCst), 0);
+    }
 }

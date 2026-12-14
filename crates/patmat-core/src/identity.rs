@@ -49,6 +49,14 @@ pub const RECOGNIZABLE_AGENT_ALIASES: &[(&str, &str)] = &[
     ("antigravity-cli", "agy"),
 ];
 
+/// Generic runtimes, interpreters, editors, and unmanaged CLIs that must never be classified as
+/// coding agents on `hc` via stale `reported=true` or self-matching `status.app` (excludes `dsh`
+/// per Q25; managed `dsh` uses dedicated daemon ACP bindings).
+pub const EXCLUDED_NON_AGENT_NAMES: &[&str] = &[
+    "dsh", "node", "nodejs", "bun", "deno", "python", "python3", "ruby", "perl", "java", "vim",
+    "nvim", "vi", "nano", "less", "more", "cat", "git", "cargo", "make", "ssh", "tmux", "screen",
+];
+
 /// Normalize a host process name: basename, strip one leading `-`, ASCII lowercase.
 /// No argv parsing, no version/wrapper stripping.
 pub fn normalize_process_name(raw: &str) -> String {
@@ -63,6 +71,12 @@ pub fn is_shell_name(raw: &str) -> bool {
     SHELL_NAMES.contains(&norm.as_str())
 }
 
+/// True when `raw` normalizes to an excluded non-agent runtime/tool or unmanaged `dsh`.
+pub fn is_excluded_non_agent_name(raw: &str) -> bool {
+    let norm = normalize_process_name(raw);
+    EXCLUDED_NON_AGENT_NAMES.contains(&norm.as_str())
+}
+
 /// Returns the canonical agent kind if `raw` is an exact match for a known agent name or alias.
 pub fn recognize_agent_name(raw: &str) -> Option<&'static str> {
     let norm = normalize_process_name(raw);
@@ -73,6 +87,50 @@ pub fn recognize_agent_name(raw: &str) -> Option<&'static str> {
         .iter()
         .find(|&&(alias, _)| alias == norm)
         .map(|&(_, canonical)| canonical)
+}
+
+/// Canonicalize a `status.app` identifier for corroboration against live process names.
+fn canonical_status_app_name(raw: &str) -> String {
+    let norm = normalize_process_name(raw.trim());
+    let hyphenated = norm.replace('_', "-");
+    recognize_agent_name(&hyphenated)
+        .map(str::to_string)
+        .unwrap_or(norm)
+}
+
+/// Verify whether a live `hc` terminal process corroborates `reported == true` and optional
+/// `status.app`, rejecting stale `reported=true` / stale `status.app` left behind after an old
+/// agent exits and the terminal is reused for an unmanaged process (e.g. `node`, `dsh`, `python3`)
+/// or a different agent.
+pub fn corroborated_reported_agent_kind(
+    proc_name: &str,
+    status_app: Option<&str>,
+) -> Option<String> {
+    if proc_name.is_empty() || is_shell_name(proc_name) || is_excluded_non_agent_name(proc_name) {
+        return None;
+    }
+
+    let norm_proc = normalize_process_name(proc_name);
+    let recognized_proc = recognize_agent_name(proc_name);
+    let canonical_proc = recognized_proc
+        .map(str::to_string)
+        .unwrap_or_else(|| norm_proc.clone());
+
+    if let Some(raw_app) = status_app.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_shell_name(raw_app) || is_excluded_non_agent_name(raw_app) {
+            return None;
+        }
+        let canonical_app = canonical_status_app_name(raw_app);
+        if is_shell_name(&canonical_app) || is_excluded_non_agent_name(&canonical_app) {
+            return None;
+        }
+        if canonical_proc == canonical_app {
+            return Some(canonical_proc);
+        }
+        return None;
+    }
+
+    recognized_proc.map(str::to_string)
 }
 
 /// Separate classification dimensions for a host terminal/agent (board #25 Q1).
@@ -88,18 +146,43 @@ pub struct HcTerminalClassification {
 /// Precedence:
 /// 1. Only `state == "live"` can ever be listed or delivery-eligible.
 /// 2. Process name is `foreground.name` if non-empty, else `program.name` if non-empty, else `""`.
-/// 3. Shell exclusion runs FIRST: any shell foreground/program excludes the terminal even if
-///    `reported == true` or `patmat.name` exists.
-/// 4. Path 1 (`reported == true`): listed and eligible (unless status contradicts, e.g. missing).
-/// 5. Path 2 (`reported == false`): listed ONLY for read-only discovery when `patmat.name` is
-///    non-empty AND normalized process name is an exact known agent name or alias;
-///    `delivery_eligible` remains `false`.
+/// 3. Live non-shell, non-excluded process evidence is required FIRST: empty process names,
+///    shells, generic runtimes (`node`, `python3`, etc.), and unmanaged `dsh` are ALWAYS excluded
+///    even if stale `reported == true`, stale `status.app`, or `patmat.name` exists.
+/// 4. Path 1 (`reported == true`): listed and delivery-eligible ONLY when live process identity
+///    corroborates `status.app` (or is a recognized coding agent when `status.app` is absent).
+/// 5. Path 2 (`reported == false` or uncorroborated stale `reported == true`): listed ONLY for
+///    read-only discovery when `patmat.name` is non-empty AND normalized process name is an exact
+///    known agent name or alias; `delivery_eligible` remains `false`.
 pub fn classify_hc_terminal(
     state: &str,
     reported: bool,
     foreground_name: Option<&str>,
     program_name: Option<&str>,
     patmat_name: Option<&str>,
+    has_incarnation: bool,
+) -> HcTerminalClassification {
+    classify_hc_terminal_with_status(
+        state,
+        reported,
+        foreground_name,
+        program_name,
+        patmat_name,
+        None,
+        has_incarnation,
+    )
+}
+
+/// Status-aware variant of [`classify_hc_terminal`] that also checks `status.app` corroboration
+/// against the live process so stale `reported=true` + stale `status.app` left behind in a reused
+/// terminal cannot misidentify an unmanaged process or a different agent.
+pub fn classify_hc_terminal_with_status(
+    state: &str,
+    reported: bool,
+    foreground_name: Option<&str>,
+    program_name: Option<&str>,
+    patmat_name: Option<&str>,
+    status_app: Option<&str>,
     has_incarnation: bool,
 ) -> HcTerminalClassification {
     let none = HcTerminalClassification {
@@ -116,12 +199,12 @@ pub fn classify_hc_terminal(
         .or_else(|| program_name.filter(|s| !s.is_empty()))
         .unwrap_or("");
 
-    // Shell exclusion FIRST, even when reported=true or patmat.name is set.
-    if !proc_name.is_empty() && is_shell_name(proc_name) {
+    // Require live non-shell, non-excluded process evidence FIRST, even when reported=true or patmat.name is set.
+    if proc_name.is_empty() || is_shell_name(proc_name) || is_excluded_non_agent_name(proc_name) {
         return none;
     }
 
-    if reported {
+    if reported && corroborated_reported_agent_kind(proc_name, status_app).is_some() {
         return HcTerminalClassification {
             listed: true,
             identity_verified: has_incarnation,
@@ -130,11 +213,11 @@ pub fn classify_hc_terminal(
     }
 
     let has_label = patmat_name.is_some_and(|s| !s.is_empty());
-    if has_label && !proc_name.is_empty() && recognize_agent_name(proc_name).is_some() {
+    if has_label && recognize_agent_name(proc_name).is_some() {
         return HcTerminalClassification {
             listed: true,
             identity_verified: has_incarnation,
-            // Read-only discovery only; label + process name alone never authorizes `hc send`.
+            // Read-only discovery only; label + process name (or stale reported) never authorizes `hc send`.
             delivery_eligible: false,
         };
     }
@@ -341,9 +424,28 @@ mod tests {
             }
         );
 
-        // Reported=true without patmat.name and non-allowlist program is still listed
-        let c = classify_hc_terminal("live", true, Some("custom-reporter"), None, None, false);
-        assert!(c.listed && c.delivery_eligible && !c.identity_verified);
+        // Reported=true without patmat.name for a custom reporter requires matching status.app;
+        // without status.app corroboration, unrecognized processes fail closed!
+        let c_uncorroborated =
+            classify_hc_terminal("live", true, Some("custom-reporter"), None, None, false);
+        assert!(
+            !c_uncorroborated.listed && !c_uncorroborated.delivery_eligible,
+            "unrecognized process with reported=true but no status.app must fail closed"
+        );
+        let c_corroborated = classify_hc_terminal_with_status(
+            "live",
+            true,
+            Some("custom-reporter"),
+            None,
+            None,
+            Some("custom-reporter"),
+            false,
+        );
+        assert!(
+            c_corroborated.listed
+                && c_corroborated.delivery_eligible
+                && !c_corroborated.identity_verified
+        );
 
         // Shell exclusion FIRST: even reported=true + patmat.name is excluded when foreground is a shell
         for shell in [
@@ -452,5 +554,124 @@ mod tests {
         assert!(!c.listed);
         let c = classify_hc_terminal("live", false, Some("kimi"), None, None, true);
         assert!(!c.listed);
+    }
+
+    #[test]
+    fn stale_reported_and_status_app_terminal_reuse_and_unmanaged_dsh_rejected() {
+        // Reused terminal after old `claude` exited leaves stale `reported=true`, stale
+        // `status.app="claude"`, and `patmat.name="app"`: unmanaged runtimes/CLIs MUST be excluded!
+        for unmanaged in [
+            "node",
+            "/opt/homebrew/bin/node",
+            "dsh",
+            "/opt/homebrew/bin/dsh",
+            "-DSH",
+            "python3",
+            "vim",
+            "cargo",
+            "custom-other",
+        ] {
+            let c = classify_hc_terminal_with_status(
+                "live",
+                true,
+                Some(unmanaged),
+                Some("zsh"),
+                Some("app"),
+                Some("claude"),
+                true,
+            );
+            assert!(
+                !c.listed && !c.identity_verified && !c.delivery_eligible,
+                "stale reported+status.app must NOT classify reused terminal running {unmanaged}"
+            );
+        }
+
+        // Unmanaged `dsh` and generic runtime `node` MUST remain excluded even if `status.app`
+        // matches their own name!
+        for (proc_name, app) in [("dsh", "dsh"), ("node", "node"), ("python3", "python3")] {
+            let c = classify_hc_terminal_with_status(
+                "live",
+                true,
+                Some(proc_name),
+                None,
+                Some("x"),
+                Some(app),
+                true,
+            );
+            assert!(
+                !c.listed && !c.identity_verified && !c.delivery_eligible,
+                "excluded process {proc_name} with status.app={app} must stay unlisted"
+            );
+        }
+
+        // Missing both foreground and program names must fail closed even with reported=true.
+        let empty_proc = classify_hc_terminal_with_status(
+            "live",
+            true,
+            None,
+            None,
+            Some("app"),
+            Some("claude"),
+            true,
+        );
+        assert!(!empty_proc.listed && !empty_proc.delivery_eligible);
+
+        // Reused terminal running unreported `kimi` with stale `reported=true, status.app="claude"`:
+        // MUST downgrade to read-only discovery (`delivery_eligible=false`) when labeled, and NOT
+        // inherit stale `delivery_eligible=true` from dead `claude`!
+        let reused_kimi_labeled = classify_hc_terminal_with_status(
+            "live",
+            true,
+            Some("kimi"),
+            Some("zsh"),
+            Some("app"),
+            Some("claude"),
+            true,
+        );
+        assert_eq!(
+            reused_kimi_labeled,
+            HcTerminalClassification {
+                listed: true,
+                identity_verified: true,
+                delivery_eligible: false,
+            }
+        );
+        let reused_kimi_unlabeled = classify_hc_terminal_with_status(
+            "live",
+            true,
+            Some("kimi"),
+            Some("zsh"),
+            None,
+            Some("claude"),
+            true,
+        );
+        assert!(!reused_kimi_unlabeled.listed && !reused_kimi_unlabeled.delivery_eligible);
+
+        // Corroborated alias matches remain listed & delivery-eligible.
+        for (proc_name, app) in [
+            ("claude-code", "claude"),
+            ("claude", "claude_code"),
+            ("/opt/bin/antigravity-cli", "agy"),
+            ("agy", "antigravity_cli"),
+        ] {
+            let c = classify_hc_terminal_with_status(
+                "live",
+                true,
+                Some(proc_name),
+                None,
+                None,
+                Some(app),
+                true,
+            );
+            assert_eq!(
+                c,
+                HcTerminalClassification {
+                    listed: true,
+                    identity_verified: true,
+                    delivery_eligible: true,
+                },
+                "corroborated alias {proc_name} / {app} must remain eligible"
+            );
+        }
     }
 }
