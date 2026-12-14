@@ -289,6 +289,15 @@ case "${1:-}" in
         ;;
       prompt)
         target=$1 text=$2
+        if [ -f "$state/prompt_hold_nonce" ]; then
+          hold_nonce=$(cat "$state/prompt_hold_nonce")
+          if printf '%s' "$text" | grep -Fq "$hold_nonce"; then
+            : >"$state/prompt_hold_entered"
+            while [ ! -f "$state/prompt_hold_release" ]; do
+              sleep 0.02
+            done
+          fi
+        fi
         mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
         if [ "$mode" != blocked ] && [ "$mode" != rejected ]; then
           jq -cn --arg s "$sock" --arg p "$target" --arg t "$text" '{host:"herdr", socket:$s, pane:$p, text:$t}' >>"$state/deliveries"
@@ -2654,4 +2663,976 @@ fn mf18_ordinary_mcp_card_rejects_unknown_null_key_end_to_end() {
     );
     mcp.close_and_wait();
     sb.stop_daemon();
+}
+
+// ---------------------------------------------------------------------------
+// F7: Atomic pair/revoke consistency, crash recovery, concurrency & lock-wait
+//     admission recheck (`handle_ask_agent`)
+// ---------------------------------------------------------------------------
+
+fn sha256_vec(bytes: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).to_vec()
+}
+
+fn assert_credentials_dir_clean(state_dir: &Path, expected_token_files: &[&str]) {
+    let creds_dir = state_dir.join("credentials");
+    let mut found: Vec<String> = Vec::new();
+    if creds_dir.exists() {
+        for entry in fs::read_dir(&creds_dir).expect("read credentials dir") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp") && !name.ends_with(".prev"),
+                "insecure or stale credential leftover found: {name}"
+            );
+            let meta = fs::symlink_metadata(entry.path()).expect("lstat credential file");
+            assert!(
+                meta.file_type().is_file() && !meta.file_type().is_symlink(),
+                "credential entry {name} must be a regular non-symlink file"
+            );
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "credential file {name} must be mode 0600"
+            );
+            found.push(name);
+        }
+    }
+    found.sort();
+    let mut expected: Vec<String> = expected_token_files
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(
+        found,
+        expected,
+        "unexpected files in credentials dir {}",
+        creds_dir.display()
+    );
+}
+
+fn try_desktop_authorize(
+    socket_path: &Path,
+    client_id: &str,
+    credential: &str,
+) -> Result<(RawIpc, String, String), String> {
+    let mut ctrl = RawIpc::connect(socket_path, ClientKind::ManageMcp);
+    let resp = ctrl.call(
+        "manage_authorize",
+        json!({
+            "kind": "desktop_session",
+            "client_id": client_id,
+            "credential": credential
+        }),
+    );
+    if let Some(res) = resp.result {
+        let conn_id = res["connection_id"].as_str().unwrap().to_string();
+        let conv_id = res["conversation_id"].as_str().unwrap().to_string();
+        Ok((ctrl, conn_id, conv_id))
+    } else {
+        let code = resp
+            .error
+            .and_then(|e| e.data)
+            .and_then(|d| d.get("code").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "rpc_error".to_string());
+        Err(code)
+    }
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    path.exists()
+}
+
+fn seed_historical_answered_ask(sb: &Sandbox, sock_b: &str, answer_body: &str) -> String {
+    let ask_out = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/qa@w1:p3", "--json"],
+        &[],
+        "historical seed ask",
+    );
+    assert!(
+        ask_out.status.success(),
+        "historical seed ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+    let rep_out = sb.run_with_stdin(
+        &["reply", &ask_id, "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p3"),
+            ("HERDR_SOCKET_PATH", sock_b),
+        ],
+        answer_body,
+    );
+    assert!(
+        rep_out.status.success(),
+        "historical seed reply failed: {}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    ask_id
+}
+
+fn assert_historical_answer_intact(sb: &Sandbox, ask_id: &str, expected_body: &str) {
+    let res = sb.run_no_stdin(&["manage", "result", ask_id, "--json"], &[]);
+    assert!(
+        res.status.success(),
+        "manage result failed for historical ask {ask_id}: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(doc["data"]["answer"], "answered");
+    assert_eq!(doc["data"]["reply"]["body"], expected_body);
+}
+
+#[test]
+fn f7_pair_and_revoke_fault_injection_preserves_consistency_and_recovers_single_generation() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (_sock_a, sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop", "codex-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let codex_app = sb.create_mock_app("ChatGPT", "com.openai.codex", "2DC432GLL2");
+    let claude_app_str = claude_app.to_str().unwrap();
+    let codex_app_str = codex_app.to_str().unwrap();
+
+    // Seed a historical answered ask that must survive every fault/crash/recovery untouched.
+    let hist_ask_id = seed_historical_answered_ask(&sb, &sock_b, "HISTORICAL_ANSWER_F7");
+
+    // 1. Pair `claude-desktop` cleanly (generation 1, token T1).
+    let pair1 = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair1.status.success(),
+        "initial pair failed: {}",
+        String::from_utf8_lossy(&pair1.stderr)
+    );
+    let cred_path = sb.state_dir.join("credentials/claude-desktop.token");
+    let backup_path = sb.state_dir.join("credentials/.claude-desktop.prev");
+    let token_t1 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_eq!(token_t1.len(), 64);
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+
+    // Open a live desktop MCP session using T1 and verify it stays functional across ALL failed
+    // re-pair and revoke attempts (notifications only fire AFTER commit succeeds).
+    let mut mcp_live = sb.spawn_mcp(&["mcp", "--manage", "--client", "claude-desktop"], &[]);
+    mcp_live.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    }));
+    let _ = mcp_live.recv();
+    mcp_live.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    mcp_live.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    assert_eq!(
+        mcp_live.recv()["result"]["tools"].as_array().unwrap().len(),
+        3
+    );
+
+    // 2. Inject synchronous pair faults: temp-file creation, write/sync, publish rename, and real
+    //    SQLite commit failure after file replace. Every single one MUST roll back cleanly,
+    //    preserve T1 on disk (0600) with zero leftovers, and keep `mcp_live` working!
+    let fault_path = sb.state_dir.join("test_pair_fault.json");
+    let mut rpc_id = 10_i64;
+    for stage in [
+        "prepare_create",
+        "prepare_write_sync",
+        "publish_rename",
+        "db_commit",
+    ] {
+        fs::write(&fault_path, json!({ "fail_stage": stage }).to_string()).unwrap();
+        let out = sb.run_no_stdin(
+            &[
+                "manage",
+                "pair",
+                "claude-desktop",
+                "--app",
+                claude_app_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert!(
+            !out.status.success(),
+            "fault stage `{stage}` must fail manage pair"
+        );
+        let err_doc: Value = serde_json::from_slice(&out.stdout).expect("parse pair fault error");
+        assert_eq!(
+            err_doc["error"]["code"], "store_failure",
+            "fault stage `{stage}` expected store_failure, got {err_doc}"
+        );
+        assert_eq!(
+            fs::read_to_string(&cred_path).unwrap().trim(),
+            token_t1,
+            "fault stage `{stage}` must preserve old credential T1"
+        );
+        assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+
+        // Existing live MCP session MUST remain authorized and responsive!
+        rpc_id += 1;
+        mcp_live.send(&json!({ "jsonrpc": "2.0", "id": rpc_id, "method": "tools/list" }));
+        assert_eq!(
+            mcp_live.recv()["result"]["tools"].as_array().unwrap().len(),
+            3,
+            "fault stage `{stage}` must not break active desktop session"
+        );
+        rpc_id += 1;
+        mcp_live.send(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": { "name": "list_agents", "arguments": {} }
+        }));
+        let list_r = mcp_live.recv();
+        assert_eq!(
+            list_r["result"]["isError"], false,
+            "fault stage `{stage}` list_agents must still work: {list_r}"
+        );
+    }
+
+    // 3. Inject SQLite commit failure during `manage revoke`: `.token` was staged to `.prev`, then
+    //    DB commit fails -> daemon MUST restore `.token` (0600), leave DB un-revoked, leave zero
+    //    leftovers, and NOT disconnect `mcp_live`!
+    fs::write(
+        &fault_path,
+        json!({ "fail_stage": "revoke_db_commit" }).to_string(),
+    )
+    .unwrap();
+    let rev_fail = sb.run_no_stdin(&["manage", "revoke", "claude-desktop", "--json"], &[]);
+    assert!(
+        !rev_fail.status.success(),
+        "revoke_db_commit must fail manage revoke"
+    );
+    let rev_err: Value = serde_json::from_slice(&rev_fail.stdout).unwrap();
+    assert_eq!(rev_err["error"]["code"], "store_failure");
+    assert_eq!(fs::read_to_string(&cred_path).unwrap().trim(), token_t1);
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+    rpc_id += 1;
+    mcp_live.send(&json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "tools/call",
+        "params": { "name": "list_agents", "arguments": {} }
+    }));
+    assert_eq!(mcp_live.recv()["result"]["isError"], false);
+    mcp_live.close_and_wait();
+
+    // 4. Crash recovery #1: daemon crashes AFTER replacing `.token` with uncommitted T2 and BEFORE
+    //    SQLite commits (`crash_after_publish_before_commit`).
+    fs::write(
+        &fault_path,
+        json!({ "fail_stage": "crash_after_publish_before_commit" }).to_string(),
+    )
+    .unwrap();
+    let crash1 = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!crash1.status.success(), "crash1 pair must not succeed");
+    // Observe the torn crash window on disk BEFORE restarting daemon!
+    let torn_t2 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_ne!(
+        torn_t2, token_t1,
+        "crash1 must have replaced .token before crashing"
+    );
+    assert!(
+        backup_path.exists(),
+        "crash1 must have left .prev backup on disk"
+    );
+    assert_eq!(fs::read_to_string(&backup_path).unwrap().trim(), token_t1);
+
+    // Next command auto-restarts daemon -> `Store::open` reconciles disk against DB's committed T1!
+    let conns1 = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+    assert!(
+        conns1.status.success(),
+        "daemon restart after crash1 failed: {}",
+        String::from_utf8_lossy(&conns1.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&cred_path).unwrap().trim(),
+        token_t1,
+        "crash1 recovery must restore committed T1 from .prev"
+    );
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+    // Single-generation invariant: ONLY T1 authenticates; uncommitted T2 MUST be rejected!
+    assert!(
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t1).is_ok(),
+        "committed T1 must work after crash1 recovery"
+    );
+    assert_eq!(
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &torn_t2).err(),
+        Some("auth_denied".to_string()),
+        "uncommitted T2 must NEVER be accepted"
+    );
+
+    // 5. Crash recovery #2: daemon crashes AFTER SQLite commits T3 and BEFORE cleaning `.prev`
+    //    (`crash_after_commit_before_cleanup`).
+    fs::write(
+        &fault_path,
+        json!({ "fail_stage": "crash_after_commit_before_cleanup" }).to_string(),
+    )
+    .unwrap();
+    let crash2 = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!crash2.status.success(), "crash2 pair must exit on crash");
+    let token_t3 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_ne!(token_t3, token_t1);
+    assert!(
+        backup_path.exists(),
+        "crash2 must leave .prev before recovery"
+    );
+
+    // Next command auto-restarts daemon -> `Store::open` keeps committed T3 and deletes stale `.prev`!
+    assert!(
+        sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(&cred_path).unwrap().trim(),
+        token_t3,
+        "crash2 recovery must keep newly committed T3"
+    );
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+    // Single-generation invariant: ONLY T3 authenticates; superseded T1 MUST be rejected!
+    assert!(
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t3).is_ok(),
+        "committed T3 must work after crash2 recovery"
+    );
+    assert_eq!(
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t1).err(),
+        Some("auth_denied".to_string()),
+        "superseded T1 must NEVER be accepted after T3 commit"
+    );
+
+    // 6. Crash recovery #3: daemon crashes during `manage revoke` AFTER moving `.token -> .prev`
+    //    and BEFORE SQLite commits revocation (`revoke_crash_after_stage_before_commit`).
+    fs::write(
+        &fault_path,
+        json!({ "fail_stage": "revoke_crash_after_stage_before_commit" }).to_string(),
+    )
+    .unwrap();
+    let crash3 = sb.run_no_stdin(&["manage", "revoke", "claude-desktop", "--json"], &[]);
+    assert!(!crash3.status.success());
+    assert!(!cred_path.exists(), "crash3 staged .token away");
+    assert!(backup_path.exists(), "crash3 left .prev on disk");
+
+    assert!(
+        sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(&cred_path).unwrap().trim(),
+        token_t3,
+        "crash3 recovery must restore active T3 from .prev because revoke did not commit"
+    );
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+    assert!(try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t3).is_ok());
+
+    // 7. Symlink safety refusal: symlinked credential path MUST be rejected without following or
+    //    modifying target, and without leaving temporary files behind.
+    let outside_target = sb.home_dir.join("outside-secret-target.txt");
+    fs::write(&outside_target, "DO_NOT_OVERWRITE").unwrap();
+    let codex_link = sb.state_dir.join("credentials/codex-desktop.token");
+    std::os::unix::fs::symlink(&outside_target, &codex_link).unwrap();
+    let sym_pair = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "codex-desktop",
+            "--app",
+            codex_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(sym_pair.status.code(), Some(9));
+    assert_eq!(
+        fs::read_to_string(&outside_target).unwrap(),
+        "DO_NOT_OVERWRITE"
+    );
+    fs::remove_file(&codex_link).unwrap();
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+
+    // 8. Historical answer preserved across all faults & crash recoveries.
+    assert_historical_answer_intact(&sb, &hist_ask_id, "HISTORICAL_ANSWER_F7");
+    sb.stop_daemon();
+}
+
+#[test]
+fn f7_concurrent_pair_pair_and_pair_revoke_serialize_consistently() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (_sock_a, sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let claude_app_str = claude_app.to_str().unwrap().to_string();
+    let hist_ask_id = seed_historical_answered_ask(&sb, &sock_b, "HISTORICAL_ANSWER_CONC_F7");
+
+    // Seed initial pairing T0.
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "manage",
+                "pair",
+                "claude-desktop",
+                "--app",
+                &claude_app_str,
+                "--json",
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let cred_path = sb.state_dir.join("credentials/claude-desktop.token");
+    let token_t0 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+
+    // Phase A: 4 concurrent `manage pair` calls on the same `client_id` MUST serialize cleanly.
+    let mut pair_handles = Vec::new();
+    for _ in 0..4 {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock = sb.socket_path.clone();
+        let app_arg = claude_app_str.clone();
+        pair_handles.push(thread::spawn(move || {
+            Command::new(bin)
+                .args([
+                    "manage",
+                    "pair",
+                    "claude-desktop",
+                    "--app",
+                    &app_arg,
+                    "--json",
+                ])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock)
+                .output()
+                .unwrap()
+        }));
+    }
+    for h in pair_handles {
+        let out = h.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent pair failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+    let final_pair_token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_ne!(final_pair_token, token_t0);
+    // Single-generation check against live daemon.
+    assert!(try_desktop_authorize(&sb.socket_path, "claude-desktop", &final_pair_token).is_ok());
+    assert_eq!(
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t0).err(),
+        Some("auth_denied".to_string())
+    );
+    // Stop daemon and verify DB hash == SHA-256(disk token).
+    sb.stop_daemon();
+    {
+        let store = patmat_store::Store::open(&sb.state_dir, 1_797_118_200_000).unwrap();
+        let rec = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .expect("claude-desktop row");
+        assert!(rec.revoked_at.is_none());
+        assert_eq!(rec.credential_hash, sha256_vec(final_pair_token.as_bytes()));
+    }
+
+    // Phase B: Concurrent `pair` + `revoke` races across 4 rounds -> DB and disk MUST remain
+    // strictly consistent after every round with zero temp/backup leftovers!
+    for round in 0..4 {
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let is_pair = (idx + round) % 2 == 0;
+            let bin = sb.patmat_bin();
+            let path_env = sb.path_env();
+            let home = sb.home_dir.clone();
+            let mock_state = sb.mock_state.clone();
+            let state_dir = sb.state_dir.clone();
+            let sock = sb.socket_path.clone();
+            let app_arg = claude_app_str.clone();
+            handles.push(thread::spawn(move || {
+                let mut cmd = Command::new(bin);
+                if is_pair {
+                    cmd.args([
+                        "manage",
+                        "pair",
+                        "claude-desktop",
+                        "--app",
+                        &app_arg,
+                        "--json",
+                    ]);
+                } else {
+                    cmd.args(["manage", "revoke", "claude-desktop", "--json"]);
+                }
+                cmd.env_clear()
+                    .env("PATH", path_env)
+                    .env("HOME", home)
+                    .env("MOCK_STATE", mock_state)
+                    .env("PATMAT_TEST_MODE", "1")
+                    .env("PATMAT_STATE_DIR", state_dir)
+                    .env("PATMAT_SOCKET", sock)
+                    .output()
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            let out = h.join().unwrap();
+            // Every command must produce clean structured JSON (never panic/corrupt).
+            let parsed: Result<Value, _> = serde_json::from_slice(&out.stdout);
+            assert!(
+                parsed.is_ok(),
+                "round {round} produced non-JSON output: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        sb.stop_daemon();
+        let store = patmat_store::Store::open(&sb.state_dir, 1_797_118_200_000).unwrap();
+        let rec = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .expect("claude-desktop row exists");
+        if rec.revoked_at.is_none() {
+            assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+            let disk_tok = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+            assert_eq!(
+                rec.credential_hash,
+                sha256_vec(disk_tok.as_bytes()),
+                "round {round}: active DB credential_hash must match disk token"
+            );
+            drop(store);
+            // Restart daemon and verify disk token authenticates.
+            assert!(
+                sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+                    .status
+                    .success()
+            );
+            assert!(
+                try_desktop_authorize(&sb.socket_path, "claude-desktop", &disk_tok).is_ok(),
+                "round {round}: active disk token must authenticate"
+            );
+        } else {
+            assert_credentials_dir_clean(&sb.state_dir, &[]);
+            assert!(
+                !cred_path.exists(),
+                "round {round}: revoked client must not leave .token file on disk"
+            );
+            drop(store);
+            assert!(
+                sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+                    .status
+                    .success()
+            );
+            assert_eq!(
+                try_desktop_authorize(&sb.socket_path, "claude-desktop", &final_pair_token).err(),
+                Some("credential_revoked".to_string()),
+                "round {round}: revoked client must reject old credentials with credential_revoked"
+            );
+        }
+    }
+
+    assert_historical_answer_intact(&sb, &hist_ask_id, "HISTORICAL_ANSWER_CONC_F7");
+    sb.stop_daemon();
+}
+
+#[test]
+fn f7_ask_agent_rechecks_revocation_and_repair_after_target_lock_wait() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (_sock_a, sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let claude_app_str = claude_app.to_str().unwrap();
+    let hist_ask_id = seed_historical_answered_ask(&sb, &sock_b, "HISTORICAL_ANSWER_LOCK_F7");
+
+    let cred_path = sb.state_dir.join("credentials/claude-desktop.token");
+    let hold_nonce_file = sb.mock_state.join("prompt_hold_nonce");
+    let hold_entered_file = sb.mock_state.join("prompt_hold_entered");
+    let hold_release_file = sb.mock_state.join("prompt_hold_release");
+    let lock_probe_flag = sb.state_dir.join("test_ask_lock_probe.flag");
+    let lock_waiting_marker = sb.state_dir.join("test_ask_lock_waiting.marker");
+
+    // -----------------------------------------------------------------------
+    // Subtest A: `manage revoke` arrives while desktop `ask_agent` is queued
+    //            waiting on `target_lock` for `herdr/alpha/db@w1:p2`.
+    // -----------------------------------------------------------------------
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "manage",
+                "pair",
+                "claude-desktop",
+                "--app",
+                claude_app_str,
+                "--json",
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let token_gen1 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    let (_ctrl1, conn1, conv1) =
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_gen1)
+            .expect("authorize gen1");
+
+    // Hold `target_lock` on `herdr/alpha/db@w1:p2` with an in-flight CLI ask.
+    let _ = fs::remove_file(&hold_entered_file);
+    let _ = fs::remove_file(&hold_release_file);
+    fs::write(&hold_nonce_file, "F7_HOLD_LOCK_REVOKE").unwrap();
+
+    let blocker_handle = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock = sb.socket_path.clone();
+        thread::spawn(move || {
+            let mut child = Command::new(bin)
+                .args(["manage", "ask", "herdr/alpha/db@w1:p2", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"F7_HOLD_LOCK_REVOKE holder")
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+    };
+
+    assert!(
+        wait_for_file(&hold_entered_file, Duration::from_secs(5)),
+        "blocker ask never entered mock herdr prompt barrier"
+    );
+
+    // Enable lock probe and fire desktop `ask_agent` (which passes initial auth BEFORE revoke
+    // and then blocks on `target_lock`).
+    let _ = fs::remove_file(&lock_waiting_marker);
+    fs::write(&lock_probe_flag, "1").unwrap();
+    let op_revoked = "op_f7a11111111111111111111111111111";
+    let queued_revoke_handle = {
+        let sock = sb.socket_path.clone();
+        let auth = json!({
+            "kind": "desktop",
+            "client_id": "claude-desktop",
+            "credential": token_gen1,
+            "connection_id": conn1,
+            "conversation_id": conv1
+        });
+        thread::spawn(move || {
+            let mut rpc = RawIpc::connect(&sock, ClientKind::ManageMcp);
+            rpc.call(
+                "ask_agent",
+                json!({
+                    "operation_id": op_revoked,
+                    "auth": auth,
+                    "args": {
+                        "to": "herdr/alpha/db@w1:p2",
+                        "subject": "Queued before revoke",
+                        "body": "MUST_NOT_DELIVER_F7_REVOKED"
+                    }
+                }),
+            )
+        })
+    };
+
+    assert!(
+        wait_for_file(&lock_waiting_marker, Duration::from_secs(5)),
+        "queued desktop ask never reached target_lock wait point"
+    );
+    assert_eq!(
+        fs::read_to_string(&lock_waiting_marker).unwrap().trim(),
+        op_revoked
+    );
+
+    // Revoke `claude-desktop` WHILE ask #2 is blocked on `target_lock`!
+    let rev_out = sb.run_no_stdin(&["manage", "revoke", "claude-desktop", "--json"], &[]);
+    assert!(
+        rev_out.status.success(),
+        "revoke during lock wait failed: {}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+
+    // Release blocker -> ask #2 acquires `target_lock`, rechecks pairing/connection, and MUST reject!
+    fs::write(&hold_release_file, "go").unwrap();
+    let blocker_out = blocker_handle.join().unwrap();
+    assert!(blocker_out.status.success());
+
+    let queued_resp = queued_revoke_handle.join().unwrap();
+    let err_data = queued_resp
+        .error
+        .expect("revoked queued ask must return RpcError")
+        .data
+        .expect("application error data");
+    assert_eq!(
+        err_data["code"], "credential_revoked",
+        "expected credential_revoked for queued ask after revoke, got {err_data}"
+    );
+    assert!(
+        !sb.deliveries().iter().any(|d| d["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MUST_NOT_DELIVER_F7_REVOKED")),
+        "revoked queued ask must produce ZERO host deliveries"
+    );
+    drop(_ctrl1);
+
+    // -----------------------------------------------------------------------
+    // Subtest B: `manage pair` (re-pair rotation) arrives while desktop
+    //            `ask_agent` is queued waiting on `target_lock`.
+    // -----------------------------------------------------------------------
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "manage",
+                "pair",
+                "claude-desktop",
+                "--app",
+                claude_app_str,
+                "--json",
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let token_gen2 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    let (_ctrl2, conn2, conv2) =
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_gen2)
+            .expect("authorize gen2");
+
+    let _ = fs::remove_file(&hold_entered_file);
+    let _ = fs::remove_file(&hold_release_file);
+    fs::write(&hold_nonce_file, "F7_HOLD_LOCK_REPAIR").unwrap();
+
+    let blocker_handle_2 = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock = sb.socket_path.clone();
+        thread::spawn(move || {
+            let mut child = Command::new(bin)
+                .args(["manage", "ask", "herdr/alpha/db@w1:p2", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"F7_HOLD_LOCK_REPAIR holder")
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+    };
+
+    assert!(
+        wait_for_file(&hold_entered_file, Duration::from_secs(5)),
+        "blocker 2 never entered prompt barrier"
+    );
+
+    let _ = fs::remove_file(&lock_waiting_marker);
+    fs::write(&lock_probe_flag, "1").unwrap();
+    let op_repaired = "op_f7b22222222222222222222222222222";
+    let queued_repair_handle = {
+        let sock = sb.socket_path.clone();
+        let auth = json!({
+            "kind": "desktop",
+            "client_id": "claude-desktop",
+            "credential": token_gen2,
+            "connection_id": conn2,
+            "conversation_id": conv2
+        });
+        thread::spawn(move || {
+            let mut rpc = RawIpc::connect(&sock, ClientKind::ManageMcp);
+            rpc.call(
+                "ask_agent",
+                json!({
+                    "operation_id": op_repaired,
+                    "auth": auth,
+                    "args": {
+                        "to": "herdr/alpha/db@w1:p2",
+                        "subject": "Queued before re-pair",
+                        "body": "MUST_NOT_DELIVER_F7_REPAIRED"
+                    }
+                }),
+            )
+        })
+    };
+
+    assert!(
+        wait_for_file(&lock_waiting_marker, Duration::from_secs(5)),
+        "queued desktop ask #2 never reached target_lock wait point"
+    );
+    assert_eq!(
+        fs::read_to_string(&lock_waiting_marker).unwrap().trim(),
+        op_repaired
+    );
+
+    // Rotate credentials via `manage pair` WHILE ask #2 is blocked on `target_lock`!
+    let repair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        repair_out.status.success(),
+        "re-pair during lock wait failed: {}",
+        String::from_utf8_lossy(&repair_out.stderr)
+    );
+
+    fs::write(&hold_release_file, "go").unwrap();
+    let blocker_out_2 = blocker_handle_2.join().unwrap();
+    assert!(blocker_out_2.status.success());
+
+    let queued_resp_2 = queued_repair_handle.join().unwrap();
+    let err_data_2 = queued_resp_2
+        .error
+        .expect("re-paired queued ask must return RpcError")
+        .data
+        .expect("application error data");
+    assert_eq!(
+        err_data_2["code"], "credential_revoked",
+        "expected credential_revoked for queued ask after re-pair, got {err_data_2}"
+    );
+    assert!(
+        !sb.deliveries().iter().any(|d| d["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MUST_NOT_DELIVER_F7_REPAIRED")),
+        "re-paired queued ask must produce ZERO host deliveries"
+    );
+    drop(_ctrl2);
+
+    // Clean up probe flags, verify historical answer preserved, and verify ZERO DB rows were
+    // admitted for either rejected queued operation!
+    let _ = fs::remove_file(&lock_probe_flag);
+    let _ = fs::remove_file(&hold_nonce_file);
+    assert_historical_answer_intact(&sb, &hist_ask_id, "HISTORICAL_ANSWER_LOCK_F7");
+    sb.stop_daemon();
+    {
+        let store = patmat_store::Store::open(&sb.state_dir, 1_797_118_200_000).unwrap();
+        let rejected_ops: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE operation_id IN (?1, ?2)",
+                [op_revoked, op_repaired],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rejected_ops, 0,
+            "rejected queued asks must never persist operation rows"
+        );
+        let rejected_asks: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM asks WHERE body LIKE '%MUST_NOT_DELIVER_F7_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rejected_asks, 0,
+            "rejected queued asks must never persist ask rows"
+        );
+    }
 }

@@ -1,8 +1,10 @@
 //! SQLite WAL persistence, forward-only migrations, online backups, session/instance
 //! reconciliation, durable operation admission and retention cleanup (rulings Q8–Q11).
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -108,6 +110,18 @@ pub struct NewAskParams<'a> {
     pub body: &'a str,
     pub id_prefix: &'a str,
     pub now_ms: i64,
+}
+
+/// Expected active desktop pairing & connection state re-verified atomically inside the
+/// management `ask` admission transaction (`TransactionBehavior::Immediate`) so any concurrent
+/// `manage revoke`, re-pair credential rotation, or connection disconnect rejects unadmitted asks
+/// cleanly (F7).
+#[derive(Clone, Debug)]
+pub struct DesktopAdmissionCheck<'a> {
+    pub client_id: &'a str,
+    pub expected_credential_hash: &'a [u8],
+    pub expected_paired_at: i64,
+    pub connection_id: &'a str,
 }
 
 /// Result of Transaction A for a persistent `ask`.
@@ -461,6 +475,8 @@ impl Store {
             schema_version: target_version,
         };
         store.recover_interrupted_on_startup(now_ms)?;
+        let credentials_dir = state_dir.join("credentials");
+        store.reconcile_management_credentials(&credentials_dir)?;
         Ok(store)
     }
 
@@ -1478,6 +1494,30 @@ impl Store {
     pub fn admit_ask(
         &mut self,
         req: &NewAskParams<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_ask_inner(req, None, next_random)
+    }
+
+    /// Transaction A for management `ask_agent` requests (F7): executes the same atomic admission
+    /// transaction as [`Store::admit_ask`], AND when `desktop_check` is `Some`, atomically
+    /// re-verifies inside the `IMMEDIATE` transaction that the desktop pairing generation
+    /// (`revoked_at IS NULL`, matching `paired_at` and `credential_hash`) AND the active
+    /// `management_connections` row (`client_id` match, `disconnected_at IS NULL`) are still valid
+    /// before admitting any unpersisted ask.
+    pub fn admit_management_ask(
+        &mut self,
+        req: &NewAskParams<'_>,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_ask_inner(req, desktop_check, next_random)
+    }
+
+    fn admit_ask_inner(
+        &mut self,
+        req: &NewAskParams<'_>,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
         let digest = sha256_hex(req.canonical_args);
@@ -1533,6 +1573,86 @@ impl Store {
             )
             .with_stage("admission")
             .with_operation_id(req.operation_id));
+        }
+
+        // F7: For desktop management asks, re-verify pairing generation AND active connection
+        // validity inside the IMMEDIATE admission transaction so a concurrent `manage revoke`,
+        // re-pair credential rotation, or connection disconnect cannot admit an unpersisted ask.
+        if let Some(chk) = desktop_check {
+            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT credential_hash, paired_at, revoked_at
+                     FROM management_clients WHERE client_id = ?1",
+                    params![chk.client_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop client in admit_management_ask: {e}"),
+                    )
+                })?;
+            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "desktop client {} is no longer paired; ask was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            };
+            if revoked_at.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} was revoked before ask admission; ask was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            if paired_at != chk.expected_paired_at
+                || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} pairing generation changed before ask admission; ask was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let conn_row: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT client_id, disconnected_at
+                     FROM management_connections WHERE connection_id = ?1",
+                    params![chk.connection_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify management connection in admit_management_ask: {e}"),
+                    )
+                })?;
+            let Some((conn_client_id, disconnected_at)) = conn_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "management connection is no longer valid; ask was not admitted.",
+                )
+                .with_stage("auth"));
+            };
+            if conn_client_id != chk.client_id || disconnected_at.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "management connection was disconnected or revoked before ask admission; ask was not admitted.",
+                )
+                .with_stage("auth"));
+            }
         }
 
         // Ruling #82 §②: verify inside Transaction A that recipient (and agent sender) are still
@@ -2397,6 +2517,92 @@ impl Store {
         credential_hash: &[u8],
         now_ms: i64,
     ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        self.upsert_management_client_coordinated(
+            client_id,
+            client_type,
+            display_name,
+            origin_requirement,
+            credential_hash,
+            now_ms,
+            || Ok(()),
+            || {},
+        )
+    }
+
+    /// Pair or re-pair a desktop management client coordinated with atomic credential-file
+    /// publishing (F7):
+    /// - Runs SQLite updates inside a short `IMMEDIATE` transaction.
+    /// - Invokes `publish_file` right before `tx.commit()`; if `publish_file` fails, SQLite rolls
+    ///   back automatically so the previous pairing and active connections remain intact.
+    /// - If `tx.commit()` fails AFTER `publish_file` succeeded, rolls back SQLite and invokes
+    ///   `restore_file` so the previous credential file is restored atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_management_client_coordinated(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+        publish_file: impl FnOnce() -> Result<(), PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        self.upsert_management_client_coordinated_inner(
+            client_id,
+            client_type,
+            display_name,
+            origin_requirement,
+            credential_hash,
+            now_ms,
+            publish_file,
+            restore_file,
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point that triggers a real SQLite deferred-FK `COMMIT`
+    /// failure AFTER `publish_file` succeeds, exercising real WAL rollback + `restore_file` (F7).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_management_client_coordinated_with_commit_fault(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+        publish_file: impl FnOnce() -> Result<(), PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        self.upsert_management_client_coordinated_inner(
+            client_id,
+            client_type,
+            display_name,
+            origin_requirement,
+            credential_hash,
+            now_ms,
+            publish_file,
+            restore_file,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_management_client_coordinated_inner(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+        publish_file: impl FnOnce() -> Result<(), PatmatError>,
+        restore_file: impl FnOnce(),
+        inject_commit_fault: bool,
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        let mut restore_file = Some(restore_file);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2444,12 +2650,39 @@ impl Store {
             )
         })?;
 
-        tx.commit().map_err(|e| {
-            store_err(
+        // Publish the prepared private credential file BEFORE committing SQLite. If publishing
+        // fails, dropping `tx` rolls back the SQLite updates automatically.
+        publish_file()?;
+
+        if inject_commit_fault {
+            if let Err(e) = tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_pair_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            ) {
+                drop(tx);
+                if let Some(restore) = restore_file.take() {
+                    restore();
+                }
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject pair commit fault: {e}"),
+                ));
+            }
+        }
+
+        if let Err(e) = tx.commit() {
+            if let Some(restore) = restore_file.take() {
+                restore();
+            }
+            return Err(store_err(
                 ErrorCode::StoreFailure,
                 format!("commit management client: {e}"),
-            )
-        })?;
+            ));
+        }
 
         Ok((
             ManagementClientRecord {
@@ -2575,6 +2808,62 @@ impl Store {
         client_id: &str,
         now_ms: i64,
     ) -> Result<(i64, usize), PatmatError> {
+        let (revoked_at, disconnected, _) =
+            self.revoke_management_client_coordinated(client_id, now_ms, || Ok(false), || {})?;
+        Ok((revoked_at, disconnected))
+    }
+
+    /// Revoke a paired management client coordinated with reversible credential-file staging (F7):
+    /// - Verifies the client exists and updates `revoked_at` + active connections in an `IMMEDIATE`
+    ///   transaction.
+    /// - Invokes `stage_remove_file` right before `tx.commit()`; if staging fails, SQLite rolls
+    ///   back automatically.
+    /// - If `tx.commit()` fails after staging succeeded, invokes `restore_file` so the existing
+    ///   credential file is restored atomically.
+    pub fn revoke_management_client_coordinated(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(i64, usize, bool), PatmatError> {
+        self.revoke_management_client_coordinated_inner(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during revocation after `stage_remove_file` succeeds (F7).
+    #[doc(hidden)]
+    pub fn revoke_management_client_coordinated_with_commit_fault(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(i64, usize, bool), PatmatError> {
+        self.revoke_management_client_coordinated_inner(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+            true,
+        )
+    }
+
+    fn revoke_management_client_coordinated_inner(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+        inject_commit_fault: bool,
+    ) -> Result<(i64, usize, bool), PatmatError> {
+        let mut restore_file = Some(restore_file);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2625,14 +2914,201 @@ impl Store {
                 )
             })?;
 
-        tx.commit().map_err(|e| {
-            store_err(
+        let credential_removed = stage_remove_file()?;
+
+        if inject_commit_fault {
+            if let Err(e) = tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_revoke_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            ) {
+                drop(tx);
+                if let Some(restore) = restore_file.take() {
+                    restore();
+                }
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject revoke commit fault: {e}"),
+                ));
+            }
+        }
+
+        if let Err(e) = tx.commit() {
+            if let Some(restore) = restore_file.take() {
+                restore();
+            }
+            return Err(store_err(
                 ErrorCode::StoreFailure,
                 format!("commit revoke client: {e}"),
+            ));
+        }
+
+        Ok((effective_revoked, disconnected, credential_removed))
+    }
+
+    /// Reconcile per-desktop credential files in `credentials_dir` against the authoritative
+    /// `management_clients` table in SQLite after a crash or startup (F7).
+    ///
+    /// Guarantees single-generation consistency (NEVER accepts two credential generations
+    /// simultaneously and never leaves insecure `.tmp`/`.prev` or stale/uncommitted `.token`
+    /// leftovers):
+    /// - Removes any stray `.*.tmp` staged temp files.
+    /// - For an active client (`revoked_at IS NULL`), keeps `<cid>.token` iff its SHA-256 matches
+    ///   SQLite's active `credential_hash` (and removes any leftover `.<cid>.prev`); otherwise, if
+    ///   a private `0600` `.<cid>.prev` matches SQLite's active `credential_hash` (crash after
+    ///   file replace before DB commit), atomically restores `.<cid>.prev` -> `<cid>.token`;
+    ///   otherwise removes both stale/mismatched files.
+    /// - For revoked or absent clients, removes both `<cid>.token` and `.<cid>.prev`.
+    ///
+    /// Returns the number of filesystem repair/cleanup actions performed.
+    pub fn reconcile_management_credentials(
+        &self,
+        credentials_dir: &Path,
+    ) -> Result<usize, PatmatError> {
+        let dir_meta = match fs::symlink_metadata(credentials_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "cannot inspect credentials dir {} during recovery: {e}",
+                        credentials_dir.display()
+                    ),
+                ));
+            }
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Ok(0);
+        }
+        let db_meta = fs::symlink_metadata(&self.db_path).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect db metadata during credential recovery: {e}"),
             )
         })?;
+        let expected_uid = db_meta.uid();
+        if dir_meta.uid() != expected_uid || (dir_meta.permissions().mode() & 0o077) != 0 {
+            return Ok(0);
+        }
 
-        Ok((effective_revoked, disconnected))
+        let mut actions = 0usize;
+        let mut candidates = BTreeSet::new();
+
+        for (rec, _) in self.list_management_clients_with_active_counts()? {
+            candidates.insert(rec.client_id);
+        }
+
+        let entries = fs::read_dir(credentials_dir).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!(
+                    "cannot read credentials dir {} during recovery: {e}",
+                    credentials_dir.display()
+                ),
+            )
+        })?;
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.uid() != expected_uid
+            {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') && name.ends_with(".tmp") {
+                if fs::remove_file(&path).is_ok() {
+                    actions += 1;
+                }
+            } else if let Some(cid) = name.strip_suffix(".token") {
+                if is_safe_credential_client_id(cid) {
+                    candidates.insert(cid.to_string());
+                }
+            } else if let Some(cid) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".prev")) {
+                if is_safe_credential_client_id(cid) {
+                    candidates.insert(cid.to_string());
+                }
+            }
+        }
+
+        for cid in candidates {
+            if !is_safe_credential_client_id(&cid) {
+                continue;
+            }
+            let token_path = credentials_dir.join(format!("{cid}.token"));
+            let prev_path = credentials_dir.join(format!(".{cid}.prev"));
+            let active_hash = self
+                .get_management_client(&cid)?
+                .filter(|r| r.revoked_at.is_none())
+                .map(|r| r.credential_hash);
+
+            match active_hash {
+                Some(expected_hash) => {
+                    let token_matches = read_safe_credential_hash(&token_path, expected_uid, false)
+                        .is_some_and(|h| constant_time_eq(&h, &expected_hash));
+                    if token_matches {
+                        if remove_safe_regular_file(&prev_path, expected_uid) {
+                            actions += 1;
+                        }
+                    } else if read_safe_credential_hash(&prev_path, expected_uid, true)
+                        .is_some_and(|h| constant_time_eq(&h, &expected_hash))
+                    {
+                        // Crash occurred after file publish / revoke staging before SQLite commit:
+                        // restore the private 0600 backup matching SQLite's active hash.
+                        if is_safe_target_for_replace(&token_path, expected_uid) {
+                            let _ =
+                                fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600));
+                            fs::rename(&prev_path, &token_path).map_err(|e| {
+                                store_err(
+                                    ErrorCode::StoreFailure,
+                                    format!(
+                                        "failed to restore credential file {} during recovery: {e}",
+                                        token_path.display()
+                                    ),
+                                )
+                            })?;
+                            actions += 1;
+                        }
+                    } else {
+                        // Neither file matches DB's active generation: purge stale/mismatched
+                        // leftovers so two generations can never coexist.
+                        if remove_safe_regular_file(&prev_path, expected_uid) {
+                            actions += 1;
+                        }
+                        if remove_safe_regular_file(&token_path, expected_uid) {
+                            actions += 1;
+                        }
+                    }
+                }
+                None => {
+                    if remove_safe_regular_file(&token_path, expected_uid) {
+                        actions += 1;
+                    }
+                    if remove_safe_regular_file(&prev_path, expected_uid) {
+                        actions += 1;
+                    }
+                }
+            }
+        }
+
+        if actions > 0 {
+            if let Ok(dir_file) = fs::File::open(credentials_dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(actions)
     }
 
     /// Record a new active desktop management connection.
@@ -3194,6 +3670,68 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn is_safe_credential_client_id(cid: &str) -> bool {
+    !cid.is_empty()
+        && cid.len() <= 64
+        && cid
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_valid_credential_hex_token(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_safe_credential_hash(
+    path: &Path,
+    expected_uid: u32,
+    require_private_mode: bool,
+) -> Option<[u8; 32]> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != expected_uid {
+        return None;
+    }
+    if require_private_mode && (meta.permissions().mode() & 0o077) != 0 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.by_ref().take(128).read_to_string(&mut raw).ok()?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex_token(trimmed) {
+        return None;
+    }
+    Some(sha256_bytes(trimmed.as_bytes()))
+}
+
+fn remove_safe_regular_file(path: &Path, expected_uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != expected_uid {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
+}
+
+fn is_safe_target_for_replace(path: &Path, expected_uid: u32) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && meta.uid() == expected_uid
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 fn store_err(code: ErrorCode, msg: impl Into<String>) -> PatmatError {
@@ -4312,6 +4850,400 @@ mod tests {
                 .get_management_client("claude-desktop")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn f7_coordinated_pair_and_revoke_rollback_on_file_or_commit_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let tok1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let tok2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let hash1 = sha256_bytes(tok1.as_bytes());
+        let hash2 = sha256_bytes(tok2.as_bytes());
+
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        store
+            .open_management_connection(
+                "c_11111111111111111111111111111111",
+                "claude-desktop",
+                Some("v_11111111111111111111111111111111"),
+                1_500,
+            )
+            .unwrap();
+
+        // 1. If file publish fails, DB transaction MUST roll back (old hash + active conn intact).
+        let restored_on_publish_err = AtomicBool::new(false);
+        let err = store
+            .upsert_management_client_coordinated(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                2_000,
+                || {
+                    Err(PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        "injected rename failure",
+                    ))
+                },
+                || restored_on_publish_err.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        assert!(!restored_on_publish_err.load(Ordering::SeqCst));
+        let rec_after_pub_err = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_after_pub_err.credential_hash, hash1);
+        assert_eq!(rec_after_pub_err.paired_at, 1_000);
+        let conn_after_pub_err = store
+            .get_management_connection("c_11111111111111111111111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn_after_pub_err.disconnected_at, None);
+
+        // 2. If file publish succeeds and SQLite commit fails, DB rolls back AND restore callback runs!
+        let published = AtomicBool::new(false);
+        let restored = AtomicBool::new(false);
+        let commit_err = store
+            .upsert_management_client_coordinated_with_commit_fault(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                3_000,
+                || {
+                    published.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                || restored.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(commit_err.code, ErrorCode::StoreFailure);
+        assert!(published.load(Ordering::SeqCst));
+        assert!(restored.load(Ordering::SeqCst));
+        assert!(
+            store.connection().is_autocommit(),
+            "failed commit must leave SQLite cleanly rolled back in autocommit mode"
+        );
+        let rec_after_commit_err = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_after_commit_err.credential_hash, hash1);
+        assert_eq!(rec_after_commit_err.paired_at, 1_000);
+        let conn_after_commit_err = store
+            .get_management_connection("c_11111111111111111111111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn_after_commit_err.disconnected_at, None);
+
+        // 3. Coordinated revoke commit failure MUST also roll back DB and invoke restore callback.
+        let revoke_restored = AtomicBool::new(false);
+        let rev_err = store
+            .revoke_management_client_coordinated_with_commit_fault(
+                "claude-desktop",
+                4_000,
+                || Ok(true),
+                || revoke_restored.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(rev_err.code, ErrorCode::StoreFailure);
+        assert!(revoke_restored.load(Ordering::SeqCst));
+        let rec_still_active = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_still_active.revoked_at, None);
+        assert_eq!(rec_still_active.credential_hash, hash1);
+    }
+
+    #[test]
+    fn f7_crash_recovery_reconciles_credentials_to_single_active_db_generation() {
+        let dir = TempDir::new().unwrap();
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tok_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tok_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_old = sha256_bytes(tok_old.as_bytes());
+        let hash_new = sha256_bytes(tok_new.as_bytes());
+
+        // Case 1: Crash after file replace BEFORE DB commit (DB still has `hash_old`, `.token` has
+        // `tok_new`, `.prev` has `tok_old`, plus a stray `.tmp` file).
+        {
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_old,
+                    1_000,
+                )
+                .unwrap();
+        }
+        let token_path = cred_dir.join("claude-desktop.token");
+        let prev_path = cred_dir.join(".claude-desktop.prev");
+        let tmp_path = cred_dir.join(".claude-desktop.deadbeef.tmp");
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&tmp_path, format!("{tok_new}\n")).unwrap();
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 2_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_old);
+        assert!(!prev_path.exists(), ".prev backup must be removed");
+        assert!(!tmp_path.exists(), "stray .tmp file must be removed");
+        assert_eq!(
+            fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Case 2: Crash after DB commit BEFORE `.prev` cleanup (DB has `hash_new`, `.token` has
+        // `tok_new`, `.prev` still has `tok_old`).
+        {
+            let mut store = Store::open(dir.path(), 3_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_new,
+                    3_000,
+                )
+                .unwrap();
+        }
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 4_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_new);
+        assert!(!prev_path.exists(), "stale .prev must be cleaned up");
+
+        // Case 3: Crash during revoke after DB commit before file delete (DB revoked, `.token` &
+        // `.prev` still on disk) -> both files deleted.
+        {
+            let mut store = Store::open(dir.path(), 5_000).unwrap();
+            store
+                .revoke_management_client("claude-desktop", 5_000)
+                .unwrap();
+        }
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        {
+            let _store = Store::open(dir.path(), 6_000).unwrap();
+        }
+        assert!(!token_path.exists(), "revoked .token must be removed");
+        assert!(!prev_path.exists(), "revoked .prev must be removed");
+
+        // Case 4: Unpaired client's uncommitted `.token` file left by crash -> deleted.
+        let orphan_path = cred_dir.join("codex-desktop.token");
+        fs::write(&orphan_path, format!("{tok_new}\n")).unwrap();
+        {
+            let _store = Store::open(dir.path(), 7_000).unwrap();
+        }
+        assert!(!orphan_path.exists(), "unpaired .token must be removed");
+    }
+
+    #[test]
+    fn f7_admit_management_ask_rechecks_pairing_generation_and_connection_atomically() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "alpha", "/tmp/a.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let target = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-target".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("db"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+
+        let hash1 = sha256_bytes(b"gen1");
+        let hash2 = sha256_bytes(b"gen2");
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        let conn1 = "c_11111111111111111111111111111111";
+        let conv1 = "v_11111111111111111111111111111111";
+        store
+            .open_management_connection(conn1, "claude-desktop", Some(conv1), 1_100)
+            .unwrap();
+
+        let mk_ask = |op_id: &'static str| NewAskParams {
+            operation_id: op_id,
+            principal_id: "mgr:claude-desktop",
+            canonical_args: b"{}",
+            from_type: "management",
+            from_id: "mgr:claude-desktop",
+            from_connection_id: Some(conn1),
+            from_conversation_id: Some(conv1),
+            from_address: "mgr:claude-desktop#c_11111111111111111111111111111111",
+            from_session_id: None,
+            from_pane_id: None,
+            to_instance_id: &target.instance_id,
+            to_session_id: &sess.session_id,
+            to_pane_id: "w1:p2",
+            to_address: "herdr/alpha/db@w1:p2",
+            subject: "check",
+            subject_source: SubjectSource::Explicit,
+            body: "hello",
+            id_prefix: "mgr",
+            now_ms: 1_200,
+        };
+
+        // 1. Active pairing + active connection admits cleanly.
+        let check_gen1 = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &hash1,
+            expected_paired_at: 1_000,
+            connection_id: conn1,
+        };
+        let admitted = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000001"),
+                Some(&check_gen1),
+                || Ok([9u8; 16]),
+            )
+            .unwrap();
+        let AskAdmission::Admitted {
+            ask_id: hist_ask_id,
+        } = admitted
+        else {
+            panic!("expected admitted ask");
+        };
+
+        // 2. After re-pair (credential rotation), old generation check MUST fail without persisting.
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                2_000,
+            )
+            .unwrap();
+        let err_rot = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000002"),
+                Some(&check_gen1),
+                || Ok([10u8; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err_rot.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_operation("op_00000000000000000000000000000002")
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. New connection disconnected before admission -> rejected without persisting.
+        let conn2 = "c_22222222222222222222222222222222";
+        store
+            .open_management_connection(conn2, "claude-desktop", Some(conv1), 2_100)
+            .unwrap();
+        store.close_management_connection(conn2, 2_200).unwrap();
+        let check_disc = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &hash2,
+            expected_paired_at: 2_000,
+            connection_id: conn2,
+        };
+        let err_disc = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000003"),
+                Some(&check_disc),
+                || Ok([11u8; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err_disc.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_operation("op_00000000000000000000000000000003")
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. After revoke, active connection is rejected without persisting, while historical ask stays!
+        let conn3 = "c_33333333333333333333333333333333";
+        store
+            .open_management_connection(conn3, "claude-desktop", Some(conv1), 2_300)
+            .unwrap();
+        store
+            .revoke_management_client("claude-desktop", 2_400)
+            .unwrap();
+        let check_rev = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &hash2,
+            expected_paired_at: 2_000,
+            connection_id: conn3,
+        };
+        let err_rev = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000004"),
+                Some(&check_rev),
+                || Ok([12u8; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err_rev.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_operation("op_00000000000000000000000000000004")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store.get_ask_record(&hist_ask_id).unwrap().is_some(),
+            "historical ask record must be preserved across rotation and revocation"
         );
     }
 

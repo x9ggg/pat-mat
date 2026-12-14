@@ -18,9 +18,10 @@ use std::time::Duration;
 
 use patmat::desktop::{
     ExpectedIdentity, InspectedBundle, OriginRequirementRecord, PeerArgvContext, ProcessArgvRole,
-    SigningPolicy, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode,
-    classify_process_argv_with_context, evaluate_origin_with_invariants, path_within_bundle,
-    profile_for_client, verify_stored_origin_record,
+    SigningPolicy, TrustedPatmatIdentity, VerifiedChain, VerifiedCodeSignature,
+    VerifiedProcessNode, classify_process_argv_with_context, evaluate_origin_with_invariants,
+    is_forbidden_origin_basename, is_valid_cdhash_hex, path_within_bundle, profile_for_client,
+    validate_registration_plan, verify_stored_origin_record,
 };
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
@@ -158,6 +159,22 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> i32;
 
+    #[allow(clippy::too_many_arguments)]
+    fn patmat_sec_inspect_live_code(
+        pid: i32,
+        canonical_exe_utf8: *const libc::c_char,
+        expected_cdhash_utf8: *const libc::c_char,
+        cdhash_out: *mut libc::c_char,
+        cdhash_cap: usize,
+        signing_id_out: *mut libc::c_char,
+        signing_cap: usize,
+        team_id_out: *mut libc::c_char,
+        team_cap: usize,
+        flags_out: *mut u32,
+        err_buf: *mut libc::c_char,
+        err_cap: usize,
+    ) -> i32;
+
     fn patmat_proc_read_argv(
         pid: i32,
         out_buf: *mut libc::c_char,
@@ -193,44 +210,44 @@ pub fn credential_file_path(paths: &RuntimePaths, client_id: &str) -> PathBuf {
     paths.credentials_dir.join(format!("{client_id}.token"))
 }
 
-/// Atomically write a 64-hex-char + LF credential file with mode `0600` using exclusive creation
-/// (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside the verified `0700` credentials directory (Q6, Q22).
-pub fn write_credential_file(
-    paths: &RuntimePaths,
-    client_id: &str,
-    token_hex: &str,
-) -> Result<PathBuf, PatmatError> {
-    if !is_valid_credential_hex(token_hex) {
-        return Err(PatmatError::new(
-            ErrorCode::InternalError,
-            "invalid generated credential format",
-        )
-        .with_stage("auth"));
-    }
-    ensure_private_dir(&paths.credentials_dir, paths.uid)?;
-    let target = credential_file_path(paths, client_id);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("refusing symlinked credential file {}", target.display()),
-            )
-            .with_stage("auth"));
-        }
-        if meta.uid() != paths.uid {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!(
-                    "credential file {} is owned by another user",
-                    target.display()
-                ),
-            )
-            .with_stage("auth"));
-        }
-    }
+/// Private backup path `~/.local/state/patmat/credentials/.<client-id>.prev` held strictly during
+/// coordinated pair/revoke transactions for rollback & crash recovery (F7).
+pub fn credential_backup_path(paths: &RuntimePaths, client_id: &str) -> PathBuf {
+    paths.credentials_dir.join(format!(".{client_id}.prev"))
+}
 
-    let tmp_name = format!(".{client_id}.{}.tmp", hex(&random_16()));
-    let tmp_path = paths.credentials_dir.join(tmp_name);
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Deserialize)]
+struct TestPairFault {
+    fail_stage: String,
+}
+
+#[cfg(feature = "test-support")]
+fn take_test_pair_fault(paths: &RuntimePaths) -> Option<String> {
+    if !paths.test_mode {
+        return None;
+    }
+    let fault_path = paths.state_dir.join("test_pair_fault.json");
+    let raw = fs::read_to_string(&fault_path).ok()?;
+    let _ = fs::remove_file(&fault_path);
+    serde_json::from_str::<TestPairFault>(&raw)
+        .ok()
+        .map(|f| f.fail_stage)
+}
+
+fn write_private_synced_temp(
+    dir: &Path,
+    prefix: &str,
+    payload: &[u8],
+) -> Result<PathBuf, PatmatError> {
+    let tmp_name = format!(".{prefix}.{}.tmp", hex(&random_16()));
+    let tmp_path = dir.join(tmp_name);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -247,32 +264,462 @@ pub fn write_credential_file(
             )
             .with_stage("auth")
         })?;
-    let payload = format!("{token_hex}\n");
-    if let Err(e) = file
-        .write_all(payload.as_bytes())
-        .and_then(|_| file.sync_all())
-    {
+    if let Err(e) = file.write_all(payload).and_then(|_| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(PatmatError::new(
             ErrorCode::StoreFailure,
-            format!("failed to write credential file {}: {e}", target.display()),
+            format!(
+                "failed to write private credential file {}: {e}",
+                tmp_path.display()
+            ),
         )
         .with_stage("auth"));
     }
     drop(file);
-    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp_path, &target).map_err(|e| {
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         PatmatError::new(
             ErrorCode::StoreFailure,
             format!(
-                "failed to install credential file {}: {e}",
-                target.display()
+                "failed to set 0600 permissions on {}: {e}",
+                tmp_path.display()
             ),
         )
         .with_stage("auth")
     })?;
-    Ok(target)
+    Ok(tmp_path)
+}
+
+/// Phase-1 prepared credential file ready for atomic publication coordinated with SQLite (F7).
+///
+/// - On [`PreparedCredentialFile::prepare`]: validates directory/target/backup safety, writes &
+///   fsyncs the new credential into a private `0600` temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`),
+///   and snapshots any existing credential into a private `0600` `.prev` backup in the same dir.
+/// - On [`PreparedCredentialFile::publish`]: atomically renames the staged file into place.
+/// - On [`PreparedCredentialFile::restore_previous`]: atomically restores the `.prev` backup (or
+///   removes the newly published file when no prior credential existed) if SQLite commit fails.
+/// - On [`PreparedCredentialFile::finish_committed`]: removes `.prev` after SQLite commits.
+/// - On `Drop`: removes unpublished temp/backup files so aborted attempts leave zero leftovers.
+pub struct PreparedCredentialFile {
+    target: PathBuf,
+    tmp_path: PathBuf,
+    backup_path: PathBuf,
+    credentials_dir: PathBuf,
+    had_previous: bool,
+    published: bool,
+    committed: bool,
+    #[cfg(feature = "test-support")]
+    fault_stage: Option<String>,
+}
+
+impl PreparedCredentialFile {
+    pub fn prepare(
+        paths: &RuntimePaths,
+        client_id: &str,
+        token_hex: &str,
+    ) -> Result<Self, PatmatError> {
+        if !is_valid_credential_hex(token_hex) {
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                "invalid generated credential format",
+            )
+            .with_stage("auth"));
+        }
+        ensure_private_dir(&paths.credentials_dir, paths.uid)?;
+        let target = credential_file_path(paths, client_id);
+        let backup_path = credential_backup_path(paths, client_id);
+
+        #[cfg(feature = "test-support")]
+        let fault_stage = take_test_pair_fault(paths);
+
+        let had_previous = match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "refusing symlinked or non-regular credential file {}",
+                            target.display()
+                        ),
+                    )
+                    .with_stage("auth"));
+                }
+                if meta.uid() != paths.uid {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "credential file {} is owned by another user",
+                            target.display()
+                        ),
+                    )
+                    .with_stage("auth"));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!("cannot inspect credential file {}: {e}", target.display()),
+                )
+                .with_stage("auth"));
+            }
+        };
+
+        if let Ok(meta) = fs::symlink_metadata(&backup_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing symlinked or non-regular credential backup {}",
+                        backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            if meta.uid() != paths.uid {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "credential backup {} is owned by another user",
+                        backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+
+        #[cfg(feature = "test-support")]
+        if fault_stage.as_deref() == Some("prepare_create") {
+            return Err(PatmatError::new(
+                ErrorCode::StoreFailure,
+                "injected fault: failed to create private credential temp file",
+            )
+            .with_stage("auth"));
+        }
+
+        let payload = format!("{token_hex}\n");
+        let tmp_path =
+            write_private_synced_temp(&paths.credentials_dir, client_id, payload.as_bytes())?;
+
+        #[cfg(feature = "test-support")]
+        if fault_stage.as_deref() == Some("prepare_write_sync") {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PatmatError::new(
+                ErrorCode::StoreFailure,
+                "injected fault: failed to write/sync private credential temp file",
+            )
+            .with_stage("auth"));
+        }
+
+        if had_previous {
+            let mut old_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        format!(
+                            "cannot open existing credential file {} for backup: {e}",
+                            target.display()
+                        ),
+                    )
+                    .with_stage("auth")
+                })?;
+            let mut old_bytes = Vec::new();
+            if let Err(e) = old_file.read_to_end(&mut old_bytes) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "cannot read existing credential file {} for backup: {e}",
+                        target.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let prev_tmp = match write_private_synced_temp(
+                &paths.credentials_dir,
+                &format!("{client_id}-prev"),
+                &old_bytes,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
+            if let Err(e) = fs::rename(&prev_tmp, &backup_path) {
+                let _ = fs::remove_file(&prev_tmp);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "failed to stage previous credential backup {}: {e}",
+                        backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            sync_dir_best_effort(&paths.credentials_dir);
+        } else {
+            let _ = fs::remove_file(&backup_path);
+        }
+
+        Ok(PreparedCredentialFile {
+            target,
+            tmp_path,
+            backup_path,
+            credentials_dir: paths.credentials_dir.clone(),
+            had_previous,
+            published: false,
+            committed: false,
+            #[cfg(feature = "test-support")]
+            fault_stage,
+        })
+    }
+
+    pub fn target_path(&self) -> &Path {
+        &self.target
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn should_inject_commit_fault(&self) -> bool {
+        self.fault_stage.as_deref() == Some("db_commit")
+    }
+
+    pub fn publish(&mut self) -> Result<(), PatmatError> {
+        #[cfg(feature = "test-support")]
+        if self.fault_stage.as_deref() == Some("publish_rename") {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(&self.backup_path);
+            return Err(PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "injected fault: failed to publish credential file {}",
+                    self.target.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+
+        fs::rename(&self.tmp_path, &self.target).map_err(|e| {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(&self.backup_path);
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "failed to install credential file {}: {e}",
+                    self.target.display()
+                ),
+            )
+            .with_stage("auth")
+        })?;
+        sync_dir_best_effort(&self.credentials_dir);
+        self.published = true;
+
+        #[cfg(feature = "test-support")]
+        if self.fault_stage.as_deref() == Some("crash_after_publish_before_commit") {
+            std::process::exit(99);
+        }
+
+        Ok(())
+    }
+
+    pub fn restore_previous(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(&self.backup_path);
+            return;
+        }
+        if self.had_previous {
+            let _ = fs::rename(&self.backup_path, &self.target);
+        } else {
+            let _ = fs::remove_file(&self.target);
+            let _ = fs::remove_file(&self.backup_path);
+        }
+        sync_dir_best_effort(&self.credentials_dir);
+        self.published = false;
+    }
+
+    pub fn finish_committed(&mut self) {
+        self.committed = true;
+
+        #[cfg(feature = "test-support")]
+        if self.fault_stage.as_deref() == Some("crash_after_commit_before_cleanup") {
+            std::process::exit(98);
+        }
+
+        let _ = fs::remove_file(&self.backup_path);
+        sync_dir_best_effort(&self.credentials_dir);
+    }
+}
+
+impl Drop for PreparedCredentialFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(&self.backup_path);
+        } else if !self.committed {
+            // If dropped after publish without explicit commit confirmation, restore previous.
+            self.restore_previous();
+        }
+    }
+}
+
+/// Reversible 2-phase credential file removal for coordinated `manage revoke` (F7).
+pub struct PreparedCredentialRemoval {
+    target: PathBuf,
+    backup_path: PathBuf,
+    credentials_dir: PathBuf,
+    moved: bool,
+    committed: bool,
+    #[cfg(feature = "test-support")]
+    fault_stage: Option<String>,
+}
+
+impl PreparedCredentialRemoval {
+    pub fn prepare(paths: &RuntimePaths, client_id: &str) -> Result<Self, PatmatError> {
+        let target = credential_file_path(paths, client_id);
+        let backup_path = credential_backup_path(paths, client_id);
+        #[cfg(feature = "test-support")]
+        let fault_stage = take_test_pair_fault(paths);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing to unlink symlinked or non-regular credential file {}",
+                        target.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            if meta.uid() != paths.uid {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing to unlink foreign-owned credential file {}",
+                        target.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&backup_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing symlinked or non-regular credential backup {}",
+                        backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            if meta.uid() != paths.uid {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "refusing foreign-owned credential backup {}",
+                        backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+        Ok(PreparedCredentialRemoval {
+            target,
+            backup_path,
+            credentials_dir: paths.credentials_dir.clone(),
+            moved: false,
+            committed: false,
+            #[cfg(feature = "test-support")]
+            fault_stage,
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn should_inject_commit_fault(&self) -> bool {
+        self.fault_stage.as_deref() == Some("revoke_db_commit")
+    }
+
+    pub fn stage_remove(&mut self) -> Result<bool, PatmatError> {
+        match fs::symlink_metadata(&self.target) {
+            Ok(_) => {
+                fs::rename(&self.target, &self.backup_path).map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        format!(
+                            "failed to stage credential file removal {}: {e}",
+                            self.target.display()
+                        ),
+                    )
+                    .with_stage("auth")
+                })?;
+                sync_dir_best_effort(&self.credentials_dir);
+                self.moved = true;
+                #[cfg(feature = "test-support")]
+                if self.fault_stage.as_deref() == Some("revoke_crash_after_stage_before_commit") {
+                    std::process::exit(97);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&self.backup_path);
+                Ok(false)
+            }
+            Err(e) => Err(PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "cannot inspect credential file {}: {e}",
+                    self.target.display()
+                ),
+            )
+            .with_stage("auth")),
+        }
+    }
+
+    pub fn restore(&mut self) {
+        if self.moved {
+            let _ = fs::rename(&self.backup_path, &self.target);
+            sync_dir_best_effort(&self.credentials_dir);
+            self.moved = false;
+        }
+    }
+
+    pub fn finish_committed(&mut self) {
+        self.committed = true;
+        if self.moved {
+            let _ = fs::remove_file(&self.backup_path);
+            sync_dir_best_effort(&self.credentials_dir);
+            self.moved = false;
+        }
+    }
+}
+
+impl Drop for PreparedCredentialRemoval {
+    fn drop(&mut self) {
+        if self.moved && !self.committed {
+            self.restore();
+        }
+    }
+}
+
+/// Atomically write a 64-hex-char + LF credential file with mode `0600` using exclusive creation
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside the verified `0700` credentials directory (Q6, Q22).
+#[allow(dead_code)]
+pub fn write_credential_file(
+    paths: &RuntimePaths,
+    client_id: &str,
+    token_hex: &str,
+) -> Result<PathBuf, PatmatError> {
+    let mut prepared = PreparedCredentialFile::prepare(paths, client_id, token_hex)?;
+    prepared.publish()?;
+    prepared.finish_committed();
+    Ok(prepared.target_path().to_path_buf())
 }
 
 /// Read and validate a per-desktop credential file, rejecting symlinks, foreign owners, unsafe
@@ -360,6 +807,7 @@ pub fn read_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<Str
 }
 
 /// Remove the attributable credential file for `client_id` on revocation (rulings Q22).
+#[allow(dead_code)]
 pub fn remove_credential_file(paths: &RuntimePaths, client_id: &str) -> Result<bool, PatmatError> {
     let path = credential_file_path(paths, client_id);
     match fs::symlink_metadata(&path) {
@@ -922,13 +1370,15 @@ pub fn verify_desktop_peer_origin(
         })?;
 
         // When a synthetic `VerifiedChain` fixture is configured for this client (or default),
-        // ALWAYS execute the full production provenance + `DesktopProfile::evaluate_origin` pipeline.
+        // ALWAYS execute the full production provenance + `DesktopProfile::evaluate_origin` pipeline
+        // bound strictly to this Daemon's own verified `patmat-rs` executable & live code identity.
         if let Some(chain) = policy
             .chains
             .get(client_id)
             .or(policy.default_chain.as_ref())
         {
-            evaluate_origin_with_invariants(profile, &req_rec, chain)?;
+            let trusted_peer = resolve_trusted_patmat_identity()?;
+            evaluate_origin_with_invariants(profile, &req_rec, chain, &trusted_peer)?;
             return Ok(());
         }
 
@@ -961,8 +1411,14 @@ pub fn verify_desktop_peer_origin(
         .with_stage("auth"));
     };
 
-    let chain = collect_native_verified_chain(pid as i32, client_id, &req_rec)?;
-    evaluate_origin_with_invariants(profile, &req_rec, &chain)?;
+    let trusted_peer = resolve_trusted_patmat_identity()?;
+    let chain = collect_native_verified_chain_with_trusted_identity(
+        pid as i32,
+        client_id,
+        &req_rec,
+        &trusted_peer,
+    )?;
+    evaluate_origin_with_invariants(profile, &req_rec, &chain, &trusted_peer)?;
     Ok(())
 }
 
@@ -1394,29 +1850,205 @@ fn inspect_native_process_node(
     })
 }
 
-#[cfg(target_os = "macos")]
-fn collect_native_verified_chain(
-    peer_pid: i32,
-    client_id: &str,
-    req_rec: &OriginRequirementRecord,
-) -> Result<VerifiedChain, PatmatError> {
-    let trusted_patmat_exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| fs::canonicalize(p).ok());
-    collect_native_verified_chain_with_trusted_exe(
-        peer_pid,
-        client_id,
-        req_rec,
-        trusted_patmat_exe.as_deref(),
-    )
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelfExecutableSnapshot {
+    canonical_executable: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+fn capture_self_executable_snapshot() -> Result<SelfExecutableSnapshot, PatmatError> {
+    #[cfg(target_os = "macos")]
+    let raw_exe = {
+        let pid = std::process::id() as i32;
+        process_executable_path(pid)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "cannot resolve daemon executable path via kernel proc_pidpath",
+                )
+                .with_stage("auth")
+            })?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let raw_exe = std::env::current_exe().map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot resolve daemon executable path: {e}"),
+        )
+        .with_stage("auth")
+    })?;
+
+    let canonical_executable = fs::canonicalize(&raw_exe).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "cannot canonicalize daemon executable path {}: {e}",
+                raw_exe.display()
+            ),
+        )
+        .with_stage("auth")
+    })?;
+    if !canonical_executable.is_absolute()
+        || canonical_executable.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        || canonical_executable.file_name().is_none()
+        || is_forbidden_origin_basename(&canonical_executable).is_some()
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "resolved daemon executable path is not a valid trusted patmat-rs binary",
+        )
+        .with_stage("auth"));
+    }
+    let meta = fs::symlink_metadata(&canonical_executable).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot inspect daemon executable metadata: {e}"),
+        )
+        .with_stage("auth")
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "daemon executable is not a regular file",
+        )
+        .with_stage("auth"));
+    }
+    Ok(SelfExecutableSnapshot {
+        canonical_executable,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn collect_native_verified_chain_with_trusted_exe(
+fn verify_live_code_identity(
+    pid: i32,
+    canonical_exe: &Path,
+    expected_cdhash: Option<&str>,
+) -> Result<String, PatmatError> {
+    let c_exe = CString::new(canonical_exe.to_string_lossy().as_bytes()).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "canonical executable path contains NUL byte",
+        )
+        .with_stage("auth")
+    })?;
+    let c_expected = match expected_cdhash {
+        Some(h) => Some(CString::new(h).map_err(|_| {
+            PatmatError::new(ErrorCode::AuthDenied, "expected cdhash contains NUL byte")
+                .with_stage("auth")
+        })?),
+        None => None,
+    };
+    let mut cdhash_buf = [0 as libc::c_char; 128];
+    let mut sid_buf = [0 as libc::c_char; 512];
+    let mut team_buf = [0 as libc::c_char; 128];
+    let mut flags: u32 = 0;
+    let mut err_buf = [0 as libc::c_char; 512];
+
+    let rc = unsafe {
+        patmat_sec_inspect_live_code(
+            pid,
+            c_exe.as_ptr(),
+            c_expected.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            cdhash_buf.as_mut_ptr(),
+            cdhash_buf.len(),
+            sid_buf.as_mut_ptr(),
+            sid_buf.len(),
+            team_buf.as_mut_ptr(),
+            team_buf.len(),
+            &raw mut flags,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        let detail = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("live code identity verification failed for pid {pid}: {detail}"),
+        )
+        .with_stage("auth"));
+    }
+    let cdhash = unsafe { CStr::from_ptr(cdhash_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    if !is_valid_cdhash_hex(&cdhash) {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("live code identity verification returned invalid cdhash for pid {pid}"),
+        )
+        .with_stage("auth"));
+    }
+    Ok(cdhash)
+}
+
+fn ensure_trusted_identity_stable(
+    before: &SelfExecutableSnapshot,
+    after: &SelfExecutableSnapshot,
+    cdhash_before: Option<&str>,
+    cdhash_after: Option<&str>,
+) -> Result<(), PatmatError> {
+    if before != after || cdhash_before != cdhash_after {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "daemon executable identity changed mid-verification",
+        )
+        .with_stage("auth"));
+    }
+    Ok(())
+}
+
+/// Resolve and verify the Daemon's own trusted `patmat-rs` executable identity (F4, F5).
+///
+/// Sourced strictly from the Daemon's own running binary (NEVER client-supplied):
+/// - Captures canonical path + `(dev, ino)` before and after verification so any mid-check
+///   replacement/rename fails closed.
+/// - On macOS, verifies live dynamic `SecCode` + backing static code + on-disk canonical Mach-O
+///   CDHash consistency via `Security.framework`, failing closed if unavailable or altered.
+pub fn resolve_trusted_patmat_identity() -> Result<TrustedPatmatIdentity, PatmatError> {
+    let before = capture_self_executable_snapshot()?;
+
+    #[cfg(target_os = "macos")]
+    let code_cdhash = {
+        let self_pid = std::process::id() as i32;
+        let cdhash_before =
+            verify_live_code_identity(self_pid, &before.canonical_executable, None)?;
+        let after = capture_self_executable_snapshot()?;
+        let cdhash_after =
+            verify_live_code_identity(self_pid, &after.canonical_executable, Some(&cdhash_before))?;
+        ensure_trusted_identity_stable(&before, &after, Some(&cdhash_before), Some(&cdhash_after))?;
+        Some(cdhash_before)
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let code_cdhash = {
+        let after = capture_self_executable_snapshot()?;
+        ensure_trusted_identity_stable(&before, &after, None, None)?;
+        None
+    };
+
+    Ok(TrustedPatmatIdentity {
+        canonical_executable: before.canonical_executable,
+        code_cdhash,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn collect_native_verified_chain_with_trusted_identity(
     peer_pid: i32,
     client_id: &str,
     req_rec: &OriginRequirementRecord,
-    trusted_patmat_exe: Option<&Path>,
+    trusted: &TrustedPatmatIdentity,
 ) -> Result<VerifiedChain, PatmatError> {
     let c_req = CString::new(req_rec.designated_requirement.as_str()).map_err(|_| {
         PatmatError::new(
@@ -1427,13 +2059,45 @@ fn collect_native_verified_chain_with_trusted_exe(
     })?;
     let paired_bundle = PathBuf::from(&req_rec.app_path);
 
-    let Some(peer) = inspect_native_process_node(peer_pid, &paired_bundle, &c_req, None) else {
+    let Some(mut peer) = inspect_native_process_node(peer_pid, &paired_bundle, &c_req, None) else {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
             format!("cannot verify desktop IPC peer process {peer_pid} for {client_id}"),
         )
         .with_stage("auth"));
     };
+
+    // F4: Immediately enforce canonical executable + live running code identity (CDHash) on the
+    // direct IPC peer against the Daemon's own verified `patmat-rs` binary BEFORE walking parents.
+    if peer.canonical_executable != trusted.canonical_executable {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop IPC peer pid {peer_pid} for {client_id} does not match trusted patmat-rs executable"
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let expected_cdhash = trusted.code_cdhash.as_deref().ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("missing trusted daemon code identity digest for {client_id}"),
+        )
+        .with_stage("auth")
+    })?;
+    let peer_live_cdhash =
+        verify_live_code_identity(peer_pid, &peer.canonical_executable, Some(expected_cdhash))?;
+    if !peer.signature.valid || peer.signature.cdhash.as_deref() != Some(peer_live_cdhash.as_str())
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop IPC peer pid {peer_pid} for {client_id} failed live code identity consistency check"
+            ),
+        )
+        .with_stage("auth"));
+    }
+    peer.signature.cdhash = Some(peer_live_cdhash);
 
     let mut intermediates = Vec::new();
     let mut anchor = None;
@@ -1452,9 +2116,9 @@ fn collect_native_verified_chain_with_trusted_exe(
         // Only the direct parent of the kernel IPC peer receives `PeerArgvContext` (binding
         // wrapper helpers like `Contents/Helpers/disclaimer` directly to the verified peer).
         let direct_peer_ctx = if intermediates.is_empty() {
-            trusted_patmat_exe.map(|trusted| PeerArgvContext {
+            Some(PeerArgvContext {
                 canonical_peer_executable: &peer.canonical_executable,
-                trusted_patmat_executable: trusted,
+                trusted_patmat_executable: &trusted.canonical_executable,
             })
         } else {
             None
@@ -1491,8 +2155,9 @@ fn collect_native_verified_chain_with_trusted_exe(
         truncated = true;
     }
 
-    // Re-verify peer process identity (start_time, ppid, canonical executable) after completing
-    // the ancestor walk so a peer `execve` / replacement mid-walk fails closed.
+    // Re-verify peer process identity (start_time, ppid, canonical executable, AND live CDHash)
+    // plus Daemon's own trusted identity after completing the ancestor walk so any mid-check
+    // `execve` / binary swap fails closed.
     let Some((peer_start_after, peer_ppid_after)) =
         patmat_host::process::process_start_time_and_ppid(peer_pid)
     else {
@@ -1523,6 +2188,17 @@ fn collect_native_verified_chain_with_trusted_exe(
         )
         .with_stage("auth"));
     }
+    let _ = verify_live_code_identity(peer_pid, &peer_exe_after, Some(expected_cdhash))?;
+    let trusted_after = resolve_trusted_patmat_identity()?;
+    if &trusted_after != trusted {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "daemon executable identity changed during desktop origin verification for {client_id}"
+            ),
+        )
+        .with_stage("auth"));
+    }
 
     Ok(VerifiedChain {
         paired_app_path: paired_bundle,
@@ -1536,10 +2212,11 @@ fn collect_native_verified_chain_with_trusted_exe(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn collect_native_verified_chain(
+fn collect_native_verified_chain_with_trusted_identity(
     _peer_pid: i32,
     client_id: &str,
     _req_rec: &OriginRequirementRecord,
+    _trusted: &TrustedPatmatIdentity,
 ) -> Result<VerifiedChain, PatmatError> {
     Err(PatmatError::new(
         ErrorCode::AuthDenied,
@@ -1548,20 +2225,39 @@ fn collect_native_verified_chain(
     .with_stage("auth"))
 }
 
-/// Build the per-desktop registration snippet & restart instructions returned by `manage pair`
-/// (rulings Q22; NEVER includes any credential or token!), delegating to the product's
-/// [`patmat::desktop::DesktopProfile`].
-pub fn build_registration_guidance(client_id: &str, patmat_cmd: &str) -> (String, String) {
-    match profile_for_client(client_id) {
-        Some(profile) => {
-            let plan = profile.registration(Path::new(patmat_cmd));
-            (plan.snippet, plan.reload_instructions)
-        }
-        None => (
-            String::new(),
-            "Restart the desktop application.".to_string(),
-        ),
+/// Build AND validate the per-desktop registration snippet & restart instructions returned by
+/// `manage pair` (rulings Q22, F5; NEVER includes any credential or token!), delegating to the
+/// product's [`patmat::desktop::DesktopProfile`] using the Daemon's verified canonical `patmat-rs`
+/// binary path.
+pub fn build_registration_guidance(
+    client_id: &str,
+    trusted_executable: &Path,
+) -> Result<(String, String), PatmatError> {
+    let Some(profile) = profile_for_client(client_id) else {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("unknown desktop client {client_id}"),
+        )
+        .with_stage("auth"));
+    };
+    let plan = profile.registration(trusted_executable);
+    validate_registration_plan(&plan).map_err(|reason| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("invalid registration plan for {client_id}: {reason}"),
+        )
+        .with_stage("auth")
+    })?;
+    if Path::new(&plan.command) != trusted_executable {
+        return Err(PatmatError::new(
+            ErrorCode::InternalError,
+            format!(
+                "registration command for {client_id} diverged from verified patmat-rs executable"
+            ),
+        )
+        .with_stage("auth"));
     }
+    Ok((plan.snippet, plan.reload_instructions))
 }
 
 // ---------------------------------------------------------------------------
@@ -2722,15 +3418,27 @@ mod tests {
         assert!(!is_valid_credential_hex("too-short"));
         assert!(!is_valid_credential_hex(&cred.to_ascii_uppercase()));
 
+        let trusted_bin = Path::new("/Users/example/pat-mat/target/release/patmat-rs");
         for (cid, _) in patmat_core::address::DESKTOP_CLIENTS {
             let (snippet, instructions) =
-                build_registration_guidance(cid, "/Users/example/.local/bin/patmat");
+                build_registration_guidance(cid, trusted_bin).expect("valid guidance");
             assert!(snippet.contains("patmat-manage"));
             assert!(snippet.contains(cid));
+            assert!(snippet.contains("/Users/example/pat-mat/target/release/patmat-rs"));
             assert!(!snippet.contains(&cred));
             assert!(!snippet.contains("token"));
             assert!(!instructions.is_empty());
         }
+        // F5: Relative, traversal, or forbidden shell paths fail validation before rotation.
+        assert!(build_registration_guidance("claude-desktop", Path::new("patmat-rs")).is_err());
+        assert!(build_registration_guidance("claude-desktop", Path::new("/bin/zsh")).is_err());
+        assert!(
+            build_registration_guidance(
+                "claude-desktop",
+                Path::new("/Users/example/../bin/patmat-rs")
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3437,9 +4145,15 @@ mod tests {
             .expect("verify_inspected_bundle");
         if let Ok(pid_str) = std::env::var("PATMAT_VERIFY_LIVE_ALLOW_PID") {
             let live_pid: i32 = pid_str.parse().expect("valid allow pid");
-            let chain = collect_native_verified_chain(live_pid, "codex-desktop", &record)
-                .expect("collect live allow chain");
-            let role = evaluate_origin_with_invariants(profile, &record, &chain)
+            let trusted = resolve_trusted_patmat_identity().expect("trusted identity");
+            let chain = collect_native_verified_chain_with_trusted_identity(
+                live_pid,
+                "codex-desktop",
+                &record,
+                &trusted,
+            )
+            .expect("collect live allow chain");
+            let role = evaluate_origin_with_invariants(profile, &record, &chain, &trusted)
                 .expect("live CodexCLI app-server -> Aperitif -> ChatGPT.app chain MUST PASS");
             assert_eq!(
                 role,
@@ -3448,12 +4162,152 @@ mod tests {
         }
         if let Ok(pid_str) = std::env::var("PATMAT_VERIFY_LIVE_DENY_PID") {
             let deny_pid: i32 = pid_str.parse().expect("valid deny pid");
-            let chain = collect_native_verified_chain(deny_pid, "codex-desktop", &record)
-                .expect("collect live deny chain");
+            let trusted = resolve_trusted_patmat_identity().expect("trusted identity");
+            let chain_res = collect_native_verified_chain_with_trusted_identity(
+                deny_pid,
+                "codex-desktop",
+                &record,
+                &trusted,
+            );
             assert!(
-                evaluate_origin_with_invariants(profile, &record, &chain).is_err(),
+                chain_res.is_err()
+                    || evaluate_origin_with_invariants(
+                        profile,
+                        &record,
+                        chain_res.as_ref().unwrap(),
+                        &trusted,
+                    )
+                    .is_err(),
                 "live non-app-server / exec-server PID MUST be denied"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn f4_native_live_code_identity_verifies_self_and_rejects_wrong_or_swapped_binary() {
+        let trusted = resolve_trusted_patmat_identity()
+            .expect("macOS test binary must resolve canonical executable and live CDHash");
+        assert!(trusted.canonical_executable.is_absolute());
+        let self_cdhash = trusted
+            .code_cdhash
+            .as_deref()
+            .expect("macOS trusted identity must carry non-empty live CDHash");
+        assert!(is_valid_cdhash_hex(self_cdhash));
+        assert_eq!(
+            patmat::desktop::inspect_static_executable_cdhash(&trusted.canonical_executable)
+                .as_deref(),
+            Some(self_cdhash),
+            "static CDHash of daemon binary must match live SecCode CDHash"
+        );
+
+        // 1. Mid-check stability rejects changed path, changed (dev, ino), or changed CDHash.
+        let snap = capture_self_executable_snapshot().unwrap();
+        assert!(
+            ensure_trusted_identity_stable(&snap, &snap, Some(self_cdhash), Some(self_cdhash))
+                .is_ok()
+        );
+        let mut diff_ino = snap.clone();
+        diff_ino.ino = diff_ino.ino.wrapping_add(1);
+        assert!(
+            ensure_trusted_identity_stable(&snap, &diff_ino, Some(self_cdhash), Some(self_cdhash))
+                .is_err()
+        );
+        assert!(
+            ensure_trusted_identity_stable(
+                &snap,
+                &snap,
+                Some(self_cdhash),
+                Some("0000000000000000000000000000000000000000"),
+            )
+            .is_err()
+        );
+
+        // 2. Spawn a real `/bin/sleep` process and verify:
+        //    - Its live CDHash fails against our trusted `self_cdhash`.
+        //    - Passing `/bin/true` (different binary) as on-disk path for `/bin/sleep`'s PID fails
+        //      (detects on-disk binary swap even if paths were forged).
+        //    - Same-name binary copy at a different path fails `canonical_executable` + CDHash check.
+        let sleep_bin = fs::canonicalize(Path::new("/bin/sleep")).expect("canonical /bin/sleep");
+        let sleep_str = sleep_bin.to_string_lossy().into_owned();
+        let child = SpawnedChildGuard(posix_spawn_child(
+            &sleep_bin,
+            &[&sleep_str, "10"],
+            &[],
+            false,
+        ));
+        let mut sleep_cdhash = None;
+        let mut last_err = String::new();
+        for _ in 0..40 {
+            match verify_live_code_identity(child.0, &sleep_bin, None) {
+                Ok(h) => {
+                    sleep_cdhash = Some(h);
+                    break;
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let sleep_cdhash = sleep_cdhash
+            .unwrap_or_else(|| panic!("live /bin/sleep must yield valid CDHash: {last_err}"));
+        assert_ne!(sleep_cdhash, self_cdhash);
+
+        // Wrong expected CDHash (daemon's CDHash vs peer `/bin/sleep`) MUST fail closed!
+        assert!(verify_live_code_identity(child.0, &sleep_bin, Some(self_cdhash)).is_err());
+
+        // Swapped on-disk binary at canonical path (`/usr/bin/true` vs running `/bin/sleep`) MUST fail!
+        let true_bin =
+            fs::canonicalize(Path::new("/usr/bin/true")).expect("canonical /usr/bin/true");
+        assert!(verify_live_code_identity(child.0, &true_bin, None).is_err());
+
+        // Unsigned file on disk MUST fail static CDHash inspection!
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake = tmp.path().join("patmat-rs");
+        fs::write(&fake, b"#!/bin/sh\necho fake\n").unwrap();
+        assert_eq!(
+            patmat::desktop::inspect_static_executable_cdhash(&fake),
+            None
+        );
+
+        // 3. Same-name copy at a different path, followed by atomic on-disk binary swap while
+        //    running: before swap, `verify_live_code_identity` succeeds for its own CDHash (and
+        //    fails against `self_cdhash`); after replacing the file on disk with a different signed
+        //    binary at the SAME path, `verify_live_code_identity` MUST fail closed!
+        let copied_sleep = tmp.path().join("swappable-patmat-rs");
+        fs::copy(&sleep_bin, &copied_sleep).expect("copy /bin/sleep");
+        let copied_sleep_canon = fs::canonicalize(&copied_sleep).expect("canonical copied sleep");
+        let copied_sleep_str = copied_sleep_canon.to_string_lossy().into_owned();
+        let swap_child = SpawnedChildGuard(posix_spawn_child(
+            &copied_sleep_canon,
+            &[&copied_sleep_str, "10"],
+            &[],
+            false,
+        ));
+        let mut copied_cdhash = None;
+        for _ in 0..40 {
+            if let Ok(h) = verify_live_code_identity(swap_child.0, &copied_sleep_canon, None) {
+                copied_cdhash = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let copied_cdhash =
+            copied_cdhash.expect("live copied /bin/sleep must verify before on-disk swap");
+        assert_eq!(copied_cdhash, sleep_cdhash);
+        // Same-name/different-path binary still fails against daemon's `self_cdhash`.
+        assert!(
+            verify_live_code_identity(swap_child.0, &copied_sleep_canon, Some(self_cdhash))
+                .is_err()
+        );
+        // Atomically replace the on-disk file with `/usr/bin/true` while `swap_child` is running.
+        let replacement_tmp = tmp.path().join("replacement.tmp");
+        fs::copy(&true_bin, &replacement_tmp).expect("copy /usr/bin/true");
+        fs::rename(&replacement_tmp, &copied_sleep_canon).expect("atomic swap on-disk binary");
+        assert!(
+            verify_live_code_identity(swap_child.0, &copied_sleep_canon, None).is_err(),
+            "swapping executable on disk at the same canonical path must fail live code identity"
+        );
     }
 }

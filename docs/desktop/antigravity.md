@@ -94,14 +94,14 @@ patmat manage connections
 {
   "mcpServers": {
     "patmat-manage": {
-      "command": "/Users/nineofour/.local/bin/patmat",
+      "command": "/Users/example/pat-mat/target/release/patmat-rs",
       "args": ["mcp", "--manage", "--client", "antigravity-desktop"]
     }
   }
 }
 ```
 
-> 请将 `command` 替换为你本机 `readlink -f ~/.local/bin/patmat` 或 `~/.local/bin/patmat` 的实际绝对路径（确保 `~/.local/bin/patmat` 指向当前已构建 `target/release/patmat-rs` 的仓库）。
+> 请直接使用 `patmat manage pair antigravity-desktop --app "/Applications/Antigravity.app"` 输出的 `command`（即 Daemon 自身校验后的绝对 `patmat-rs` Rust 二进制路径，切勿填写 `~/.local/bin/patmat` Bash 包装脚本）。
 
 **保留软链接的安全合并方式**（修改目标文件而非覆盖软链接）：
 

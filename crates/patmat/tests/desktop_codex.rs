@@ -31,8 +31,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use desktop_common::{
-    DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
-    mock_process_node_with_role, mock_signed_sig, mock_signed_sig_with_bundle, mock_unsigned_sig,
+    DesktopSandbox, assert_f4_wrong_peers_rejected, mock_direct_launch_chain,
+    mock_helper_launch_chain, mock_process_node, mock_process_node_with_role, mock_signed_sig,
+    mock_signed_sig_with_bundle, mock_unsigned_sig, parse_toml_registration_snippet,
 };
 use patmat::desktop::codex::{
     CODEX_APERITIF_FRAMEWORK_VERSIONS_PREFIX, CODEX_APERITIF_HELPER_BUNDLE_ID,
@@ -43,7 +44,8 @@ use patmat::desktop::codex::{
 };
 use patmat::desktop::{
     ConfigIsolation, DesktopProfile, ProcessArgvRole, RegistrationFormat, SigningPolicy,
-    VerifiedChain, classify_process_argv, validate_registration_plan,
+    VerifiedChain, VerifiedCodeSignature, classify_process_argv, inspect_static_executable_cdhash,
+    validate_registration_plan,
 };
 use serde_json::{Value, json};
 
@@ -730,6 +732,15 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
     );
 
     let patmat_canon = fs::canonicalize(sb.patmat_bin()).unwrap_or_else(|_| sb.patmat_bin());
+    let patmat_peer_sig = VerifiedCodeSignature {
+        valid: true,
+        bundle_id: None,
+        signing_id: Some("patmat-rs".to_string()),
+        team_id: None,
+        signing_policy: SigningPolicy::Adhoc,
+        cdhash: inspect_static_executable_cdhash(&patmat_canon),
+        matches_paired_requirement: false,
+    };
 
     // 2. Standalone Homebrew `codex` CLI (default & `--no-daemon`, same Team ID `2DC432GLL2`)
     //    MUST get `[]` and `auth_denied`.
@@ -743,7 +754,7 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
             3_000_000,
             patmat_canon.clone(),
             false,
-            mock_signed_sig("patmat-rs", "", SigningPolicy::Adhoc, false),
+            patmat_peer_sig.clone(),
         ),
         intermediates: vec![mock_process_node_with_role(
             2000,
@@ -775,7 +786,7 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
             3_000_000,
             patmat_canon.clone(),
             false,
-            mock_signed_sig("patmat-rs", "", SigningPolicy::Adhoc, false),
+            patmat_peer_sig.clone(),
         ),
         intermediates: vec![mock_process_node_with_role(
             2001,
@@ -811,14 +822,7 @@ fn codex_desktop_rejects_shared_cli_unsigned_bundled_codex_and_spoofed_products(
         paired_app_path: app.clone(),
         paired_bundle_id: CODEX_BUNDLE_ID.to_string(),
         paired_team_id: CODEX_TEAM_ID.to_string(),
-        peer: mock_process_node(
-            3002,
-            2002,
-            3_000_000,
-            patmat_canon,
-            false,
-            mock_signed_sig("patmat-rs", "", SigningPolicy::Adhoc, false),
-        ),
+        peer: mock_process_node(3002, 2002, 3_000_000, patmat_canon, false, patmat_peer_sig),
         intermediates: vec![
             mock_process_node_with_role(
                 2002,
@@ -1456,4 +1460,82 @@ fn codex_desktop_rejects_stale_v1_policy_in_sqlite_and_requires_repair() {
         vec!["list_agents", "ask_agent", "get_result"]
     );
     fresh_mcp.close_and_wait();
+}
+
+#[test]
+fn f4_f5_codex_peer_identity_and_verified_rust_binary_registration() {
+    let mut sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.clear_mock_chains();
+
+    let app = sb.create_mock_app(
+        "ChatGPT",
+        CODEX_BUNDLE_ID,
+        CODEX_TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+
+    // F5 (default binary): `manage pair codex-desktop --json` TOML snippet points strictly to the
+    // daemon's verified canonical `patmat-rs` binary (never `~/.local/bin/patmat` Bash shim).
+    let expected_default = fs::canonicalize(sb.patmat_bin()).expect("canonical default patmat-rs");
+    let pair1 = sb.pair_desktop(CODEX_CLIENT_ID, &app);
+    assert!(
+        pair1.status.success(),
+        "codex default pair failed: {}",
+        String::from_utf8_lossy(&pair1.stderr)
+    );
+    let pair1_doc: Value = serde_json::from_slice(&pair1.stdout).expect("parse pair1 json");
+    let snippet1 = pair1_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet1");
+    let (cmd1, args1) = parse_toml_registration_snippet(snippet1);
+    assert_eq!(std::path::PathBuf::from(&cmd1), expected_default);
+    assert_eq!(args1, vec!["mcp", "--manage", "--client", CODEX_CLIENT_ID]);
+    assert!(!snippet1.contains("env_vars"));
+
+    // F5 (spaces + symlink): daemon invoked via symlink to a path containing spaces MUST emit the
+    // canonical spaced `patmat-rs` path with proper TOML escaping and zero credential leakage.
+    let (canonical_spaced_bin, symlink_bin) = sb.use_spaced_symlinked_patmat_bin();
+    assert_ne!(canonical_spaced_bin, symlink_bin);
+    assert!(canonical_spaced_bin.to_string_lossy().contains(' '));
+
+    let pair2 = sb.pair_desktop(CODEX_CLIENT_ID, &app);
+    assert!(
+        pair2.status.success(),
+        "codex spaced/symlink pair failed: {}",
+        String::from_utf8_lossy(&pair2.stderr)
+    );
+    let pair2_doc: Value = serde_json::from_slice(&pair2.stdout).expect("parse pair2 json");
+    let cred_path =
+        std::path::PathBuf::from(pair2_doc["data"]["credential_path"].as_str().unwrap());
+    let token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    let snippet2 = pair2_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet2");
+    let restart2 = pair2_doc["data"]["restart_instructions"]
+        .as_str()
+        .expect("restart2");
+    assert!(!snippet2.contains(&token));
+    assert!(!restart2.contains(&token));
+    assert!(!String::from_utf8_lossy(&pair2.stdout).contains(&token));
+    let (cmd2, args2) = parse_toml_registration_snippet(snippet2);
+    assert_eq!(std::path::PathBuf::from(&cmd2), canonical_spaced_bin);
+    assert_eq!(
+        fs::canonicalize(&cmd2).expect("canonicalized command"),
+        canonical_spaced_bin
+    );
+    assert_eq!(args2, vec!["mcp", "--manage", "--client", CODEX_CLIENT_ID]);
+
+    // F4: Valid ordered 2-hop `[CodexCLI app-server, Aperitif NodeService] -> ChatGPT.app` chain
+    // + valid credential rejects every wrong IPC peer (shell, interpreter, wrong binary, same-name
+    // different-path, Bash shim, swapped/missing CDHash, invalid sig, live drift) and passes once
+    // the exact verified peer is restored.
+    let valid_chain = chatgpt_codex_two_hop_chain(&sb, &app, "159.0.8154.59");
+    assert_f4_wrong_peers_rejected(
+        &sb,
+        CODEX_CLIENT_ID,
+        &valid_chain,
+        "mgr-00000000000000000000000000000000",
+    );
 }

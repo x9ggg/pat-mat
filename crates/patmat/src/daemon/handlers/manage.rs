@@ -2,10 +2,11 @@
 //! `manage_revoke`, `list_agents`, `ask_agent`, and management `get_result`) per rulings
 //! Q5, Q8, Q10, Q11, Q14, Q16, Q17, Q19, Q20, Q21, Q22, Q23.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::unix::io::RawFd;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use patmat::desktop::{profile_for_client, verify_inspected_bundle};
@@ -37,8 +38,8 @@ use patmat_proto::{
     RpcError, UnavailableSessionInfo, rpc_code,
 };
 use patmat_store::{
-    AskAdmission, InstanceRecord, ManagementClientRecord, NewAskParams, PersistedAskRecord,
-    constant_time_eq, sha256_bytes, sha256_hex,
+    AskAdmission, DesktopAdmissionCheck, InstanceRecord, ManagementClientRecord, NewAskParams,
+    PersistedAskRecord, constant_time_eq, sha256_bytes, sha256_hex,
 };
 use serde_json::Value;
 
@@ -46,9 +47,10 @@ use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::state::DaemonState;
 use crate::manage::{
-    AUTH_TIMEOUT_SECS, build_registration_guidance, generate_desktop_credential,
-    inspect_desktop_app_bundle, is_valid_credential_hex, remove_credential_file,
-    verify_cli_local_auth, verify_desktop_peer_origin, write_credential_file,
+    AUTH_TIMEOUT_SECS, PreparedCredentialFile, PreparedCredentialRemoval,
+    build_registration_guidance, generate_desktop_credential, inspect_desktop_app_bundle,
+    is_valid_credential_hex, resolve_trusted_patmat_identity, verify_cli_local_auth,
+    verify_desktop_peer_origin,
 };
 use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
 
@@ -100,9 +102,20 @@ pub struct ManagementRuntime {
     cli_grants: Mutex<HashMap<String, CliGrant>>,
     /// Maps daemon IPC connection ID -> desktop `management_connections.connection_id`.
     desktop_ipc_conns: Mutex<HashMap<u64, String>>,
+    /// Per-`client_id` locks serializing `manage pair` and `manage revoke` mutations (F7).
+    client_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl ManagementRuntime {
+    fn client_lock_for(&self, client_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .client_mutation_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(client_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
     fn insert_cli_grant(&self, grant_id: String, grant: CliGrant) {
         let mut map = self.cli_grants.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -237,6 +250,15 @@ impl ManagementRuntime {
     }
 }
 
+/// Verified desktop pairing snapshot captured at request authentication time so admission
+/// transactions can re-verify generation & active connection atomically (F7).
+#[derive(Clone, Debug)]
+struct VerifiedDesktopCaller {
+    client_id: String,
+    credential_hash: Vec<u8>,
+    paired_at: i64,
+}
+
 /// Verified management caller identity (strictly pane-less per rulings Q23).
 #[derive(Clone, Debug)]
 struct VerifiedManagementCaller {
@@ -245,7 +267,7 @@ struct VerifiedManagementCaller {
     conversation_id: String,
     address: String,
     cli_grant_id: Option<String>,
-    desktop_client: Option<(String, String)>,
+    desktop_client: Option<VerifiedDesktopCaller>,
 }
 
 /// Derive the canonical `(verb, args_sha256, target_summary)` tuple directly daemon-side from
@@ -688,7 +710,11 @@ fn verify_management_caller(
                 conversation_id: effective_conv_id,
                 address,
                 cli_grant_id: None,
-                desktop_client: Some((client_id.clone(), credential.clone())),
+                desktop_client: Some(VerifiedDesktopCaller {
+                    client_id: client_id.clone(),
+                    credential_hash: client_rec.credential_hash,
+                    paired_at: client_rec.paired_at,
+                }),
             })
         }
     }
@@ -783,6 +809,11 @@ pub fn handle_manage_pair(
     };
     let display_name = profile.display_name();
 
+    // F7: Serialize pair/revoke mutations per `client_id` so concurrent rotations or revocations
+    // never race on SQLite rows or credential files.
+    let client_lock = state.management.client_lock_for(&parsed.args.client_id);
+    let _client_guard = client_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     // P0-A: Inspect the bundle AND verify expected bundle ID, signing ID, Team ID, and signing
     // policy BEFORE generating or rotating any credential or modifying stored pairing state.
     let expected_identity = profile.expected_identity();
@@ -794,39 +825,70 @@ pub fn handle_manage_pair(
     let origin_json = serde_json::to_string(&origin_rec)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
+    // F5: Resolve this Daemon's verified canonical `patmat-rs` binary (reusing F4's trusted
+    // executable resolver) and validate the registration plan BEFORE any credential generation or
+    // rotation.
+    let trusted_identity =
+        resolve_trusted_patmat_identity().map_err(|e| RpcError::application(&e))?;
+    let (snippet, instructions) = build_registration_guidance(
+        &parsed.args.client_id,
+        &trusted_identity.canonical_executable,
+    )
+    .map_err(|e| RpcError::application(&e))?;
+
     let token_hex = generate_desktop_credential().map_err(|e| RpcError::application(&e))?;
     let cred_hash = sha256_bytes(token_hex.as_bytes());
     let now = now_utc_ms();
 
+    // F7 Phase 1: Prepare private 0600 temp file + synced recoverable `.prev` backup BEFORE
+    // entering SQLite. Any prepare failure leaves existing pairing & connections untouched.
+    let prepared =
+        PreparedCredentialFile::prepare(&state.paths, &parsed.args.client_id, &token_hex)
+            .map_err(|e| RpcError::application(&e))?;
+    let cred_path = prepared.target_path().to_path_buf();
+    #[cfg(feature = "test-support")]
+    let inject_commit_fault = prepared.should_inject_commit_fault();
+    #[cfg(not(feature = "test-support"))]
+    let inject_commit_fault = false;
+
+    // F7 Phase 2: Short SQLite transaction coordinated with atomic file rename publish.
+    // Publish failure rolls back SQLite; commit failure restores the previous credential file.
+    let prep_cell = RefCell::new(prepared);
     let (_client_rec, disconnected) = {
         let mut store = state.store();
-        store
-            .upsert_management_client(
+        if inject_commit_fault {
+            store.upsert_management_client_coordinated_with_commit_fault(
                 &parsed.args.client_id,
                 "desktop",
                 display_name,
                 &origin_json,
                 &cred_hash,
                 now,
+                || prep_cell.borrow_mut().publish(),
+                || prep_cell.borrow_mut().restore_previous(),
             )
-            .map_err(|e| RpcError::application(&e))?
-    };
+        } else {
+            store.upsert_management_client_coordinated(
+                &parsed.args.client_id,
+                "desktop",
+                display_name,
+                &origin_json,
+                &cred_hash,
+                now,
+                || prep_cell.borrow_mut().publish(),
+                || prep_cell.borrow_mut().restore_previous(),
+            )
+        }
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
-    // Wake any waiters from a prior generation of this client so they terminate immediately.
+    // Commit succeeded: remove recoverable `.prev` backup while still holding per-client lock,
+    // then release lock and notify prior waiters ONLY AFTER commit succeeded.
+    prep_cell.into_inner().finish_committed();
+    drop(_client_guard);
     if disconnected > 0 {
         state.waiters.notify_all();
     }
-
-    let cred_path = write_credential_file(&state.paths, &parsed.args.client_id, &token_hex)
-        .map_err(|e| RpcError::application(&e))?;
-
-    let patmat_cmd = state
-        .exec_env
-        .home
-        .as_deref()
-        .map(|h| format!("{h}/.local/bin/patmat"))
-        .unwrap_or_else(|| "/usr/local/bin/patmat".to_string());
-    let (snippet, instructions) = build_registration_guidance(&parsed.args.client_id, &patmat_cmd);
 
     let result = ManagePairResult {
         operation_id: parsed.operation_id,
@@ -943,20 +1005,49 @@ pub fn handle_manage_revoke(
     )
     .map_err(|e| RpcError::application(&e))?;
 
+    // F7: Serialize pair/revoke per `client_id` and coordinate SQLite revocation with reversible
+    // credential removal so failures roll back cleanly and waiters wake ONLY AFTER commit.
+    let client_lock = state.management.client_lock_for(&parsed.args.client_id);
+    let _client_guard = client_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let removal = PreparedCredentialRemoval::prepare(&state.paths, &parsed.args.client_id)
+        .map_err(|e| RpcError::application(&e))?;
+    #[cfg(feature = "test-support")]
+    let inject_commit_fault = removal.should_inject_commit_fault();
+    #[cfg(not(feature = "test-support"))]
+    let inject_commit_fault = false;
+    let rem_cell = RefCell::new(removal);
+
     let now = now_utc_ms();
-    let (revoked_at, disconnected_connections) = {
+    let (revoked_at, disconnected_connections, credential_removed) = {
         let mut store = state.store();
-        store
-            .revoke_management_client(&parsed.args.client_id, now)
-            .map_err(|e| RpcError::application(&e))?
+        if inject_commit_fault {
+            store
+                .revoke_management_client_coordinated_with_commit_fault(
+                    &parsed.args.client_id,
+                    now,
+                    || rem_cell.borrow_mut().stage_remove(),
+                    || rem_cell.borrow_mut().restore(),
+                )
+                .map_err(|e| RpcError::application(&e))?
+        } else {
+            store
+                .revoke_management_client_coordinated(
+                    &parsed.args.client_id,
+                    now,
+                    || rem_cell.borrow_mut().stage_remove(),
+                    || rem_cell.borrow_mut().restore(),
+                )
+                .map_err(|e| RpcError::application(&e))?
+        }
     };
 
-    // Wake all active management waiters immediately so any waiter owned by the revoked client
-    // re-checks registration state and exits with `credential_revoked` (Q22 L2088-2090).
-    state.waiters.notify_all();
+    rem_cell.into_inner().finish_committed();
+    drop(_client_guard);
 
-    let credential_removed = remove_credential_file(&state.paths, &parsed.args.client_id)
-        .map_err(|e| RpcError::application(&e))?;
+    // Wake all active management waiters ONLY AFTER commit succeeds so any waiter owned by the
+    // revoked client re-checks registration state and exits with `credential_revoked` (Q22).
+    state.waiters.notify_all();
 
     let res = ManageRevokeResult {
         operation_id: parsed.operation_id,
@@ -1456,7 +1547,61 @@ pub fn handle_ask_agent(
 
     // 3. Serialize per-target delivery & re-inspect live instance immediately before Tx A.
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode
+        && caller.desktop_client.is_some()
+        && state
+            .paths
+            .state_dir
+            .join("test_ask_lock_probe.flag")
+            .exists()
+    {
+        let _ = std::fs::write(
+            state.paths.state_dir.join("test_ask_lock_waiting.marker"),
+            &parsed.operation_id,
+        );
+    }
     let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // F7: Fast-fail immediately after acquiring target lock if the desktop pairing was revoked,
+    // rotated, or disconnected while queued on `target_lock` (authoritative atomic check also runs
+    // inside Transaction A `admit_management_ask` below).
+    let desktop_check = caller
+        .desktop_client
+        .as_ref()
+        .map(|d| DesktopAdmissionCheck {
+            client_id: &d.client_id,
+            expected_credential_hash: &d.credential_hash,
+            expected_paired_at: d.paired_at,
+            connection_id: &caller.connection_id,
+        });
+    if let Some(ref chk) = desktop_check {
+        let store = state.store();
+        let valid_client = match store.get_management_client(chk.client_id) {
+            Ok(Some(rec)) => {
+                rec.revoked_at.is_none()
+                    && rec.paired_at == chk.expected_paired_at
+                    && constant_time_eq(&rec.credential_hash, chk.expected_credential_hash)
+            }
+            _ => false,
+        };
+        let valid_conn = match store.get_management_connection(chk.connection_id) {
+            Ok(Some(c)) => c.client_id == chk.client_id && c.disconnected_at.is_none(),
+            _ => false,
+        };
+        if !valid_client || !valid_conn {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} was revoked or re-paired before ask admission; ask was not delivered.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"),
+            ));
+        }
+    }
 
     let target_addr = HostAddress {
         session: target_disc.session.clone(),
@@ -1573,13 +1718,14 @@ pub fn handle_ask_agent(
         &fresh_target.pane_id,
     );
 
-    // 5. Transaction A: durable admission with real pane-less management provenance (Q8, Q23).
+    // 5. Transaction A: durable admission with real pane-less management provenance (Q8, Q23) AND
+    //    atomic re-verification of desktop pairing generation & active connection (F7).
     let op_id = &parsed.operation_id;
     let admit_now = now_utc_ms();
     let admission = {
         let mut store = state.store();
         store
-            .admit_ask(
+            .admit_management_ask(
                 &NewAskParams {
                     operation_id: op_id,
                     principal_id: &caller.principal_id,
@@ -1601,6 +1747,7 @@ pub fn handle_ask_agent(
                     id_prefix: &id_prefix,
                     now_ms: admit_now,
                 },
+                desktop_check.as_ref(),
                 || Ok(random_16()),
             )
             .map_err(|e| RpcError::application(&e))?
@@ -2132,25 +2279,31 @@ pub fn handle_manage_get_result(
         }
 
         // Re-check desktop registration & non-revoked state on every loop iteration (Q22 L2088-2093).
-        if let Some((ref cid, ref cred)) = caller.desktop_client {
+        if let Some(ref desktop) = caller.desktop_client {
             let valid = {
                 let store = state.store();
-                match store.get_management_client(cid) {
+                let client_ok = match store.get_management_client(&desktop.client_id) {
                     Ok(Some(rec)) => {
                         rec.revoked_at.is_none()
-                            && constant_time_eq(
-                                &sha256_bytes(cred.as_bytes()),
-                                &rec.credential_hash,
-                            )
+                            && rec.paired_at == desktop.paired_at
+                            && constant_time_eq(&desktop.credential_hash, &rec.credential_hash)
                     }
                     _ => false,
-                }
+                };
+                let conn_ok = match store.get_management_connection(&caller.connection_id) {
+                    Ok(Some(c)) => c.client_id == desktop.client_id && c.disconnected_at.is_none(),
+                    _ => false,
+                };
+                client_ok && conn_ok
             };
             if !valid {
                 return Err(RpcError::application(
                     &PatmatError::new(
                         ErrorCode::CredentialRevoked,
-                        format!("desktop client {cid} was revoked while waiting for {ask_id}"),
+                        format!(
+                            "desktop client {} was revoked while waiting for {ask_id}",
+                            desktop.client_id
+                        ),
                     )
                     .with_stage("auth")
                     .with_request_id(&ask_id),

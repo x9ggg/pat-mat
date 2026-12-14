@@ -35,7 +35,7 @@ Even if a valid paired credential file exists on disk, the daemon rejects (`tool
 
 ## 2. Prerequisites
 
-1. `patmat` / `patmat-rs` built and installed at an absolute path (for example `~/.local/bin/patmat`).
+1. `patmat` CLI installed and the verified `patmat-rs` binary built at an absolute path (for example `/Users/example/pat-mat/target/release/patmat-rs`; `patmat manage pair deepseek-desktop` prints this exact canonical path).
 2. At least one live non-`dsh` target agent running in `herdr` and/or `hc` / Herdr app (for example a `claude` or `codex` session).
 3. Human operator present at a local TTY to authorize Touch ID / LocalAuthentication and interact with DeepSeek Harness Desktop Settings UI.
 

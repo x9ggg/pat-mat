@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use desktop_common::{
-    DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
-    mock_process_node_with_role, mock_signed_sig, mock_unsigned_sig,
+    DesktopSandbox, assert_f4_wrong_peers_rejected, mock_direct_launch_chain,
+    mock_helper_launch_chain, mock_process_node, mock_process_node_with_role, mock_signed_sig,
+    mock_unsigned_sig, parse_json_registration_snippet,
 };
 use patmat::desktop::claude::{
     CLAUDE_DESKTOP_VERIFIED_CHAIN_ROLE, CLIENT_ID, DEFAULT_CONFIG_PATH,
@@ -1517,4 +1518,153 @@ fn claude_desktop_v2_disclaimer_policy_rejects_direct_stale_v1_bad_argv_shell_an
     );
     stale_mcp.close_and_wait();
     assert!(sb.deliveries().is_empty());
+}
+
+#[test]
+fn f4_f5_claude_peer_identity_and_verified_rust_binary_disclaimer_roundtrip() {
+    let mut sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.clear_mock_chains();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+
+    // F5 (default binary): `manage pair claude-desktop --json` emits the daemon's canonical
+    // verified `patmat-rs` binary (NEVER `~/.local/bin/patmat` Bash shim).
+    let expected_default = fs::canonicalize(sb.patmat_bin()).expect("canonical default patmat-rs");
+    let pair1 = sb.pair_desktop(CLIENT_ID, &claude_app);
+    assert!(
+        pair1.status.success(),
+        "claude default pair failed: {}",
+        String::from_utf8_lossy(&pair1.stderr)
+    );
+    let pair1_doc: Value = serde_json::from_slice(&pair1.stdout).expect("parse pair1 json");
+    let snippet1 = pair1_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet1");
+    let (cmd1, args1) = parse_json_registration_snippet(snippet1);
+    assert_eq!(PathBuf::from(&cmd1), expected_default);
+    assert_eq!(args1, vec!["mcp", "--manage", "--client", CLIENT_ID]);
+    assert!(!cmd1.ends_with("/.local/bin/patmat"));
+
+    // F5 (spaces + symlink): daemon invoked via symlink -> spaced path emits exact canonical path
+    // with spaces and zero credential leakage.
+    let (canonical_spaced_bin, symlink_bin) = sb.use_spaced_symlinked_patmat_bin();
+    assert_ne!(canonical_spaced_bin, symlink_bin);
+    assert!(canonical_spaced_bin.to_string_lossy().contains(' '));
+
+    let pair2 = sb.pair_desktop(CLIENT_ID, &claude_app);
+    assert!(
+        pair2.status.success(),
+        "claude spaced/symlink pair failed: {}",
+        String::from_utf8_lossy(&pair2.stderr)
+    );
+    let pair2_doc: Value = serde_json::from_slice(&pair2.stdout).expect("parse pair2 json");
+    let cred_path = PathBuf::from(pair2_doc["data"]["credential_path"].as_str().unwrap());
+    let token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    let snippet2 = pair2_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet2");
+    let restart2 = pair2_doc["data"]["restart_instructions"]
+        .as_str()
+        .expect("restart2");
+    assert!(!snippet2.contains(&token));
+    assert!(!restart2.contains(&token));
+    assert!(!String::from_utf8_lossy(&pair2.stdout).contains(&token));
+    let (parsed_cmd, parsed_args) = parse_json_registration_snippet(snippet2);
+    assert_eq!(PathBuf::from(&parsed_cmd), canonical_spaced_bin);
+    assert_eq!(
+        fs::canonicalize(&parsed_cmd).expect("canonicalized command"),
+        canonical_spaced_bin
+    );
+    assert_eq!(parsed_args, vec!["mcp", "--manage", "--client", CLIENT_ID]);
+
+    // F5 -> Claude disclaimer v2 provenance round-trip (NO policy relaxation!):
+    // Feed the EXACT `command` and `args` parsed from `manage pair claude-desktop --json` into
+    // `Contents/Helpers/disclaimer --pgroup -- <command> <args...>` and verify real canonical
+    // classification succeeds, while a Bash shim at `~/.local/bin/patmat` is STILL rejected.
+    let disclaimer_exe = claude_app.join(DISCLAIMER_HELPER_RELATIVE_PATH);
+    let disclaimer_str = disclaimer_exe.to_string_lossy().into_owned();
+    let peer_ctx = PeerArgvContext {
+        canonical_peer_executable: &canonical_spaced_bin,
+        trusted_patmat_executable: &canonical_spaced_bin,
+    };
+    let mut generated_argv: Vec<&str> = vec![&disclaimer_str, "--pgroup", "--", &parsed_cmd];
+    for a in &parsed_args {
+        generated_argv.push(a.as_str());
+    }
+    assert_eq!(
+        generated_argv.len(),
+        8,
+        "Claude disclaimer v2 requires exact 8-arg argv"
+    );
+    let classified_role =
+        classify_process_argv_with_peer(&disclaimer_exe, &generated_argv, Some(&peer_ctx), |p| {
+            fs::canonicalize(p).ok()
+        });
+    assert_eq!(
+        classified_role,
+        Some(ProcessArgvRole::ClaudeDisclaimerMcp),
+        "registration command emitted by manage pair must pass strict Claude disclaimer v2 check"
+    );
+
+    // Confirm a Bash shim path (like old `~/.local/bin/patmat`) STILL fails Claude disclaimer v2!
+    let shim_path = sb.home_dir().join(".local/bin/patmat");
+    fs::create_dir_all(shim_path.parent().unwrap()).unwrap();
+    fs::write(&shim_path, "#!/bin/bash\nexec patmat-rs \"$@\"\n").unwrap();
+    let shim_str = shim_path.to_string_lossy().into_owned();
+    let shim_role = classify_process_argv_with_peer(
+        &disclaimer_exe,
+        &[
+            &disclaimer_str,
+            "--pgroup",
+            "--",
+            &shim_str,
+            "mcp",
+            "--manage",
+            "--client",
+            CLIENT_ID,
+        ],
+        Some(&peer_ctx),
+        |p| fs::canonicalize(p).ok(),
+    );
+    assert_eq!(
+        shim_role, None,
+        "Claude disclaimer v2 must still reject Bash shim path"
+    );
+
+    // Build end-to-end VerifiedChain from that exact classified disclaimer node and verify both
+    // F4 wrong-peer rejection AND positive end-to-end authentication!
+    let helper = mock_process_node_with_role(
+        0,
+        0,
+        0,
+        disclaimer_exe,
+        true,
+        mock_signed_sig(
+            DISCLAIMER_HELPER_SIGNING_ID,
+            EXPECTED_TEAM_ID,
+            SigningPolicy::AppleGenericDeveloperId,
+            false,
+        ),
+        classified_role,
+    );
+    let valid_generated_chain = mock_helper_launch_chain(
+        &claude_app,
+        EXPECTED_BUNDLE_ID,
+        EXPECTED_TEAM_ID,
+        vec![helper],
+        &canonical_spaced_bin,
+    );
+    assert_f4_wrong_peers_rejected(
+        &sb,
+        CLIENT_ID,
+        &valid_generated_chain,
+        "mgr-00000000000000000000000000000000",
+    );
 }

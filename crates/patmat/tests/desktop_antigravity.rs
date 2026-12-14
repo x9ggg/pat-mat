@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use desktop_common::{
-    DesktopSandbox, mock_direct_launch_chain, mock_helper_launch_chain, mock_process_node,
-    mock_signed_sig, mock_unsigned_sig,
+    DesktopSandbox, assert_f4_wrong_peers_rejected, mock_direct_launch_chain,
+    mock_helper_launch_chain, mock_process_node, mock_signed_sig, mock_unsigned_sig,
+    parse_json_registration_snippet,
 };
 use patmat::desktop::antigravity::{
     BUNDLE_ID, CLIENT_ID, LANGUAGE_SERVER_RELATIVE_PATH, LANGUAGE_SERVER_SIGNING_ID, PROFILE,
@@ -30,7 +31,7 @@ use patmat::desktop::antigravity::{
 };
 use patmat::desktop::{
     ConfigIsolation, DesktopProfile, SigningPolicy, VerifiedChain, VerifiedCodeSignature,
-    validate_registration_plan,
+    inspect_static_executable_cdhash, validate_registration_plan,
 };
 use serde_json::{Value, json};
 
@@ -54,6 +55,7 @@ fn antigravity_language_server_chain(app: &Path, patmat_exe: &Path) -> VerifiedC
 fn agy_cli_standalone_chain(app: &Path, home_dir: &Path, patmat_exe: &Path) -> VerifiedChain {
     let agy_exe = home_dir.join(".local/bin/agy");
     let peer_exe = fs::canonicalize(patmat_exe).unwrap_or_else(|_| patmat_exe.to_path_buf());
+    let peer_cdhash = inspect_static_executable_cdhash(&peer_exe);
     VerifiedChain {
         paired_app_path: app.to_path_buf(),
         paired_bundle_id: BUNDLE_ID.to_string(),
@@ -70,7 +72,7 @@ fn agy_cli_standalone_chain(app: &Path, home_dir: &Path, patmat_exe: &Path) -> V
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,
-                cdhash: None,
+                cdhash: peer_cdhash,
                 matches_paired_requirement: false,
             },
         ),
@@ -1110,5 +1112,86 @@ fn antigravity_temp_home_symlink_preserving_registration_preview_merge_remove() 
     assert_eq!(
         fs::read_to_string(&shared_file).unwrap(),
         r#"{"mcpServers": []}"#
+    );
+}
+
+#[test]
+fn f4_f5_antigravity_peer_identity_and_verified_rust_binary_registration() {
+    let mut sb = DesktopSandbox::new();
+    sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+    sb.clear_mock_chains();
+
+    let agy_app = sb.create_mock_app(
+        "Antigravity",
+        BUNDLE_ID,
+        TEAM_ID,
+        SigningPolicy::AppleGenericDeveloperId,
+    );
+
+    // F5 (default binary): `manage pair --json` registration command strictly resolves to daemon's
+    // verified canonical `patmat-rs` binary (NEVER `~/.local/bin/patmat` Bash shim).
+    let expected_default = fs::canonicalize(sb.patmat_bin()).expect("canonical default patmat-rs");
+    let pair1 = sb.pair_desktop(CLIENT_ID, &agy_app);
+    assert!(
+        pair1.status.success(),
+        "default pair failed: {}",
+        String::from_utf8_lossy(&pair1.stderr)
+    );
+    let pair1_doc: Value = serde_json::from_slice(&pair1.stdout).expect("parse pair1 json");
+    let snippet1 = pair1_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet1");
+    let (cmd1, args1) = parse_json_registration_snippet(snippet1);
+    assert_eq!(PathBuf::from(&cmd1), expected_default);
+    assert_eq!(args1, vec!["mcp", "--manage", "--client", CLIENT_ID]);
+    assert!(!cmd1.ends_with("/.local/bin/patmat"));
+
+    // F5 (path with spaces + symlink invocation): daemon invoked via symlink -> spaced path MUST
+    // emit the exact canonical absolute binary path with spaces, and zero credential leakage.
+    let (canonical_spaced_bin, symlink_bin) = sb.use_spaced_symlinked_patmat_bin();
+    assert_ne!(canonical_spaced_bin, symlink_bin);
+    assert!(canonical_spaced_bin.to_string_lossy().contains(' '));
+
+    let pair2 = sb.pair_desktop(CLIENT_ID, &agy_app);
+    assert!(
+        pair2.status.success(),
+        "spaced/symlink pair failed: {}",
+        String::from_utf8_lossy(&pair2.stderr)
+    );
+    let pair2_doc: Value = serde_json::from_slice(&pair2.stdout).expect("parse pair2 json");
+    let cred_path = PathBuf::from(pair2_doc["data"]["credential_path"].as_str().unwrap());
+    let token = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    let snippet2 = pair2_doc["data"]["registration_snippet"]
+        .as_str()
+        .expect("snippet2");
+    let restart2 = pair2_doc["data"]["restart_instructions"]
+        .as_str()
+        .expect("restart2");
+    assert!(!snippet2.contains(&token));
+    assert!(!restart2.contains(&token));
+    assert!(!String::from_utf8_lossy(&pair2.stdout).contains(&token));
+    let (cmd2, args2) = parse_json_registration_snippet(snippet2);
+    assert_eq!(
+        PathBuf::from(&cmd2),
+        canonical_spaced_bin,
+        "F5 registration command must resolve symlink to canonical spaced patmat-rs"
+    );
+    assert_eq!(
+        fs::canonicalize(&cmd2).expect("canonicalized command"),
+        canonical_spaced_bin
+    );
+    assert_eq!(args2, vec!["mcp", "--manage", "--client", CLIENT_ID]);
+
+    // F4: Full provenance pipeline (valid `Antigravity.app` + valid `language_server` ancestor +
+    // valid credential on disk) rejects every wrong IPC peer (shell, interpreter, wrong binary,
+    // same-name different-path, Bash shim, swapped/missing CDHash, invalid sig, live peer drift)
+    // and passes when the exact verified peer is restored.
+    let valid_chain = antigravity_language_server_chain(&agy_app, &canonical_spaced_bin);
+    assert_f4_wrong_peers_rejected(
+        &sb,
+        CLIENT_ID,
+        &valid_chain,
+        "mgr-00000000000000000000000000000000",
     );
 }

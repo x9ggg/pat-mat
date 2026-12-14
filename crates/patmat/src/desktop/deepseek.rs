@@ -121,11 +121,11 @@ impl DesktopProfile for DeepSeekDesktopProfile {
             args: management_args(self.client_id()),
             format: RegistrationFormat::SettingsUi,
             isolation: ConfigIsolation::InAppSettingsOnly {
-                manager_hint: "DeepSeek Harness Desktop Connectors UI (插件 → 实验性插件 → 启用连接器 (@deepseek-ai/dsh-client-ui-connectors) → 插件 → 连接器 → 添加 MCP 服务器)".to_string(),
+                manager_hint: "DeepSeek Harness Desktop Connectors UI (Plugins -> Experimental Plugins -> enable Connectors (@deepseek-ai/dsh-client-ui-connectors) -> Plugins -> Connectors -> Add MCP Server)".to_string(),
             },
             snippet: render_settings_ui_snippet(executable, self.client_id()),
-            reload_instructions: "Open DeepSeek Harness Desktop: 插件 → 实验性插件 → 启用连接器 (@deepseek-ai/dsh-client-ui-connectors) → 插件 → 连接器 → 添加 MCP 服务器; choose transport `本地命令`, name `patmat-manage`, Command = verified absolute `patmat-rs` path, Args = `[\"mcp\",\"--manage\",\"--client\",\"deepseek-desktop\"]`, leave env/credentials empty, and confirm the \"运行本地命令？\" prompt to connect (do NOT manually edit `~/.dsh/profiles/desktop/cordis.patch.yml`, CLI profiles, or invent config file paths).".to_string(),
-            disable_instructions: "Toggle `patmat-manage` OFF in DeepSeek Harness Desktop (插件 → 连接器) to drop the active stdio connection live (`1 -> 0` without restarting), or delete it via `编辑 patmat-manage → 删除` (do NOT edit `~/.dsh/profiles/desktop/cordis.patch.yml`), and run `patmat manage revoke deepseek-desktop`.".to_string(),
+            reload_instructions: "Open DeepSeek Harness Desktop: Plugins -> Experimental Plugins -> enable Connectors (@deepseek-ai/dsh-client-ui-connectors) -> Plugins -> Connectors -> Add MCP Server; choose local command transport, name `patmat-manage`, Command = verified absolute `patmat-rs` path, Args = `[\"mcp\",\"--manage\",\"--client\",\"deepseek-desktop\"]`, leave env/credentials empty, and confirm the local-command launch prompt to connect (do NOT manually edit `~/.dsh/profiles/desktop/cordis.patch.yml`, CLI profiles, or invent config file paths; see docs/desktop/deepseek.md for localized UI menu labels).".to_string(),
+            disable_instructions: "Toggle `patmat-manage` OFF in DeepSeek Harness Desktop (Plugins -> Connectors) to drop the active stdio connection live (`1 -> 0` without restarting), or delete `patmat-manage` via Edit -> Delete (do NOT edit `~/.dsh/profiles/desktop/cordis.patch.yml`), and run `patmat manage revoke deepseek-desktop`.".to_string(),
         }
     }
 
@@ -303,31 +303,40 @@ mod tests {
         assert!(req.contains("identifier \"com.deepseek.dsh\""));
         assert!(req.contains("subject.OU] = \"NAN929V4UM\""));
 
-        let plan = PROFILE.registration(Path::new("/Users/example/.local/bin/patmat"));
+        let plan =
+            PROFILE.registration(Path::new("/Users/example/pat-mat/target/release/patmat-rs"));
         validate_registration_plan(&plan).expect("valid registration plan");
         assert_eq!(plan.format, RegistrationFormat::SettingsUi);
         assert!(matches!(
             plan.isolation,
             ConfigIsolation::InAppSettingsOnly { ref manager_hint }
             if manager_hint.contains("@deepseek-ai/dsh-client-ui-connectors")
-                && manager_hint.contains("插件 → 实验性插件")
-                && manager_hint.contains("添加 MCP 服务器")
+                && manager_hint.contains("Plugins -> Experimental Plugins")
+                && manager_hint.contains("Add MCP Server")
+                && manager_hint.is_ascii()
         ));
         assert!(plan.snippet.contains("Server name: patmat-manage"));
         assert!(
             plan.snippet
+                .contains("Command: /Users/example/pat-mat/target/release/patmat-rs")
+        );
+        assert!(
+            plan.snippet
                 .contains("Args: mcp --manage --client deepseek-desktop")
         );
+        assert!(plan.reload_instructions.is_ascii());
         assert!(
             plan.reload_instructions
                 .contains("@deepseek-ai/dsh-client-ui-connectors")
         );
-        assert!(plan.reload_instructions.contains("本地命令"));
+        assert!(plan.reload_instructions.contains("local command transport"));
         assert!(plan.reload_instructions.contains("do NOT manually edit"));
         assert!(
-            plan.disable_instructions
-                .contains("编辑 patmat-manage → 删除")
+            plan.reload_instructions
+                .contains("docs/desktop/deepseek.md")
         );
+        assert!(plan.disable_instructions.is_ascii());
+        assert!(plan.disable_instructions.contains("Edit -> Delete"));
         assert!(
             plan.disable_instructions
                 .contains("patmat manage revoke deepseek-desktop")

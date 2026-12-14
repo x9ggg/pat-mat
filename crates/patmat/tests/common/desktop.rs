@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use patmat::desktop::{
     ProcessArgvRole, SigningPolicy, VerifiedChain, VerifiedCodeSignature, VerifiedProcessNode,
+    inspect_static_executable_cdhash,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -52,6 +53,7 @@ pub struct DesktopSandbox {
     state_dir: PathBuf,
     socket_path: PathBuf,
     apps_dir: PathBuf,
+    patmat_bin_override: Option<PathBuf>,
 }
 
 impl DesktopSandbox {
@@ -87,11 +89,39 @@ impl DesktopSandbox {
             state_dir,
             socket_path,
             apps_dir,
+            patmat_bin_override: None,
         }
     }
 
     pub fn patmat_bin(&self) -> PathBuf {
-        PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+        self.patmat_bin_override
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs")))
+    }
+
+    /// Copy the compiled `patmat-rs` binary into a directory whose path contains spaces, expose it
+    /// through a symlink in another spaced directory, stop any prior daemon, and point this sandbox
+    /// at the symlink so both the daemon and CLI run through the symlinked spaced executable (F5).
+    ///
+    /// Returns `(canonical_binary_path, symlink_path)`.
+    pub fn use_spaced_symlinked_patmat_bin(&mut self) -> (PathBuf, PathBuf) {
+        self.stop_daemon();
+        let real_dir = self.home_dir.join("patmat bin with spaces");
+        let link_dir = self.home_dir.join("patmat link dir");
+        fs::create_dir_all(&real_dir).expect("create spaced bin dir");
+        fs::create_dir_all(&link_dir).expect("create symlink dir");
+        let copied_bin = real_dir.join("patmat-rs");
+        fs::copy(env!("CARGO_BIN_EXE_patmat-rs"), &copied_bin).expect("copy patmat-rs binary");
+        fs::set_permissions(&copied_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755 copied patmat-rs");
+        let canonical = fs::canonicalize(&copied_bin).expect("canonicalize copied patmat-rs");
+        let link_path = link_dir.join("patmat-link");
+        if link_path.exists() || fs::symlink_metadata(&link_path).is_ok() {
+            let _ = fs::remove_file(&link_path);
+        }
+        std::os::unix::fs::symlink(&canonical, &link_path).expect("symlink patmat-link");
+        self.patmat_bin_override = Some(link_path.clone());
+        (canonical, link_path)
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -776,6 +806,7 @@ pub fn mock_direct_launch_chain(
         .unwrap_or("App");
     let anchor_exe = canonical_app_path.join("Contents/MacOS").join(app_name);
     let peer_exe = fs::canonicalize(patmat_exe).unwrap_or_else(|_| patmat_exe.to_path_buf());
+    let peer_cdhash = inspect_static_executable_cdhash(&peer_exe);
     VerifiedChain {
         paired_app_path: canonical_app_path.to_path_buf(),
         paired_bundle_id: bundle_id.to_string(),
@@ -792,7 +823,7 @@ pub fn mock_direct_launch_chain(
                 signing_id: Some("patmat-rs".to_string()),
                 team_id: None,
                 signing_policy: SigningPolicy::Adhoc,
-                cdhash: None,
+                cdhash: peer_cdhash,
                 matches_paired_requirement: false,
             },
         ),
@@ -848,4 +879,251 @@ pub fn mock_helper_launch_chain(
     chain.peer.start_time_us = helpers[0].start_time_us + 500_000;
     chain.intermediates = helpers;
     chain
+}
+
+/// Build F4 wrong-peer variants from an otherwise 100%-valid desktop launch chain (keeping valid
+/// anchor, valid intermediates, valid PID/PPID/timestamp linkage, and valid paired credential on
+/// disk — mutating ONLY the direct Unix-socket IPC `peer`).
+///
+/// Covers all required F4 negative peer categories:
+/// - shell (`/bin/zsh`, `/bin/sh`)
+/// - interpreter (`/usr/bin/python3`, `/opt/homebrew/bin/node`)
+/// - wrong binary (`/usr/bin/curl`, `/tmp/rogue-mcp`)
+/// - same-name different-path (`/tmp/evil-patmat/patmat-rs` even with matching CDHash!)
+/// - Bash shim path (`/Users/example/.local/bin/patmat`)
+/// - swapped code identity (exact trusted canonical path, mismatched CDHash / missing CDHash /
+///   invalid peer signature)
+pub fn f4_wrong_peer_chains(valid_chain: &VerifiedChain) -> Vec<(&'static str, VerifiedChain)> {
+    let mut cases: Vec<(&'static str, VerifiedChain)> = Vec::new();
+
+    for (label, bad_exe) in [
+        ("peer_shell_zsh", "/bin/zsh"),
+        ("peer_shell_sh", "/bin/sh"),
+        ("peer_interpreter_python3", "/usr/bin/python3"),
+        ("peer_interpreter_node", "/opt/homebrew/bin/node"),
+        ("peer_wrong_binary_curl", "/usr/bin/curl"),
+        ("peer_wrong_binary_rogue", "/tmp/rogue-mcp"),
+        (
+            "peer_same_name_different_path",
+            "/tmp/evil-patmat/patmat-rs",
+        ),
+        ("peer_bash_shim_path", "/Users/example/.local/bin/patmat"),
+    ] {
+        let mut c = valid_chain.clone();
+        c.peer.canonical_executable = PathBuf::from(bad_exe);
+        cases.push((label, c));
+    }
+
+    // Swapped code identity at the EXACT trusted canonical path (CDHash mismatch).
+    let mut swapped_cdhash = valid_chain.clone();
+    swapped_cdhash.peer.signature.cdhash =
+        Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+    cases.push(("peer_swapped_cdhash", swapped_cdhash));
+
+    // Missing CDHash at the exact trusted canonical path (must fail on macOS where CDHash is bound).
+    #[cfg(target_os = "macos")]
+    {
+        let mut missing_cdhash = valid_chain.clone();
+        missing_cdhash.peer.signature.cdhash = None;
+        cases.push(("peer_missing_cdhash", missing_cdhash));
+
+        let mut invalid_sig = valid_chain.clone();
+        invalid_sig.peer.signature.valid = false;
+        cases.push(("peer_invalid_signature", invalid_sig));
+    }
+
+    cases
+}
+
+/// Parse a JSON `registration_snippet` (`mcpServers.patmat-manage`) returned by `manage pair --json`.
+pub fn parse_json_registration_snippet(snippet: &str) -> (String, Vec<String>) {
+    let doc: Value = serde_json::from_str(snippet)
+        .unwrap_or_else(|e| panic!("invalid JSON registration snippet ({e}): {snippet}"));
+    let entry = &doc["mcpServers"]["patmat-manage"];
+    let command = entry["command"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing mcpServers.patmat-manage.command in {snippet}"))
+        .to_string();
+    let args = entry["args"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing mcpServers.patmat-manage.args in {snippet}"))
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .unwrap_or_else(|| panic!("non-string arg in {snippet}"))
+                .to_string()
+        })
+        .collect();
+    (command, args)
+}
+
+/// Parse a TOML `registration_snippet` (`[mcp_servers.patmat-manage]`) returned by `manage pair --json`.
+pub fn parse_toml_registration_snippet(snippet: &str) -> (String, Vec<String>) {
+    let mut saw_header = false;
+    let mut command: Option<String> = None;
+    let mut args: Option<Vec<String>> = None;
+    for raw_line in snippet.lines() {
+        let line = raw_line.trim();
+        if line == "[mcp_servers.patmat-manage]" {
+            saw_header = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("command = ") {
+            let parsed: String = serde_json::from_str(rest)
+                .unwrap_or_else(|e| panic!("invalid TOML command string ({e}): {line}"));
+            command = Some(parsed);
+        } else if let Some(rest) = line.strip_prefix("args = ") {
+            let parsed: Vec<String> = serde_json::from_str(rest)
+                .unwrap_or_else(|e| panic!("invalid TOML args array ({e}): {line}"));
+            args = Some(parsed);
+        }
+    }
+    assert!(
+        saw_header,
+        "missing [mcp_servers.patmat-manage] header in TOML snippet: {snippet}"
+    );
+    (
+        command.unwrap_or_else(|| panic!("missing command in TOML snippet: {snippet}")),
+        args.unwrap_or_else(|| panic!("missing args in TOML snippet: {snippet}")),
+    )
+}
+
+/// Parse a SettingsUi `registration_snippet` (`Server name` / `Command` / `Args`) returned by
+/// `manage pair deepseek-desktop --json`.
+pub fn parse_settings_ui_registration_snippet(snippet: &str) -> (String, Vec<String>) {
+    let mut saw_server = false;
+    let mut command: Option<String> = None;
+    let mut args: Option<Vec<String>> = None;
+    for line in snippet.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Server name: patmat-manage" {
+            saw_server = true;
+        } else if let Some(rest) = trimmed.strip_prefix("Command: ") {
+            command = Some(rest.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("Args: ") {
+            args = Some(rest.split_whitespace().map(str::to_string).collect());
+        }
+    }
+    assert!(
+        saw_server,
+        "missing Server name: patmat-manage in SettingsUi snippet: {snippet}"
+    );
+    (
+        command.unwrap_or_else(|| panic!("missing Command line in SettingsUi snippet: {snippet}")),
+        args.unwrap_or_else(|| panic!("missing Args line in SettingsUi snippet: {snippet}")),
+    )
+}
+
+/// End-to-end F4 verification across every wrong-peer variant on a paired desktop client, going
+/// strictly through the full `chains` provenance pipeline (NEVER `allowed_clients`):
+/// - Every wrong peer (shell, interpreter, wrong binary, same-name different-path, Bash shim,
+///   swapped/missing CDHash, invalid peer sig) returns `tools/list -> []`, `list_agents/ask_agent/
+///   get_result -> auth_denied`, and ZERO host deliveries.
+/// - Mid-connection peer swap on an already-open valid connection immediately drops `tools/list`
+///   to `[]` and rejects `ask_agent` with `auth_denied`.
+/// - Restoring the valid peer + ancestor chain succeeds cleanly.
+pub fn assert_f4_wrong_peers_rejected(
+    sb: &DesktopSandbox,
+    client_id: &str,
+    valid_chain: &VerifiedChain,
+    existing_ask_id: &str,
+) {
+    let deliveries_before = sb.deliveries().len();
+
+    for (label, bad_chain) in f4_wrong_peer_chains(valid_chain) {
+        sb.set_mock_chain(client_id, &bad_chain);
+        let mut mcp = sb.spawn_manage_mcp(client_id, &[]);
+        mcp.initialize();
+        mcp.send_initialized();
+        assert_eq!(
+            mcp.tools_list(1)["result"]["tools"],
+            json!([]),
+            "F4 {client_id}/{label}: tools/list must return []"
+        );
+        for (rpc_id, tool, args) in [
+            (2, "list_agents", json!({})),
+            (
+                3,
+                "ask_agent",
+                json!({
+                    "to": "herdr/beta/qa@w1:p3",
+                    "body": format!("F4 unauthorized peer {client_id}/{label}")
+                }),
+            ),
+            (4, "get_result", json!({ "id": existing_ask_id })),
+        ] {
+            let resp = mcp.call_tool(rpc_id, tool, args, None);
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "F4 {client_id}/{label}: {tool} must fail closed"
+            );
+            assert_eq!(
+                resp["result"]["structuredContent"]["error"]["code"], "auth_denied",
+                "F4 {client_id}/{label}: {tool} must return auth_denied, got {resp}"
+            );
+        }
+        mcp.close_and_wait();
+    }
+
+    // Live mid-connection peer identity drift: valid peer -> swapped CDHash & shell peer.
+    sb.set_mock_chain(client_id, valid_chain);
+    let mut open_mcp = sb.spawn_manage_mcp(client_id, &[]);
+    open_mcp.initialize();
+    open_mcp.send_initialized();
+    assert_eq!(
+        open_mcp.tools_list(10)["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .len(),
+        3,
+        "F4 {client_id}: valid peer + chain must expose 3 tools"
+    );
+
+    let mut swapped_cdhash = valid_chain.clone();
+    swapped_cdhash.peer.signature.cdhash =
+        Some("ffffffffffffffffffffffffffffffffffffffff".to_string());
+    sb.set_mock_chain(client_id, &swapped_cdhash);
+    assert_eq!(
+        open_mcp.tools_list(11)["result"]["tools"],
+        json!([]),
+        "F4 {client_id}: live peer CDHash swap must immediately drop tools/list to []"
+    );
+    let live_denied = open_mcp.call_tool(
+        12,
+        "ask_agent",
+        json!({ "to": "herdr/beta/qa@w1:p3", "body": "F4 live peer drift" }),
+        None,
+    );
+    assert_eq!(live_denied["result"]["isError"], true);
+    assert_eq!(
+        live_denied["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
+    open_mcp.close_and_wait();
+
+    assert_eq!(
+        sb.deliveries().len(),
+        deliveries_before,
+        "F4 {client_id}: rejected peer identities must cause ZERO host deliveries"
+    );
+
+    // Positive control: restoring the valid peer + ancestor chain succeeds end-to-end.
+    sb.set_mock_chain(client_id, valid_chain);
+    let mut restored = sb.spawn_manage_mcp(client_id, &[]);
+    restored.initialize();
+    restored.send_initialized();
+    assert_eq!(
+        restored.tools_list(20)["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .len(),
+        3,
+        "F4 {client_id}: restoring valid peer must expose 3 tools"
+    );
+    let listed = restored.call_tool(21, "list_agents", json!({}), None);
+    assert_eq!(
+        listed["result"]["isError"], false,
+        "F4 {client_id}: restoring valid peer must allow list_agents"
+    );
+    restored.close_and_wait();
 }
