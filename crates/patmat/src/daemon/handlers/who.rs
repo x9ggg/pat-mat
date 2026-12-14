@@ -6,6 +6,8 @@
 //! baseline host-normalized agent objects.
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::identity::HostKind;
+use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
 use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
@@ -18,20 +20,29 @@ use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
-/// Return pane IDs of currently live SQLite instances in `session_id` that are missing from the
-/// visible roster ONLY because their verified original agent process is transiently invisible
-/// (e.g. temporarily running a foreground shell command on `hc`).
+/// Return pane IDs of currently live SQLite instances in `session_id` that lack a verified
+/// incarnation in `agents` ONLY because either:
+/// 1. On `herdr`, the pane holds a pre-turn-1 spawned `codex` placeholder (`host_terminal` /
+///    `term_X`) AND the live roster still lists that same `pane_id` with `kind == "codex"`,
+///    `agent_session` absent or JSON `null`, and matching `raw.terminal_id == term_X`; or
+/// 2. On `hc`, the verified original agent process is transiently invisible (e.g. temporarily
+///    running a foreground shell command).
 ///
-/// Confirmed exits (exited terminal, dead original PID, or foreground shell no longer descending
-/// from the original agent PID) are NEVER returned here so `mark_missing_instances_ended` marks
-/// them ended immediately.
-pub(crate) fn collect_transient_live_panes(
+/// Confirmed exits, kind changes, malformed `agent_session`, terminal replacements (`term_Y != term_X`),
+/// dead original PIDs, or foreground shells no longer descending from the original agent PID are
+/// NEVER returned here so `mark_missing_instances_ended` marks them ended immediately.
+pub(crate) fn collect_preserved_live_panes(
     store: &Store,
+    host: HostKind,
     session_id: &str,
     agents: &[HostAgent],
     transient_live: &[TransientLiveAgent],
 ) -> Result<Vec<String>, PatmatError> {
-    if transient_live.is_empty() {
+    let has_pre_turn_herdr_codex = host == HostKind::Herdr
+        && agents
+            .iter()
+            .any(|a| herdr_codex_spawn_terminal_incarnation(a).is_some());
+    if transient_live.is_empty() && !has_pre_turn_herdr_codex {
         return Ok(Vec::new());
     }
 
@@ -75,6 +86,26 @@ pub(crate) fn collect_transient_live_panes(
             )
             .with_stage("store")
         })?;
+        if agents
+            .iter()
+            .any(|a| a.pane_id == pane_id && a.incarnation.is_some())
+        {
+            continue;
+        }
+        if host == HostKind::Herdr
+            && inst_kind == "codex"
+            && inc_kind == HERDR_SPAWN_TERMINAL_KIND
+            && !inc_val.is_empty()
+        {
+            if let Some(live_agent) = agents.iter().find(|a| a.pane_id == pane_id) {
+                if herdr_codex_spawn_terminal_incarnation(live_agent)
+                    .is_some_and(|p| p.kind == inc_kind && p.value == inc_val)
+                {
+                    preserved.push(pane_id);
+                }
+            }
+            continue;
+        }
         if agents.iter().any(|a| a.pane_id == pane_id) {
             continue;
         }
@@ -177,14 +208,19 @@ pub fn handle_who(
             now,
             random_16,
         ) {
-            let preserved_panes = collect_transient_live_panes(
+            let preserved_panes = collect_preserved_live_panes(
                 &store,
+                caller.session.host,
                 &sess_rec.session_id,
                 &agents,
                 &snapshot.transient_live,
             )
             .map_err(|e| RpcError::application(&e))?;
-            let mut live_panes: Vec<&str> = agents.iter().map(|a| a.pane_id.as_str()).collect();
+            let mut live_panes: Vec<&str> = agents
+                .iter()
+                .filter(|a| a.incarnation.is_some())
+                .map(|a| a.pane_id.as_str())
+                .collect();
             for p in &preserved_panes {
                 if !live_panes.contains(&p.as_str()) {
                     live_panes.push(p.as_str());
@@ -906,5 +942,216 @@ esac
             t3_end_4.is_some(),
             "once shell-launched agent genuinely exits back to zsh, t3 MUST be marked ended"
         );
+    }
+
+    #[test]
+    fn herdr_who_preserves_pre_turn1_spawn_terminal_and_ends_on_exit_kind_malformed_or_replacement()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let mock_state = tmp.path().join("mock");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+
+        let sock_path = tmp.path().join("herdr.sock");
+        fs::write(&sock_path, "").unwrap();
+        let canon_sock = fs::canonicalize(&sock_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let herdr_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+case "${{1:-}}" in
+  session)
+    if [ "${{2:-}}" = list ]; then
+      printf '{{"sessions":[{{"name":"dev","socket_path":"{sock}","running":true,"pid":4242}}]}}\n'
+    fi
+    ;;
+  agent)
+    if [ "${{2:-}}" = list ]; then
+      cat "$state/agents.json"
+    fi
+    ;;
+esac
+"#,
+            sock = canon_sock
+        );
+        let herdr_bin = bin_dir.join("herdr");
+        fs::write(&herdr_bin, herdr_script).unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let parent_entry = json!({
+            "pane_id": "w1:p1", "name": "parent", "agent": "codex", "agent_status": "idle",
+            "terminal_id": "term_p1",
+            "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-parent"},
+            "tokens": {"name": "parent", "sid": "uuid-parent"}
+        });
+        let pre_turn1_agents = json!({
+            "result": {
+                "agents": [
+                    parent_entry,
+                    {
+                        "pane_id": "w1:p2", "name": "c_keep", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_keep", "agent_session": null, "tokens": {"name": "c_keep"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "c_exit", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_exit", "agent_session": null, "tokens": {"name": "c_exit"}
+                    },
+                    {
+                        "pane_id": "w1:p4", "name": "c_repl", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_repl_old", "agent_session": null, "tokens": {"name": "c_repl"}
+                    },
+                    {
+                        "pane_id": "w1:p5", "name": "c_mal", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_mal", "agent_session": null, "tokens": {"name": "c_mal"}
+                    },
+                    {
+                        "pane_id": "w1:p6", "name": "c_kind", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_kind", "agent_session": null, "tokens": {"name": "c_kind"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), pre_turn1_agents.to_string()).unwrap();
+
+        let state = make_state(tmp.path(), &bin_dir, &mock_state);
+        let now = now_utc_ms();
+        let claims = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            socket_path: Some(canon_sock),
+            thread_id: Some("uuid-parent".into()),
+            ..CallerClaims::default()
+        };
+        let verified = state.herdr.identify_caller(&claims, None, now).unwrap();
+        let ws = verified.session;
+
+        // Seed parent + 5 pre-turn-1 `herdr:spawn_terminal` children in SQLite.
+        let seeded_ids: Vec<(&str, String)> = {
+            let mut store = state.store();
+            let sess_rec = store
+                .upsert_workspace_session(
+                    ws.host,
+                    &ws.session_name,
+                    &ws.endpoint,
+                    &ws.host_generation,
+                    now,
+                    random_16,
+                )
+                .unwrap();
+            let mut out = Vec::new();
+            for (pane, tid, name) in [
+                ("w1:p2", "term_keep", "c_keep"),
+                ("w1:p3", "term_exit", "c_exit"),
+                ("w1:p4", "term_repl_old", "c_repl"),
+                ("w1:p5", "term_mal", "c_mal"),
+                ("w1:p6", "term_kind", "c_kind"),
+            ] {
+                let rec = store
+                    .reconcile_instance(
+                        &sess_rec.session_id,
+                        pane,
+                        "codex",
+                        &Incarnation {
+                            kind: HERDR_SPAWN_TERMINAL_KIND.into(),
+                            value: tid.into(),
+                            source: "herdr:spawn_terminal".into(),
+                        },
+                        Some(name),
+                        now,
+                        random_16,
+                    )
+                    .unwrap();
+                out.push((pane, rec.instance_id));
+            }
+            out
+        };
+
+        let run_who = || {
+            let params = serde_json::to_value(OrdinaryParams {
+                caller: claims.clone(),
+                operation_id: None,
+                args: WhoArgs {},
+            })
+            .unwrap();
+            handle_who(
+                &state,
+                ClientKind::Cli,
+                PeerCreds {
+                    uid: unsafe { libc::geteuid() },
+                    gid: unsafe { libc::getegid() },
+                    pid: Some(std::process::id()),
+                },
+                params,
+            )
+            .unwrap()
+        };
+
+        // Refresh 1: all 5 match their pre-turn-1 `terminal_id` -> ALL 5 preserved live!
+        let _ = run_who();
+        {
+            let store = state.store();
+            for (pane, inst_id) in &seeded_ids {
+                let rec = store.get_instance(inst_id).unwrap().unwrap();
+                assert!(
+                    rec.ended_at.is_none(),
+                    "pre-turn-1 spawn_terminal on {pane} must stay live when terminal_id unchanged"
+                );
+            }
+        }
+
+        // Refresh 2: `w1:p2` stays unchanged; `w1:p3` disappears; `w1:p4` changes `terminal_id`;
+        // `w1:p5` gets malformed `agent_session`; `w1:p6` changes `kind` to unverified `claude`.
+        let mutated_agents = json!({
+            "result": {
+                "agents": [
+                    parent_entry,
+                    {
+                        "pane_id": "w1:p2", "name": "c_keep", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_keep", "agent_session": null, "tokens": {"name": "c_keep"}
+                    },
+                    {
+                        "pane_id": "w1:p4", "name": "c_repl", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_repl_NEW", "agent_session": null, "tokens": {"name": "c_repl"}
+                    },
+                    {
+                        "pane_id": "w1:p5", "name": "c_mal", "agent": "codex", "agent_status": "idle",
+                        "terminal_id": "term_mal",
+                        "agent_session": {"agent": "codex", "source": "patmat", "kind": "id", "value": "forged"},
+                        "tokens": {"name": "c_mal"}
+                    },
+                    {
+                        "pane_id": "w1:p6", "name": "c_kind", "agent": "claude", "agent_status": "idle",
+                        "terminal_id": "term_kind",
+                        "agent_session": {"agent": "codex", "source": "herdr:claude", "kind": "id", "value": "wrong"},
+                        "tokens": {"name": "c_kind"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), mutated_agents.to_string()).unwrap();
+
+        let _ = run_who();
+        {
+            let store = state.store();
+            for (pane, inst_id) in &seeded_ids {
+                let rec = store.get_instance(inst_id).unwrap().unwrap();
+                if *pane == "w1:p2" {
+                    assert!(
+                        rec.ended_at.is_none(),
+                        "unchanged pre-turn-1 w1:p2 must remain live"
+                    );
+                } else {
+                    assert!(
+                        rec.ended_at.is_some(),
+                        "mutated/exited pre-turn-1 {pane} MUST be marked ended immediately"
+                    );
+                }
+            }
+        }
     }
 }

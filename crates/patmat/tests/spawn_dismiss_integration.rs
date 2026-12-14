@@ -180,6 +180,17 @@ case "${1:-}" in
           jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" \
             '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, tokens:{}}]' \
             "$state/agents.json" >"$tmp"
+        elif [ -f "$state/spawn_codex_pre_turn1" ]; then
+          tid=$(cat "$state/spawn_codex_pre_turn1")
+          if [ -z "$tid" ]; then tid="term_${pane}"; fi
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg tid "$tid" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:$tid, agent_session:null, state_change_seq:1, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        elif [ -f "$state/spawn_malformed_session" ]; then
+          bad_sess=$(cat "$state/spawn_malformed_session")
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --argjson bs "$bad_sess" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:"term_malformed", agent_session:$bs, state_change_seq:1, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
         else
           jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" \
             '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, agent_session:{value:("sess-"+$p), source:"herdr:agent_session"}, tokens:{}}]' \
@@ -2259,4 +2270,912 @@ fn p1_hc_transient_shell_does_not_orphan_pending_ask_across_manage_who() {
         ended_at.is_some(),
         "confirmed exited t1 must be marked ended by manage who"
     );
+}
+
+#[test]
+fn herdr_spawn_codex_pre_turn1_preserves_ruling_82_and_who_refresh_and_dismiss() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_herdr();
+
+    let sock_main = sb.home_dir.join("herdr-main.sock");
+    fs::write(&sock_main, "").unwrap();
+    let canon_sock = fs::canonicalize(&sock_main)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        json!({
+            "sessions": [
+                {"name": "main", "running": true, "socket_path": canon_sock}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sb.state_dir.join("test_auth_policy.json"),
+        json!({"mode": "approve"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                        "terminal_id": "term_parent",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-parent"
+                        },
+                        "tokens": {"name": "parent", "sid": "uuid-parent"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "peer", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t2",
+                        "terminal_id": "term_peer",
+                        "agent_session": {
+                            "agent": "claude", "source": "herdr:claude",
+                            "kind": "id", "value": "uuid-peer"
+                        },
+                        "tokens": {"name": "peer"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Spawn `codex` child with live herdr 0.9.5 pre-turn-1 state (`agent_session: null` + valid `terminal_id`).
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_b4_1").unwrap();
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "b4child",
+            "--name",
+            "child",
+            "--role",
+            "worker",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(
+        sp.status.success(),
+        "pre-turn-1 herdr codex spawn must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    assert_eq!(sp_doc["ok"], true);
+    let child_id = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(sp_doc["data"]["full_name"], "b4child");
+
+    // Verify SQLite persisted `host_terminal` placeholder + active `spawn_relations`.
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let inst = store.get_instance(&child_id).unwrap().unwrap();
+        assert_eq!(inst.kind, "codex");
+        assert_eq!(inst.incarnation_kind, "host_terminal");
+        assert_eq!(inst.incarnation_value, "term_b4_1");
+        assert!(inst.ended_at.is_none());
+        let rel = store
+            .get_active_spawn_relation(&child_id)
+            .unwrap()
+            .expect("spawn_relations row must be active");
+        assert_eq!(rel.child_instance_id, child_id);
+    }
+
+    // 2. Ruling #82 §② preserved: `ask`, `tell`, `manage ask` targeting pre-turn-1 `b4child` AND
+    //    `card` / `reply` called by pre-turn-1 `b4child` MUST ALL fail closed with `identity_unverified`!
+    let ask_unv = sb.run_with_stdin(
+        &["ask", "b4child", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", &canon_sock),
+            ("CODEX_THREAD_ID", "uuid-parent"),
+        ],
+        "hello pre-turn-1",
+    );
+    assert_eq!(ask_unv.status.code(), Some(9));
+    let ask_unv_doc: Value = serde_json::from_slice(&ask_unv.stdout).unwrap();
+    assert_eq!(ask_unv_doc["error"]["code"], "identity_unverified");
+
+    let tell_unv = sb.run_with_stdin(
+        &["tell", "b4child", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", &canon_sock),
+            ("CODEX_THREAD_ID", "uuid-parent"),
+        ],
+        "notice pre-turn-1",
+    );
+    assert_eq!(tell_unv.status.code(), Some(9));
+    let tell_unv_doc: Value = serde_json::from_slice(&tell_unv.stdout).unwrap();
+    assert_eq!(tell_unv_doc["error"]["code"], "identity_unverified");
+
+    let mgr_ask_unv = sb.run_with_stdin(
+        &["manage", "ask", "b4child", "--json"],
+        &[],
+        "manage ask pre-turn-1",
+    );
+    assert_eq!(mgr_ask_unv.status.code(), Some(9));
+    let mgr_ask_doc: Value = serde_json::from_slice(&mgr_ask_unv.stdout).unwrap();
+    assert_eq!(mgr_ask_doc["error"]["code"], "identity_unverified");
+
+    let card_unv = sb
+        .cmd(&["card", "--role", "hijack", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", &child_pane)
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .output()
+        .unwrap();
+    assert_eq!(card_unv.status.code(), Some(9));
+    let card_unv_doc: Value = serde_json::from_slice(&card_unv.stdout).unwrap();
+    assert_eq!(card_unv_doc["error"]["code"], "identity_unverified");
+
+    let reply_unv = sb.run_with_stdin(
+        &[
+            "reply",
+            "--re",
+            "parent-00000000000000000000000000000001",
+            "--json",
+        ],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", &child_pane),
+            ("HERDR_SOCKET_PATH", &canon_sock),
+        ],
+        "pre-turn-1 reply",
+    );
+    assert_eq!(reply_unv.status.code(), Some(9));
+    let reply_unv_doc: Value = serde_json::from_slice(&reply_unv.stdout).unwrap();
+    assert_eq!(reply_unv_doc["error"]["code"], "identity_unverified");
+
+    assert!(
+        !sb.mock_state.join("deliveries").exists(),
+        "pre-turn-1 unverified codex child must receive 0 deliveries"
+    );
+
+    // 3. Peer `who` and `manage who` refreshes preserve the live `herdr:spawn_terminal` instance!
+    let who_out = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .output()
+        .unwrap();
+    assert!(who_out.status.success());
+    let mgr_who_out = sb.cmd(&["manage", "who", "--json"]).output().unwrap();
+    assert!(mgr_who_out.status.success());
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let inst = store.get_instance(&child_id).unwrap().unwrap();
+        assert!(
+            inst.ended_at.is_none(),
+            "peer who and manage who MUST preserve pre-turn-1 herdr:spawn_terminal child"
+        );
+    }
+
+    // 4. Pre-turn-1 `dismiss`: non-parent rejected (even with `--force`), busy child protected,
+    //    and idle child dismissed cleanly by real parent!
+    let log_path = sb.mock_state.join("herdr.log");
+    let np_dis = sb
+        .cmd(&["dismiss", "--force", "b4child", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .output()
+        .unwrap();
+    assert_eq!(np_dis.status.code(), Some(9));
+    let np_doc: Value = serde_json::from_slice(&np_dis.stdout).unwrap();
+    assert_eq!(np_doc["error"]["code"], "not_parent");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // Mark pre-turn-1 child `working` -> normal dismiss rejects with exit 11 `child_working`.
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_status"] = json!("working");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let busy_dis = sb
+        .cmd(&["dismiss", "b4child", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(busy_dis.status.code(), Some(11));
+    let busy_doc: Value = serde_json::from_slice(&busy_dis.stdout).unwrap();
+    assert_eq!(busy_doc["error"]["code"], "child_working");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+
+    // Flip back to `idle` -> parent `dismiss b4child` succeeds, closes tab, ends `spawn_relations`!
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_status"] = json!("idle");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let ok_dis = sb
+        .cmd(&["dismiss", "b4child", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(
+        ok_dis.status.success(),
+        "pre-turn-1 parent dismiss must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_dis.stdout),
+        String::from_utf8_lossy(&ok_dis.stderr)
+    );
+    let ok_doc: Value = serde_json::from_slice(&ok_dis.stdout).unwrap();
+    assert_eq!(ok_doc["data"]["child_instance_id"], child_id);
+    assert_eq!(ok_doc["data"]["closed_tab"], true);
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 1);
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .get_active_spawn_relation(&child_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_instance(&child_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                        "terminal_id": "term_parent",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-parent"
+                        },
+                        "tokens": {"name": "parent", "sid": "uuid-parent"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "peer", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t2",
+                        "terminal_id": "term_peer",
+                        "agent_session": {
+                            "agent": "claude", "source": "herdr:claude",
+                            "kind": "id", "value": "uuid-peer"
+                        },
+                        "tokens": {"name": "peer"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let log_path = sb.mock_state.join("herdr.log");
+
+    // Case A: Replace `terminal_id` (`term_r1 -> term_r1_REPLACED`) WITHOUT running `who` first ->
+    // parent `dismiss` (even with `--force`) MUST fail closed with `stale_instance` and 0 closes!
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_r1").unwrap();
+    let sp1 = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "rchild1",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(sp1.status.success());
+    let sp1_doc: Value = serde_json::from_slice(&sp1.stdout).unwrap();
+    let cid1 = sp1_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pane1 = sp1_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == pane1 {
+            a["terminal_id"] = json!("term_r1_REPLACED");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let dis1 = sb
+        .cmd(&["dismiss", "--force", "rchild1", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(dis1.status.code(), Some(9));
+    let dis1_doc: Value = serde_json::from_slice(&dis1.stdout).unwrap();
+    assert_eq!(dis1_doc["error"]["code"], "stale_instance");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .get_instance(&cid1)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some(),
+            "replaced terminal row must be marked ended"
+        );
+    }
+
+    // Case B: Replace `terminal_id` (`term_r2 -> term_r2_REPLACED`) and run peer `who` ->
+    // `who` marks `cid2` ended immediately, and subsequent parent `dismiss` fails `stale_instance`!
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_r2").unwrap();
+    let sp2 = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "rchild2",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(sp2.status.success());
+    let sp2_doc: Value = serde_json::from_slice(&sp2.stdout).unwrap();
+    let cid2 = sp2_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pane2 = sp2_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == pane2 {
+            a["terminal_id"] = json!("term_r2_REPLACED");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let who2 = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .output()
+        .unwrap();
+    assert!(who2.status.success());
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .get_instance(&cid2)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some(),
+            "peer who must immediately mark replaced pre-turn-1 terminal ended"
+        );
+    }
+
+    let dis2 = sb
+        .cmd(&["dismiss", "rchild2", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(dis2.status.code(), Some(9));
+    let dis2_doc: Value = serde_json::from_slice(&dis2.stdout).unwrap();
+    assert_eq!(dis2_doc["error"]["code"], "stale_instance");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // Case C: Pane disappears from roster -> peer `who` marks pre-turn-1 child ended immediately.
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_exit1").unwrap();
+    let sp3 = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "echild",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(sp3.status.success());
+    let sp3_doc: Value = serde_json::from_slice(&sp3.stdout).unwrap();
+    let cid3 = sp3_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pane3 = sp3_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    agents_doc["result"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["pane_id"] != pane3);
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let who3 = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .output()
+        .unwrap();
+    assert!(who3.status.success());
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .get_instance(&cid3)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some(),
+            "peer who must immediately mark disappeared pre-turn-1 child ended"
+        );
+    }
+}
+
+#[test]
+fn herdr_spawn_codex_turn1_upgrades_in_place_shares_f6_lock_and_allows_dismiss() {
+    let sb = Arc::new(SpawnSandbox::new());
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                        "terminal_id": "term_parent",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-parent"
+                        },
+                        "tokens": {"name": "parent", "sid": "uuid-parent"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Spawn pre-turn-1 `codex` child `t1child` (`agent_session: null`, `terminal_id: term_t1`).
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_t1").unwrap();
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "t1child",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(sp.status.success());
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let cid_spawn = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // 2. Turn 1 initializes verified `herdr:codex` session on exact same `terminal_id: term_t1`.
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_session"] = json!({
+                "agent": "codex",
+                "source": "herdr:codex",
+                "kind": "id",
+                "value": "uuid-t1-first"
+            });
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    // 3. F6 barrier: `ask t1child` triggers in-place upgrade to `v1:term_t1:uuid-t1-first` and
+    //    enters gated prompt holding `lock_for(&cid_spawn)`. Concurrent `dismiss t1child` MUST
+    //    block on that EXACT SAME unified `instance_id` lock, then observe `working` and reject!
+    fs::write(sb.mock_state.join("gate_prompt"), "1").unwrap();
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+
+    let sb_ask = Arc::clone(&sb);
+    let ask_handle = thread::spawn(move || {
+        sb_ask.run_with_stdin(
+            &["ask", "t1child", "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("CODEX_THREAD_ID", "uuid-parent"),
+            ],
+            "execute turn 2 task",
+        )
+    });
+
+    wait_for_file(
+        &sb.mock_state.join("entered_prompt"),
+        Duration::from_secs(5),
+        "ask entering gated prompt after turn-1 upgrade",
+    );
+
+    let log_path = sb.mock_state.join("herdr.log");
+    let lists_before_dismiss = count_log_prefix(&log_path, "agent list");
+    let gets_before_dismiss = count_log_prefix(&log_path, &format!("agent get {child_pane}"));
+
+    let sb_dis = Arc::clone(&sb);
+    let dis_handle = thread::spawn(move || {
+        sb_dis
+            .cmd(&["dismiss", "t1child", "--json"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .env("CODEX_THREAD_ID", "uuid-parent")
+            .output()
+            .unwrap()
+    });
+
+    wait_for_log_prefix_count(
+        &log_path,
+        "agent list",
+        lists_before_dismiss + 2,
+        Duration::from_secs(5),
+    );
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        count_log_prefix(&log_path, &format!("agent get {child_pane}")),
+        gets_before_dismiss,
+        "F6: dismiss must block on unified upgraded instance_id lock before pre-closure inspect"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    fs::write(sb.mock_state.join("release_prompt"), "1").unwrap();
+    let ask_out = ask_handle.join().unwrap();
+    let dis_busy_out = dis_handle.join().unwrap();
+    assert!(
+        ask_out.status.success(),
+        "post-turn-1 ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stdout)
+    );
+    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    assert_eq!(
+        ask_doc["data"]["to"]["instance_id"], cid_spawn,
+        "turn-1 herdr:codex session MUST upgrade i_child IN PLACE with identical instance_id!"
+    );
+
+    assert_eq!(
+        dis_busy_out.status.code(),
+        Some(11),
+        "dismiss after ask must observe working child (exit 11): {}",
+        String::from_utf8_lossy(&dis_busy_out.stdout)
+    );
+    let dis_busy_doc: Value = serde_json::from_slice(&dis_busy_out.stdout).unwrap();
+    assert_eq!(dis_busy_doc["error"]["code"], "child_working");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+
+    // Verify upgraded SQLite state & preserved `spawn_relations`.
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let inst = store.get_instance(&cid_spawn).unwrap().unwrap();
+        assert_eq!(inst.incarnation_kind, "host_session");
+        assert_eq!(inst.incarnation_value, "v1:term_t1:uuid-t1-first");
+        assert!(inst.ended_at.is_none());
+        assert!(
+            store
+                .get_active_spawn_relation(&cid_spawn)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // 4. Child finishes working (`idle`) -> parent `dismiss t1child` succeeds cleanly!
+    let mut idle_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in idle_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_status"] = json!("idle");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), idle_doc.to_string()).unwrap();
+
+    let dis_ok = sb
+        .cmd(&["dismiss", "t1child", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(
+        dis_ok.status.success(),
+        "post-turn-1 idle dismiss failed: {}",
+        String::from_utf8_lossy(&dis_ok.stdout)
+    );
+    let dis_ok_doc: Value = serde_json::from_slice(&dis_ok.stdout).unwrap();
+    assert_eq!(dis_ok_doc["data"]["child_instance_id"], cid_spawn);
+    assert_eq!(dis_ok_doc["data"]["closed_tab"], true);
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 1);
+}
+
+#[test]
+fn herdr_spawn_codex_post_upgrade_new_isolates_and_malformed_session_fails_closed() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                        "terminal_id": "term_parent",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-parent"
+                        },
+                        "tokens": {"name": "parent", "sid": "uuid-parent"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Spawn pre-turn-1 `codex` child `nchild` (`term_n1`).
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_n1").unwrap();
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "nchild",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(sp.status.success());
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let cid_1 = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // 2. Turn 1 (`uuid-conv-1`) upgrades `cid_1` in place, and parent sends an `ask`.
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_session"] = json!({
+                "agent": "codex", "source": "herdr:codex",
+                "kind": "id", "value": "uuid-conv-1"
+            });
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let ask_out = sb.run_with_stdin(
+        &["ask", "nchild", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("CODEX_THREAD_ID", "uuid-parent"),
+        ],
+        "conv 1 question",
+    );
+    assert!(ask_out.status.success());
+    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    assert_eq!(ask_doc["data"]["to"]["instance_id"], cid_1);
+    let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+
+    // 3. Child runs `/new` (`uuid-conv-2` on same `terminal_id: term_n1`):
+    //    MUST create a NEW `instance_id` `cid_2 != cid_1`, isolate `reply`, AND fail closed on `dismiss`!
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_session"] = json!({
+                "agent": "codex", "source": "herdr:codex",
+                "kind": "id", "value": "uuid-conv-2"
+            });
+            a["tokens"]["sid"] = json!("uuid-conv-2");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    // New conversation attempting to reply to conv-1's ask MUST be rejected!
+    let bad_reply = sb.run_with_stdin(
+        &["reply", "--re", &ask_id, "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", &child_pane),
+            ("CODEX_THREAD_ID", "uuid-conv-2"),
+        ],
+        "cross-conversation reply must fail",
+    );
+    assert!(
+        !bad_reply.status.success(),
+        "post-upgrade /new MUST NOT reply to old conversation's ask: {}",
+        String::from_utf8_lossy(&bad_reply.stdout)
+    );
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let old_inst = store.get_instance(&cid_1).unwrap().unwrap();
+        assert!(old_inst.ended_at.is_some());
+        let new_inst = store
+            .get_live_instance_on_pane(&old_inst.session_id, &child_pane)
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_inst.instance_id, cid_1);
+        assert_eq!(new_inst.incarnation_value, "v1:term_n1:uuid-conv-2");
+    }
+
+    // Parent attempting to dismiss after `/new` MUST fail closed with `stale_instance` and 0 closes!
+    let log_path = sb.mock_state.join("herdr.log");
+    let dis_new = sb
+        .cmd(&["dismiss", "--force", "nchild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(dis_new.status.code(), Some(9));
+    let dis_new_doc: Value = serde_json::from_slice(&dis_new.stdout).unwrap();
+    assert_eq!(dis_new_doc["error"]["code"], "stale_instance");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // 4. Malformed `agent_session` at `spawn` time (MF-05) STILL fails closed with
+    //    `created_unverified_incarnation` (`identity_unverified`) and inserts 0 `spawn_relations`!
+    fs::remove_file(sb.mock_state.join("spawn_codex_pre_turn1")).unwrap();
+    for (idx, bad_sess) in [
+        r#"{"agent":"codex","source":"patmat","kind":"id","value":"forged"}"#,
+        r#""not-an-object""#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(sb.mock_state.join("spawn_malformed_session"), bad_sess).unwrap();
+        let cname = format!("badchild{idx}");
+        let sp_bad = sb
+            .cmd(&[
+                "spawn",
+                "codex",
+                "--cwd",
+                "/tmp",
+                "--full-name",
+                &cname,
+                "--json",
+            ])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .env("CODEX_THREAD_ID", "uuid-parent")
+            .output()
+            .unwrap();
+        assert_eq!(
+            sp_bad.status.code(),
+            Some(9),
+            "malformed agent_session {bad_sess} at spawn time must exit 9: {}",
+            String::from_utf8_lossy(&sp_bad.stdout)
+        );
+        let sp_bad_doc: Value = serde_json::from_slice(&sp_bad.stdout).unwrap();
+        assert_eq!(sp_bad_doc["error"]["code"], "identity_unverified");
+        let bad_pane = sp_bad_doc["error"]["target"].as_str().unwrap().to_string();
+
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let rel_count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM spawn_relations sr
+                 JOIN instances i ON i.instance_id = sr.child_instance_id
+                 WHERE i.pane_id = ?1",
+                [&bad_pane],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rel_count, 0,
+            "malformed spawn must record 0 spawn_relations rows"
+        );
+        let op_state_and_outcome: (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT state, outcome_json FROM operations
+                 WHERE method = 'spawn' AND outcome_json LIKE ?1
+                 ORDER BY created_at DESC LIMIT 1",
+                [format!("%{cname}%")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(op_state_and_outcome.0, "unknown");
+        assert!(
+            op_state_and_outcome
+                .1
+                .contains("\"status\":\"created_unverified_incarnation\""),
+            "expected created_unverified_incarnation outcome, got {}",
+            op_state_and_outcome.1
+        );
+    }
 }

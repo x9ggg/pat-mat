@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::ask::{classify_deliver_err_certainty, project_codex_caller_identity};
-use crate::daemon::handlers::who::collect_transient_live_panes;
+use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -212,14 +212,19 @@ pub fn handle_reply(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        let preserved_panes = collect_transient_live_panes(
+        let preserved_panes = collect_preserved_live_panes(
             &store,
+            caller.session.host,
             &sess_rec.session_id,
             &roster,
             &snapshot.transient_live,
         )
         .map_err(|e| RpcError::application(&e))?;
-        let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let mut live_panes: Vec<&str> = roster
+            .iter()
+            .filter(|a| a.incarnation.is_some())
+            .map(|a| a.pane_id.as_str())
+            .collect();
         for p in &preserved_panes {
             if !live_panes.contains(&p.as_str()) {
                 live_panes.push(p.as_str());

@@ -14,6 +14,7 @@ use patmat_core::spawn::{
     check_display_name_width, derive_spawn_base, is_hc_reserved_name, is_valid_full_name,
     normalize_spawn_kind, sanitize_one_line, tilde_path,
 };
+use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::{HostSpawnReadiness, SpawnSpec, VerifiedInstance};
 use patmat_proto::{OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnResult, rpc_code};
 use patmat_store::OperationReservation;
@@ -355,11 +356,25 @@ pub fn handle_spawn(
     };
 
     // 6. Require listed + verified child incarnation to bind authoritative ownership (Q11, Q24, MF-04).
+    //    Exception solely for clean pre-turn-1 `herdr` `codex` children (`agent_session` absent or
+    //    JSON `null` + non-empty `terminal_id`; NEVER malformed per MF-05): bind a terminal-scoped
+    //    `herdr:spawn_terminal` placeholder solely for `commit_spawn_child` while keeping
+    //    `extract_herdr_incarnation` returning `None` (`identity_verified = false`, Ruling #82 §②).
     let Some(child_incarnation) = evidence
         .child_agent
         .as_ref()
         .filter(|a| a.listed && a.identity_verified)
         .and_then(|a| a.incarnation.clone())
+        .or_else(|| {
+            if host_kind == HostKind::Herdr && canonical_kind == "codex" {
+                evidence
+                    .child_agent
+                    .as_ref()
+                    .and_then(herdr_codex_spawn_terminal_incarnation)
+            } else {
+                None
+            }
+        })
     else {
         let reconcile = json!({
             "status": "created_unverified_incarnation",

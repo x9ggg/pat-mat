@@ -10,11 +10,14 @@
 //!   peers or unrelated work.
 
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::identity::HostKind;
+use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id};
+use patmat_host::herdr::{
+    HERDR_SPAWN_TERMINAL_KIND, HERDR_SPAWN_TERMINAL_SOURCE, herdr_codex_spawn_terminal_incarnation,
+};
 use patmat_host::{DismissSpec, HostAddress, HostAgent, VerifiedInstance};
 use patmat_proto::{DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_code};
-use patmat_store::OperationReservation;
+use patmat_store::{InstanceRecord, OperationReservation};
 use serde_json::{Value, json};
 
 use crate::daemon::handlers::ask::project_codex_caller_identity;
@@ -219,7 +222,12 @@ pub fn handle_dismiss(
 
     // 2. Resolve live target within the caller's verified workspace session & reconcile child
     //    under the session reconciliation lock (rulings Q13, Q24 step 1, MF-04, MF-10).
-    let (target_agent, child_incarnation, child_rec) = {
+    enum ResolvedDismissTarget {
+        Live(Box<(HostAgent, Incarnation, InstanceRecord)>),
+        ReplacedPreTurnChild { pane_id: String },
+    }
+
+    let resolved_target = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -229,11 +237,119 @@ pub fn handle_dismiss(
         let target_agent = resolve_dismiss_target(&roster, target_input, host_kind)
             .map_err(|e| RpcError::application(&e))?;
 
-        let Some(child_incarnation) = target_agent
+        if let Some(child_incarnation) = target_agent
             .identity_verified
             .then(|| target_agent.incarnation.clone())
             .flatten()
-        else {
+        {
+            let mut store = state.store();
+            let child_rec = store
+                .reconcile_instance(
+                    &sess_rec.session_id,
+                    &target_agent.pane_id,
+                    &target_agent.kind,
+                    &child_incarnation,
+                    target_agent.name.as_deref(),
+                    now,
+                    random_16,
+                )
+                .map_err(|e| RpcError::application(&e))?;
+            ResolvedDismissTarget::Live(Box::new((target_agent, child_incarnation, child_rec)))
+        } else if let Some(placeholder_inc) = (host_kind == HostKind::Herdr)
+            .then(|| herdr_codex_spawn_terminal_incarnation(&target_agent))
+            .flatten()
+        {
+            // Clean pre-turn-1 `herdr` `codex` child (`agent_session` null/absent, non-empty
+            // `terminal_id`): authorize ONLY when SQLite holds a matching live
+            // `herdr:spawn_terminal` child row with an active `spawn_relations` record.
+            let mut store = state.store();
+            let existing = store
+                .get_live_instance_on_pane(&sess_rec.session_id, &target_agent.pane_id)
+                .map_err(|e| RpcError::application(&e))?;
+            if let Some(inst) = existing {
+                if inst.kind == "codex"
+                    && inst.incarnation_kind == placeholder_inc.kind
+                    && inst.incarnation_value == placeholder_inc.value
+                {
+                    let has_active_rel = store
+                        .get_active_spawn_relation(&inst.instance_id)
+                        .map_err(|e| RpcError::application(&e))?
+                        .is_some();
+                    if has_active_rel {
+                        ResolvedDismissTarget::Live(Box::new((target_agent, placeholder_inc, inst)))
+                    } else {
+                        return Err(RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::IdentityUnverified,
+                                format!(
+                                    "Target {} ({}) lacks verified incarnation evidence (Q11); cannot authorize dismiss.",
+                                    target_input, target_agent.pane_id
+                                ),
+                            )
+                            .with_stage("identity")
+                            .with_host(host_kind.as_str())
+                            .with_target(&target_agent.pane_id),
+                        ));
+                    }
+                } else {
+                    // Terminal was replaced (`term_Y != term_X`) or pane reverted to cold codex:
+                    // end the stale live row immediately and fail closed with 0 host closes.
+                    let _ = store.end_instance(&inst.instance_id, now);
+                    let owned_prior = store
+                        .has_replaced_child_on_pane(
+                            &sess_rec.session_id,
+                            &target_agent.pane_id,
+                            &caller_rec.instance_id,
+                            "",
+                        )
+                        .unwrap_or(false);
+                    if owned_prior {
+                        ResolvedDismissTarget::ReplacedPreTurnChild {
+                            pane_id: target_agent.pane_id.clone(),
+                        }
+                    } else {
+                        return Err(RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::NotParent,
+                                format!(
+                                    "{target_input} is not a sub-agent you started; only the agent that started it, or the user, can close it."
+                                ),
+                            )
+                            .with_stage("authorization")
+                            .with_host(host_kind.as_str())
+                            .with_target(target_input),
+                        ));
+                    }
+                }
+            } else {
+                let owned_prior = store
+                    .has_replaced_child_on_pane(
+                        &sess_rec.session_id,
+                        &target_agent.pane_id,
+                        &caller_rec.instance_id,
+                        "",
+                    )
+                    .unwrap_or(false);
+                if owned_prior {
+                    ResolvedDismissTarget::ReplacedPreTurnChild {
+                        pane_id: target_agent.pane_id.clone(),
+                    }
+                } else {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::IdentityUnverified,
+                            format!(
+                                "Target {} ({}) lacks verified incarnation evidence (Q11); cannot authorize dismiss.",
+                                target_input, target_agent.pane_id
+                            ),
+                        )
+                        .with_stage("identity")
+                        .with_host(host_kind.as_str())
+                        .with_target(&target_agent.pane_id),
+                    ));
+                }
+            }
+        } else {
             return Err(RpcError::application(
                 &PatmatError::new(
                     ErrorCode::IdentityUnverified,
@@ -246,21 +362,57 @@ pub fn handle_dismiss(
                 .with_host(host_kind.as_str())
                 .with_target(&target_agent.pane_id),
             ));
-        };
+        }
+    };
 
-        let mut store = state.store();
-        let child_rec = store
-            .reconcile_instance(
-                &sess_rec.session_id,
-                &target_agent.pane_id,
-                &target_agent.kind,
-                &child_incarnation,
-                target_agent.name.as_deref(),
-                now,
-                random_16,
+    let (target_agent, child_incarnation, child_rec) = match resolved_target {
+        ResolvedDismissTarget::Live(boxed) => *boxed,
+        ResolvedDismissTarget::ReplacedPreTurnChild { pane_id } => {
+            let reservation = {
+                let mut store = state.store();
+                store
+                    .reserve_operation(
+                        &operation_id,
+                        &caller_rec.instance_id,
+                        "dismiss",
+                        &canonical_bytes,
+                        now,
+                    )
+                    .map_err(|e| RpcError::application(&e))?
+            };
+            if let OperationReservation::Replay {
+                state: op_state,
+                outcome_json,
+                ..
+            } = reservation
+            {
+                return replay_dismiss_outcome(
+                    &operation_id,
+                    &op_state,
+                    outcome_json.as_deref(),
+                    host_kind,
+                );
+            }
+            let err = PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{target_input} at {pane_id} is a replacement instance and not the sub-agent you started; only the user can close it."
+                ),
             )
-            .map_err(|e| RpcError::application(&e))?;
-        (target_agent, child_incarnation, child_rec)
+            .with_stage("authorization")
+            .with_host(host_kind.as_str())
+            .with_target(target_input);
+            let err_json = serde_json::to_string(&err).ok();
+            let mut store = state.store();
+            let _ = store.finish_operation(
+                &operation_id,
+                "failed",
+                None,
+                err_json.as_deref(),
+                now_utc_ms(),
+            );
+            return Err(RpcError::application(&err));
+        }
     };
 
     // F6: Lock on `child_rec.instance_id` (the EXACT same lock key used by `ask`, `tell`, `reply`,
@@ -402,14 +554,14 @@ pub fn handle_dismiss(
     }
 
     // Re-verify inside the instance lock that the child instance is still live in SQLite.
-    let child_still_live = {
+    let child_inst_live = {
         let store = state.store();
         store
             .get_instance(&child_rec.instance_id)
             .map_err(fail_op)?
-            .is_some_and(|inst| inst.ended_at.is_none())
+            .filter(|inst| inst.ended_at.is_none())
     };
-    if !child_still_live {
+    let Some(child_inst_live) = child_inst_live else {
         return Err(fail_op(
             PatmatError::new(
                 ErrorCode::StaleInstance,
@@ -422,7 +574,7 @@ pub fn handle_dismiss(
             .with_host(host_kind.as_str())
             .with_target(&target_agent.pane_id),
         ));
-    }
+    };
 
     // 5. Reinspect the exact terminal inside the unified instance lock immediately before closure
     //    (F6, rulings Q24 steps 4–5) so working-state protection reflects the latest live state
@@ -450,13 +602,48 @@ pub fn handle_dismiss(
             fail_op(mapped)
         })?;
 
-    // MF-04: require live child to remain listed AND identity_verified before closure so a
-    // terminal that exited or returned to a plain shell is never killed.
-    if !live_child.listed
-        || !live_child.identity_verified
-        || live_child.incarnation.as_ref() != Some(&child_incarnation)
-        || live_child.kind != target_agent.kind
+    // MF-04: require live child to remain listed AND match its verified incarnation (or matching
+    // pre-turn-1 `herdr:spawn_terminal` terminal_id / its exact turn-1 `herdr:codex` upgrade)
+    // before closure so a terminal that exited, returned to a plain shell, or was replaced is
+    // never killed.
+    let live_child_matches = if !live_child.listed || live_child.kind != target_agent.kind {
+        false
+    } else if host_kind == HostKind::Herdr
+        && child_incarnation.source == HERDR_SPAWN_TERMINAL_SOURCE
     {
+        if child_inst_live.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND {
+            let still_same_spawn_terminal = herdr_codex_spawn_terminal_incarnation(&live_child)
+                .is_some_and(|p| {
+                    p.kind == child_inst_live.incarnation_kind
+                        && p.value == child_inst_live.incarnation_value
+                });
+            let upgraded_first_session = live_child.identity_verified
+                && live_child.incarnation.as_ref().is_some_and(|inc| {
+                    inc.kind == "host_session"
+                        && inc.source == "herdr:codex"
+                        && inc
+                            .value
+                            .strip_prefix(&format!("v1:{}:", child_inst_live.incarnation_value))
+                            .is_some_and(|uuid| !uuid.is_empty())
+                });
+            still_same_spawn_terminal || upgraded_first_session
+        } else {
+            // Concurrent refresh already upgraded `i_child` in place to `host_session`: require
+            // exact match against the upgraded `herdr:codex` incarnation (reject `/new`).
+            live_child.identity_verified
+                && live_child.incarnation.as_ref().is_some_and(|inc| {
+                    inc.kind == child_inst_live.incarnation_kind
+                        && inc.value == child_inst_live.incarnation_value
+                        && inc.source == "herdr:codex"
+                })
+        }
+    } else {
+        live_child.identity_verified
+            && live_child.incarnation.as_ref() == Some(&child_incarnation)
+            && child_inst_live.incarnation_kind == child_incarnation.kind
+            && child_inst_live.incarnation_value == child_incarnation.value
+    };
+    if !live_child_matches {
         return Err(fail_op(
             PatmatError::new(
                 ErrorCode::StaleInstance,

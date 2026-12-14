@@ -1368,6 +1368,46 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
     })
 }
 
+/// Incarnation `kind` persisted for a freshly spawned pre-turn-1 `herdr` `codex` child before
+/// `herdr:codex` reports its first conversation `agent_session`.
+pub const HERDR_SPAWN_TERMINAL_KIND: &str = "host_terminal";
+
+/// Incarnation `source` distinguishing a spawn-time terminal-scoped `herdr` `codex` placeholder
+/// from a verified `herdr:codex` session incarnation.
+pub const HERDR_SPAWN_TERMINAL_SOURCE: &str = "herdr:spawn_terminal";
+
+/// Extract a terminal-scoped spawn placeholder incarnation ONLY for a clean pre-turn-1 `herdr`
+/// `codex` agent:
+/// - `agent.listed == true`, `!agent.identity_verified`, `agent.incarnation.is_none()`
+/// - `agent.kind == "codex"` and `raw.agent == "codex"`
+/// - `raw.agent_session` is absent or JSON `null` (NEVER malformed per MF-05!)
+/// - `raw.terminal_id` is a non-empty string (`term_X`)
+///
+/// NOTE: `extract_herdr_incarnation` intentionally keeps returning `None` (`identity_verified = false`)
+/// so `ask`/`tell`/`reply`/`card`/`manage ask` remain fail-closed (Ruling #82 §②). This helper is
+/// used SOLELY for `spawn` child binding, pre-turn-1 roster preservation, and parent `dismiss`.
+pub fn herdr_codex_spawn_terminal_incarnation(agent: &HostAgent) -> Option<Incarnation> {
+    if !agent.listed || agent.identity_verified || agent.incarnation.is_some() {
+        return None;
+    }
+    if agent.kind != "codex" || agent.raw.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    if !matches!(agent.raw.get("agent_session"), None | Some(Value::Null)) {
+        return None;
+    }
+    let tid = agent
+        .raw
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some(Incarnation {
+        kind: HERDR_SPAWN_TERMINAL_KIND.into(),
+        value: tid.to_string(),
+        source: HERDR_SPAWN_TERMINAL_SOURCE.into(),
+    })
+}
+
 fn extract_herdr_incarnation(val: &Value, kind: &str, test_mode: bool) -> Option<Incarnation> {
     let terminal_id = val
         .get("terminal_id")
@@ -2146,5 +2186,108 @@ esac
         let single_ev = adapter.identify_caller(&no_sock_claims, None, 0).unwrap();
         assert_eq!(single_ev.session.session_name, "work");
         assert_eq!(single_ev.agent.unwrap().name.as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn herdr_codex_spawn_terminal_placeholder_accepts_only_clean_pre_turn1_and_keeps_ruling_82() {
+        // 1. Clean pre-turn-1 codex (`agent_session: null` or absent + non-empty `terminal_id`):
+        //    `parse_herdr_agent` STILL keeps `identity_verified == false` & `incarnation == None`
+        //    (Ruling #82 §②), while `herdr_codex_spawn_terminal_incarnation` yields the terminal-
+        //    scoped spawn placeholder.
+        for raw in [
+            json!({
+                "pane_id": "w1:p2", "name": "b4child", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_6629483cc96762", "agent_session": null, "tokens": {}
+            }),
+            json!({
+                "pane_id": "w1:p2", "name": "b4child", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_6629483cc96762", "tokens": {}
+            }),
+        ] {
+            let agent = parse_herdr_agent(&raw, false).unwrap();
+            assert!(agent.listed);
+            assert!(!agent.identity_verified);
+            assert!(agent.incarnation.is_none());
+            assert_eq!(
+                herdr_codex_spawn_terminal_incarnation(&agent),
+                Some(Incarnation {
+                    kind: HERDR_SPAWN_TERMINAL_KIND.into(),
+                    value: "term_6629483cc96762".into(),
+                    source: HERDR_SPAWN_TERMINAL_SOURCE.into(),
+                })
+            );
+        }
+
+        // 2. Malformed `agent_session` (MF-05) MUST be rejected even with a valid `terminal_id`!
+        for bad_sess in [
+            json!({"agent": "claude", "source": "herdr:codex", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "patmat", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "title", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "id", "value": ""}),
+            json!({"value": "minimal-only"}),
+            json!("not-an-object"),
+            json!(42),
+            json!([]),
+        ] {
+            let raw = json!({
+                "pane_id": "w1:p2", "name": "bad", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_1", "agent_session": bad_sess, "tokens": {}
+            });
+            let agent = parse_herdr_agent(&raw, false).unwrap();
+            assert!(!agent.identity_verified);
+            assert!(agent.incarnation.is_none());
+            assert!(
+                herdr_codex_spawn_terminal_incarnation(&agent).is_none(),
+                "MF-05: malformed agent_session {bad_sess} must NOT fall back to spawn placeholder"
+            );
+        }
+
+        // 3. Missing or empty `terminal_id` -> rejected.
+        for bad_tid in [None, Some(json!(null)), Some(json!("")), Some(json!(123))] {
+            let mut obj = serde_json::Map::new();
+            obj.insert("pane_id".into(), json!("w1:p2"));
+            obj.insert("name".into(), json!("no-tid"));
+            obj.insert("agent".into(), json!("codex"));
+            obj.insert("agent_status".into(), json!("idle"));
+            obj.insert("agent_session".into(), Value::Null);
+            if let Some(tid) = bad_tid {
+                obj.insert("terminal_id".into(), tid);
+            }
+            let agent = parse_herdr_agent(&Value::Object(obj), false).unwrap();
+            assert!(herdr_codex_spawn_terminal_incarnation(&agent).is_none());
+        }
+
+        // 4. Non-codex agent or already-verified codex or unlisted agent -> rejected.
+        let claude = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p3", "name": "cl", "agent": "claude", "agent_status": "idle",
+                "terminal_id": "term_cl", "agent_session": null
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(herdr_codex_spawn_terminal_incarnation(&claude).is_none());
+
+        let verified_codex = mk_codex_full(
+            "w1:p4",
+            Some("cx"),
+            "idle",
+            None,
+            Some("term_v"),
+            Some(valid_codex_sess("uuid-v")),
+        );
+        assert!(verified_codex.identity_verified);
+        assert!(herdr_codex_spawn_terminal_incarnation(&verified_codex).is_none());
+
+        let mut unlisted = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p5", "name": "u", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_u", "agent_session": null
+            }),
+            false,
+        )
+        .unwrap();
+        unlisted.listed = false;
+        assert!(herdr_codex_spawn_terminal_incarnation(&unlisted).is_none());
     }
 }

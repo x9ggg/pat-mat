@@ -765,6 +765,13 @@ impl Store {
     ///
     /// - Same `(kind, incarnation_kind, incarnation_value)` preserves `instance_id` even if
     ///   `current_name` changed (rename continuity).
+    /// - For a pre-turn-1 spawned `herdr` `codex` row (`kind == "codex"`,
+    ///   `incarnation_kind == "host_terminal"`, `incarnation_value == term_X`), when its first
+    ///   verified `herdr:codex` session arrives (`incarnation_kind == "host_session"`,
+    ///   `incarnation.source == "herdr:codex"`, `incarnation_value == "v1:<term_X>:<uuid>"`),
+    ///   upgrades the row IN PLACE preserving the exact `instance_id` (and thus `spawn_relations`
+    ///   and F6 single-lock-key continuity). Once upgraded to `host_session`, a subsequent `/new`
+    ///   (`v1:<term_X>:<uuid2>`) will NOT match this upgrade path and creates a fresh `instance_id`.
     /// - Different kind or incarnation ends the old live instance and creates a fresh `instance_id`
     ///   (fail closed on replacement).
     #[allow(clippy::too_many_arguments)]
@@ -813,6 +820,48 @@ impl Store {
                     params![current_name, now_ms, id],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update instance: {e}")))?;
+                InstanceRecord {
+                    instance_id: id,
+                    session_id: session_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                    kind: kind.to_string(),
+                    incarnation_kind: incarnation.kind.clone(),
+                    incarnation_value: incarnation.value.clone(),
+                    current_name: current_name.map(str::to_string),
+                    first_seen_at,
+                    last_seen_at: now_ms,
+                    ended_at: None,
+                }
+            }
+            Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
+                if is_herdr_codex_spawn_upgrade(
+                    &tx,
+                    session_id,
+                    &old_kind,
+                    &old_inc_kind,
+                    &old_inc_val,
+                    kind,
+                    incarnation,
+                )? =>
+            {
+                tx.execute(
+                    "UPDATE instances
+                     SET incarnation_kind = ?1, incarnation_value = ?2, current_name = ?3, last_seen_at = ?4
+                     WHERE instance_id = ?5",
+                    params![
+                        incarnation.kind,
+                        incarnation.value,
+                        current_name,
+                        now_ms,
+                        id
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("upgrade spawn instance: {e}"),
+                    )
+                })?;
                 InstanceRecord {
                     instance_id: id,
                     session_id: session_id.to_string(),
@@ -2408,6 +2457,53 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_instance: {e}")))
     }
 
+    /// Fetch the currently live (`ended_at IS NULL`) instance row on `(session_id, pane_id)`, if any.
+    pub fn get_live_instance_on_pane(
+        &self,
+        session_id: &str,
+        pane_id: &str,
+    ) -> Result<Option<InstanceRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at
+                 FROM instances
+                 WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
+                params![session_id, pane_id],
+                |row| {
+                    Ok(InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("get_live_instance_on_pane: {e}"),
+                )
+            })
+    }
+
+    /// Mark a single instance row as ended if it is still live.
+    pub fn end_instance(&mut self, instance_id: &str, now_ms: i64) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+                params![now_ms, instance_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
+        Ok(())
+    }
+
     /// Fetch a workspace session row by `session_id`.
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, PatmatError> {
         self.conn
@@ -3771,6 +3867,42 @@ fn is_safe_target_for_replace(path: &Path, expected_uid: u32) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     }
+}
+
+fn is_herdr_codex_spawn_upgrade(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    old_kind: &str,
+    old_inc_kind: &str,
+    old_inc_val: &str,
+    new_kind: &str,
+    new_inc: &Incarnation,
+) -> Result<bool, PatmatError> {
+    if old_kind != "codex"
+        || new_kind != "codex"
+        || old_inc_kind != "host_terminal"
+        || old_inc_val.is_empty()
+        || new_inc.kind != "host_session"
+        || new_inc.source != "herdr:codex"
+    {
+        return Ok(false);
+    }
+    let prefix = format!("v1:{old_inc_val}:");
+    let Some(sess_suffix) = new_inc.value.strip_prefix(&prefix) else {
+        return Ok(false);
+    };
+    if sess_suffix.is_empty() {
+        return Ok(false);
+    }
+    let host: Option<String> = tx
+        .query_row(
+            "SELECT host FROM workspace_sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select session host: {e}")))?;
+    Ok(host.as_deref() == Some("herdr"))
 }
 
 fn store_err(code: ErrorCode, msg: impl Into<String>) -> PatmatError {
@@ -5924,5 +6056,282 @@ mod tests {
             store.list_management_clients_with_active_counts().unwrap()[0].1,
             0
         );
+    }
+
+    #[test]
+    fn herdr_codex_spawn_terminal_upgrades_in_place_once_and_preserves_new_isolation() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let parent_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_p:uuid-parent".into(),
+            source: "herdr:codex".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "codex",
+                &parent_inc,
+                Some("parent"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+
+        // 1. Commit pre-turn-1 spawned child with `herdr:spawn_terminal` placeholder (`term_X`).
+        store
+            .reserve_operation("op_sp_codex", &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+        let spawn_inc = Incarnation {
+            kind: "host_terminal".into(),
+            value: "term_X".into(),
+            source: "herdr:spawn_terminal".into(),
+        };
+        let (child, rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &spawn_inc,
+                Some("b4child"),
+                "op_sp_codex",
+                Some("w1:t2"),
+                1_200,
+                || [3u8; 16],
+                |cid| format!("{{\"child_instance_id\":\"{cid}\"}}"),
+            )
+            .unwrap();
+        assert_eq!(child.incarnation_kind, "host_terminal");
+        assert_eq!(child.incarnation_value, "term_X");
+        assert_eq!(
+            store
+                .get_live_instance_on_pane(&sess.session_id, "w1:p2")
+                .unwrap(),
+            Some(child.clone())
+        );
+
+        // 2. Turn 1 arrives with matching `herdr:codex` `v1:term_X:uuid-1` -> upgrades IN PLACE!
+        let turn1_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_X:uuid-1".into(),
+            source: "herdr:codex".into(),
+        };
+        let upgraded = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &turn1_inc,
+                Some("b4child"),
+                2_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+        assert_eq!(
+            upgraded.instance_id, child.instance_id,
+            "turn-1 herdr:codex session MUST upgrade spawn_terminal row in place"
+        );
+        assert_eq!(upgraded.first_seen_at, child.first_seen_at);
+        assert_eq!(upgraded.incarnation_kind, "host_session");
+        assert_eq!(upgraded.incarnation_value, "v1:term_X:uuid-1");
+        assert!(upgraded.ended_at.is_none());
+        assert_eq!(
+            store
+                .get_active_spawn_relation(&upgraded.instance_id)
+                .unwrap(),
+            Some(rel)
+        );
+
+        // 3. Subsequent `/new` (`v1:term_X:uuid-2`) MUST NOT upgrade again -> creates new instance_id!
+        let new_conv_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_X:uuid-2".into(),
+            source: "herdr:codex".into(),
+        };
+        let after_new = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &new_conv_inc,
+                Some("b4child"),
+                3_000,
+                || [5u8; 16],
+            )
+            .unwrap();
+        assert_ne!(
+            after_new.instance_id, child.instance_id,
+            "post-upgrade /new MUST allocate a separate instance_id (Ruling #82 §②)"
+        );
+        assert!(
+            store
+                .get_instance(&child.instance_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        assert!(
+            store
+                .get_active_spawn_relation(&after_new.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .has_replaced_child_on_pane(
+                    &sess.session_id,
+                    "w1:p2",
+                    &parent.instance_id,
+                    &after_new.instance_id,
+                )
+                .unwrap()
+        );
+
+        // 4. Negative upgrade checks: mismatched terminal, prefix trick (`term_1` vs `term_10`),
+        //    empty uuid (`v1:term_1:`), wrong source (`herdr:agent_session`), kind change, or `hc`
+        //    session MUST NEVER upgrade in place!
+        let neg_cases = [
+            (
+                "w1:p10",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_2:uuid-a",
+                "herdr:codex",
+            ),
+            (
+                "w1:p11",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_10:uuid-a",
+                "herdr:codex",
+            ),
+            (
+                "w1:p12",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_1:",
+                "herdr:codex",
+            ),
+            (
+                "w1:p13",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_1:uuid-a",
+                "herdr:agent_session",
+            ),
+            (
+                "w1:p14",
+                "codex",
+                "term_1",
+                "claude",
+                "host_session",
+                "v1:term_1:uuid-a",
+                "herdr:codex",
+            ),
+            (
+                "w1:p15",
+                "claude",
+                "term_1",
+                "claude",
+                "host_session",
+                "v1:term_1:uuid-a",
+                "herdr:claude",
+            ),
+        ];
+        for (idx, (pane, old_k, tid, new_k, new_ik, new_iv, new_src)) in
+            neg_cases.into_iter().enumerate()
+        {
+            let b1 = (20 + idx * 2) as u8;
+            let b2 = (21 + idx * 2) as u8;
+            let orig = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    pane,
+                    old_k,
+                    &Incarnation {
+                        kind: "host_terminal".into(),
+                        value: tid.into(),
+                        source: "herdr:spawn_terminal".into(),
+                    },
+                    Some("n"),
+                    4_000,
+                    || [b1; 16],
+                )
+                .unwrap();
+            let next = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    pane,
+                    new_k,
+                    &Incarnation {
+                        kind: new_ik.into(),
+                        value: new_iv.into(),
+                        source: new_src.into(),
+                    },
+                    Some("n"),
+                    5_000,
+                    || [b2; 16],
+                )
+                .unwrap();
+            assert_ne!(
+                orig.instance_id, next.instance_id,
+                "negative upgrade case {pane} ({old_k}/{tid} -> {new_k}/{new_iv}/{new_src}) must NOT upgrade in place"
+            );
+        }
+
+        // `hc` session MUST NEVER use the `herdr` spawn upgrade path.
+        let hc_sess = store
+            .upsert_workspace_session(HostKind::Hc, "app", "/s/hc.sock", "g1", 1_000, || {
+                [90u8; 16]
+            })
+            .unwrap();
+        let hc_orig = store
+            .reconcile_instance(
+                &hc_sess.session_id,
+                "t1",
+                "codex",
+                &Incarnation {
+                    kind: "host_terminal".into(),
+                    value: "term_hc".into(),
+                    source: "herdr:spawn_terminal".into(),
+                },
+                Some("cx"),
+                4_000,
+                || [91u8; 16],
+            )
+            .unwrap();
+        let hc_next = store
+            .reconcile_instance(
+                &hc_sess.session_id,
+                "t1",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:term_hc:uuid-hc".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("cx"),
+                5_000,
+                || [92u8; 16],
+            )
+            .unwrap();
+        assert_ne!(hc_orig.instance_id, hc_next.instance_id);
     }
 }

@@ -45,7 +45,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
-use crate::daemon::handlers::who::collect_transient_live_panes;
+use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::manage::{
     AUTH_TIMEOUT_SECS, PreparedCredentialFile, PreparedCredentialRemoval,
@@ -1233,8 +1233,9 @@ fn collect_session_agents(
             });
             return;
         };
-        let preserved_panes = match collect_transient_live_panes(
+        let preserved_panes = match collect_preserved_live_panes(
             &store,
+            session.host,
             &sess_rec.session_id,
             &roster,
             &snapshot.transient_live,
@@ -1251,7 +1252,11 @@ fn collect_session_agents(
                 return;
             }
         };
-        let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
+        let mut live_panes: Vec<&str> = roster
+            .iter()
+            .filter(|a| a.incarnation.is_some())
+            .map(|a| a.pane_id.as_str())
+            .collect();
         for p in &preserved_panes {
             if !live_panes.contains(&p.as_str()) {
                 live_panes.push(p.as_str());
