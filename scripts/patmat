@@ -218,7 +218,9 @@ codex_mcp_section() {
 }
 
 codex_mcp_has_hc() {
-  codex_mcp_section "$1" | grep -q 'HC_TERMINAL_ID'
+  local sec
+  sec=$(codex_mcp_section "$1") || return 1
+  grep -q 'HC_TERMINAL_ID' <<<"$sec"
 }
 
 sidebar_config_text() {
