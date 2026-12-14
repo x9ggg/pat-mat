@@ -154,6 +154,11 @@ case "${1:-}" in
     sub=${2:-}; shift 2
     case "$sub" in
       list)
+        if [ -f "$state/break_next_list" ]; then
+          rm -f "$state/break_next_list"
+          printf '{"error":{"code":"host_unavailable","message":"injected lookup failure"}}\n' >&2
+          exit 1
+        fi
         cat "$state/agents.json"
         ;;
       get)
@@ -185,6 +190,14 @@ case "${1:-}" in
             tmp=$(mktemp)
             jq --arg t "$target" '.result.agents |= map(if (.pane_id == $t or .name == $t) then .state_change_seq = ((.state_change_seq // 0) + 1) else . end)' "$state/agents.json" >"$tmp"
             mv "$tmp" "$state/agents.json"
+            printf '{"error":{"code":"agent_prompt_stalled","message":"stalled"}}\n' >&2
+            exit 1
+            ;;
+          stalled_then_break_lookup)
+            tmp=$(mktemp)
+            jq --arg t "$target" '.result.agents |= map(if (.pane_id == $t or .name == $t) then .state_change_seq = ((.state_change_seq // 0) + 1) else . end)' "$state/agents.json" >"$tmp"
+            mv "$tmp" "$state/agents.json"
+            printf '1\n' >"$state/break_next_list"
             printf '{"error":{"code":"agent_prompt_stalled","message":"stalled"}}\n' >&2
             exit 1
             ;;
@@ -864,16 +877,29 @@ fn hc_delivery_unknown_then_reply_preserves_independent_dimensions() {
     assert_eq!(ask_err["error"]["delivery"], "unknown");
     let ask_id = ask_err["error"]["request_id"].as_str().unwrap().to_string();
 
-    // 2. Recipient `api` still replies cleanly -> exit 0, `delivery` stays `"unknown"`,
+    // 2. Recipient `api` still replies cleanly via formal stdio MCP -> `delivery` stays `"unknown"`,
     //    `answer` becomes `"answered"`, `acceptance` stays `"unverified"` (Q17)!
     fs::write(sb.mock_state.join("send_mode"), "started\n").unwrap();
+    let mcp_input = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":{"re":ask_id,"body":"Yes, received and done!"}}})
+    );
     let rep_out = sb.run_with_stdin(
-        &["mcp-reply"],
+        &["mcp"],
         &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t2")],
-        &json!({ "re": ask_id, "body": "Yes, received and done!" }).to_string(),
+        &mcp_input,
     );
     assert_eq!(rep_out.status.code(), Some(0));
-    let mcp_val: Value = serde_json::from_slice(&rep_out.stdout).unwrap();
+    let frames: Vec<Value> = String::from_utf8_lossy(&rep_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["id"], 1);
+    assert_eq!(frames[1]["id"], 2);
+    let mcp_val = &frames[1]["result"];
     assert_eq!(mcp_val["isError"], false);
     assert_eq!(mcp_val["structuredContent"]["ok"], true);
     assert_eq!(mcp_val["structuredContent"]["data"]["delivery"], "unknown");
@@ -1208,4 +1234,345 @@ fn mf15_ask_operation_id_replay_works_after_target_blocks_or_disappears() {
     });
     let r3 = ipc_call_raw(&sb.socket_path, "ask", conflict_params);
     assert_eq!(r3["error"]["data"]["code"], "operation_conflict");
+}
+
+fn run_formal_mcp_call(sb: &Sandbox, envs: &[(&str, &str)], name: &str, arguments: Value) -> Value {
+    let input = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+    );
+    let out = sb.run_with_stdin(&["mcp"], envs, &input);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "patmat-rs mcp exited {:?}: stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frames: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2, "expected initialize + tools/call frames");
+    assert_eq!(frames[0]["id"], 1);
+    assert_eq!(frames[1]["id"], 2);
+    frames[1]["result"].clone()
+}
+
+fn count_herdr_prompt_calls(sb: &Sandbox) -> usize {
+    fs::read_to_string(sb.mock_state.join("herdr.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("agent prompt "))
+        .count()
+}
+
+fn assert_cli_mcp_failure_parity(cli: &Value, mcp_res: &Value, expect_data: bool, label: &str) {
+    assert_eq!(mcp_res["isError"], true, "{label}: MCP must set isError");
+    let mcp = &mcp_res["structuredContent"];
+    assert_eq!(cli["ok"], false, "{label}: CLI ok must be false");
+    assert_eq!(mcp["ok"], false, "{label}: MCP ok must be false");
+
+    for field in [
+        "code",
+        "exit_code",
+        "stage",
+        "host",
+        "target",
+        "delivery",
+        "next_step",
+    ] {
+        assert_eq!(
+            cli["error"][field], mcp["error"][field],
+            "{label}: CLI vs MCP mismatch on error.{field}: cli={cli} mcp={mcp}"
+        );
+    }
+
+    if expect_data {
+        let cli_data = cli
+            .get("data")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{label}: CLI missing durable data: {cli}"));
+        let mcp_data = mcp
+            .get("data")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{label}: MCP missing durable data: {mcp}"));
+
+        assert_eq!(
+            cli["data"]["id"], cli["error"]["request_id"],
+            "{label}: CLI data.id must match error.request_id"
+        );
+        assert_eq!(
+            mcp["data"]["id"], mcp["error"]["request_id"],
+            "{label}: MCP data.id must match error.request_id"
+        );
+        assert_eq!(
+            cli["data"]["operation_id"], cli["error"]["operation_id"],
+            "{label}: CLI data.operation_id must match error.operation_id"
+        );
+        assert_eq!(
+            mcp["data"]["operation_id"], mcp["error"]["operation_id"],
+            "{label}: MCP data.operation_id must match error.operation_id"
+        );
+        for key in [
+            "delivery",
+            "execution",
+            "answer",
+            "acceptance",
+            "subject",
+            "subject_source",
+            "from",
+            "to",
+            "reply",
+            "notification",
+            "timed_out",
+        ] {
+            assert_eq!(
+                cli_data.get(key),
+                mcp_data.get(key),
+                "{label}: CLI vs MCP mismatch on data.{key}: cli={cli} mcp={mcp}"
+            );
+        }
+    } else {
+        assert!(
+            cli.get("data").is_none(),
+            "{label}: CLI must NOT fabricate data: {cli}"
+        );
+        assert!(
+            mcp.get("data").is_none(),
+            "{label}: MCP must NOT fabricate data: {mcp}"
+        );
+    }
+}
+
+#[test]
+fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    // (a) Pre-persistence `blocked` (target status is already "blocked" in host roster):
+    //     NO ask record is admitted, NO `data` is fabricated, and 0 host prompt calls occur.
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                        "agent_status": "working", "cwd": "/tmp/web", "state_change_seq": 1,
+                        "agent_session": {"value": "sess-web-1"},
+                        "tokens": {"name": "web"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                        "agent_status": "blocked", "cwd": "/tmp/db", "state_change_seq": 5,
+                        "agent_session": {"value": "sess-db-1"},
+                        "tokens": {"name": "db"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let deliv_before_a = sb.deliveries().len();
+    let prompts_before_a = count_herdr_prompt_calls(&sb);
+    let cli_pre_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Pre blocked", "--json"],
+        &web_env,
+        "pre blocked body",
+    );
+    assert_eq!(cli_pre_out.status.code(), Some(6));
+    let cli_pre: Value = serde_json::from_slice(&cli_pre_out.stdout).unwrap();
+    let mcp_pre = run_formal_mcp_call(
+        &sb,
+        &web_env,
+        "ask",
+        json!({"to": "db", "subject": "Pre blocked", "body": "pre blocked body"}),
+    );
+    assert_cli_mcp_failure_parity(&cli_pre, &mcp_pre, false, "pre-persistence blocked");
+    assert_eq!(cli_pre["error"]["code"], "blocked");
+    assert_eq!(cli_pre["error"]["stage"], "delivery");
+    assert_eq!(cli_pre["error"]["target"], "db");
+    assert_eq!(cli_pre["error"]["delivery"], "failed");
+    assert!(cli_pre["error"]["request_id"].is_null());
+    assert!(mcp_pre["structuredContent"]["error"]["request_id"].is_null());
+    assert_eq!(sb.deliveries().len(), deliv_before_a);
+    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_a);
+
+    // Switch target `db` back to `idle` for post-persistence tests.
+    seed_three_herdr_agents(&sb);
+
+    // (b) Post-persistence `blocked` (admitted in Tx A, host prompt returns `agent_blocked`):
+    //     BOTH CLI and formal stdio MCP attach the durable `RequestRecord` in `data` and
+    //     execute zero extra host deliveries during zero-wait recovery lookup.
+    fs::write(sb.mock_state.join("prompt_mode"), "blocked\n").unwrap();
+    let deliv_before_b = sb.deliveries().len();
+    let prompts_before_b = count_herdr_prompt_calls(&sb);
+    let cli_post_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Post blocked", "--json"],
+        &web_env,
+        "post blocked body",
+    );
+    assert_eq!(cli_post_out.status.code(), Some(6));
+    let cli_post: Value = serde_json::from_slice(&cli_post_out.stdout).unwrap();
+    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_b + 1);
+    let mcp_post = run_formal_mcp_call(
+        &sb,
+        &web_env,
+        "ask",
+        json!({"to": "db", "subject": "Post blocked", "body": "post blocked body"}),
+    );
+    assert_cli_mcp_failure_parity(&cli_post, &mcp_post, true, "post-persistence blocked");
+    assert_eq!(cli_post["error"]["code"], "blocked");
+    assert_eq!(cli_post["error"]["target"], "db@w1:p2");
+    assert_eq!(cli_post["error"]["delivery"], "failed");
+    assert_eq!(mcp_post["structuredContent"]["data"]["delivery"], "failed");
+    assert_eq!(mcp_post["structuredContent"]["data"]["answer"], "pending");
+    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_b + 2);
+    assert_eq!(sb.deliveries().len(), deliv_before_b);
+
+    // (c) `delivery_unknown` (exit 7): BOTH CLI and formal stdio MCP attach durable `data`
+    //     with `delivery="unknown"` and strictly 1 host delivery each (zero extra retries).
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled_advance\n").unwrap();
+    let deliv_before_c = sb.deliveries().len();
+    let cli_unk_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Uncertain delivery", "--json"],
+        &web_env,
+        "uncertain body",
+    );
+    assert_eq!(cli_unk_out.status.code(), Some(7));
+    let cli_unk: Value = serde_json::from_slice(&cli_unk_out.stdout).unwrap();
+    assert_eq!(sb.deliveries().len(), deliv_before_c + 1);
+
+    let mcp_unk = run_formal_mcp_call(
+        &sb,
+        &web_env,
+        "ask",
+        json!({"to": "db", "subject": "Uncertain delivery", "body": "uncertain body"}),
+    );
+    assert_cli_mcp_failure_parity(&cli_unk, &mcp_unk, true, "delivery_unknown");
+    assert_eq!(cli_unk["error"]["code"], "delivery_unknown");
+    assert_eq!(cli_unk["error"]["exit_code"], 7);
+    assert_eq!(cli_unk["error"]["stage"], "delivery");
+    assert_eq!(cli_unk["error"]["target"], "db@w1:p2");
+    assert_eq!(cli_unk["error"]["delivery"], "unknown");
+    assert_eq!(mcp_unk["structuredContent"]["data"]["delivery"], "unknown");
+    assert_eq!(mcp_unk["structuredContent"]["data"]["answer"], "pending");
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before_c + 2,
+        "zero-wait durable lookup must NEVER add a host delivery"
+    );
+    let mcp_unk_id = mcp_unk["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // (e) Lookup failure during zero-wait recovery: preserve ORIGINAL `delivery_unknown` error,
+    //     do NOT overwrite it with the lookup error, do NOT fabricate `data`, NEVER resend `ask`.
+    fs::write(
+        sb.mock_state.join("prompt_mode"),
+        "stalled_then_break_lookup\n",
+    )
+    .unwrap();
+    let deliv_before_e = sb.deliveries().len();
+    let prompts_before_e = count_herdr_prompt_calls(&sb);
+    let cli_lf_out = sb.run_with_stdin(
+        &["ask", "db", "-s", "Lookup fail", "--json"],
+        &web_env,
+        "lookup fail body",
+    );
+    assert_eq!(cli_lf_out.status.code(), Some(7));
+    let cli_lf: Value = serde_json::from_slice(&cli_lf_out.stdout).unwrap();
+    assert_eq!(sb.deliveries().len(), deliv_before_e + 1);
+    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_e + 1);
+
+    let mcp_lf = run_formal_mcp_call(
+        &sb,
+        &web_env,
+        "ask",
+        json!({"to": "db", "subject": "Lookup fail", "body": "lookup fail body"}),
+    );
+    assert_cli_mcp_failure_parity(&cli_lf, &mcp_lf, false, "zero-wait lookup failure");
+    assert_eq!(cli_lf["error"]["code"], "delivery_unknown");
+    assert!(cli_lf["error"]["request_id"].is_string());
+    assert!(mcp_lf["structuredContent"]["error"]["request_id"].is_string());
+    assert!(cli_lf["error"]["operation_id"].is_string());
+    assert!(mcp_lf["structuredContent"]["error"]["operation_id"].is_string());
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before_e + 2,
+        "lookup failure must NEVER resend ask"
+    );
+    assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_e + 2);
+
+    // Once transient lookup fault clears, `get_result` recovers the durable record cleanly with 0 deliveries.
+    let mcp_lf_id = mcp_lf["structuredContent"]["error"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deliv_before_recover = sb.deliveries().len();
+    let rec_mcp = run_formal_mcp_call(&sb, &web_env, "get_result", json!({"id": mcp_lf_id}));
+    assert_eq!(rec_mcp["isError"], true);
+    assert_eq!(
+        rec_mcp["structuredContent"]["error"]["code"],
+        "delivery_unknown"
+    );
+    assert_eq!(rec_mcp["structuredContent"]["data"]["id"], mcp_lf_id);
+    assert_eq!(rec_mcp["structuredContent"]["data"]["delivery"], "unknown");
+    assert_eq!(sb.deliveries().len(), deliv_before_recover);
+
+    // (f) Late reply arriving after `delivery_unknown` -> `get_result` recovery parity!
+    fs::write(sb.mock_state.join("prompt_mode"), "ok\n").unwrap();
+    let db_delivs_before_reply = sb
+        .deliveries()
+        .iter()
+        .filter(|d| d["pane"] == "w1:p2")
+        .count();
+    let late_rep = run_formal_mcp_call(
+        &sb,
+        &db_env,
+        "reply",
+        json!({"re": mcp_unk_id, "body": "Late reply received cleanly!"}),
+    );
+    assert_eq!(late_rep["isError"], false);
+    assert_eq!(late_rep["structuredContent"]["ok"], true);
+    assert_eq!(late_rep["structuredContent"]["data"]["delivery"], "unknown");
+    assert_eq!(late_rep["structuredContent"]["data"]["answer"], "answered");
+
+    let deliv_before_get = sb.deliveries().len();
+    let cli_get_out = sb.run_with_stdin(&["result", &mcp_unk_id, "--json"], &web_env, "");
+    assert_eq!(cli_get_out.status.code(), Some(0));
+    let cli_get: Value = serde_json::from_slice(&cli_get_out.stdout).unwrap();
+    let mcp_get = run_formal_mcp_call(&sb, &web_env, "get_result", json!({"id": mcp_unk_id}));
+    assert_eq!(mcp_get["isError"], false);
+    assert_eq!(cli_get["ok"], true);
+    assert_eq!(mcp_get["structuredContent"]["ok"], true);
+    assert_eq!(cli_get["data"], mcp_get["structuredContent"]["data"]);
+    assert_eq!(cli_get["data"]["delivery"], "unknown");
+    assert_eq!(cli_get["data"]["answer"], "answered");
+    assert_eq!(cli_get["data"]["acceptance"], "unverified");
+    assert_eq!(
+        cli_get["data"]["reply"]["body"],
+        "Late reply received cleanly!"
+    );
+    assert_eq!(
+        sb.deliveries().len(),
+        deliv_before_get,
+        "get_result recovery must execute zero host deliveries"
+    );
+    let db_delivs_after_reply = sb
+        .deliveries()
+        .iter()
+        .filter(|d| d["pane"] == "w1:p2")
+        .count();
+    assert_eq!(
+        db_delivs_after_reply, db_delivs_before_reply,
+        "target pane delivery count must NEVER increase during recovery"
+    );
 }

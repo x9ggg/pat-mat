@@ -4,18 +4,19 @@
 //! - Passive `--no-start` does not start daemon, create socket, or wake host services (`would_start_service`)
 //! - Active `doctor` in ordinary terminal skips pane identity (`not_applicable`) while checking all other layers
 //! - Distinct presentation of `delivery_unknown` records from SQLite store and paired/revoked `management_clients`
-//! - CLI (`doctor --json`, `who --json`) and MCP (`mcp-doctor`, `mcp-who`) diagnostic field parity
+//! - CLI (`doctor --json`, `who --json`) and formal stdio MCP (`tools/call doctor`, `tools/call who`) diagnostic field parity
 
 #![cfg(feature = "test-support")]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 
 use patmat_store::Store;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 struct DoctorSandbox {
@@ -309,15 +310,60 @@ fn doctor_reports_delivery_unknown_and_management_clients_and_matches_mcp_errors
     assert_eq!(mgmt["code"], "credential_revoked");
     assert!(!cli_doc.to_string().contains("DEADBEEF"));
 
-    // MCP `mcp-doctor` produces the exact same `structuredContent` as CLI `doctor --json`!
-    let mcp_out = sb
-        .cmd(&["mcp-doctor"])
-        .env("HERDR_ENV", "1")
-        .env("HERDR_PANE_ID", "w1:p1")
-        .output()
-        .unwrap();
-    let mcp_doc: Value = serde_json::from_slice(&mcp_out.stdout).unwrap();
+    // Formal stdio MCP `tools/call doctor` produces the exact same `structuredContent` as CLI `doctor --json`!
+    let run_stdio_mcp_tool = |pane_id: &str, name: &str, arguments: Value| -> Value {
+        let mut child = sb
+            .cmd(&["mcp"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", pane_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "patmat-rs mcp exited {:?}: stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let frames: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(
+            frames.len(),
+            2,
+            "expected initialize + tools/call responses"
+        );
+        assert_eq!(frames[0]["id"], 1);
+        assert_eq!(frames[1]["id"], 2);
+        frames[1]["result"].clone()
+    };
+
+    let mcp_doc = run_stdio_mcp_tool("w1:p1", "doctor", json!({}));
     assert_eq!(mcp_doc["structuredContent"]["ok"], cli_doc["ok"]);
+    assert_eq!(
+        mcp_doc["isError"],
+        !cli_doc["ok"].as_bool().unwrap_or(false)
+    );
     assert_eq!(
         mcp_doc["structuredContent"]["error"]["code"],
         cli_doc["error"]["code"]
@@ -334,28 +380,34 @@ fn doctor_reports_delivery_unknown_and_management_clients_and_matches_mcp_errors
         mcp_doc["structuredContent"]["error"]["next_step"],
         cli_doc["error"]["next_step"]
     );
+    assert!(!mcp_doc.to_string().contains("DEADBEEF"));
+    let mcp_checks = mcp_doc["structuredContent"]["data"]["checks"]
+        .as_array()
+        .unwrap();
+    let mcp_deliv = mcp_checks
+        .iter()
+        .find(|c| c["layer"] == "daemon" && c["component"] == "delivery_state")
+        .unwrap();
+    assert_eq!(mcp_deliv["code"], "delivery_unknown");
+    assert_eq!(mcp_deliv["delivery"], "unknown");
 
-    // CLI `who --json` and MCP `mcp-who --json` agree on stage/target/delivery/next_step on error.
+    // CLI `who --json` and formal stdio MCP `tools/call who` agree on stage/target/delivery/next_step on error.
     let cli_who = sb
         .cmd(&["who", "--json"])
         .env("HERDR_ENV", "1")
         .env("HERDR_PANE_ID", "w1:p9")
         .output()
         .unwrap();
-    let mcp_who = sb
-        .cmd(&["mcp-who", "--json"])
-        .env("HERDR_ENV", "1")
-        .env("HERDR_PANE_ID", "w1:p9")
-        .output()
-        .unwrap();
     assert_eq!(cli_who.status.code(), Some(9));
-    assert_eq!(mcp_who.status.code(), Some(9));
     let cli_who_doc: Value = serde_json::from_slice(&cli_who.stdout).unwrap();
-    let mcp_who_doc: Value = serde_json::from_slice(&mcp_who.stdout).unwrap();
+    let mcp_who_doc = run_stdio_mcp_tool("w1:p9", "who", json!({"json": true}));
+    assert_eq!(mcp_who_doc["isError"], true);
+    assert_eq!(mcp_who_doc["structuredContent"]["ok"], false);
     assert_eq!(
         cli_who_doc["error"],
         mcp_who_doc["structuredContent"]["error"]
     );
+    assert_eq!(cli_who_doc["error"]["exit_code"], 9);
     assert_eq!(cli_who_doc["error"]["code"], "identity_unverified");
     assert_eq!(cli_who_doc["error"]["stage"], "identity");
     assert_eq!(cli_who_doc["error"]["host"], "herdr");

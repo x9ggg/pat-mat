@@ -11,11 +11,11 @@
 #![cfg(feature = "test-support")]
 
 use std::fs;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -175,7 +175,7 @@ fn concurrent_32_clients_share_one_daemon_and_client_exit_preserves_it() {
     assert_eq!(st_before.status.code(), Some(4));
     assert!(!sb.socket_path.exists());
 
-    // Launch 32 concurrent cold-start clients (mix of `who` and `mcp-who`).
+    // Launch 32 concurrent cold-start clients (mix of CLI `who` and formal stdio MCP `tools/call who`).
     let barrier = Arc::new(Barrier::new(32));
     let mut handles = Vec::new();
     for i in 0..32 {
@@ -187,13 +187,9 @@ fn concurrent_32_clients_share_one_daemon_and_client_exit_preserves_it() {
         let state_dir = sb.state_dir.clone();
         let sock = sb.socket_path.clone();
         handles.push(thread::spawn(move || {
+            let is_mcp = i % 2 == 1;
             b.wait();
             let mut cmd = Command::new(bin);
-            if i % 2 == 0 {
-                cmd.args(["who", "--json"]);
-            } else {
-                cmd.args(["mcp-who", "--json"]);
-            }
             cmd.env_clear();
             cmd.env("PATH", path_env);
             cmd.env("HOME", home);
@@ -203,20 +199,78 @@ fn concurrent_32_clients_share_one_daemon_and_client_exit_preserves_it() {
             cmd.env("PATMAT_SOCKET", sock);
             cmd.env("HERDR_ENV", "1");
             cmd.env("HERDR_PANE_ID", "w1:p1");
-            cmd.output().unwrap()
+            let out = if is_mcp {
+                cmd.args(["mcp"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                {
+                    let mut stdin = child.stdin.take().unwrap();
+                    writeln!(
+                        stdin,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+                    )
+                    .unwrap();
+                    writeln!(
+                        stdin,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{"json":true}}})
+                    )
+                    .unwrap();
+                }
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.args(["who", "--json"]);
+                cmd.output().unwrap()
+            };
+            (is_mcp, out)
         }));
     }
 
     let mut failed = Vec::new();
     for h in handles {
-        let out = h.join().unwrap();
+        let (is_mcp, out) = h.join().unwrap();
         if !out.status.success() {
             failed.push(format!(
-                "code={:?} stdout={} stderr={}",
+                "is_mcp={is_mcp} code={:?} stdout={} stderr={}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             ));
+            continue;
+        }
+        if is_mcp {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let frames: Vec<Value> = stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect();
+            let mcp_ok = frames.len() == 2
+                && frames[0]["id"] == 1
+                && frames[0]["result"]["serverInfo"]["name"] == "patmat"
+                && frames[1]["id"] == 2
+                && frames[1]["result"]["isError"] == false
+                && frames[1]["result"]["structuredContent"]["ok"] == true
+                && frames[1]["result"]["structuredContent"]["data"]["agents"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|a| a["pane_id"] == "w1:p1"));
+            if !mcp_ok {
+                failed.push(format!("invalid MCP stdio who response: stdout={stdout}"));
+            }
+        } else {
+            let cli_ok = serde_json::from_slice::<Value>(&out.stdout)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .is_some_and(|arr| arr.iter().any(|a| a["pane_id"] == "w1:p1"));
+            if !cli_ok {
+                failed.push(format!(
+                    "invalid CLI who --json output: stdout={}",
+                    String::from_utf8_lossy(&out.stdout)
+                ));
+            }
         }
     }
     assert!(
