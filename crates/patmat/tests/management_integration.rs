@@ -306,6 +306,7 @@ case "${1:-}" in
           ok) printf '{"result":{"ok":true}}\n' ;;
           blocked) printf '{"error":{"code":"agent_blocked","message":"blocked"}}\n' >&2; exit 1 ;;
           rejected) printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2; exit 1 ;;
+          unknown) printf 'transport dropped after send\n' >&2; exit 1 ;;
         esac
         ;;
     esac
@@ -3635,4 +3636,344 @@ fn f7_ask_agent_rechecks_revocation_and_repair_after_target_lock_wait() {
             "rejected queued asks must never persist ask rows"
         );
     }
+}
+
+/// F7 regression (Standards MUST-FIX #3): `DesktopSession` handshake racing `manage revoke` or
+/// `manage pair` (credential rotation) MUST fail closed with `credential_revoked` inside
+/// `Store::open_management_connection`'s `IMMEDIATE` transaction and leak 0 active connection rows.
+#[test]
+fn f7_desktop_session_handshake_racing_revoke_or_repair_leaks_zero_connections() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let claude_app_str = claude_app.to_str().unwrap();
+
+    // Pair generation 1.
+    let pair1 = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair1.status.success(),
+        "pair1 failed: {}",
+        String::from_utf8_lossy(&pair1.stderr)
+    );
+    let cred_path = sb.state_dir.join("credentials/claude-desktop.token");
+    let token_gen1 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+
+    let barrier_flag = sb.state_dir.join("test_desktop_handshake_barrier.flag");
+    let barrier_entered = sb.state_dir.join("test_desktop_handshake_entered.marker");
+    let barrier_release = sb.state_dir.join("test_desktop_handshake_release.marker");
+
+    // -----------------------------------------------------------------------
+    // Subtest A: `manage revoke` commits while `DesktopSession` handshake is
+    //            parked between `verify_desktop_client_and_origin` and
+    //            `open_management_connection`.
+    // -----------------------------------------------------------------------
+    let _ = fs::remove_file(&barrier_entered);
+    let _ = fs::remove_file(&barrier_release);
+    fs::write(&barrier_flag, "1").unwrap();
+
+    let race_revoke = {
+        let sock = sb.socket_path.clone();
+        let tok = token_gen1.clone();
+        thread::spawn(move || try_desktop_authorize(&sock, "claude-desktop", &tok))
+    };
+    assert!(
+        wait_for_file(&barrier_entered, Duration::from_secs(5)),
+        "DesktopSession handshake #1 did not reach barrier"
+    );
+
+    let rev_out = sb.run_no_stdin(&["manage", "revoke", "claude-desktop", "--json"], &[]);
+    assert!(
+        rev_out.status.success(),
+        "revoke during handshake failed: {}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+
+    fs::write(&barrier_release, "go").unwrap();
+    let res_revoke = race_revoke.join().unwrap();
+    assert_eq!(
+        res_revoke.err().as_deref(),
+        Some("credential_revoked"),
+        "DesktopSession racing revoke MUST reject with credential_revoked"
+    );
+
+    let conns_after_rev = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+    assert!(conns_after_rev.status.success());
+    let conns_doc_1: Value = serde_json::from_slice(&conns_after_rev.stdout).unwrap();
+    assert_eq!(
+        conns_doc_1["data"]["clients"][0]["active_connections"], 0,
+        "revoked client MUST report 0 active connections: {conns_doc_1}"
+    );
+
+    // -----------------------------------------------------------------------
+    // Subtest B: `manage pair` (rotation) commits while `DesktopSession`
+    //            handshake is parked in the same window.
+    // -----------------------------------------------------------------------
+    let _ = fs::remove_file(&barrier_flag);
+    let pair2 = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(pair2.status.success());
+    let token_gen2 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+
+    let _ = fs::remove_file(&barrier_entered);
+    let _ = fs::remove_file(&barrier_release);
+    fs::write(&barrier_flag, "1").unwrap();
+
+    let race_repair = {
+        let sock = sb.socket_path.clone();
+        let tok = token_gen2.clone();
+        thread::spawn(move || try_desktop_authorize(&sock, "claude-desktop", &tok))
+    };
+    assert!(
+        wait_for_file(&barrier_entered, Duration::from_secs(5)),
+        "DesktopSession handshake #2 did not reach barrier"
+    );
+
+    // Rotate credentials via `manage pair` while gen2 handshake is parked!
+    let pair3 = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair3.status.success(),
+        "re-pair during handshake failed: {}",
+        String::from_utf8_lossy(&pair3.stderr)
+    );
+
+    fs::write(&barrier_release, "go").unwrap();
+    let res_repair = race_repair.join().unwrap();
+    assert_eq!(
+        res_repair.err().as_deref(),
+        Some("credential_revoked"),
+        "DesktopSession racing re-pair MUST reject with credential_revoked"
+    );
+
+    let _ = fs::remove_file(&barrier_flag);
+    let _ = fs::remove_file(&barrier_entered);
+    let _ = fs::remove_file(&barrier_release);
+
+    let conns_after_pair = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+    assert!(conns_after_pair.status.success());
+    let conns_doc_2: Value = serde_json::from_slice(&conns_after_pair.stdout).unwrap();
+    assert_eq!(
+        conns_doc_2["data"]["clients"][0]["active_connections"], 0,
+        "re-paired client MUST report 0 active connections after rejected handshake: {conns_doc_2}"
+    );
+
+    sb.stop_daemon();
+    let store = patmat_store::Store::open(&sb.state_dir, 1_797_118_300_000).unwrap();
+    let total_conns: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM management_connections", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        total_conns, 0,
+        "ZERO management_connections rows may be leaked by rejected handshakes"
+    );
+}
+
+/// F9 / Spec SHOULD-FIX #1 regression: `patmat manage ask --json` parity with ordinary CLI & MCP:
+/// - Exit 6/7 AFTER admission attaches durable `"data"` (`RequestRecord`) without a second prompt.
+/// - Pre-admission `blocked` (exit 6) omits `"data"` (never fabricates durable record).
+/// - Wait IPC drop enriches the error (`request_id`, `operation_id`, `patmat manage result` hint)
+///   and attaches durable `"data"`.
+#[test]
+fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    // 1. Post-admission exit 6 (`delivery_failed` via `rejected` prompt_mode) -> attaches durable `"data"`.
+    fs::write(sb.mock_state.join("prompt_mode"), "rejected").unwrap();
+    let fail_out = sb.run_with_stdin(
+        &["manage", "ask", "herdr/alpha/db@w1:p2", "--json"],
+        &[],
+        "post-admission exit 6 body",
+    );
+    assert_eq!(
+        fail_out.status.code(),
+        Some(6),
+        "expected exit 6; stdout={} stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_doc: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_doc["ok"], false);
+    assert_eq!(fail_doc["data"]["delivery"], "failed");
+    assert_eq!(
+        fail_doc["data"]["id"].as_str(),
+        fail_doc["error"]["request_id"].as_str(),
+        "post-admission exit 6 must attach matching durable RequestRecord in data: {fail_doc}"
+    );
+    assert_eq!(
+        fail_doc["data"]["operation_id"].as_str(),
+        fail_doc["error"]["operation_id"].as_str()
+    );
+
+    // 2. Post-admission exit 7 (`delivery_unknown` via `unknown` prompt_mode) -> attaches durable `"data"`.
+    fs::write(sb.mock_state.join("prompt_mode"), "unknown").unwrap();
+    let unk_out = sb.run_with_stdin(
+        &["manage", "ask", "herdr/alpha/db@w1:p2", "--json"],
+        &[],
+        "post-admission exit 7 body",
+    );
+    assert_eq!(
+        unk_out.status.code(),
+        Some(7),
+        "expected exit 7; stdout={} stderr={}",
+        String::from_utf8_lossy(&unk_out.stdout),
+        String::from_utf8_lossy(&unk_out.stderr)
+    );
+    let unk_doc: Value = serde_json::from_slice(&unk_out.stdout).unwrap();
+    assert_eq!(unk_doc["ok"], false);
+    assert_eq!(unk_doc["data"]["delivery"], "unknown");
+    assert_eq!(
+        unk_doc["data"]["id"].as_str(),
+        unk_doc["error"]["request_id"].as_str(),
+        "post-admission exit 7 must attach matching durable RequestRecord in data: {unk_doc}"
+    );
+
+    // 3. Pre-admission `blocked` (target agent_status == "blocked" before Tx A) -> exit 6 with NO `"data"`.
+    fs::write(sb.mock_state.join("prompt_mode"), "ok").unwrap();
+    let session_agents_path = sb.mock_state.join("session_agents.json");
+    let orig_agents = fs::read_to_string(&session_agents_path).unwrap();
+    let mut blocked_agents: Value = serde_json::from_str(&orig_agents).unwrap();
+    blocked_agents[&sock_a]["result"]["agents"][1]["agent_status"] = json!("blocked");
+    fs::write(
+        &session_agents_path,
+        serde_json::to_string_pretty(&blocked_agents).unwrap(),
+    )
+    .unwrap();
+    let pre_blk_out = sb.run_with_stdin(
+        &["manage", "ask", "herdr/alpha/db@w1:p2", "--json"],
+        &[],
+        "pre-admission blocked body",
+    );
+    fs::write(&session_agents_path, &orig_agents).unwrap();
+    assert_eq!(pre_blk_out.status.code(), Some(6));
+    let pre_blk_doc: Value = serde_json::from_slice(&pre_blk_out.stdout).unwrap();
+    assert_eq!(pre_blk_doc["ok"], false);
+    assert_eq!(pre_blk_doc["error"]["code"], "blocked");
+    assert!(
+        pre_blk_doc.get("data").is_none(),
+        "pre-admission blocked MUST NOT fabricate data: {pre_blk_doc}"
+    );
+
+    // 4. `--wait` IPC drop (daemon stops while waiting) -> attaches durable `"data"` + enriched error!
+    let deliveries_before = sb.deliveries().len();
+    let wait_handle = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock = sb.socket_path.clone();
+        thread::spawn(move || {
+            let mut child = Command::new(bin)
+                .args([
+                    "manage",
+                    "ask",
+                    "herdr/alpha/db@w1:p2",
+                    "--wait",
+                    "10",
+                    "--json",
+                ])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"F9_MANAGE_WAIT_DROP_BODY")
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sb.deliveries().len() <= deliveries_before && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sb.deliveries().len() > deliveries_before,
+        "manage ask did not deliver before stopping daemon"
+    );
+    thread::sleep(Duration::from_millis(120));
+    sb.stop_daemon();
+
+    let wait_out = wait_handle.join().unwrap();
+    assert!(
+        !wait_out.status.success(),
+        "stopped daemon during wait must return non-zero exit"
+    );
+    let wait_doc: Value = serde_json::from_slice(&wait_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "wait drop stdout must be JSON ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&wait_out.stdout),
+            String::from_utf8_lossy(&wait_out.stderr)
+        )
+    });
+    assert_eq!(wait_doc["ok"], false);
+    let wait_ask_id = wait_doc["data"]["id"]
+        .as_str()
+        .expect("wait drop must include durable data.id");
+    assert_eq!(wait_doc["error"]["request_id"].as_str(), Some(wait_ask_id));
+    assert_eq!(
+        wait_doc["error"]["operation_id"].as_str(),
+        wait_doc["data"]["operation_id"].as_str()
+    );
+    assert!(
+        wait_doc["error"]["next_step"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("patmat manage result {wait_ask_id}")),
+        "enriched wait error must guide caller to patmat manage result: {wait_doc}"
+    );
 }

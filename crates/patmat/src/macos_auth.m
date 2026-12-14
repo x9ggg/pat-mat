@@ -13,8 +13,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+static inline int32_t fail_osstatus(OSStatus st) {
+    return (st != errSecSuccess) ? (int32_t)st : -1;
+}
 
 static void copy_cstr(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0) {
@@ -246,17 +251,23 @@ int32_t patmat_sec_inspect_app_bundle(
         SecRequirementRef policyReq = NULL;
         OSStatus st = SecRequirementCreateWithString((__bridge CFStringRef)policyNs, kSecCSDefaultFlags, &policyReq);
         if (st != errSecSuccess || !policyReq) {
+            if (policyReq) {
+                CFRelease(policyReq);
+            }
             copy_nsstring([NSString stringWithFormat:@"SecRequirementCreateWithString failed for policy (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         NSURL *url = [NSURL fileURLWithPath:pathStr];
         SecStaticCodeRef staticCode = NULL;
         st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &staticCode);
         if (st != errSecSuccess || !staticCode) {
+            if (staticCode) {
+                CFRelease(staticCode);
+            }
             CFRelease(policyReq);
             copy_nsstring([NSString stringWithFormat:@"SecStaticCodeCreateWithPath failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         // Enforce BOTH full static code-signature integrity AND the product's expected policy requirement.
@@ -265,24 +276,30 @@ int32_t patmat_sec_inspect_app_bundle(
         if (st != errSecSuccess) {
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"application bundle failed signature or product policy verification (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         SecRequirementRef req = NULL;
         st = SecCodeCopyDesignatedRequirement(staticCode, kSecCSDefaultFlags, &req);
         if (st != errSecSuccess || !req) {
+            if (req) {
+                CFRelease(req);
+            }
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopyDesignatedRequirement failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         CFStringRef reqStr = NULL;
         st = SecRequirementCopyString(req, kSecCSDefaultFlags, &reqStr);
         CFRelease(req);
         if (st != errSecSuccess || !reqStr) {
+            if (reqStr) {
+                CFRelease(reqStr);
+            }
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"SecRequirementCopyString failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
         copy_nsstring((__bridge NSString *)reqStr, req_out, req_cap);
         CFRelease(reqStr);
@@ -290,9 +307,12 @@ int32_t patmat_sec_inspect_app_bundle(
         CFDictionaryRef signingInfo = NULL;
         st = SecCodeCopySigningInformation(staticCode, kSecCSSigningInformation, &signingInfo);
         if (st != errSecSuccess || !signingInfo) {
+            if (signingInfo) {
+                CFRelease(signingInfo);
+            }
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopySigningInformation failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         extract_signing_info_fields(
@@ -369,8 +389,11 @@ int32_t patmat_sec_inspect_pid(
         SecCodeRef guest = NULL;
         OSStatus st = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attrs, kSecCSDefaultFlags, &guest);
         if (st != errSecSuccess || !guest) {
+            if (guest) {
+                CFRelease(guest);
+            }
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopyGuestWithAttributes failed for pid %d (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         // 1. Validate the running process's own dynamic code signature.
@@ -400,6 +423,8 @@ int32_t patmat_sec_inspect_pid(
                     *apple_dev_id_out = 1;
                 }
                 CFRelease(devIdReq);
+            } else if (devIdReq) {
+                CFRelease(devIdReq);
             }
         }
 
@@ -412,6 +437,8 @@ int32_t patmat_sec_inspect_pid(
                     if (SecCodeCheckValidity(guest, kSecCSDefaultFlags, req) == errSecSuccess && matches_req_out) {
                         *matches_req_out = 1;
                     }
+                    CFRelease(req);
+                } else if (req) {
                     CFRelease(req);
                 }
             }
@@ -434,6 +461,8 @@ int32_t patmat_sec_inspect_pid(
                     flags_out,
                     0
                 );
+                CFRelease(signingInfo);
+            } else if (signingInfo) {
                 CFRelease(signingInfo);
             }
             CFRelease(staticGuest);
@@ -490,17 +519,23 @@ static int32_t verify_static_code_dev_id(
         );
         OSStatus st = SecRequirementCreateWithString(devIdStr, kSecCSDefaultFlags, &devIdReq);
         if (st != errSecSuccess || !devIdReq) {
+            if (devIdReq) {
+                CFRelease(devIdReq);
+            }
             copy_nsstring([NSString stringWithFormat:@"SecRequirementCreateWithString failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         NSURL *url = [NSURL fileURLWithPath:pathStr];
         SecStaticCodeRef staticCode = NULL;
         st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &staticCode);
         if (st != errSecSuccess || !staticCode) {
+            if (staticCode) {
+                CFRelease(staticCode);
+            }
             CFRelease(devIdReq);
             copy_nsstring([NSString stringWithFormat:@"SecStaticCodeCreateWithPath failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         st = SecStaticCodeCheckValidity(staticCode, kSecCSDefaultFlags, devIdReq);
@@ -508,15 +543,18 @@ static int32_t verify_static_code_dev_id(
         if (st != errSecSuccess) {
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"%s failed static Developer ID validation (OSStatus %d)", kind_label, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         CFDictionaryRef signingInfo = NULL;
         st = SecCodeCopySigningInformation(staticCode, kSecCSSigningInformation, &signingInfo);
         if (st != errSecSuccess || !signingInfo) {
+            if (signingInfo) {
+                CFRelease(signingInfo);
+            }
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopySigningInformation failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         extract_signing_info_fields(
@@ -635,23 +673,29 @@ int32_t patmat_sec_static_executable_cdhash(
         SecStaticCodeRef staticCode = NULL;
         OSStatus st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &staticCode);
         if (st != errSecSuccess || !staticCode) {
+            if (staticCode) {
+                CFRelease(staticCode);
+            }
             copy_nsstring([NSString stringWithFormat:@"SecStaticCodeCreateWithPath failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         st = SecStaticCodeCheckValidity(staticCode, kSecCSDefaultFlags, NULL);
         if (st != errSecSuccess) {
             CFRelease(staticCode);
             copy_nsstring([NSString stringWithFormat:@"executable failed static code signature validation (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         CFDictionaryRef signingInfo = NULL;
         st = SecCodeCopySigningInformation(staticCode, kSecCSSigningInformation, &signingInfo);
         CFRelease(staticCode);
         if (st != errSecSuccess || !signingInfo) {
+            if (signingInfo) {
+                CFRelease(signingInfo);
+            }
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopySigningInformation failed (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         char cdhash_tmp[128] = {0};
@@ -689,12 +733,15 @@ static int32_t check_static_code_matches_cdhash(
     }
     OSStatus st = SecStaticCodeCheckValidity(staticCode, kSecCSDefaultFlags, liveReq);
     if (st != errSecSuccess) {
-        return (int32_t)st;
+        return fail_osstatus(st);
     }
     CFDictionaryRef diskInfo = NULL;
     st = SecCodeCopySigningInformation(staticCode, kSecCSSigningInformation, &diskInfo);
     if (st != errSecSuccess || !diskInfo) {
-        return (st != errSecSuccess) ? (int32_t)st : -1;
+        if (diskInfo) {
+            CFRelease(diskInfo);
+        }
+        return fail_osstatus(st);
     }
     char disk_cdhash[128] = {0};
     extract_signing_info_fields(
@@ -728,8 +775,11 @@ static int32_t verify_on_disk_executable_matches_cdhash(
     SecStaticCodeRef staticDisk = NULL;
     OSStatus st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &staticDisk);
     if (st != errSecSuccess || !staticDisk) {
+        if (staticDisk) {
+            CFRelease(staticDisk);
+        }
         copy_nsstring([NSString stringWithFormat:@"SecStaticCodeCreateWithPath failed for canonical executable (OSStatus %d)", (int)st], err_buf, err_cap);
-        return (int32_t)st;
+        return fail_osstatus(st);
     }
 
     int32_t directRc = check_static_code_matches_cdhash(staticDisk, liveReq, live_cdhash);
@@ -740,45 +790,56 @@ static int32_t verify_on_disk_executable_matches_cdhash(
 
     // Universal Mach-O binaries (e.g. x86_64 + arm64e + arm64e.x1) have distinct per-slice
     // CDHashes; inspect each slice at its explicit universal file offset on the same file.
-    int fd = open(canonical_exe_utf8, O_RDONLY | O_NOFOLLOW);
+    int fd = open(canonical_exe_utf8, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
-        struct fat_header hdr;
-        ssize_t nread = read(fd, &hdr, sizeof(hdr));
-        if (nread == (ssize_t)sizeof(hdr)) {
-            uint32_t magic = OSSwapBigToHostInt32(hdr.magic);
-            uint32_t nfat = OSSwapBigToHostInt32(hdr.nfat_arch);
-            if ((magic == FAT_MAGIC || magic == FAT_MAGIC_64) && nfat > 0 && nfat <= 16) {
-                for (uint32_t i = 0; i < nfat; i++) {
-                    uint64_t slice_offset = 0;
-                    if (magic == FAT_MAGIC) {
-                        struct fat_arch arch;
-                        if (read(fd, &arch, sizeof(arch)) != (ssize_t)sizeof(arch)) {
-                            break;
+        struct stat st_buf;
+        if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode) && st_buf.st_size > 0) {
+            uint64_t file_size = (uint64_t)st_buf.st_size;
+            struct fat_header hdr;
+            ssize_t nread = read(fd, &hdr, sizeof(hdr));
+            if (nread == (ssize_t)sizeof(hdr)) {
+                uint32_t magic = OSSwapBigToHostInt32(hdr.magic);
+                uint32_t nfat = OSSwapBigToHostInt32(hdr.nfat_arch);
+                if ((magic == FAT_MAGIC || magic == FAT_MAGIC_64) && nfat > 0 && nfat <= 16) {
+                    for (uint32_t i = 0; i < nfat; i++) {
+                        uint64_t slice_offset = 0;
+                        if (magic == FAT_MAGIC) {
+                            struct fat_arch arch;
+                            if (read(fd, &arch, sizeof(arch)) != (ssize_t)sizeof(arch)) {
+                                break;
+                            }
+                            slice_offset = (uint64_t)OSSwapBigToHostInt32(arch.offset);
+                        } else {
+                            struct fat_arch_64 arch64;
+                            if (read(fd, &arch64, sizeof(arch64)) != (ssize_t)sizeof(arch64)) {
+                                break;
+                            }
+                            slice_offset = OSSwapBigToHostInt64(arch64.offset);
                         }
-                        slice_offset = (uint64_t)OSSwapBigToHostInt32(arch.offset);
-                    } else {
-                        struct fat_arch_64 arch64;
-                        if (read(fd, &arch64, sizeof(arch64)) != (ssize_t)sizeof(arch64)) {
-                            break;
+                        if (slice_offset == 0
+                            || slice_offset >= file_size
+                            || slice_offset > (uint64_t)INT64_MAX) {
+                            continue;
                         }
-                        slice_offset = OSSwapBigToHostInt64(arch64.offset);
-                    }
-                    NSDictionary *sliceAttrs = @{
-                        (__bridge NSString *)kSecCodeAttributeUniversalFileOffset: @(slice_offset)
-                    };
-                    SecStaticCodeRef sliceCode = NULL;
-                    OSStatus sliceSt = SecStaticCodeCreateWithPathAndAttributes(
-                        (__bridge CFURLRef)url,
-                        kSecCSDefaultFlags,
-                        (__bridge CFDictionaryRef)sliceAttrs,
-                        &sliceCode
-                    );
-                    if (sliceSt == errSecSuccess && sliceCode) {
-                        int32_t sliceRc = check_static_code_matches_cdhash(sliceCode, liveReq, live_cdhash);
-                        CFRelease(sliceCode);
-                        if (sliceRc == 0) {
-                            close(fd);
-                            return 0;
+                        NSDictionary *sliceAttrs = @{
+                            (__bridge NSString *)kSecCodeAttributeUniversalFileOffset: @(slice_offset)
+                        };
+                        SecStaticCodeRef sliceCode = NULL;
+                        OSStatus sliceSt = SecStaticCodeCreateWithPathAndAttributes(
+                            (__bridge CFURLRef)url,
+                            kSecCSDefaultFlags,
+                            (__bridge CFDictionaryRef)sliceAttrs,
+                            &sliceCode
+                        );
+                        if (sliceSt == errSecSuccess && sliceCode) {
+                            int32_t sliceRc = check_static_code_matches_cdhash(sliceCode, liveReq, live_cdhash);
+                            CFRelease(sliceCode);
+                            if (sliceRc == 0) {
+                                close(fd);
+                                return 0;
+                            }
+                        } else if (sliceCode) {
+                            CFRelease(sliceCode);
                         }
                     }
                 }
@@ -842,23 +903,29 @@ int32_t patmat_sec_inspect_live_code(
             st = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attrs, kSecCSDefaultFlags, &guest);
         }
         if (st != errSecSuccess || !guest) {
+            if (guest) {
+                CFRelease(guest);
+            }
             copy_nsstring([NSString stringWithFormat:@"failed to inspect live SecCode for pid %d (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         st = SecCodeCheckValidity(guest, kSecCSDefaultFlags, NULL);
         if (st != errSecSuccess) {
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"live process pid %d failed dynamic code signature validation (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         SecStaticCodeRef staticGuest = NULL;
         st = SecCodeCopyStaticCode(guest, kSecCSDefaultFlags, &staticGuest);
         if (st != errSecSuccess || !staticGuest) {
+            if (staticGuest) {
+                CFRelease(staticGuest);
+            }
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopyStaticCode failed for pid %d (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         st = SecStaticCodeCheckValidity(staticGuest, kSecCSDefaultFlags, NULL);
@@ -866,17 +933,20 @@ int32_t patmat_sec_inspect_live_code(
             CFRelease(staticGuest);
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"backing static code for pid %d failed validation (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         // Cross-check Security.framework's backing path against the canonical executable path.
         CFURLRef guestPathUrl = NULL;
         st = SecCodeCopyPath(staticGuest, kSecCSDefaultFlags, &guestPathUrl);
         if (st != errSecSuccess || !guestPathUrl) {
+            if (guestPathUrl) {
+                CFRelease(guestPathUrl);
+            }
             CFRelease(staticGuest);
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopyPath failed for pid %d (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
         NSString *guestPathStr = [(__bridge NSURL *)guestPathUrl path];
         CFRelease(guestPathUrl);
@@ -894,9 +964,12 @@ int32_t patmat_sec_inspect_live_code(
         st = SecCodeCopySigningInformation(staticGuest, kSecCSSigningInformation, &liveInfo);
         CFRelease(staticGuest);
         if (st != errSecSuccess || !liveInfo) {
+            if (liveInfo) {
+                CFRelease(liveInfo);
+            }
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"SecCodeCopySigningInformation failed for pid %d (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         char live_cdhash[128] = {0};
@@ -926,9 +999,12 @@ int32_t patmat_sec_inspect_live_code(
         SecRequirementRef liveReq = NULL;
         st = SecRequirementCreateWithString((__bridge CFStringRef)liveReqNs, kSecCSDefaultFlags, &liveReq);
         if (st != errSecSuccess || !liveReq) {
+            if (liveReq) {
+                CFRelease(liveReq);
+            }
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"SecRequirementCreateWithString failed for cdhash (OSStatus %d)", (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         st = SecCodeCheckValidity(guest, kSecCSDefaultFlags, liveReq);
@@ -936,7 +1012,7 @@ int32_t patmat_sec_inspect_live_code(
             CFRelease(liveReq);
             CFRelease(guest);
             copy_nsstring([NSString stringWithFormat:@"live process pid %d failed dynamic cdhash check (OSStatus %d)", (int)pid, (int)st], err_buf, err_cap);
-            return (int32_t)st;
+            return fail_osstatus(st);
         }
 
         NSURL *url = [NSURL fileURLWithPath:pathStr];
@@ -964,16 +1040,19 @@ int32_t patmat_sec_inspect_live_code(
             SecRequirementRef expReq = NULL;
             st = SecRequirementCreateWithString((__bridge CFStringRef)expReqNs, kSecCSDefaultFlags, &expReq);
             if (st != errSecSuccess || !expReq) {
+                if (expReq) {
+                    CFRelease(expReq);
+                }
                 CFRelease(guest);
                 copy_nsstring([NSString stringWithFormat:@"SecRequirementCreateWithString failed for expected cdhash (OSStatus %d)", (int)st], err_buf, err_cap);
-                return (int32_t)st;
+                return fail_osstatus(st);
             }
             st = SecCodeCheckValidity(guest, kSecCSDefaultFlags, expReq);
             CFRelease(expReq);
             if (st != errSecSuccess) {
                 CFRelease(guest);
                 copy_nsstring([NSString stringWithFormat:@"live process failed expected cdhash validation (OSStatus %d)", (int)st], err_buf, err_cap);
-                return (int32_t)st;
+                return fail_osstatus(st);
             }
         }
 

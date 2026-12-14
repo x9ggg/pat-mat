@@ -137,7 +137,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         hc_bin.as_deref(),
         mock_state.as_deref(),
         test_mode,
-        test_mode_requested,
+        prod_runtime_isolated,
     );
 
     // -------------------------------------------------------------------------
@@ -703,7 +703,7 @@ fn check_local_versions(
     hc_bin: Option<&Path>,
     mock_state: Option<&str>,
     test_mode: bool,
-    test_mode_requested: bool,
+    prod_runtime_isolated: bool,
 ) {
     // Shim vs Rust binary version check
     let shim_ver = shim_path.and_then(read_shim_version);
@@ -782,7 +782,7 @@ fn check_local_versions(
     }
 
     // Herdr.app GUI version is tracked separately from the `hc` backend (F14).
-    if let Some(app_path) = resolve_herdr_app_bundle(home, test_mode, test_mode_requested) {
+    if let Some(app_path) = resolve_herdr_app_bundle(home, test_mode, prod_runtime_isolated) {
         let ver = read_bundle_plist_version(&app_path, path_env, home, mock_state);
         checks.push(evaluate_component_version(
             "herdr_app",
@@ -1680,7 +1680,7 @@ fn run_probe_cmd(
 fn resolve_herdr_app_bundle(
     home: &Path,
     test_mode: bool,
-    test_mode_requested: bool,
+    prod_runtime_isolated: bool,
 ) -> Option<PathBuf> {
     if test_mode {
         if let Ok(raw) = std::env::var("PATMAT_HERDR_APP_PATH") {
@@ -1695,7 +1695,7 @@ fn resolve_herdr_app_bundle(
         let user_app = home.join("Applications/Herdr.app");
         return user_app.is_dir().then_some(user_app);
     }
-    if test_mode_requested {
+    if prod_runtime_isolated {
         let user_app = home.join("Applications/Herdr.app");
         return user_app.is_dir().then_some(user_app);
     }

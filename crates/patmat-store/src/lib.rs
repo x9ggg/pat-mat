@@ -3111,18 +3111,57 @@ impl Store {
         Ok(actions)
     }
 
-    /// Record a new active desktop management connection.
+    /// Record a new active desktop management connection after atomically re-verifying inside the
+    /// `IMMEDIATE` transaction that the paired client is still active (`revoked_at IS NULL`) and
+    /// matches the exact `(expected_credential_hash, expected_paired_at)` pairing generation (F7).
     pub fn open_management_connection(
         &mut self,
         connection_id: &str,
         client_id: &str,
         conversation_id: Option<&str>,
+        expected_credential_hash: &[u8],
+        expected_paired_at: i64,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("open mgmt conn tx: {e}")))?;
+
+        let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT credential_hash, paired_at, revoked_at
+                 FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify mgmt client in open_management_connection: {e}"),
+                )
+            })?;
+        let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!("desktop client {client_id} is no longer paired; connection rejected."),
+            )
+            .with_stage("auth"));
+        };
+        if revoked_at.is_some()
+            || paired_at != expected_paired_at
+            || !constant_time_eq(&cred_hash, expected_credential_hash)
+        {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!(
+                    "desktop client {client_id} was revoked or re-paired during handshake; connection rejected."
+                ),
+            )
+            .with_stage("auth"));
+        }
+
         tx.execute(
             "INSERT INTO management_connections (connection_id, client_id, conversation_id, connected_at, disconnected_at)
              VALUES (?1, ?2, ?3, ?4, NULL)",
@@ -3669,7 +3708,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn is_safe_credential_client_id(cid: &str) -> bool {
@@ -4789,6 +4828,8 @@ mod tests {
                 "c_11111111111111111111111111111111",
                 "claude-desktop",
                 Some("v_11111111111111111111111111111111"),
+                &hash1,
+                1_000,
                 2_000,
             )
             .unwrap();
@@ -4816,6 +4857,8 @@ mod tests {
                 "c_22222222222222222222222222222222",
                 "claude-desktop",
                 Some("v_22222222222222222222222222222222"),
+                &hash2,
+                3_000,
                 4_000,
             )
             .unwrap();
@@ -4880,6 +4923,8 @@ mod tests {
                 "c_11111111111111111111111111111111",
                 "claude-desktop",
                 Some("v_11111111111111111111111111111111"),
+                &hash1,
+                1_000,
                 1_500,
             )
             .unwrap();
@@ -5114,7 +5159,7 @@ mod tests {
         let conn1 = "c_11111111111111111111111111111111";
         let conv1 = "v_11111111111111111111111111111111";
         store
-            .open_management_connection(conn1, "claude-desktop", Some(conv1), 1_100)
+            .open_management_connection(conn1, "claude-desktop", Some(conv1), &hash1, 1_000, 1_100)
             .unwrap();
 
         let mk_ask = |op_id: &'static str| NewAskParams {
@@ -5189,7 +5234,7 @@ mod tests {
         // 3. New connection disconnected before admission -> rejected without persisting.
         let conn2 = "c_22222222222222222222222222222222";
         store
-            .open_management_connection(conn2, "claude-desktop", Some(conv1), 2_100)
+            .open_management_connection(conn2, "claude-desktop", Some(conv1), &hash2, 2_000, 2_100)
             .unwrap();
         store.close_management_connection(conn2, 2_200).unwrap();
         let check_disc = DesktopAdmissionCheck {
@@ -5216,7 +5261,7 @@ mod tests {
         // 4. After revoke, active connection is rejected without persisting, while historical ask stays!
         let conn3 = "c_33333333333333333333333333333333";
         store
-            .open_management_connection(conn3, "claude-desktop", Some(conv1), 2_300)
+            .open_management_connection(conn3, "claude-desktop", Some(conv1), &hash2, 2_000, 2_300)
             .unwrap();
         store
             .revoke_management_client("claude-desktop", 2_400)
@@ -5760,6 +5805,124 @@ mod tests {
             !reopened
                 .claim_notification("a-02020202020202020202020202020202", t0 + 110)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn f7_open_management_connection_rejects_revoked_or_repaired_client_atomically() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let hash1 = sha256_bytes(b"tok-gen-1");
+        let hash2 = sha256_bytes(b"tok-gen-2");
+
+        // Unpaired client rejects with CredentialRevoked and inserts 0 rows.
+        let err_missing = store
+            .open_management_connection(
+                "c_00000000000000000000000000000000",
+                "claude-desktop",
+                Some("v_00000000000000000000000000000000"),
+                &hash1,
+                1_000,
+                1_100,
+            )
+            .unwrap_err();
+        assert_eq!(err_missing.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_management_connection("c_00000000000000000000000000000000")
+                .unwrap()
+                .is_none()
+        );
+
+        // Pair gen 1 and open a valid connection.
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        store
+            .open_management_connection(
+                "c_11111111111111111111111111111111",
+                "claude-desktop",
+                Some("v_11111111111111111111111111111111"),
+                &hash1,
+                1_000,
+                1_200,
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_management_clients_with_active_counts().unwrap()[0].1,
+            1
+        );
+
+        // Re-pair to gen 2: disconnects gen 1 conn and rotates hash + paired_at.
+        let (_, disc) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(disc, 1);
+
+        // Racing handshake from gen 1 (old hash/paired_at), or mismatched paired_at/hash, MUST fail
+        // with CredentialRevoked and leak 0 active rows.
+        for (conn_id, exp_hash, exp_paired) in [
+            ("c_aaaa0000000000000000000000000001", &hash1[..], 1_000),
+            ("c_aaaa0000000000000000000000000002", &hash2[..], 1_000),
+            ("c_aaaa0000000000000000000000000003", &hash1[..], 2_000),
+        ] {
+            let err = store
+                .open_management_connection(
+                    conn_id,
+                    "claude-desktop",
+                    Some("v_aaaa0000000000000000000000000001"),
+                    exp_hash,
+                    exp_paired,
+                    2_100,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::CredentialRevoked);
+            assert!(store.get_management_connection(conn_id).unwrap().is_none());
+        }
+        assert_eq!(
+            store.list_management_clients_with_active_counts().unwrap()[0].1,
+            0
+        );
+
+        // Revoke client: racing handshake with gen 2's snapshot MUST fail and leak 0 active rows.
+        store
+            .revoke_management_client("claude-desktop", 3_000)
+            .unwrap();
+        let err_rev = store
+            .open_management_connection(
+                "c_bbbb0000000000000000000000000001",
+                "claude-desktop",
+                Some("v_bbbb0000000000000000000000000001"),
+                &hash2,
+                2_000,
+                3_100,
+            )
+            .unwrap_err();
+        assert_eq!(err_rev.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_management_connection("c_bbbb0000000000000000000000000001")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.list_management_clients_with_active_counts().unwrap()[0].1,
+            0
         );
     }
 }

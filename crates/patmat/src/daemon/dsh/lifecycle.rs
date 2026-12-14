@@ -932,9 +932,7 @@ impl DshManager {
                 .with_host(req.host.as_str()));
             }
         }
-        let mut db = DirBuilder::new();
-        db.recursive(true).mode(0o700);
-        let _ = db.create(dsh_home_path);
+        ensure_private_non_symlink_dir(dsh_home_path, "dsh_home", req.host)?;
 
         // Validate optional isolated `HOME` (MF-21: must be absolute and never the user's real `$HOME`).
         // Always ensure a dedicated isolated HOME exists so `dsh` never inherits the user's real HOME.
@@ -958,11 +956,11 @@ impl DshManager {
                     .with_host(req.host.as_str()));
                 }
             }
-            let _ = db.create(hp);
+            ensure_private_non_symlink_dir(hp, "isolated_home", req.host)?;
             raw_home.clone()
         } else {
             let fallback_home = dsh_home_path.join("isolated_home");
-            let _ = db.create(&fallback_home);
+            ensure_private_non_symlink_dir(&fallback_home, "isolated_home", req.host)?;
             fallback_home.to_string_lossy().into_owned()
         };
 
@@ -1253,6 +1251,7 @@ impl DshManager {
                             None,
                             &pane,
                             "herdr_pane",
+                            None,
                         );
                 }
                 pane
@@ -1289,6 +1288,7 @@ impl DshManager {
                             resolved_core_id.clone(),
                             &launched.pane_id,
                             "hc_terminal",
+                            launched.terminal_pid,
                         );
                 }
                 let mut guard = HcTerminalLaunchGuard {
@@ -3109,6 +3109,106 @@ fn probe_hc_core_id(
         .map(str::to_string)
 }
 
+/// Create or verify a private (`0700`) non-symlink directory, rejecting any live or dangling
+/// symlink at the target or along non-existent ancestors and propagating all `DirBuilder::create`
+/// errors (F3).
+pub(crate) fn ensure_private_non_symlink_dir(
+    path: &Path,
+    label: &str,
+    host: HostKind,
+) -> Result<(), PatmatError> {
+    let mut cur = path;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "{label} must not be or traverse a symlink: {}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{label} path is not a directory: {}", cur.display()),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                if cur == path {
+                    return Ok(());
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(parent) = cur.parent() else {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "{label} has no verifiable parent directory: {}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                };
+                cur = parent;
+            }
+            Err(e) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("cannot inspect {label} ({}): {e}", cur.display()),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+    }
+
+    let mut db = DirBuilder::new();
+    db.recursive(true).mode(0o700);
+    db.create(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::IpcError,
+            format!(
+                "failed to create isolated {label} directory {}: {e}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+
+    let post_meta = fs::symlink_metadata(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "cannot verify created {label} directory {}: {e}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_dir() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must be a real directory (symlinks rejected): {}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    Ok(())
+}
+
 /// Cleanup helper invoked by `HcTerminalLaunchGuard::drop` on any mid-launch failure after
 /// `hc run --bg` succeeded (F10b). Verifies core generation + terminal + process instance
 /// before issuing `hc kill` / `hc rm`, so replacement resources are NEVER killed.
@@ -3179,8 +3279,7 @@ fn cleanup_unhanded_hc_terminal(
         )
     })?;
 
-    let mut needs_kill = false;
-    if get_out.status != Some(0) {
+    let needs_kill = if get_out.status != Some(0) {
         let combined = format!("{} {}", get_out.stdout, get_out.stderr).to_ascii_lowercase();
         if combined.contains("not_found") || combined.contains("not found") {
             // Explicit target-gone confirmation.
@@ -3191,12 +3290,14 @@ fn cleanup_unhanded_hc_terminal(
             get_out.status,
             get_out.stderr.trim()
         ));
-    } else if let Ok(val) = serde_json::from_str::<Value>(get_out.stdout.trim()) {
+    } else {
+        let val: Value = serde_json::from_str(get_out.stdout.trim()).map_err(|e| {
+            format!("hc get {pane_id} returned malformed JSON during launch cleanup: {e}")
+        })?;
         let is_live = val.get("state").and_then(Value::as_str) == Some("live");
-        needs_kill = is_live;
-        if is_live && !expected_pids.is_empty() {
+        if !expected_pids.is_empty() {
             let mut observed_pids = Vec::new();
-            for ptr in ["/pid", "/foreground/pid", "/program/pid"] {
+            for ptr in ["/pid", "/process/pid", "/foreground/pid", "/program/pid"] {
                 if let Some(p) = val
                     .pointer(ptr)
                     .and_then(Value::as_u64)
@@ -3204,6 +3305,11 @@ fn cleanup_unhanded_hc_terminal(
                 {
                     observed_pids.push(p as u32);
                 }
+            }
+            if is_live && observed_pids.is_empty() {
+                return Err(format!(
+                    "refused mid-launch cleanup of hc terminal {pane_id}: live terminal missing process pid (expected {expected_pids:?})"
+                ));
             }
             if !observed_pids.is_empty() {
                 let matches = observed_pids.iter().any(|&obs| {
@@ -3220,7 +3326,8 @@ fn cleanup_unhanded_hc_terminal(
                 }
             }
         }
-    }
+        is_live
+    };
 
     // 3. Kill (if live) and remove the verified ephemeral hc terminal.
     if needs_kill {

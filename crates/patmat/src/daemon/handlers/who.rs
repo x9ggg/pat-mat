@@ -30,33 +30,51 @@ pub(crate) fn collect_transient_live_panes(
     session_id: &str,
     agents: &[HostAgent],
     transient_live: &[TransientLiveAgent],
-) -> Vec<String> {
+) -> Result<Vec<String>, PatmatError> {
     if transient_live.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    let Ok(mut stmt) = store.connection().prepare(
-        "SELECT pane_id, kind, incarnation_kind, incarnation_value
-         FROM instances
-         WHERE session_id = ?1 AND ended_at IS NULL",
-    ) else {
-        return Vec::new();
-    };
-    let rows = match stmt.query_map([session_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    }) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+    let mut stmt = store
+        .connection()
+        .prepare(
+            "SELECT pane_id, kind, incarnation_kind, incarnation_value
+             FROM instances
+             WHERE session_id = ?1 AND ended_at IS NULL",
+        )
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!("prepare active instances query for transient live preservation: {e}"),
+            )
+            .with_stage("store")
+        })?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!("query active instances for transient live preservation: {e}"),
+            )
+            .with_stage("store")
+        })?;
 
     let mut preserved = Vec::new();
-    for row in rows.flatten() {
-        let (pane_id, inst_kind, inc_kind, inc_val) = row;
+    for row_res in rows {
+        let (pane_id, inst_kind, inc_kind, inc_val) = row_res.map_err(|e| {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!("decode active instance row for transient live preservation: {e}"),
+            )
+            .with_stage("store")
+        })?;
         if agents.iter().any(|a| a.pane_id == pane_id) {
             continue;
         }
@@ -92,7 +110,7 @@ pub(crate) fn collect_transient_live_panes(
         }
     }
 
-    preserved
+    Ok(preserved)
 }
 
 pub fn handle_who(
@@ -164,7 +182,8 @@ pub fn handle_who(
                 &sess_rec.session_id,
                 &agents,
                 &snapshot.transient_live,
-            );
+            )
+            .map_err(|e| RpcError::application(&e))?;
             let mut live_panes: Vec<&str> = agents.iter().map(|a| a.pane_id.as_str()).collect();
             for p in &preserved_panes {
                 if !live_panes.contains(&p.as_str()) {

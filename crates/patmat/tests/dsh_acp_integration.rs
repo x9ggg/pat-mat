@@ -4709,3 +4709,372 @@ child.on("exit", (code) => process.exit(code ?? 0));
     );
     assert_eq!(sb.pane_write_count(), 0);
 }
+
+/// F10(b) regression (Spec MUST-FIX #1): Mid-launch attach-timeout + terminal PID replacement
+/// MUST persist `launched.terminal_pid` on `OwnedRunResource`, refuse cleanup in the daemon's
+/// `HcTerminalLaunchGuard` (`CleanupFailedRetained`), propagate `process_pid` + refusal into
+/// `selftest`, and NEVER invoke `hc kill` or `hc rm` on the replaced terminal!
+#[test]
+fn f10b_attach_timeout_with_replaced_hc_terminal_never_kills_replacement() {
+    let sb = DshSandbox::new();
+    let kill_rm_log = sb.mock_state.join("hc_kill_rm.log");
+    let replace_flag = sb.mock_state.join("replace_on_run.flag");
+    let replacement_pid_file = sb.mock_state.join("replacement.pid");
+    let orig_pid_file = sb.mock_state.join("orig.pid");
+
+    // Install custom mock `hc` that logs EVERY `kill` and `rm` invocation and, when
+    // `replace_on_run.flag` is present, simulates a terminal whose original launch process never
+    // attaches and whose terminal slot is replaced by a different live PID before attach timeout.
+    let hc_bin = sb.mock_bin.join("hc");
+    let script = format!(
+        r#"#!/usr/bin/env node
+const fs = require("fs");
+const path = require("path");
+const {{ spawn }} = require("child_process");
+
+const stateDir = process.env.MOCK_STATE;
+const stateFile = path.join(stateDir, "hc_state.json");
+const killRmLog = {kill_rm_log};
+const replaceFlag = {replace_flag};
+const replPidFile = {repl_pid_file};
+const origPidFile = {orig_pid_file};
+
+function load() {{
+  try {{ return JSON.parse(fs.readFileSync(stateFile, "utf8")); }}
+  catch {{ return {{ coreId: "core-replace-1", nextTerm: 1, terms: {{}} }}; }}
+}}
+function save(db) {{
+  fs.writeFileSync(stateFile, JSON.stringify(db, null, 2));
+}}
+function isAlive(pid) {{
+  if (!pid || pid <= 0) return false;
+  try {{ process.kill(pid, 0); return true; }} catch {{ return false; }}
+}}
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {{
+  process.stdout.write("hc 0.1.23\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "start") {{
+  const db = load();
+  const runDir = process.env.XDG_RUNTIME_DIR || stateDir;
+  const sess = process.env.HC_SESSION || "default";
+  const dir = path.join(runDir, "herdr-core");
+  fs.mkdirSync(dir, {{ recursive: true }});
+  fs.writeFileSync(path.join(dir, `${{sess}}.sock`), "mock");
+  save(db);
+  process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "status") {{
+  const db = load();
+  process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "stop") {{
+  process.stdout.write("{{}}\n");
+  process.exit(0);
+}}
+if (args[0] === "run") {{
+  const nameIdx = args.indexOf("--name");
+  const name = nameIdx >= 0 ? args[nameIdx + 1] : "term";
+  const cwdIdx = args.indexOf("--cwd");
+  const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : process.cwd();
+  const db = load();
+  const addr = `t${{db.nextTerm++}}`;
+  if (fs.existsSync(replaceFlag)) {{
+    // Spawn a silent non-connecting sleeper as original PID (so attach times out) AND a separate
+    // live sleeper as the replacement terminal process stored in `hc_state.json`.
+    const origChild = spawn("/bin/sleep", ["30"], {{ detached: true, stdio: "ignore" }});
+    origChild.unref();
+    const replChild = spawn("/bin/sleep", ["30"], {{ detached: true, stdio: "ignore" }});
+    replChild.unref();
+    fs.writeFileSync(origPidFile, String(origChild.pid));
+    fs.writeFileSync(replPidFile, String(replChild.pid));
+    db.terms[addr] = {{
+      address: addr,
+      name,
+      cwd,
+      pid: replChild.pid,
+      created_ms: Date.now(),
+    }};
+    save(db);
+    // `hc run --bg` reports the original launched PID before replacement occurred.
+    process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: origChild.pid }}) + "\n");
+    process.exit(0);
+  }}
+  const sep = args.indexOf("--");
+  const argv = sep >= 0 ? args.slice(sep + 1) : [];
+  const child = spawn(argv[0], argv.slice(1), {{ cwd, detached: true, stdio: "ignore", env: process.env }});
+  child.unref();
+  db.terms[addr] = {{ address: addr, name, cwd, pid: child.pid, created_ms: Date.now() }};
+  save(db);
+  process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: child.pid }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "get") {{
+  const addr = args[args.length - 1];
+  const db = load();
+  const t = db.terms[addr];
+  if (!t) {{
+    process.stderr.write(`{{"error":"not_found"}}\n`);
+    process.exit(1);
+  }}
+  const alive = isAlive(t.pid);
+  process.stdout.write(JSON.stringify({{
+    address: t.address,
+    name: t.name,
+    state: alive ? "live" : "finished",
+    reported: false,
+    pid: t.pid,
+    created_ms: t.created_ms,
+    cwd: t.cwd,
+    status: null,
+    labels: {{}},
+    foreground: alive ? {{ name: "zsh", pid: t.pid, cwd: t.cwd }} : null,
+  }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "kill" || args[0] === "rm") {{
+  const addr = args[1];
+  fs.appendFileSync(killRmLog, `${{args[0]}} ${{addr}}\n`);
+  const db = load();
+  if (args[0] === "kill") {{
+    const t = db.terms[addr];
+    if (t && isAlive(t.pid)) {{
+      try {{ process.kill(t.pid, "SIGTERM"); }} catch {{}}
+    }}
+  }} else {{
+    delete db.terms[addr];
+    save(db);
+  }}
+  process.stdout.write("{{}}\n");
+  process.exit(0);
+}}
+process.stdout.write("{{}}\n");
+"#,
+        kill_rm_log = serde_json::to_string(&kill_rm_log.to_string_lossy()).unwrap(),
+        replace_flag = serde_json::to_string(&replace_flag.to_string_lossy()).unwrap(),
+        repl_pid_file = serde_json::to_string(&replacement_pid_file.to_string_lossy()).unwrap(),
+        orig_pid_file = serde_json::to_string(&orig_pid_file.to_string_lossy()).unwrap(),
+    );
+    fs::write(&hc_bin, script).unwrap();
+    fs::set_permissions(&hc_bin, Permissions::from_mode(0o755)).unwrap();
+
+    sb.start_daemon();
+    sb.allow_test_harness_selftest();
+
+    let fault_path = sb.state_dir.join("test_dsh_fault.json");
+    fs::write(
+        &fault_path,
+        serde_json::to_string(&json!({ "attach_timeout_ms": 250 })).unwrap(),
+    )
+    .unwrap();
+    fs::write(&replace_flag, "1").unwrap();
+
+    // Part 1: Direct RPC verification that `OwnedRunResource` records `terminal_pid` immediately
+    //         and marks `cleanup_failed_retained` without invoking `hc kill`/`hc rm`.
+    let hc_xdg = TempDir::new().unwrap();
+    let xdg_run = hc_xdg.path().join("r");
+    let xdg_state = hc_xdg.path().join("s");
+    let xdg_cfg = hc_xdg.path().join("c");
+    for d in [&xdg_run, &xdg_state, &xdg_cfg] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
+    }
+    let hc_start = Command::new(&hc_bin)
+        .args(["server", "start", "--json"])
+        .env("PATH", sb.path_env())
+        .env("MOCK_STATE", &sb.mock_state)
+        .env("HC_SESSION", "patmat-selftest-repl")
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .output()
+        .unwrap();
+    assert!(hc_start.status.success());
+    let hc_sock = xdg_run.join("herdr-core/patmat-selftest-repl.sock");
+    use std::os::unix::fs::MetadataExt;
+    let hc_meta = fs::metadata(&hc_sock).unwrap();
+    let hc_gen = format!("sock:{}:{}", hc_meta.dev(), hc_meta.ino());
+
+    let begin = sb.begin_selftest_run(
+        "st_f10b_repl_rpc",
+        &["hc"],
+        &["dsh_launch", "run_resources", "run_end"],
+        false,
+        None,
+    );
+    assert!(begin.get("error").is_none(), "begin: {begin}");
+    let tok = begin["result"]["auth_token"].as_str().unwrap().to_string();
+
+    let launch_err = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "run_id": "st_f10b_repl_rpc",
+            "auth_token": tok,
+            "host": "hc",
+            "session_name": "patmat-selftest-repl",
+            "endpoint": hc_sock.to_string_lossy(),
+            "host_generation": hc_gen,
+            "hc_core_id": "core-replace-1",
+            "full_name": "repl-rpc",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("repl-rpc").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            "hc_session": "patmat-selftest-repl",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+            "hc_xdg_state_home": xdg_state.to_string_lossy(),
+            "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+        }),
+    );
+    assert!(
+        launch_err.get("error").is_some(),
+        "attach timeout must fail launch: {launch_err}"
+    );
+    let orig_pid_rpc: u64 = fs::read_to_string(&orig_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let repl_pid_rpc: i32 = fs::read_to_string(&replacement_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let res_rpc = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_resources", "run_id": "st_f10b_repl_rpc", "auth_token": tok }),
+    );
+    let recs = res_rpc["result"]["resources"].as_array().unwrap();
+    assert_eq!(recs.len(), 1, "expected 1 tracked hc_terminal: {res_rpc}");
+    assert_eq!(recs[0]["state"], "cleanup_failed_retained");
+    assert_eq!(
+        recs[0]["terminal_pid"].as_u64(),
+        Some(orig_pid_rpc),
+        "launched.terminal_pid MUST be persisted immediately on OwnedRunResource: {res_rpc}"
+    );
+    assert!(
+        recs[0]["cleanup_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("replaced"),
+        "expected replacement refusal in cleanup_error: {res_rpc}"
+    );
+    assert_eq!(
+        fs::read_to_string(&kill_rm_log).unwrap_or_default(),
+        "",
+        "daemon guard MUST NOT invoke hc kill or hc rm on replaced terminal"
+    );
+    assert_eq!(
+        unsafe { libc::kill(repl_pid_rpc, 0) },
+        0,
+        "replacement terminal process must still be alive"
+    );
+    let _ = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_f10b_repl_rpc", "auth_token": tok }),
+    );
+    unsafe {
+        libc::kill(orig_pid_rpc as i32, libc::SIGKILL);
+        libc::kill(repl_pid_rpc, libc::SIGKILL);
+    }
+
+    // Part 2: End-to-end `patmat selftest --host hc --client dsh --yes --json`:
+    //         Even after `reconcile_run_resources` -> `HcSelftestEnv::cleanup`, `hc kill`/`hc rm`
+    //         MUST NEVER be invoked on the replaced terminal!
+    let _ = fs::remove_file(sb.mock_state.join("hc_state.json"));
+    let _ = fs::remove_file(&kill_rm_log);
+
+    let st_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&fault_path);
+    let _ = fs::remove_file(&replace_flag);
+
+    let orig_pid_e2e: i32 = fs::read_to_string(&orig_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let repl_pid_e2e: i32 = fs::read_to_string(&replacement_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Ensure our test sleep processes are cleaned up even if assertions below fail.
+    struct KillGuard(Vec<i32>);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if pid > 0 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let _sleep_cleanup = KillGuard(vec![orig_pid_e2e, repl_pid_e2e]);
+
+    assert_eq!(
+        st_out.status.code(),
+        Some(13),
+        "attach timeout + replacement refusal must fail selftest; stdout={} stderr={}",
+        String::from_utf8_lossy(&st_out.stdout),
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&kill_rm_log).unwrap_or_default(),
+        "",
+        "HcSelftestEnv::cleanup MUST NEVER invoke hc kill or hc rm on the replaced terminal!"
+    );
+    assert_eq!(
+        unsafe { libc::kill(repl_pid_e2e, 0) },
+        0,
+        "replacement terminal process must still be alive after selftest cleanup"
+    );
+
+    let hc_state_after: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("hc_state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        hc_state_after["terms"].as_object().map(|m| m.len()),
+        Some(1),
+        "replaced terminal MUST remain untouched in hc_state.json: {hc_state_after}"
+    );
+
+    let rep: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    let clean = &rep["combinations"][0]["cleanup"];
+    let retained = clean["retained"].as_array().unwrap();
+    assert!(
+        retained
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("hc:hc_terminal:")),
+        "replaced hc_terminal must be listed in cleanup.retained: {clean}"
+    );
+    let errors = clean["errors"].as_array().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("replaced")),
+        "cleanup.errors must record replacement refusal: {clean}"
+    );
+    assert_eq!(
+        clean["created"].as_u64().unwrap(),
+        clean["removed"].as_u64().unwrap() + retained.len() as u64,
+        "F10(b) accounting created == removed + retained must hold: {clean}"
+    );
+}

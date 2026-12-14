@@ -428,9 +428,32 @@ pub fn handle_manage_authorize(
                     .with_stage("auth"),
                 ));
             }
-            let _client_rec =
+            let client_rec =
                 verify_desktop_client_and_origin(state, &client_id, &credential, peer.pid)
                     .map_err(|e| RpcError::application(&e))?;
+
+            #[cfg(feature = "test-support")]
+            if state.paths.test_mode
+                && state
+                    .paths
+                    .state_dir
+                    .join("test_desktop_handshake_barrier.flag")
+                    .exists()
+            {
+                let entered = state
+                    .paths
+                    .state_dir
+                    .join("test_desktop_handshake_entered.marker");
+                let release = state
+                    .paths
+                    .state_dir
+                    .join("test_desktop_handshake_release.marker");
+                let _ = std::fs::write(&entered, &client_id);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
 
             let connection_id = format_id(IdKind::Connection, random_16());
             let conversation_id = format_id(IdKind::Conversation, random_16());
@@ -444,6 +467,8 @@ pub fn handle_manage_authorize(
                         &connection_id,
                         &client_id,
                         Some(&conversation_id),
+                        &client_rec.credential_hash,
+                        client_rec.paired_at,
                         now,
                     )
                     .map_err(|e| RpcError::application(&e))?;
@@ -1171,13 +1196,7 @@ fn collect_session_agents(
 ) {
     // MF-10: Serialize per-session roster refresh + reconciliation across all ordinary and
     // management handlers so a stale snapshot can never end a newly-spawned or restarted instance.
-    let session_lock_key = format!(
-        "session_reconcile:{}:{}:{}",
-        session.host.as_str(),
-        session.endpoint,
-        session.host_generation
-    );
-    let session_lock = state.instance_locks.lock_for(&session_lock_key);
+    let session_lock = state.session_reconcile_lock(&session);
     let _session_guard = session_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let snapshot = match adapter.roster_snapshot(&session, now_ms) {
@@ -1214,12 +1233,24 @@ fn collect_session_agents(
             });
             return;
         };
-        let preserved_panes = collect_transient_live_panes(
+        let preserved_panes = match collect_transient_live_panes(
             &store,
             &sess_rec.session_id,
             &roster,
             &snapshot.transient_live,
-        );
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                out_unavailable.push(UnavailableSessionInfo {
+                    host: session.host,
+                    session_name: Some(session.session_name),
+                    endpoint: Some(session.endpoint),
+                    code: err.code.as_str().to_string(),
+                    message: err.message,
+                });
+                return;
+            }
+        };
         let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
         for p in &preserved_panes {
             if !live_panes.contains(&p.as_str()) {

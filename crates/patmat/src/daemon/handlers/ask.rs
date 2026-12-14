@@ -433,7 +433,8 @@ pub fn handle_ask(
             &sess_rec.session_id,
             &roster,
             &snapshot.transient_live,
-        );
+        )
+        .map_err(|e| RpcError::application(&e))?;
         let mut live_panes: Vec<&str> = roster.iter().map(|a| a.pane_id.as_str()).collect();
         for p in &preserved_panes {
             if !live_panes.contains(&p.as_str()) {

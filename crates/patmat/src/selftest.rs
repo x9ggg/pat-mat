@@ -298,6 +298,8 @@ pub struct ResourceRecord {
     pub instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_refused: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -2643,6 +2645,15 @@ impl SelftestRunAuth {
 impl Drop for SelftestRunAuth {
     fn drop(&mut self) {
         self.revoke();
+        // Scrub auth_token bytes from memory before releasing the String allocation (F3).
+        // SAFETY: Writing ASCII NUL (0x00) preserves valid UTF-8 and existing length/capacity.
+        unsafe {
+            for b in self.auth_token.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.auth_token.clear();
     }
 }
 
@@ -8305,6 +8316,7 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
                 host_generation: Some(host_gen.clone()),
                 instance_id: None,
                 process_pid: None,
+                cleanup_refused: None,
                 created_at_ms: now_utc_ms(),
             },
         );
@@ -8446,6 +8458,7 @@ impl IsolatedHostEnv for HerdrSelftestEnv {
                     host_generation: Some(host_gen.clone()),
                     instance_id: None,
                     process_pid: None,
+                    cleanup_refused: None,
                     created_at_ms: now_utc_ms(),
                 },
             );
@@ -8926,6 +8939,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
                 host_generation: Some(core_id.clone()),
                 instance_id: None,
                 process_pid: None,
+                cleanup_refused: None,
                 created_at_ms: now_utc_ms(),
             },
         );
@@ -8992,6 +9006,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
                     host_generation: Some(core_id.clone()),
                     instance_id: None,
                     process_pid,
+                    cleanup_refused: None,
                     created_at_ms: now_utc_ms(),
                 },
             );
@@ -9118,23 +9133,75 @@ impl IsolatedHostEnv for HcSelftestEnv {
                 report.retained.push(format!("hc:hc_terminal:{}", rec.id));
                 continue;
             }
+            if let Some(ref reason) = rec.cleanup_refused {
+                report.errors.push(reason.clone());
+                report.retained.push(format!("hc:hc_terminal:{}", rec.id));
+                continue;
+            }
             if let Some(expected_pid) = rec.process_pid {
-                if let Ok(raw) = self.run_hc(&["get", "--json", &rec.id], PROBE_TIMEOUT) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(live_pid) = v
-                            .get("pid")
-                            .or_else(|| v.pointer("/process/pid"))
-                            .and_then(Value::as_u64)
-                        {
-                            if live_pid != expected_pid as u64 {
+                match self.run_hc(&["get", "--json", &rec.id], PROBE_TIMEOUT) {
+                    Ok(raw) => {
+                        let v = match serde_json::from_str::<Value>(&raw) {
+                            Ok(v) => v,
+                            Err(e) => {
                                 report.errors.push(format!(
-                                    "refused cleanup of hc_terminal {}: process instance replaced (pid {} -> {})",
-                                    rec.id, expected_pid, live_pid
+                                    "refused cleanup of hc_terminal {}: malformed hc get JSON ({e})",
+                                    rec.id
                                 ));
                                 report.retained.push(format!("hc:hc_terminal:{}", rec.id));
                                 continue;
                             }
+                        };
+                        let observed_pids: Vec<u32> =
+                            ["/pid", "/process/pid", "/foreground/pid", "/program/pid"]
+                                .iter()
+                                .filter_map(|ptr| {
+                                    v.pointer(ptr)
+                                        .and_then(Value::as_u64)
+                                        .filter(|&p| p > 0 && p <= u32::MAX as u64)
+                                        .map(|p| p as u32)
+                                })
+                                .collect();
+                        if observed_pids.is_empty() {
+                            report.errors.push(format!(
+                                "refused cleanup of hc_terminal {}: hc get response missing pid (expected {})",
+                                rec.id, expected_pid
+                            ));
+                            report.retained.push(format!("hc:hc_terminal:{}", rec.id));
+                            continue;
                         }
+                        let pid_matches = observed_pids.iter().any(|&obs| {
+                            obs == expected_pid
+                                || patmat_host::process::is_process_descendant(
+                                    obs as i32,
+                                    expected_pid as i32,
+                                )
+                                || patmat_host::process::is_process_descendant(
+                                    expected_pid as i32,
+                                    obs as i32,
+                                )
+                        });
+                        if !pid_matches {
+                            report.errors.push(format!(
+                                "refused cleanup of hc_terminal {}: process instance replaced (expected pid {}, observed {:?})",
+                                rec.id, expected_pid, observed_pids
+                            ));
+                            report.retained.push(format!("hc:hc_terminal:{}", rec.id));
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.message.to_ascii_lowercase();
+                        if msg.contains("not_found") || msg.contains("not found") {
+                            report.removed += 1;
+                            continue;
+                        }
+                        report.errors.push(format!(
+                            "refused cleanup of hc_terminal {}: hc get failed before kill ({})",
+                            rec.id, e.message
+                        ));
+                        report.retained.push(format!("hc:hc_terminal:{}", rec.id));
+                        continue;
                     }
                 }
             }
@@ -9695,9 +9762,11 @@ fn run_dsh_combination(
         cleanup.closed_bindings = teardown.closed_bindings;
         cleanup.retained_bindings.extend(teardown.retained_bindings);
         cleanup.errors.extend(teardown.errors);
-        cleanup
-            .errors
-            .extend(dsh_env.launch_cleanup_errors.iter().cloned());
+        for err in &dsh_env.launch_cleanup_errors {
+            if !cleanup.errors.contains(err) {
+                cleanup.errors.push(err.clone());
+            }
+        }
         if let Err(e) = ws.remove(paths.uid) {
             cleanup
                 .errors
@@ -9875,7 +9944,35 @@ impl DshSelftestEnv {
                 | LaunchResourceState::Bound
                 | LaunchResourceState::Closed
                 | LaunchResourceState::CleanupFailedRetained => {
-                    if !already_in_manifest {
+                    let pid = r.terminal_pid.or(r.wrapper_pid);
+                    let cleanup_refused = if r.state == LaunchResourceState::CleanupFailedRetained {
+                        Some(r.cleanup_error.clone().unwrap_or_else(|| {
+                            format!(
+                                "refused cleanup of hc_terminal {}: daemon mid-launch guard retained terminal",
+                                r.pane_id
+                            )
+                        }))
+                    } else {
+                        None
+                    };
+                    if let Some(existing) = manifest
+                        .resources
+                        .iter_mut()
+                        .find(|m| m.host == "hc" && m.kind == "hc_terminal" && m.id == r.pane_id)
+                    {
+                        let mut changed = false;
+                        if existing.process_pid.is_none() && pid.is_some() {
+                            existing.process_pid = pid;
+                            changed = true;
+                        }
+                        if existing.cleanup_refused.is_none() && cleanup_refused.is_some() {
+                            existing.cleanup_refused = cleanup_refused.clone();
+                            changed = true;
+                        }
+                        if changed {
+                            let _ = write_private_json(manifest_path, manifest);
+                        }
+                    } else {
                         manifest.push_and_save(
                             manifest_path,
                             ResourceRecord {
@@ -9890,7 +9987,8 @@ impl DshSelftestEnv {
                                         .unwrap_or_else(|| r.host_generation.clone()),
                                 ),
                                 instance_id: r.instance_id.clone(),
-                                process_pid: r.wrapper_pid,
+                                process_pid: pid,
+                                cleanup_refused,
                                 created_at_ms: now_utc_ms(),
                             },
                         );
@@ -9999,6 +10097,7 @@ impl DshSelftestEnv {
                         host_generation: Some(host_gen.clone()),
                         instance_id: None,
                         process_pid: None,
+                        cleanup_refused: None,
                         created_at_ms: now_utc_ms(),
                     },
                 );
@@ -10089,6 +10188,7 @@ impl DshSelftestEnv {
                             host_generation: Some(host_gen.clone()),
                             instance_id: None,
                             process_pid: None,
+                            cleanup_refused: None,
                             created_at_ms: now_utc_ms(),
                         },
                     );
@@ -10158,6 +10258,7 @@ impl DshSelftestEnv {
                         host_generation: Some(core_id),
                         instance_id: None,
                         process_pid: None,
+                        cleanup_refused: None,
                         created_at_ms: now_utc_ms(),
                     },
                 );
@@ -10270,6 +10371,7 @@ impl DshSelftestEnv {
                     host_generation: Some(core_id),
                     instance_id: Some(summary.instance_id.clone()),
                     process_pid: Some(summary.wrapper_pid),
+                    cleanup_refused: None,
                     created_at_ms: now_utc_ms(),
                 },
             );
@@ -11798,6 +11900,7 @@ mod tests {
             host_generation: Some("sock:1:100".into()),
             instance_id: None,
             process_pid: None,
+            cleanup_refused: None,
             created_at_ms: 1,
         };
         assert!(verify_cleanup_ownership(&rec, &rec.run_id, Some("sock:1:100")).is_ok());
@@ -13840,5 +13943,151 @@ mod tests {
         blocked_no_tc.status = "blocked".into();
         blocked_no_tc.blocked_tool_call_id = None;
         assert!(detect_acp_blocked_approval(&blocked_no_tc).is_none());
+    }
+
+    #[test]
+    fn f10b_hc_selftest_cleanup_fails_closed_on_refused_get_error_or_missing_pid() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let hc_bin = tmp.path().join("mock-hc");
+        let kill_rm_log = tmp.path().join("kill_rm.log");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  "server status")
+    echo '{{"core":{{"id":"core-iso-1"}}}}'
+    exit 0
+    ;;
+  "server stop")
+    echo '{{}}'
+    exit 0
+    ;;
+esac
+case "$1" in
+  get)
+    term="$3"
+    case "$term" in
+      t_missing_pid)
+        echo '{{"address":"t_missing_pid","state":"live"}}'
+        exit 0
+        ;;
+      t_get_err)
+        echo '{{"error":"backend_busy"}}' >&2
+        exit 1
+        ;;
+      t_not_found)
+        echo '{{"error":"not_found"}}' >&2
+        exit 1
+        ;;
+      t_replaced)
+        echo '{{"address":"t_replaced","state":"live","pid":999999}}'
+        exit 0
+        ;;
+      *)
+        echo '{{"address":"unknown","state":"live","pid":12345}}'
+        exit 0
+        ;;
+    esac
+    ;;
+  kill|rm)
+    echo "$1 $2" >> "{log}"
+    echo '{{}}'
+    exit 0
+    ;;
+esac
+echo '{{}}'
+exit 0
+"#,
+            log = kill_rm_log.display()
+        );
+        fs::write(&hc_bin, script).unwrap();
+        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let run_id = "st_f10b_cleanup_fc";
+        let mut env = HcSelftestEnv {
+            run_id: run_id.to_string(),
+            session_name: "patmat-selftest-fc".to_string(),
+            hc_bin,
+            work_dir: tmp.path().to_path_buf(),
+            launch_cfg: SelftestLaunchConfig {
+                patmat_wrapper: tmp.path().join("patmat"),
+                work_dir: tmp.path().to_path_buf(),
+                claude_mcp_config: tmp.path().join("mcp.json"),
+                agy_settings_json: tmp.path().join("agy.json"),
+                grok_leader_socket: tmp.path().join("grok.sock"),
+                test_mode: true,
+            },
+            augmented_path: "/usr/bin:/bin".to_string(),
+            xdg_run: tmp.path().join("r"),
+            xdg_state: tmp.path().join("s"),
+            xdg_cfg: tmp.path().join("c"),
+            test_mode: true,
+            paths: RuntimePaths {
+                daemon_lock: state_dir.join("daemon.lock"),
+                spawn_lock: state_dir.join("spawn.lock"),
+                log_dir: state_dir.join("logs"),
+                backups_dir: state_dir.join("backups"),
+                credentials_dir: state_dir.join("credentials"),
+                socket_path: state_dir.join("patmat.sock"),
+                runtime_dir: state_dir.clone(),
+                state_dir,
+                uid: unsafe { libc::geteuid() },
+                test_mode: true,
+            },
+            socket_path: None,
+            core_id: Some("core-iso-1".to_string()),
+            run_auth: None,
+        };
+
+        let mk = |id: &str, pid: Option<u32>, refused: Option<&str>| ResourceRecord {
+            run_id: run_id.to_string(),
+            kind: "hc_terminal".to_string(),
+            host: "hc".to_string(),
+            id: id.to_string(),
+            endpoint: Some("/tmp/mock.sock".to_string()),
+            host_generation: Some("core-iso-1".to_string()),
+            instance_id: None,
+            process_pid: pid,
+            cleanup_refused: refused.map(str::to_string),
+            created_at_ms: 1,
+        };
+
+        let manifest = ResourceManifest {
+            run_id: run_id.to_string(),
+            resources: vec![
+                mk(
+                    "t_guard_refused",
+                    Some(11111),
+                    Some("refused mid-launch cleanup: terminal process replaced"),
+                ),
+                mk("t_missing_pid", Some(22222), None),
+                mk("t_get_err", Some(33333), None),
+                mk("t_replaced", Some(44444), None),
+                mk("t_not_found", Some(55555), None),
+            ],
+        };
+
+        let report = env.cleanup(&manifest, run_id);
+        assert_eq!(report.created, 5);
+        assert_eq!(
+            report.removed, 1,
+            "only explicitly not_found terminal may count removed: {report:?}"
+        );
+        assert_eq!(
+            report.retained.len(),
+            4,
+            "all 4 unverified/refused/replaced terminals must be retained: {report:?}"
+        );
+        assert_eq!(
+            report.errors.len(),
+            4,
+            "all 4 retained terminals must record errors: {report:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&kill_rm_log).unwrap_or_default(),
+            "",
+            "hc kill / hc rm MUST NEVER be invoked on refused, missing-pid, error, replaced, or not_found terminals"
+        );
     }
 }

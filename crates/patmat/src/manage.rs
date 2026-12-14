@@ -40,6 +40,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::cli::{durable_ask_lookup_args, enrich_wait_error_for_known_ask};
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::paths::{RuntimePaths, ensure_private_dir};
 use crate::sys::random_16;
@@ -2727,7 +2728,38 @@ fn run_manage_ask(args: &[String]) -> i32 {
     {
         Ok(r) => r,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            let err = err.normalized();
+            // F9 / Q20 CLI/MCP parity: when an ask was admitted and delivery ended in exit 6
+            // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
+            // query the durable `RequestRecord` read-only on the same authorized connection/grant
+            // (never fabricating `"data"` pre-persist and never resending `ask`).
+            let durable_record = if as_json {
+                durable_ask_lookup_args(&err).and_then(|lookup_args| {
+                    let get_params = ManageGetResultParams {
+                        auth: ManagementAuth::Cli {
+                            grant_id: grant_id.clone(),
+                        },
+                        args: lookup_args,
+                    };
+                    client
+                        .call_with_timeout::<_, GetResultResult>(
+                            "get_result",
+                            &get_params,
+                            Duration::from_secs(RESULT_IPC_HEADROOM_SECS),
+                        )
+                        .ok()
+                        .map(|res| res.record)
+                })
+            } else {
+                None
+            };
+            if let Some(record) = durable_record {
+                let doc = json!({ "ok": false, "data": record, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", err.cli_text());
+            } else {
+                print_manage_err(&err, as_json);
+            }
             return err.exit_code;
         }
     };
@@ -2769,7 +2801,14 @@ fn run_manage_ask(args: &[String]) -> i32 {
     ) {
         CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
         CancellableCall::Err(err) => {
-            print_manage_err(&err, as_json);
+            let err = enrich_wait_error_for_known_ask(err, &ask_res.record);
+            if as_json {
+                let doc = json!({ "ok": false, "data": ask_res.record, "error": err });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", err.cli_text());
+            } else {
+                print_manage_err(&err, false);
+            }
             err.exit_code
         }
         CancellableCall::Cancelled => {

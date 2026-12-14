@@ -13,7 +13,9 @@
 //!   operations, verified isolated workspace root, and exact owned host resources/instances.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -33,6 +35,10 @@ pub const DEFAULT_SELFTEST_RUN_TTL_SECS: u64 = 600;
 pub const MAX_SELFTEST_RUN_TTL_SECS: u64 = 1_800;
 /// Maximum retained audit records per run (bounded memory; never stores message bodies or secrets).
 const MAX_AUDIT_RECORDS_PER_RUN: usize = 256;
+/// Retention window for revoked/expired `SelftestRunGrant` tombstones before eviction (bounded memory).
+const REVOKED_RUN_RETENTION_MS: i64 = 5 * 60 * 1000;
+/// Hard cap on retained revoked `SelftestRunGrant` tombstones in a long-lived daemon.
+const MAX_RETAINED_REVOKED_RUNS: usize = 32;
 
 /// Allowed operations that can be granted to a single authenticated selftest run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -143,6 +149,8 @@ pub struct OwnedRunResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_start_us: Option<u64>,
@@ -211,13 +219,25 @@ pub struct VerifiedSelftestPeer {
 }
 
 /// Result returned to the verified selftest coordinator on `run_begin`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SelftestRunBeginResult {
     pub run_id: String,
     pub auth_token: String,
     pub expires_at_ms: i64,
     pub daemon_id: String,
     pub coordinator_pid: u32,
+}
+
+impl fmt::Debug for SelftestRunBeginResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SelftestRunBeginResult")
+            .field("run_id", &self.run_id)
+            .field("auth_token", &"<redacted>")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("daemon_id", &self.daemon_id)
+            .field("coordinator_pid", &self.coordinator_pid)
+            .finish()
+    }
 }
 
 /// Snapshot of resources & bindings owned by one selftest run (`run_resources` RPC).
@@ -259,6 +279,7 @@ struct SelftestRunGrant {
     created_at_ms: i64,
     expires_at_ms: i64,
     revoked: bool,
+    revoked_at_ms: Option<i64>,
     owned_bindings: HashMap<BindingKey, BoundInstanceGrant>,
     resources: Vec<OwnedRunResource>,
     owned_ordinary_panes: HashSet<BindingKey>,
@@ -670,40 +691,52 @@ pub fn verify_path_within_workspace(
         )
         .with_stage("auth"));
     }
-    if path.exists() {
-        let lmeta = fs::symlink_metadata(path).map_err(|_| {
-            PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("cannot inspect {label}: {raw}"),
-            )
-            .with_stage("auth")
-        })?;
-        if lmeta.file_type().is_symlink() {
+    match fs::symlink_metadata(path) {
+        Ok(lmeta) => {
+            if lmeta.file_type().is_symlink() {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("{label} must not be a symlink"),
+                )
+                .with_stage("auth"));
+            }
+            if must_exist && !lmeta.file_type().is_dir() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "{label} must be an existing directory inside the verified selftest workspace"
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let canon = fs::canonicalize(path).map_err(|_| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("cannot canonicalize {label}: {raw}"),
+                )
+                .with_stage("auth")
+            })?;
+            if !canon.starts_with(workspace_root) {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "{label} ({}) escapes verified selftest workspace {}",
+                        canon.display(),
+                        workspace_root.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            return Ok(canon);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
-                format!("{label} must not be a symlink"),
+                format!("cannot inspect {label} ({raw}): {e}"),
             )
             .with_stage("auth"));
         }
-        let canon = fs::canonicalize(path).map_err(|_| {
-            PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("cannot canonicalize {label}: {raw}"),
-            )
-            .with_stage("auth")
-        })?;
-        if !canon.starts_with(workspace_root) {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!(
-                    "{label} ({}) escapes verified selftest workspace {}",
-                    canon.display(),
-                    workspace_root.display()
-                ),
-            )
-            .with_stage("auth"));
-        }
-        return Ok(canon);
     }
 
     if must_exist {
@@ -714,27 +747,58 @@ pub fn verify_path_within_workspace(
         .with_stage("auth"));
     }
 
-    // Walk up to the nearest existing ancestor and verify it resides inside `workspace_root`,
-    // with zero symlink components along any remaining suffix.
+    // Walk up to the nearest existing ancestor via `symlink_metadata` (never following symlinks),
+    // failing closed on any live/dangling symlink or non-NotFound IO error, and verifying the
+    // nearest existing real directory ancestor resides inside `workspace_root`.
     let mut suffix_parts = Vec::new();
     let mut cur = path;
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("{label} has no verifiable existing ancestor inside selftest workspace"),
-            )
-            .with_stage("auth"));
-        };
-        suffix_parts.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                format!("{label} escapes verified selftest workspace"),
-            )
-            .with_stage("auth"));
-        };
-        cur = parent;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("{label} must not traverse a symlink component"),
+                    )
+                    .with_stage("auth"));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("ancestor of {label} is not a directory"),
+                    )
+                    .with_stage("auth"));
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "{label} has no verifiable existing ancestor inside selftest workspace"
+                        ),
+                    )
+                    .with_stage("auth"));
+                };
+                suffix_parts.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!("{label} escapes verified selftest workspace"),
+                    )
+                    .with_stage("auth"));
+                };
+                cur = parent;
+            }
+            Err(e) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("cannot inspect ancestor of {label}: {e}"),
+                )
+                .with_stage("auth"));
+            }
+        }
     }
     let ancestor_canon = fs::canonicalize(cur).map_err(|_| {
         PatmatError::new(
@@ -773,7 +837,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn generate_auth_token() -> String {
@@ -863,6 +927,7 @@ impl SelftestRunRegistry {
         };
 
         let now = now_utc_ms();
+        self.evict_stale_revoked_runs(now);
         let expires_at_ms = now.saturating_add(ttl_ms);
         let auth_token = generate_auth_token();
         let token_sha256 = sha256_bytes(auth_token.as_bytes());
@@ -879,6 +944,7 @@ impl SelftestRunRegistry {
             created_at_ms: now,
             expires_at_ms,
             revoked: false,
+            revoked_at_ms: None,
             owned_bindings: HashMap::new(),
             resources: Vec::new(),
             owned_ordinary_panes: HashSet::new(),
@@ -1144,6 +1210,7 @@ impl SelftestRunRegistry {
                 kind: kind.to_string(),
                 instance_id: None,
                 acp_session_id: None,
+                terminal_pid: None,
                 wrapper_pid: None,
                 wrapper_start_us: None,
                 dsh_pid: None,
@@ -1167,6 +1234,7 @@ impl SelftestRunRegistry {
         core_id: Option<String>,
         pane_id: &str,
         kind: &str,
+        terminal_pid: Option<u32>,
     ) {
         let norm_ep = normalize_endpoint(endpoint);
         let key = BindingKey::new(host, &norm_ep, pane_id);
@@ -1181,6 +1249,9 @@ impl SelftestRunRegistry {
                 if core_id.is_some() {
                     existing.core_id = core_id;
                 }
+                if terminal_pid.is_some() {
+                    existing.terminal_pid = terminal_pid;
+                }
                 existing.state = LaunchResourceState::Launching;
                 existing.cleanup_error = None;
             } else {
@@ -1193,6 +1264,7 @@ impl SelftestRunRegistry {
                     kind: kind.to_string(),
                     instance_id: None,
                     acp_session_id: None,
+                    terminal_pid,
                     wrapper_pid: None,
                     wrapper_start_us: None,
                     dsh_pid: None,
@@ -1314,6 +1386,7 @@ impl SelftestRunRegistry {
                     },
                     instance_id: Some(binding.instance_id.clone()),
                     acp_session_id: Some(binding.acp_session_id.clone()),
+                    terminal_pid: None,
                     wrapper_pid: Some(binding.wrapper_pid),
                     wrapper_start_us: Some(binding.wrapper_start_us),
                     dsh_pid: Some(binding.dsh_pid),
@@ -1603,10 +1676,20 @@ impl SelftestRunRegistry {
     /// Revoke a run authorization and return all `BoundInstanceGrant`s it still owned so the
     /// caller can close/evict them cleanly outside the registry lock.
     pub fn revoke_run(&mut self, run_id: &str) -> Vec<BoundInstanceGrant> {
+        let now = now_utc_ms();
+        let remaining = self.revoke_run_at(run_id, now);
+        self.evict_stale_revoked_runs(now);
+        remaining
+    }
+
+    fn revoke_run_at(&mut self, run_id: &str, now_ms: i64) -> Vec<BoundInstanceGrant> {
         let Some(grant) = self.runs.get_mut(run_id) else {
             return Vec::new();
         };
         grant.revoked = true;
+        if grant.revoked_at_ms.is_none() {
+            grant.revoked_at_ms = Some(now_ms);
+        }
         let remaining: Vec<BoundInstanceGrant> =
             grant.owned_bindings.drain().map(|(_, v)| v).collect();
         for r in &mut grant.resources {
@@ -1615,6 +1698,44 @@ impl SelftestRunRegistry {
             }
         }
         remaining
+    }
+
+    /// Evict stale revoked/expired `SelftestRunGrant` tombstones and prune secondary lookup maps
+    /// so long-lived daemon memory remains strictly bounded.
+    fn evict_stale_revoked_runs(&mut self, now_ms: i64) {
+        let mut evicted_any = false;
+        self.runs.retain(|_, grant| {
+            if !grant.revoked {
+                return true;
+            }
+            let revoked_at = grant.revoked_at_ms.unwrap_or(grant.expires_at_ms);
+            let keep = now_ms.saturating_sub(revoked_at) < REVOKED_RUN_RETENTION_MS;
+            if !keep {
+                evicted_any = true;
+            }
+            keep
+        });
+
+        let mut revoked_ids: Vec<(i64, String)> = self
+            .runs
+            .iter()
+            .filter(|(_, g)| g.revoked)
+            .map(|(rid, g)| (g.revoked_at_ms.unwrap_or(g.created_at_ms), rid.clone()))
+            .collect();
+        if revoked_ids.len() > MAX_RETAINED_REVOKED_RUNS {
+            revoked_ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let excess = revoked_ids.len() - MAX_RETAINED_REVOKED_RUNS;
+            for (_, rid) in revoked_ids.into_iter().take(excess) {
+                self.runs.remove(&rid);
+                evicted_any = true;
+            }
+        }
+
+        if evicted_any {
+            let runs = &self.runs;
+            self.instance_to_run.retain(|_, rid| runs.contains_key(rid));
+            self.binding_to_run.retain(|_, rid| runs.contains_key(rid));
+        }
     }
 
     /// Prune expired runs or runs whose coordinator process exited / changed identity, returning
@@ -1633,8 +1754,14 @@ impl SelftestRunRegistry {
         }
         let mut to_close = Vec::new();
         for rid in stale_ids {
-            to_close.extend(self.revoke_run(&rid));
+            to_close.extend(self.revoke_run_at(&rid, now_ms));
         }
+        self.evict_stale_revoked_runs(now_ms);
         to_close
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_run_count(&self) -> usize {
+        self.runs.len()
     }
 }

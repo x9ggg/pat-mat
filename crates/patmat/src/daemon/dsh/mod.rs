@@ -18,6 +18,7 @@ pub mod auth;
 pub mod binding;
 pub mod lifecycle;
 
+use std::fmt;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -276,7 +277,7 @@ pub fn update_card_if_dsh(
 /// Internal `Method::Selftest` RPC actions for Daemon-held `dsh` and S4 selftest orchestration.
 /// Restricted strictly to kernel-verified `patmat-rs` selftest coordinators holding an active
 /// short-lived run authorization (F3; NEVER exposed as an MCP tool).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::enum_variant_names)]
 pub enum SelftestDshAction {
@@ -432,6 +433,179 @@ fn default_prompt_timeout_secs() -> u64 {
 
 fn default_resource_kind() -> String {
     "ordinary_pane".to_string()
+}
+
+impl fmt::Debug for SelftestDshAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SelftestDshAction::RunBegin(req) => f.debug_tuple("RunBegin").field(req).finish(),
+            SelftestDshAction::RunEnd { run_id, auth_token } => f
+                .debug_struct("RunEnd")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            SelftestDshAction::RunRegisterResource {
+                run_id,
+                auth_token,
+                host,
+                endpoint,
+                host_generation,
+                core_id,
+                pane_id,
+                kind,
+            } => f
+                .debug_struct("RunRegisterResource")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("host_generation", host_generation)
+                .field("core_id", core_id)
+                .field("pane_id", pane_id)
+                .field("kind", kind)
+                .finish(),
+            SelftestDshAction::RunResources { run_id, auth_token } => f
+                .debug_struct("RunResources")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            SelftestDshAction::DshLaunch(req) => f.debug_tuple("DshLaunch").field(req).finish(),
+            SelftestDshAction::DshPrompt {
+                run_id,
+                auth_token,
+                host,
+                endpoint,
+                pane_id,
+                prompt,
+                wait_complete,
+                timeout_secs,
+            } => f
+                .debug_struct("DshPrompt")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .field("prompt", prompt)
+                .field("wait_complete", wait_complete)
+                .field("timeout_secs", timeout_secs)
+                .finish(),
+            SelftestDshAction::DshEvents {
+                run_id,
+                auth_token,
+                host,
+                endpoint,
+                pane_id,
+            } => f
+                .debug_struct("DshEvents")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .finish(),
+            SelftestDshAction::DshClose {
+                run_id,
+                auth_token,
+                host,
+                endpoint,
+                pane_id,
+                expected_instance_id,
+                expected_host_generation,
+            } => f
+                .debug_struct("DshClose")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .field("expected_instance_id", expected_instance_id)
+                .field("expected_host_generation", expected_host_generation)
+                .finish(),
+            SelftestDshAction::DshList { run_id, auth_token } => f
+                .debug_struct("DshList")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            SelftestDshAction::DshWho {
+                run_id,
+                auth_token,
+                host,
+                endpoint,
+                pane_id,
+            } => f
+                .debug_struct("DshWho")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .finish(),
+            SelftestDshAction::DshAudit { run_id, auth_token } => f
+                .debug_struct("DshAudit")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            SelftestDshAction::DshGetResult {
+                run_id,
+                auth_token,
+                host,
+                endpoint,
+                pane_id,
+                ask_id,
+                wait_seconds,
+            } => f
+                .debug_struct("DshGetResult")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .field("ask_id", ask_id)
+                .field("wait_seconds", wait_seconds)
+                .finish(),
+            SelftestDshAction::AskWaiterCount {
+                run_id,
+                auth_token,
+                ask_id,
+                caller,
+                host,
+                endpoint,
+                pane_id,
+            } => f
+                .debug_struct("AskWaiterCount")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("ask_id", ask_id)
+                .field("caller", caller)
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .finish(),
+            SelftestDshAction::ObservePendingWait {
+                run_id,
+                auth_token,
+                ask_id,
+                wait_seconds,
+                attributed_receipt_verified,
+                caller,
+                host,
+                endpoint,
+                pane_id,
+            } => f
+                .debug_struct("ObservePendingWait")
+                .field("run_id", run_id)
+                .field("auth_token", &auth_token.as_ref().map(|_| "<redacted>"))
+                .field("ask_id", ask_id)
+                .field("wait_seconds", wait_seconds)
+                .field("attributed_receipt_verified", attributed_receipt_verified)
+                .field("caller", caller)
+                .field("host", host)
+                .field("endpoint", endpoint)
+                .field("pane_id", pane_id)
+                .finish(),
+        }
+    }
 }
 
 /// Verify that `run_id` owns the bound `dsh` instance on `(host, endpoint, pane_id)`, that the
@@ -939,7 +1113,7 @@ fn handle_dsh_who_readonly(
     let raw_agents = state
         .adapter(binding.host)
         .roster(&ws, now_utc_ms())
-        .unwrap_or_default();
+        .map_err(|e| RpcError::application(&e))?;
     let merged = augment_roster(state, &ws, raw_agents);
     let agents: Vec<Value> = merged
         .into_iter()
@@ -1979,5 +2153,226 @@ mod tests {
         assert_eq!(obs_after.pane_input_writes, 1);
         let audit_1_after = state.dsh.delivery_audit_for_run("st_f10a_run_1").unwrap();
         assert_eq!(audit_1_after.pane_input_writes, 1);
+    }
+
+    #[test]
+    fn f3_verify_path_within_workspace_and_dir_create_reject_dangling_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+        let outside_missing = tmp.path().join("outside_missing_target");
+        let outside_existing = tmp.path().join("outside_existing_target");
+        std::fs::create_dir_all(&outside_existing).unwrap();
+
+        // 1. Direct dangling symlink inside workspace pointing outside.
+        let dangling = ws.join("dsh_home_dangling");
+        symlink(&outside_missing, &dangling).unwrap();
+        let err_direct = auth::verify_path_within_workspace(
+            &canon_ws,
+            &dangling.to_string_lossy(),
+            "dsh_home",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_direct.code,
+            ErrorCode::AuthDenied,
+            "direct dangling symlink MUST fail closed with AuthDenied: {err_direct:?}"
+        );
+
+        // 2. Non-existent nested child beneath a dangling symlink inside workspace.
+        let nested_under_dangling = dangling.join("nested").join("profile");
+        let err_nested = auth::verify_path_within_workspace(
+            &canon_ws,
+            &nested_under_dangling.to_string_lossy(),
+            "isolated_home",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_nested.code,
+            ErrorCode::AuthDenied,
+            "nested path beneath dangling symlink MUST fail closed with AuthDenied: {err_nested:?}"
+        );
+
+        // 3. Non-existent nested child beneath a live symlink pointing outside.
+        let live_link = ws.join("live_escape");
+        symlink(&outside_existing, &live_link).unwrap();
+        let nested_under_live = live_link.join("sub");
+        let err_live_nested = auth::verify_path_within_workspace(
+            &canon_ws,
+            &nested_under_live.to_string_lossy(),
+            "dsh_home",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_live_nested.code, ErrorCode::AuthDenied);
+
+        // 4. Non-NotFound IO error (regular file ancestor -> ENOTDIR) fails closed.
+        let reg_file = ws.join("not_a_dir");
+        std::fs::write(&reg_file, b"hello").unwrap();
+        let under_file = reg_file.join("child");
+        let err_enotdir = auth::verify_path_within_workspace(
+            &canon_ws,
+            &under_file.to_string_lossy(),
+            "dsh_home",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_enotdir.code, ErrorCode::AuthDenied);
+
+        // 5. Valid non-existent subdirectory inside workspace succeeds and resolves inside canon_ws.
+        let valid_new = ws.join("clean_dsh_home").join("sub");
+        let resolved = auth::verify_path_within_workspace(
+            &canon_ws,
+            &valid_new.to_string_lossy(),
+            "dsh_home",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved, canon_ws.join("clean_dsh_home").join("sub"));
+
+        // 6. `ensure_private_non_symlink_dir` rejects dangling & live symlinks and regular files,
+        //    and creates valid real directories cleanly.
+        assert_eq!(
+            lifecycle::ensure_private_non_symlink_dir(&dangling, "dsh_home", HostKind::Herdr)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        assert_eq!(
+            lifecycle::ensure_private_non_symlink_dir(
+                &nested_under_dangling,
+                "isolated_home",
+                HostKind::Herdr,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::AuthDenied
+        );
+        assert_eq!(
+            lifecycle::ensure_private_non_symlink_dir(&live_link, "dsh_home", HostKind::Herdr)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        assert_eq!(
+            lifecycle::ensure_private_non_symlink_dir(&reg_file, "dsh_home", HostKind::Herdr)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        lifecycle::ensure_private_non_symlink_dir(&resolved, "dsh_home", HostKind::Herdr).unwrap();
+        assert!(resolved.is_dir());
+        assert!(
+            !std::fs::symlink_metadata(&resolved)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn selftest_auth_debug_redacts_tokens_and_registry_evicts_stale_revoked_runs() {
+        let secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let res = auth::SelftestRunBeginResult {
+            run_id: "st_redact_1".into(),
+            auth_token: secret.into(),
+            expires_at_ms: 12345,
+            daemon_id: "d_1".into(),
+            coordinator_pid: 42,
+        };
+        let dbg_res = format!("{res:?}");
+        assert!(
+            !dbg_res.contains(secret),
+            "SelftestRunBeginResult Debug leaked token: {dbg_res}"
+        );
+        assert!(dbg_res.contains("<redacted>"));
+
+        let act = SelftestDshAction::DshAudit {
+            run_id: Some("st_redact_1".into()),
+            auth_token: Some(secret.into()),
+        };
+        let dbg_act = format!("{act:?}");
+        assert!(
+            !dbg_act.contains(secret),
+            "SelftestDshAction Debug leaked token: {dbg_act}"
+        );
+        assert!(dbg_act.contains("<redacted>"));
+
+        // Verify bounded memory eviction for revoked/expired runs in SelftestRunRegistry.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let now = now_utc_ms();
+        let store = patmat_store::Store::open(&state_dir, now).unwrap();
+        let paths = crate::paths::RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("patmat.sock"),
+            state_dir,
+            runtime_dir,
+            uid: unsafe { libc::geteuid() },
+            test_mode: true,
+        };
+        let exec_env = patmat_host::process::HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: None,
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let state = DaemonState::new("d_evict".into(), now, paths, store, exec_env);
+        let peer_creds = PeerCreds {
+            uid: state.paths.uid,
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+        let verified_peer = auth::verify_selftest_peer(&state, peer_creds).unwrap();
+        let mut reg = auth::SelftestRunRegistry::default();
+
+        // Create and revoke 50 sequential runs -> hard cap (32) keeps registry bounded.
+        for i in 0..50usize {
+            let rid = format!("st_evict_cap_{i:03}");
+            reg.begin_run(
+                &state,
+                verified_peer.clone(),
+                SelftestRunBeginRequest {
+                    run_id: rid.clone(),
+                    allowed_hosts: vec![HostKind::Herdr],
+                    allowed_ops: vec![SelftestOp::DshAudit],
+                    workspace_root: None,
+                    allow_existing_auth: false,
+                    ttl_secs: Some(60),
+                    ttl_ms: None,
+                },
+            )
+            .unwrap();
+            let _ = reg.revoke_run(&rid);
+        }
+        assert!(
+            reg.tracked_run_count() <= 32,
+            "revoked run registry must remain bounded, found {}",
+            reg.tracked_run_count()
+        );
+
+        // Advancing time beyond the 5-minute retention window evicts all revoked tombstones.
+        let future_ms = now_utc_ms() + 10 * 60 * 1000;
+        let _ = reg.collect_inactive_run_bindings(future_ms);
+        assert_eq!(
+            reg.tracked_run_count(),
+            0,
+            "expired/stale revoked runs must be evicted after retention window"
+        );
     }
 }
