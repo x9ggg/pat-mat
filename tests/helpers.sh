@@ -3,6 +3,8 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+# Used by test scripts sourcing this file.
+# shellcheck disable=SC2034
 PATMAT="$REPO_ROOT/scripts/patmat"
 if [ -z "${PATMAT_BIN:-}" ] && [ -x "$REPO_ROOT/target/debug/patmat-rs" ]; then
   export PATMAT_BIN="$REPO_ROOT/target/debug/patmat-rs"

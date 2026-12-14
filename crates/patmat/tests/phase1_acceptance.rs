@@ -142,7 +142,7 @@ impl AcceptanceSandbox {
                         .parent()
                         .map(|p| p.display().to_string())
                 })
-                && !dirs.contains(&dir)
+                .filter(|dir| !dirs.contains(dir))
             {
                 dirs.push(dir);
             }

@@ -395,8 +395,8 @@ test_hc_codex_terminals_are_isolated() {
 test_mcp_outside_a_host_offers_and_delivers_nothing() {
   install_mock_herdr
   install_mock_hc
-  local env_out=(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=0 HERDR_PANE_ID= HC_TERMINAL_ID= CODEX_THREAD_ID=)
-  local out
+  local env_out out
+  env_out=(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=0 HERDR_PANE_ID= HC_TERMINAL_ID= CODEX_THREAD_ID=)
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | env "${env_out[@]}" "$PATMAT" mcp)
   assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "no collaboration tools outside a host"
   # A client that calls a tool anyway gets an error and nothing is sent anywhere.

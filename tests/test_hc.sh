@@ -199,6 +199,7 @@ EOF
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" spawn claude --cwd /tmp --name "子任务" 2>&1) || rc=$?
   assert_eq 9 "$rc" "plain-shell hc terminal must be rejected on spawn (Q12)"
+  assert_contains "$out" "identity_unverified"
 
   # Positive test (board #43 Q2): transient bash wrapper WITH verified agent program (kimi) + real live ancestor PID + incarnation succeeds
   local my_pid=$$
@@ -288,12 +289,14 @@ EOF
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" card --role "nope" 2>&1) || rc=$?
   assert_eq 9 "$rc" "hc card without incarnation must fail with exit 9"
+  assert_contains "$out" "identity_unverified"
   assert_eq 0 "$(grep -c '^label ' "$MOCK_STATE/log" || true)"
 
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" tell api <<<'nope' 2>&1) || rc=$?
   assert_eq 9 "$rc" "hc tell without incarnation must fail with exit 9"
+  assert_contains "$out" "identity_unverified"
   assert_eq 0 "$(grep -c '^send ' "$MOCK_STATE/log" || true)"
 
   # R1 safety on migrated tell: kimi-dev (reported=false) must get exit 12 & ZERO hc send
@@ -303,6 +306,7 @@ EOF
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
     "$PATMAT" tell kimi-dev <<<'must not send' 2>&1) || rc=$?
   assert_eq 12 "$rc" "tell to non-reporting kimi-dev must fail with exit 12 (capability_unverified)"
+  assert_contains "$out" "capability_unverified"
   assert_eq 0 "$(grep -c '^send ' "$MOCK_STATE/log" || true)"
 }
 
