@@ -13,11 +13,13 @@ use patmat_core::VERSION;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
+use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::roster::render_who_lines;
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, ReplyArgs, ReplyResult,
-    RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
+    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, PresetsParams, PresetsResult,
+    ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs,
+    WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -113,7 +115,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -129,6 +131,7 @@ pub fn run(args: &[String]) -> i32 {
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
+        "presets" => run_presets(&args[1..]),
         "manage" => crate::manage::run_manage(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
         "doctor" => run_doctor_cli(&args[1..]),
@@ -267,6 +270,170 @@ fn run_doctor_cli(args: &[String]) -> i32 {
     report.exit_code()
 }
 
+pub(crate) fn call_presets(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    scope: PresetScopeFilter,
+    validate: bool,
+) -> Result<PresetsResult, PatmatError> {
+    let caller = collect_caller_claims(thread_override).ok();
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::PRESETS_V1, "presets")?;
+    let params = PresetsParams {
+        caller,
+        scope,
+        validate,
+    };
+    client.call("presets", &params)
+}
+
+fn parse_cli_presets(args: &[String]) -> Result<(PresetScopeFilter, bool, bool), PatmatError> {
+    let mut scope: Option<PresetScopeFilter> = None;
+    let mut validate = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if cur == "--json" {
+            as_json = true;
+            i += 1;
+        } else if cur == "--validate" {
+            validate = true;
+            i += 1;
+        } else if cur == "--scope" {
+            let val = need_nonempty_val("--scope", args.get(i + 1))?;
+            if scope.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    "presets: duplicate --scope option",
+                ));
+            }
+            let Some(parsed) = PresetScopeFilter::parse(&val) else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("presets: invalid --scope '{val}' (expected main, sub, or all)"),
+                )
+                .with_stage("input"));
+            };
+            scope = Some(parsed);
+            i += 2;
+        } else if let Some(val) = cur.strip_prefix("--scope=") {
+            if val.is_empty() {
+                return Err(PatmatError::new(ErrorCode::Usage, "--scope needs a value"));
+            }
+            if scope.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    "presets: duplicate --scope option",
+                ));
+            }
+            let Some(parsed) = PresetScopeFilter::parse(val) else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("presets: invalid --scope '{val}' (expected main, sub, or all)"),
+                )
+                .with_stage("input"));
+            };
+            scope = Some(parsed);
+            i += 1;
+        } else {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!(
+                    "presets: unknown argument {cur} (usage: patmat presets [--scope main|sub|all] [--validate] [--json])"
+                ),
+            ));
+        }
+    }
+    Ok((scope.unwrap_or_default(), validate, as_json))
+}
+
+fn run_presets(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (scope, validate, as_json) = match parse_cli_presets(args) {
+        Ok(v) => v,
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+
+    match call_presets(ClientKind::Cli, None, scope, validate) {
+        Ok(res) => {
+            if res.valid {
+                if as_json {
+                    let doc = json!({
+                        "ok": true,
+                        "data": res,
+                        "warnings": res.warnings,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!(
+                        "{}",
+                        render_presets_text(
+                            &res.config_path,
+                            res.config_exists,
+                            res.valid,
+                            res.scope,
+                            res.active_host,
+                            &res.presets,
+                            &res.clients,
+                            &res.issues,
+                            validate,
+                        )
+                    );
+                }
+                0
+            } else {
+                let err = res
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("Invalid config {}", res.config_path),
+                        )
+                        .with_stage("config")
+                        .with_recovery(ErrorRecovery::NeedsUser)
+                        .with_retry_safe(false)
+                    })
+                    .normalized();
+                if as_json {
+                    let doc = json!({
+                        "ok": false,
+                        "data": res,
+                        "error": err,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!(
+                        "{}",
+                        render_presets_text(
+                            &res.config_path,
+                            res.config_exists,
+                            res.valid,
+                            res.scope,
+                            res.active_host,
+                            &res.presets,
+                            &res.clients,
+                            &res.issues,
+                            validate,
+                        )
+                    );
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
 pub(crate) fn call_spawn(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -275,6 +442,9 @@ pub(crate) fn call_spawn(
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
     let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    if args.preset.is_some() {
+        client.require_capability(capability::PRESETS_V1, "spawn --preset")?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -340,29 +510,44 @@ pub(crate) fn call_dismiss(
 }
 
 fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode), PatmatError> {
+    const SPAWN_USAGE: &str = "usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]";
     if args.is_empty() {
-        return Err(PatmatError::new(
-            ErrorCode::Usage,
-            "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]",
-        ));
+        return Err(PatmatError::new(ErrorCode::Usage, SPAWN_USAGE));
     }
-    let kind = args[0].clone();
-    if kind.is_empty() || kind.starts_with('-') {
-        return Err(PatmatError::new(
-            ErrorCode::Usage,
-            "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]",
-        ));
-    }
-    let mut spec = SpawnArgs {
-        kind,
-        ..SpawnArgs::default()
-    };
+    let mut spec = SpawnArgs::default();
+    let mut kind_seen = false;
     let mut as_json = false;
     let mut body_only = false;
     let mut wait_seconds: Option<u64> = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let cur = args[i].as_str();
+        match cur {
+            "--preset" => {
+                let val = need_nonempty_val("--preset", args.get(i + 1))?;
+                if spec.preset.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --preset option",
+                    ));
+                }
+                spec.preset = Some(val);
+                i += 2;
+            }
+            _ if cur.starts_with("--preset=") => {
+                let val = &cur["--preset=".len()..];
+                if val.is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--preset needs a value"));
+                }
+                if spec.preset.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --preset option",
+                    ));
+                }
+                spec.preset = Some(val.to_string());
+                i += 1;
+            }
             "--full-name" => {
                 let val = need_nonempty_val("--full-name", args.get(i + 1))?;
                 spec.full_name = Some(val);
@@ -408,13 +593,27 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode)
                 spec.args = args[i + 1..].to_vec();
                 break;
             }
-            other => {
+            other if other.starts_with('-') => {
                 return Err(PatmatError::new(
                     ErrorCode::Usage,
                     format!("spawn: unknown argument {other}"),
                 ));
             }
+            pos => {
+                if pos.is_empty() || kind_seen {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("spawn: unexpected positional argument {pos}"),
+                    ));
+                }
+                spec.kind = pos.to_string();
+                kind_seen = true;
+                i += 1;
+            }
         }
+    }
+    if spec.kind.is_empty() && spec.preset.is_none() {
+        return Err(PatmatError::new(ErrorCode::Usage, SPAWN_USAGE));
     }
     let mode = ResultOutputMode::from_flags(as_json, body_only)?;
     let wait_secs = wait_seconds.unwrap_or(0);
@@ -451,10 +650,13 @@ fn run_spawn(args: &[String]) -> i32 {
         return match call_spawn(ClientKind::Cli, None, spec) {
             Ok(res) => {
                 if mode.is_json() {
-                    let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
                     println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 } else {
                     println!("{}", res.message);
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
                 }
                 0
             }
@@ -489,6 +691,12 @@ fn run_spawn(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
+    if spec.preset.is_some() {
+        if let Err(err) = client.require_capability(capability::PRESETS_V1, "spawn --preset") {
+            print_daemon_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    }
     if let Err(err) = client.require_capability(capability::SPAWN_INITIAL_PROMPT, "spawn --wait") {
         print_daemon_err(&err, mode.is_json());
         return err.exit_code;
@@ -2187,5 +2395,57 @@ mod tests {
         let (body, notice) = resolve_body_only_result(&refusal).unwrap();
         assert_eq!(body, "Cannot touch prod DB");
         assert!(notice.as_deref().unwrap().contains("refusal"));
+    }
+
+    #[test]
+    fn parse_cli_presets_and_spawn_preset_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // `presets` flag combinations
+        let (sc, val, js) = parse_cli_presets(&s(&[])).unwrap();
+        assert_eq!((sc, val, js), (PresetScopeFilter::All, false, false));
+
+        let (sc, val, js) =
+            parse_cli_presets(&s(&["--scope", "sub", "--validate", "--json"])).unwrap();
+        assert_eq!((sc, val, js), (PresetScopeFilter::Sub, true, true));
+
+        let (sc, _, _) = parse_cli_presets(&s(&["--scope=main"])).unwrap();
+        assert_eq!(sc, PresetScopeFilter::Main);
+
+        assert_eq!(
+            parse_cli_presets(&s(&["--scope", "bogus"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_cli_presets(&s(&["--scope", "sub", "--scope", "main"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Usage
+        );
+
+        // `spawn --preset` works without `<kind>`, with `<kind>` before/after `--preset`, and with `--`
+        let (spec, _, _) = parse_cli_spawn(&s(&["--preset", "review", "--", "-m", "o3"])).unwrap();
+        assert_eq!(spec.kind, "");
+        assert_eq!(spec.preset.as_deref(), Some("review"));
+        assert_eq!(spec.args, vec!["-m", "o3"]);
+
+        let (spec, _, _) =
+            parse_cli_spawn(&s(&["claude", "--preset=review", "--role", "audit"])).unwrap();
+        assert_eq!(spec.kind, "claude");
+        assert_eq!(spec.preset.as_deref(), Some("review"));
+        assert_eq!(spec.role.as_deref(), Some("audit"));
+
+        assert_eq!(
+            parse_cli_spawn(&s(&["--preset", "review", "--preset", "implement"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Usage
+        );
+        assert_eq!(
+            parse_cli_spawn(&s(&["--role", "orphan"])).unwrap_err().code,
+            ErrorCode::Usage
+        );
     }
 }

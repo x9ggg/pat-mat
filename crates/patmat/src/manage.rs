@@ -4598,6 +4598,7 @@ mod tests {
             log_dir: state_dir.join("logs"),
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
+            config_dir: root.join("config"),
             socket_path: runtime_dir.join("patmatd.sock"),
             state_dir,
             runtime_dir,

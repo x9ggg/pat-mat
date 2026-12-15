@@ -118,17 +118,25 @@ pub fn candidate_spawn_names(base: &str, explicit: bool) -> Vec<String> {
     out
 }
 
-/// Build the exact CLI argument vector passed to the spawned agent binary (rulings Q24):
-/// - Codex on both hosts: prepend `-c check_for_update_on_startup=false`
-/// - Codex on `hc`: additionally prepend `--no-daemon` ahead of `-c ...`
+/// Build the exact CLI argument vector passed to the spawned agent binary (rulings Q24 & #23):
+/// - Codex on both hosts: prepend `-c check_for_update_on_startup=false` (unless already supplied)
+/// - Codex on `hc`: additionally prepend `--no-daemon` ahead of `-c ...` (unless already supplied)
 pub fn build_spawn_cli_args(host: HostKind, kind: &str, extra: &[String]) -> Vec<String> {
     let mut args = Vec::with_capacity(extra.len() + 3);
     if kind == "codex" {
-        if host == HostKind::Hc {
+        if host == HostKind::Hc && !extra.iter().any(|a| a == "--no-daemon") {
             args.push("--no-daemon".to_string());
         }
-        args.push("-c".to_string());
-        args.push("check_for_update_on_startup=false".to_string());
+        let has_update_cfg = extra.windows(2).any(|w| {
+            (w[0] == "-c" || w[0] == "--config") && w[1] == "check_for_update_on_startup=false"
+        }) || extra.iter().any(|a| {
+            a == "-c=check_for_update_on_startup=false"
+                || a == "--config=check_for_update_on_startup=false"
+        });
+        if !has_update_cfg {
+            args.push("-c".to_string());
+            args.push("check_for_update_on_startup=false".to_string());
+        }
     }
     args.extend(extra.iter().cloned());
     args

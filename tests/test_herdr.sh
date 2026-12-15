@@ -286,27 +286,27 @@ test_spawn_and_dismiss_herdr() {
 
   local out rc=0
   # Unsupported kind rejected with Q20 exit 2 (`unsupported_kind`)
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn sh -- -c "echo hi" 2>&1) || rc=$?
   assert_eq 2 "$rc" "unsupported kind should exit 2 (Q20)"
   assert_contains "$out" "Unsupported agent kind"
 
   # dsh remains disabled per Q25 (`client_unsupported`, exit 12)
   rc=0
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn dsh --cwd /tmp 2>&1) || rc=$?
   assert_eq 12 "$rc" "dsh spawn must exit 12 (client_unsupported, Q25)"
   assert_contains "$out" "client_unsupported"
 
   # Alias normalization + name collision fallback
   printf 'name_taken_once\n' >"$MOCK_STATE/start_mode"
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn antigravity --cwd /tmp --name "助手" --role "review")
   assert_contains "$out" "Started sub-agent web-agy-2 (agy,"
 
   # Codex spawn skips the interactive startup update prompt while preserving caller args;
   # existing pre-seeded `web-codex` collides so auto-naming picks `web-codex-2`
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" spawn codex --cwd /tmp --name "审查" -- -m gpt-6.2-astra)
   assert_contains "$out" "Started sub-agent web-codex-2 (codex,"
   assert_contains "$(cat "$MOCK_STATE/log")" "agent start web-codex-2 --kind codex --pane w1:p100 -- -c check_for_update_on_startup=false -m gpt-6.2-astra"
@@ -314,19 +314,19 @@ test_spawn_and_dismiss_herdr() {
   # Q24: pre-seeded label-only `web-codex` (tokens.parent=w1:p1 without daemon creation record)
   # MUST NOT authorize dismiss, even with --force!
   rc=0
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" dismiss --force web-codex 2>&1) || rc=$?
   assert_eq 9 "$rc" "label-only parent must be rejected with exit 9 (not_parent, Q24)"
   assert_contains "$out" "not_parent"
 
   # Dismiss flag order (--force before name) works; unknown flag fails with Q20 exit 2
   rc=0
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" dismiss web-codex-2 --typo 2>&1) || rc=$?
   assert_eq 2 "$rc" "unknown dismiss flag should exit 2 (Q20 usage)"
   assert_contains "$out" "unknown argument --typo"
 
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
     "$PATMAT" dismiss --force web-codex-2)
   assert_contains "$out" "Closed sub-agent web-codex-2 (tab tab-new-2)"
 }

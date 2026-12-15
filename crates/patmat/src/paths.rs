@@ -7,15 +7,190 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::config::CONFIG_FILE_NAME;
+use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
+
+/// Maximum size accepted when reading `~/.config/patmat/config.toml` (1 MiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576;
 
 /// Maximum Darwin `sun_path` encoded byte length before the terminating NUL (rulings Q6).
 pub const MAX_SUN_PATH_BYTES: usize = 103;
+
+/// Resolved user configuration locations (`~/.config/patmat/config.toml` in production, strictly
+/// isolated from `~/.local/state/patmat/` and isolated under `PATMAT_CONFIG_DIR` or sandbox
+/// `state_dir/config` in `test-support` `PATMAT_TEST_MODE=1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigPaths {
+    pub config_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub test_mode: bool,
+    pub uid: u32,
+}
+
+impl ConfigPaths {
+    /// Resolve user config paths, enforcing `PATMAT_TEST_MODE=1` isolation so tests NEVER read
+    /// the real `~/.config/patmat/config.toml`.
+    pub fn resolve() -> Result<Self, PatmatError> {
+        let uid = effective_uid();
+        let prod_config = production_config_dir(uid)?;
+
+        #[cfg(feature = "test-support")]
+        if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+            let prod_state = production_state_dir(uid)?;
+            let config_dir = if let Ok(raw) = std::env::var("PATMAT_CONFIG_DIR") {
+                if raw.is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "PATMAT_CONFIG_DIR must not be empty when set under PATMAT_TEST_MODE=1",
+                    ));
+                }
+                validate_test_config_dir(Path::new(&raw), &prod_config, &prod_state)?
+            } else if let Ok(state_raw) = std::env::var("PATMAT_STATE_DIR") {
+                let state_dir = normalize_tmp_path(Path::new(&state_raw));
+                let canon_state =
+                    fs::canonicalize(&state_dir).unwrap_or_else(|_| state_dir.clone());
+                let canon_prod_state =
+                    fs::canonicalize(&prod_state).unwrap_or_else(|_| prod_state.clone());
+                if !state_dir.is_absolute()
+                    || state_dir == prod_state
+                    || state_dir.starts_with(&prod_state)
+                    || canon_state == canon_prod_state
+                    || canon_state.starts_with(&canon_prod_state)
+                {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "PATMAT_TEST_MODE=1 requires an isolated absolute PATMAT_STATE_DIR or PATMAT_CONFIG_DIR",
+                    ));
+                }
+                state_dir.join("config")
+            } else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "PATMAT_TEST_MODE=1 requires PATMAT_CONFIG_DIR or PATMAT_STATE_DIR",
+                ));
+            };
+            return Ok(ConfigPaths {
+                config_path: config_dir.join(CONFIG_FILE_NAME),
+                config_dir,
+                test_mode: true,
+                uid,
+            });
+        }
+
+        Ok(ConfigPaths {
+            config_path: prod_config.join(CONFIG_FILE_NAME),
+            config_dir: prod_config,
+            test_mode: false,
+            uid,
+        })
+    }
+}
+
+/// Resolve the active patmat config directory (`~/.config/patmat` in production; isolated in tests).
+#[allow(dead_code)] // Shared configuration path helper for Phase 2 (#21, #23, #31, #33).
+pub fn config_dir() -> Result<PathBuf, PatmatError> {
+    ConfigPaths::resolve().map(|p| p.config_dir)
+}
+
+/// Resolve the active patmat config file path (`~/.config/patmat/config.toml` in production; isolated in tests).
+#[allow(dead_code)] // Shared configuration path helper for Phase 2 (#21, #23, #31, #33).
+pub fn config_path() -> Result<PathBuf, PatmatError> {
+    ConfigPaths::resolve().map(|p| p.config_path)
+}
+
+/// Read `config.toml` read-only without ever creating or modifying the file.
+///
+/// - Returns `Ok(None)` when the file does not exist.
+/// - Follows legitimate user dotfiles symlinks to regular files, while rejecting directories,
+///   FIFOs/devices, oversized files (> 1 MiB), and non-UTF-8 content with actionable `NeedsUser`
+///   errors.
+pub fn read_config_file(path: &Path) -> Result<Option<String>, PatmatError> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("Cannot inspect config file {}: {e}", path.display()),
+            )
+            .with_stage("config")
+            .with_target(path.to_string_lossy().into_owned())
+            .with_recovery(ErrorRecovery::NeedsUser)
+            .with_retry_safe(false)
+            .with_next_step(format!(
+                "Check permissions or broken symlink at {} (original file preserved unchanged).",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("Config path {} is not a regular file.", path.display()),
+        )
+        .with_stage("config")
+        .with_target(path.to_string_lossy().into_owned())
+        .with_recovery(ErrorRecovery::NeedsUser)
+        .with_retry_safe(false)
+        .with_next_step(format!(
+            "Replace {} with a regular UTF-8 TOML file.",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Config file {} is {} bytes, exceeding the {MAX_CONFIG_FILE_BYTES}-byte limit.",
+                path.display(),
+                meta.len()
+            ),
+        )
+        .with_stage("config")
+        .with_target(path.to_string_lossy().into_owned())
+        .with_recovery(ErrorRecovery::NeedsUser)
+        .with_retry_safe(false)
+        .with_next_step(format!(
+            "Trim {} below {MAX_CONFIG_FILE_BYTES} bytes (original file preserved unchanged).",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("Cannot read config file {}: {e}", path.display()),
+        )
+        .with_stage("config")
+        .with_target(path.to_string_lossy().into_owned())
+        .with_recovery(ErrorRecovery::NeedsUser)
+        .with_retry_safe(false)
+        .with_next_step(format!(
+            "Check file permissions on {} and retry.",
+            path.display()
+        ))
+    })?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("Config file {} is not valid UTF-8: {e}", path.display()),
+        )
+        .with_stage("config")
+        .with_target(path.to_string_lossy().into_owned())
+        .with_recovery(ErrorRecovery::NeedsUser)
+        .with_retry_safe(false)
+        .with_next_step(format!(
+            "Save {} as valid UTF-8 TOML (original file preserved unchanged).",
+            path.display()
+        ))
+    })?;
+    Ok(Some(text))
+}
 
 /// Resolved private locations for one user's patmat daemon and clients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimePaths {
     pub state_dir: PathBuf,
+    pub config_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub daemon_lock: PathBuf,
@@ -33,6 +208,7 @@ impl RuntimePaths {
     pub fn resolve() -> Result<Self, PatmatError> {
         let uid = effective_uid();
         let prod_state = production_state_dir(uid)?;
+        let prod_config = production_config_dir(uid)?;
         let prod_runtime = PathBuf::from(format!("/private/tmp/patmat-{uid}"));
 
         #[cfg(feature = "test-support")]
@@ -67,6 +243,12 @@ impl RuntimePaths {
                     "PATMAT_TEST_MODE=1 refuses production state or socket paths",
                 ));
             }
+            let config_dir = match std::env::var("PATMAT_CONFIG_DIR") {
+                Ok(raw) if !raw.is_empty() => {
+                    validate_test_config_dir(Path::new(&raw), &prod_config, &prod_state)?
+                }
+                _ => state_dir.join("config"),
+            };
             validate_sun_path(&socket_path)?;
             let runtime_dir = socket_path
                 .parent()
@@ -84,6 +266,7 @@ impl RuntimePaths {
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
                 state_dir,
+                config_dir,
                 runtime_dir,
                 socket_path,
                 test_mode: true,
@@ -100,11 +283,17 @@ impl RuntimePaths {
             backups_dir: prod_state.join("backups"),
             credentials_dir: prod_state.join("credentials"),
             state_dir: prod_state,
+            config_dir: prod_config,
             runtime_dir: prod_runtime,
             socket_path,
             test_mode: false,
             uid,
         })
+    }
+
+    /// Full path to `config.toml` inside `self.config_dir`.
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join(CONFIG_FILE_NAME)
     }
 
     /// Create and verify `state_dir`, `logs`, `backups`, and `runtime_dir` with mode `0700` and
@@ -328,6 +517,58 @@ pub fn normalize_tmp_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Validate an explicit `PATMAT_CONFIG_DIR` override in `PATMAT_TEST_MODE=1`, refusing
+/// relative paths or any path pointing at the real user `~/.config/patmat` or `~/.local/state/patmat`.
+#[cfg(any(feature = "test-support", test))]
+fn validate_test_config_dir(
+    raw: &Path,
+    prod_config: &Path,
+    prod_state: &Path,
+) -> Result<PathBuf, PatmatError> {
+    let dir = normalize_tmp_path(raw);
+    if !dir.is_absolute() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "PATMAT_CONFIG_DIR must be an absolute path",
+        ));
+    }
+    let canon_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let canon_prod_cfg =
+        fs::canonicalize(prod_config).unwrap_or_else(|_| prod_config.to_path_buf());
+    let canon_prod_state =
+        fs::canonicalize(prod_state).unwrap_or_else(|_| prod_state.to_path_buf());
+    if dir == prod_config
+        || dir.starts_with(prod_config)
+        || canon_dir == canon_prod_cfg
+        || canon_dir.starts_with(&canon_prod_cfg)
+        || dir == prod_state
+        || dir.starts_with(prod_state)
+        || canon_dir == canon_prod_state
+        || canon_dir.starts_with(&canon_prod_state)
+    {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "PATMAT_TEST_MODE=1 refuses production config or state paths",
+        ));
+    }
+    Ok(dir)
+}
+
+/// Resolve production `~/.config/patmat` from the effective UID's passwd entry (falling back
+/// to `$HOME` only if passwd lookup is unavailable). Strictly separated from `~/.local/state/patmat`.
+fn production_config_dir(uid: u32) -> Result<PathBuf, PatmatError> {
+    if let Some(home) = effective_user_home(uid) {
+        return Ok(home.join(".config/patmat"));
+    }
+    let home = std::env::var("HOME").map_err(|_| {
+        PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            "cannot resolve effective user home directory",
+        )
+    })?;
+    Ok(PathBuf::from(home).join(".config/patmat"))
+}
+
 /// Resolve production `~/.local/state/patmat` from the effective UID's passwd entry (falling back
 /// to `$HOME` only if passwd lookup is unavailable).
 fn production_state_dir(uid: u32) -> Result<PathBuf, PatmatError> {
@@ -403,5 +644,75 @@ mod tests {
         assert_eq!(p, PathBuf::from("/private/tmp/pmtest-1/d.sock"));
         #[cfg(not(target_os = "macos"))]
         assert_eq!(p, PathBuf::from("/tmp/pmtest-1/d.sock"));
+    }
+
+    #[test]
+    fn config_path_isolation_rejects_prod_and_reads_utf8_safely() {
+        let uid = effective_uid();
+        let prod_cfg = production_config_dir(uid).unwrap();
+        let prod_state = production_state_dir(uid).unwrap();
+        assert_ne!(
+            prod_cfg, prod_state,
+            "config_dir (~/.config/patmat) must stay separate from state_dir (~/.local/state/patmat)"
+        );
+
+        // Relative path rejected
+        assert_eq!(
+            validate_test_config_dir(Path::new("rel/config"), &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        // Real production ~/.config/patmat rejected
+        assert_eq!(
+            validate_test_config_dir(&prod_cfg, &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_test_config_dir(&prod_cfg.join("nested"), &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        // Real production ~/.local/state/patmat and its subdirectories also rejected
+        assert_eq!(
+            validate_test_config_dir(&prod_state, &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_test_config_dir(&prod_state.join("nested"), &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        let dir = TempDir::new().unwrap();
+        let isolated = validate_test_config_dir(dir.path(), &prod_cfg, &prod_state).unwrap();
+        let cfg_file = isolated.join(CONFIG_FILE_NAME);
+        assert_eq!(read_config_file(&cfg_file).unwrap(), None);
+        assert!(
+            !cfg_file.exists(),
+            "reading absent config.toml must never create it"
+        );
+
+        // Legitimate symlink to a dotfiles file is allowed
+        let real_cfg = dir.path().join("dotfiles-patmat.toml");
+        fs::write(&real_cfg, "[presets.fast]\nkind = \"codex\"\n").unwrap();
+        symlink(&real_cfg, &cfg_file).unwrap();
+        let content = read_config_file(&cfg_file).unwrap().unwrap();
+        assert!(content.contains("[presets.fast]"));
+
+        // Non-UTF-8 file fails cleanly without mutating the file
+        let bad_utf8 = dir.path().join("bad.toml");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        let err = read_config_file(&bad_utf8).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(err.recovery, ErrorRecovery::NeedsUser);
+        assert!(!err.retry_safe);
+        assert_eq!(fs::read(&bad_utf8).unwrap(), vec![0xff, 0xfe, 0x00]);
     }
 }

@@ -69,14 +69,16 @@ test_mcp_tools_list_env_gating() {
   assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
 
-  # Inside herdr with HERDR_PANE_ID: 9 tools (baseline 7 + doctor + get_result), who has json, doctor has no_start, get_result has id/operation_id/wait_seconds
+  # Inside herdr with HERDR_PANE_ID: 10 tools (Phase 1 9 tools + list_presets), who has json, doctor has no_start, get_result has id/operation_id/wait_seconds, list_presets has scope/validate
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 9 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 10 "$(jq '.result.tools | length' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="doctor") | .inputSchema.properties.no_start.type' <<<"$out")"
   assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="ask") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
   assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="get_result") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
+  assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="list_presets") | .inputSchema.properties.scope.type' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="list_presets") | .inputSchema.properties.validate.type' <<<"$out")"
 }
 
 test_mcp_who_json_and_sigpipe_safety() {
