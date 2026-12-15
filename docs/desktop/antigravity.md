@@ -11,13 +11,13 @@
 
 ## 1. 已验证的应用身份与启动链
 
-通过只读检查本机 `/Applications/Antigravity.app`（`2.40.0`）得到的产品身份与 MCP 启动链如下：
+通过只读检查与实机验证本机 `/Applications/Antigravity.app`（`2.40.0` / `2.41.1`）得到的产品身份与 MCP 启动链如下：
 
 | 项目 | 实测值 |
 |---|---|
 | 客户端 ID | `antigravity-desktop` |
 | 主应用路径 | `/Applications/Antigravity.app` |
-| 主应用版本 | `2.40.0` |
+| 主应用版本 | `2.40.0`（Phase C / `5ef039c`）、`2.41.1`（`8dd8ab2`） |
 | Bundle ID / Signing ID | `com.google.antigravity` |
 | Apple Developer Team ID | `EQHXZ8M8AV`（`Developer ID Application: Google LLC (EQHXZ8M8AV)`） |
 | 主应用可执行文件 | `Contents/MacOS/Antigravity` |

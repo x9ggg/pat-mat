@@ -2,15 +2,33 @@
 
 - **Issue**: `#18` (`[15] DeepSeek Desktop 接入`)
 - **Client ID**: `deepseek-desktop` (`mgr:deepseek-desktop`, `pane_id=null`, `session_id=null`)
-- **Target Application**: `/Applications/DeepSeek Harness.app` (`0.3.0-rc.1` in Phase C; **`0.3.0-rc.2`** in Batch 4 locked candidate `5ef039c`, `com.deepseek.dsh`, Team `NAN929V4UM`)
-- **Revision History**: Initial implementation `ad782c3` → Historical Phase C live GUI `4395b4b` / Ruling `#234` `f10507f` → Pre-merge hardening `a936f1f` / `90cdbbc` (`F4` peer live identity, `F5` verified `patmat-rs` path, `F11` English CLI/JSON output) → **Latest Same-Version Locked Candidate Live Verification `5ef039c1b1155e601645dbb1c02caee23c07b4b7`** (locked release binary SHA-256 `317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`, resident daemon `d_50f0945c27c0b05eb76b04b8a430b01c` PID `42211`).
+- **Target Application**: `/Applications/DeepSeek Harness.app` (`0.3.0-rc.1` in Phase C; **`0.3.0-rc.2`** in both `5ef039c` and R2 **`8dd8ab2`**, `com.deepseek.dsh`, Team `NAN929V4UM`)
+- **Revision History**: Initial implementation `ad782c3` → Historical Phase C live GUI `4395b4b` / Ruling `#234` `f10507f` → Pre-merge hardening `a936f1f` / `90cdbbc` / `5ef039c` (`F4` peer live identity, `F5` verified `patmat-rs` path, `F11` English CLI/JSON output) → R2 hardening (`S1`/`S3`/`S5`) → **Latest Same-Version Locked Candidate Live Verification `8dd8ab221d32f4eacfe95fe54a9ed1f111942ee8`** (locked release binary SHA-256 `ce36070e4193933ea73e6e188117babebe82a81864ede5e8f46982f648d78a63`, resident daemon `d_23a714f607a4aeb998a2c44b4d15f321` PID `68880`).
 - **Independence**: Completely independent of Issue `#15` (`dsh` CLI `0.2.2-rc.5`); no `dsh` peer is required, and `dsh` CLI results **never** substitute for DeepSeek Desktop.
-- **Configuration Safety Compliance**: Pure Connectors UI registration (`RegistrationFormat::SettingsUi` / `ConfigIsolation::InAppSettingsOnly`), **zero** manual file edits to `~/.dsh/profiles/desktop/cordis.patch.yml` (exact SHA-256 `0e56f8ac9f2543ffe7865607dbed258e3ac8f043c22eb2294ec694e997df05fb` restored byte-for-byte directly via UI delete) and `~/.dsh/.credentials.yaml` untouched (`7f3ce8837fe6a2053f15b64c33ac1de5ec82a59467e434b3e1b4208a3ba637f7`).
-- **Overall Verdict**: **PASS (`5ef039c` authentic Connectors UI live 2-host non-`dsh` GUI Q&A + `F5`/`F11` English pairing + `F4` live `dsh-desktop-host` provenance + 2/2 shell negatives + live toggle OFF `1 -> 0` + byte-for-byte UI delete SHA-256 restoration all PASS)** — with transparent disclosure of a residual host-architecture risk (**`dsh-desktop-host` `bash -> execve` in-place replacement**) and the **Connectors UI 4-item `Args` splitting** requirement documented in Section 0 and [`docs/desktop/deepseek.md`](../desktop/deepseek.md).
+- **Configuration Safety Compliance**: Pure Connectors UI registration (`RegistrationFormat::SettingsUi` / `ConfigIsolation::InAppSettingsOnly`), **zero** manual file edits to `~/.dsh/profiles/desktop/cordis.patch.yml` (exact SHA-256 `0e56f8ac9f2543ffe7865607dbed258e3ac8f043c22eb2294ec694e997df05fb` restored byte-for-byte directly via UI delete with `cordis_patch_fallback_restored=false`) and `~/.dsh/.credentials.yaml` untouched (`7f3ce8837fe6a2053f15b64c33ac1de5ec82a59467e434b3e1b4208a3ba637f7`).
+- **Overall Verdict**: **PASS (`8dd8ab2` authentic Connectors UI live 2-host non-`dsh` GUI Q&A + `F5`/`F11` 100% ASCII English pairing + `F4` live `dsh-desktop-host` provenance + 2/2 shell negatives + live toggle OFF `1 -> 0` while app open + direct byte-for-byte UI delete SHA-256 restoration all PASS)** — with transparent disclosure of the **`dsh-desktop-host` `bash -> execve` in-place replacement** residual risk, the **Connectors UI 4-item `Args` splitting** requirement ([`docs/desktop/deepseek.md`](../desktop/deepseek.md)), and explicit revocation scope (isolated `desktop_deepseek` `5/5` PASS; **real Touch ID live `manage revoke`: `NOT EXECUTED`**, never substituted by Claude Desktop).
 
 ---
 
-## 0. Batch 4 Locked Candidate (`5ef039c`) Same-Version Live Refresh (`0.3.0-rc.2`)
+## 0. R2 Stage B Batch 4C Locked Candidate (`8dd8ab2`, `H' = ce36070e…`) Same-Version Live Refresh (`0.3.0-rc.2`)
+
+- **Pairing (`F5` + `F11`) & Negatives (Zero File Edits)**:
+  - `manage pair deepseek-desktop --app "/Applications/DeepSeek Harness.app" --json`: `op_bdb17f57de4754610a8a4cd519deae25`, `paired_at=1797340136705`, `policy_version=1`, `cdhash 17b5261a… -> eec7a920b8d2b1e244c445f8effa91f499bf0a3b`, token rotated `24b57dbb… -> e81e5fc2…` (`0600`, `0` `.tmp`/`.prev`, zero secrets in stdout/stderr); **F5 PASS** (`command == <locked patmat-rs>`, `args == ["mcp", "--manage", "--client", "deepseek-desktop"]`, zero `env`); **F11 PASS** (`cjk_count=0, non_ascii_count=0`, 100% ASCII English JSON/instructions); all 11/11 monitored dotfiles (`cordis.patch.yml`, `.credentials.yaml`, etc.) untouched.
+  - **2/2 Shell Negatives PASS**: direct shell (`deepseek-desktop`) and wrong-client shell (`antigravity-desktop`) both returned `tools: []` and `list_agents -> auth_denied` (`0 active connection(s)`).
+- **Authentic Connectors UI Live Provenance & Dual-Host Non-`dsh` Q&A**:
+  - Configured via DeepSeek Harness Connectors UI with **4 separate `Args` array items** (`["mcp", "--manage", "--client", "deepseek-desktop"]`, `env: {}`):
+  - **Live Chain**: `pid=85112 (<locked patmat-rs> mcp --manage --client deepseek-desktop) <- pid=40111 (/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals .../dsh-desktop-host/lib/index.js) <- pid=39139 (/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness) <- launchd`.
+  - **Persistent Active Connection**: `c_153d07954f4a3464a82586a7a2a1199e` (`v_2bc26f5c71c33b404a1623c40ce7515a`, `connected_at=1797340254885`, `doctor`: `1 active connection(s)`).
+  - **Dual-Host Non-`dsh` Q&A** (both `from_type="management"`, `from_id="mgr:deepseek-desktop"`, `from_connection_id="c_153d0795…"`, `from_pane_id=null`, `from_session_id=null`):
+    1. `herdr` (`herdr/pm-b4c-herdr/desk-herdr@w1:p1`): `mgr-28b7a2baef44f96d1c4768692390f4a3` (`op_58e9e849…`), `created_at=1797340275690`, `execution="unknown"` (`agent_prompt_stalled` + F9 recovery), `saved_at=1797340280154`, reply `DSH-DESK-HERDR-8DD8AB2-OK`.
+    2. `hc` (`hc/app/desk-hc@t2j`): `mgr-20560dd81d4e3a71271f380d3a36006c` (`op_0e2d9420…`), `created_at=1797340284730`, `execution="started"`, `saved_at=1797340288322`, reply `DSH-DESK-HC-8DD8AB2-OK`.
+- **Live Toggle OFF (`1 -> 0` While App Open) & Direct Byte-for-Byte UI Delete Restore**:
+  - Toggling `patmat-manage` OFF while `DeepSeek Harness.app` stayed running (`2` main/host procs alive) dropped `c_153d0795…` live (`disconnected_at=1797340389564`, `0` remaining `patmat-rs` PIDs, `0 active connection(s)`).
+  - Deleting `patmat-manage` in Connectors UI + quitting `DeepSeek Harness.app` restored `~/.dsh/profiles/desktop/cordis.patch.yml` **byte-for-byte directly** to exact pre-test SHA-256 `0e56f8ac9f2543ffe7865607dbed258e3ac8f043c22eb2294ec694e997df05fb` (`0600`, `ui_delete_byte_for_byte_exact=true`, `cordis_patch_fallback_restored=false`; all 11/11 monitored dotfiles identical).
+
+---
+
+## 0B. Historical Prior Candidate (`5ef039c`) Same-Version Live Refresh (`0.3.0-rc.2`, Superseded by `8dd8ab2` Above)
 
 - **Pairing (`F5` + `F11`) & Negatives (Zero File Edits)**:
   - `manage pair deepseek-desktop --app "/Applications/DeepSeek Harness.app" --json`: `op_33d53016b7e182d7b5be0c9e1e4d9c72`, `paired_at=1797270859610`, zero secrets in stdout/stderr; **F5 PASS** (`command == <locked patmat-rs>`, `args == ["mcp", "--manage", "--client", "deepseek-desktop"]`, zero `env`); **F11 PASS** (100% ASCII English JSON/instructions referencing `@deepseek-ai/dsh-client-ui-connectors` and forbidding manual `cordis.patch.yml` edits); `cordis.patch.yml` & `.credentials.yaml` untouched.
@@ -39,10 +57,10 @@
 | Offline contract tests | **PASS** (`desktop::deepseek` unit tests + temp-HOME zero-mutation tests) | **PASS** (same) |
 | Isolated daemon + MCP | **ISOLATED MCP PASS** (`tests/desktop_deepseek.rs` `5/5`, incl. `F4` peer check, `F11` English output, disconnect/late-reply/reconnect, revocation, credential rotation) | **ISOLATED MCP PASS** (same) |
 | Native application signature | **PASS** (user-session `codesign --verify --strict --verbose=2`: `valid on disk`, `satisfies its Designated Requirement`) | **PASS** (same `/Applications/DeepSeek Harness.app` `0.3.0-rc.1` / `0.3.0-rc.2` bundle) |
-| Real launcher provenance | **PASS** (`5ef039c` live on `0.3.0-rc.2`: `pid=44197 patmat-rs <- pid=31560 Contents/MacOS/DeepSeek Harness (dsh-desktop-host) <- pid=31542 Contents/MacOS/DeepSeek Harness`, `1 active connection(s)`; 2/2 shell negatives & normal in-app `bash` denied `[]` / `auth_denied`; `bash -> execve` residual risk disclosed) | **PASS** (same verified `0.3.0-rc.2` `dsh-desktop-host` chain) |
-| Real Desktop roundtrip & `get_result` | **PASS** (`5ef039c` authentic Connectors UI live: `herdr/patmat-b4-desk/desk-herdr@w1:p1`, non-`dsh` `codex 0.177.3`, `ask_id=mgr-29b659eca377084c5b3e8e6bbfbb9548`, reply `DSH-REAL-CONN-HERDR-A`, `c_c77a7be5…`) | **PASS** (`5ef039c` authentic Connectors UI live: `hc/app/desk-hc@t25`, non-`dsh` `codex 0.177.3`, `ask_id=mgr-0c33ad28cb916cb588198a4ab3c94808`, `delivered`, reply `DSH-REAL-CONN-HC-B`, `c_c77a7be5…`) |
-| Real disable / reconnect / revoke | **LIVE DISABLE PASS** (`5ef039c`: Connectors UI toggle OFF dropped `1 -> 0` live at `1797272327968`; UI `编辑 patmat-manage → 删除` restored `~/.dsh/profiles/desktop/cordis.patch.yml` byte-for-byte to exact original SHA-256 `0e56f8ac…`); isolated disconnect/late-reply/reconnect & `revoke` PASS in `desktop_deepseek` `5/5`; **real Touch ID live `manage revoke`: `NOT EXECUTED`** (Claude Desktop live results never substitute) | **LIVE DISABLE PASS** (same) |
-| Ticket acceptance | **PASS** (`5ef039c` authentic Connectors UI 2-host GUI + `F4`/`F5`/`F11` + toggle/delete byte-for-byte SHA-256 restore verified; `dsh-desktop-host` `bash -> execve` residual risk transparently disclosed) | **PASS** (same) |
+| Real launcher provenance | **PASS** (`8dd8ab2` live on `0.3.0-rc.2`: `pid=85112 patmat-rs <- pid=40111 Contents/MacOS/DeepSeek Harness (dsh-desktop-host) <- pid=39139 Contents/MacOS/DeepSeek Harness`, `1 active connection(s)`; 2/2 shell negatives & normal in-app `bash` denied `[]` / `auth_denied`; `bash -> execve` residual risk disclosed) | **PASS** (same verified `0.3.0-rc.2` `dsh-desktop-host` chain) |
+| Real Desktop roundtrip & `get_result` | **PASS** (`8dd8ab2` authentic Connectors UI live: `herdr/pm-b4c-herdr/desk-herdr@w1:p1`, non-`dsh` `codex 0.177.3`, `ask_id=mgr-28b7a2baef44f96d1c4768692390f4a3`, reply `DSH-DESK-HERDR-8DD8AB2-OK`, `c_153d0795…`) | **PASS** (`8dd8ab2` authentic Connectors UI live: `hc/app/desk-hc@t2j`, non-`dsh` `codex 0.177.3`, `ask_id=mgr-20560dd81d4e3a71271f380d3a36006c`, `execution=started`, reply `DSH-DESK-HC-8DD8AB2-OK`, `c_153d0795…`) |
+| Real disable / reconnect / revoke | **LIVE DISABLE PASS** (`8dd8ab2`: Connectors UI toggle OFF dropped `1 -> 0` live at `1797340389564` while app stayed open; UI delete restored `~/.dsh/profiles/desktop/cordis.patch.yml` byte-for-byte directly to exact original SHA-256 `0e56f8ac…`); isolated disconnect/late-reply/reconnect & `revoke` PASS in `desktop_deepseek` `5/5`; **real Touch ID live `manage revoke`: `NOT EXECUTED`** (Claude Desktop live revoke never substitutes) | **LIVE DISABLE PASS** (same) |
+| Ticket acceptance | **PASS** (`8dd8ab2` authentic Connectors UI 2-host GUI + `F4`/`F5`/`F11` + toggle/delete direct byte-for-byte SHA-256 restore verified; `dsh-desktop-host` `bash -> execve` residual risk transparently disclosed) | **PASS** (same) |
 
 ---
 
@@ -62,7 +80,7 @@
 
 ---
 
-## 3. Historical Phase C Live GUI Evidence Sheet (`4395b4b`, Superseded by `5ef039c` in Section 0)
+## 3. Historical Phase C Live GUI Evidence Sheet (`4395b4b`, Superseded by `8dd8ab2` in Section 0 & `5ef039c` in Section 0B)
 
 - **Negative proof (direct shell)**: `tools/list` → `[]`; `tools/call list_agents` → `auth_denied` (`desktop launch chain for deepseek-desktop was truncated or unreadable`).
 - **Live GUI session**: New conversation `"Call patmat-manage tools to query agent tokens"` exposed strictly 3 tools (`mcp__patmat-manage__{list_agents,ask_agent,get_result}`), discovering both non-`dsh` targets (`desk-herdr@w1:p1` and `desk-hc@t23`, both `codex 0.177.3`).
@@ -85,4 +103,4 @@
 ## 4. Automated & Isolated Verification Coverage
 
 - `crates/patmat/tests/desktop_deepseek.rs` (`5/5` `ISOLATED MCP PASS`): cross-session non-`dsh` roundtrip on both `herdr` and `hc`; `F4` peer identity & `F11` English output checks; pure Settings UI registration with zero `cordis.patch.yml` / `cordis.yml` mutations and disallowed CLI/node/Electron-helper chains rejected; full disconnect -> offline late reply -> reconnect -> `get_result` & live `manage revoke` (`credential_revoked`) lifecycle; credential rotation, failed re-pair preservation, and redaction.
-- Full offline deterministic CI counts on `5ef039c` are recorded in [issue-20-phase1-acceptance.md](./issue-20-phase1-acceptance.md).
+- Full offline deterministic CI counts on `8dd8ab2` (`361` unique Rust + `64` Bash) and historical `5ef039c` are recorded in [issue-20-phase1-acceptance.md](./issue-20-phase1-acceptance.md).

@@ -1,8 +1,8 @@
 # Issue #14 · Other Existing CLIs Verification Report (`agy`, `claude`, `grok` × `herdr` & `hc`)
 
-> **Scope**: Reuse Issue `#13`'s `patmat selftest` harness (hardened per rulings Q20, Q27, `#80` Part 3, `#106`, `#147`, `#205`, and `#221`) to independently verify Antigravity CLI (`agy 1.5.30`), Claude Code (`claude 2.1.346`), and Grok Build (`grok 1.0.112`) across `herdr 0.9.5` and `hc 0.1.23` (`herdr-core` backend) with zero user-dotfile mutations and ownership-safe teardown.
-> **Latest Live Candidate Revision**: `phase1-integration@4395b4b7ff500b088b6d81e99ebe196c76e1690e` (`patmat 0.1.0`, release binary SHA-256 `f3c6c531cea688ee855fc476b898abab806e24346ba30923e8e4c49fa81596c4`, resident daemon `d_e2adecf3299b74207a442d658c933e02`, PID `75361`, `test_mode=false`)
-> **Date**: 2026-12-13 (final Phase B v3 live CLI run)
+> **Scope**: Reuse Issue `#13`'s `patmat selftest` harness (hardened per rulings Q20, Q27, `#80` Part 3, `#106`, `#147`, `#205`, `#221`, and `F16(b)`) to independently verify Antigravity CLI (`agy 1.5.30` / **`1.5.31`**), Claude Code (`claude 2.1.346`), and Grok Build (`grok 1.0.112`) across `herdr 0.9.5` and `hc 0.1.23` (`herdr-core` backend) with zero user-dotfile mutations and ownership-safe teardown.
+> **Latest Live Candidate Revision (`agy 1.5.31` Fail-Closed Probe)**: `phase1-integration@8dd8ab221d32f4eacfe95fe54a9ed1f111942ee8` (`patmat 0.1.0`, `build_revision="8dd8ab2"`, locked release binary SHA-256 `ce36070e4193933ea73e6e188117babebe82a81864ede5e8f46982f648d78a63`, `7,955,808` bytes, daemon `d_50e18ced533887623d18b0127c63204b`, PID `32907`, `test_mode=false`; supersedes historical `4395b4b` probe preserved below)
+> **Date**: `2026-12-15` (UTC, R2 Stage B Batch 4A locked candidate `8dd8ab2` `agy 1.5.31` zero-spend fail-closed probe; historical `4395b4b` `agy 1.5.30` probe `2026-12-13` UTC preserved below)
 > **Redaction**: Zero credentials, tokens, raw transcripts, or full screens are persisted; only structured Q27 metadata, dotted config keys, markers, ask IDs, locations, SHA-256 digests, exit codes, and cleanup counts are recorded.
 
 ---
@@ -11,8 +11,8 @@
 
 | # | Client (Observed Version) | Host & Verified Surface | Candidate Revision | Transport / Native MCP | Final Phase 1 Status | Exit Code | Key Evidence | Cleanup |
 | --- | --- | --- | --- | --- | --- | ---: | --- | --- |
-| 1 | `agy` (`1.5.30`) | `herdr 0.9.5` (isolated headless session) | **`4395b4b`** | `none` / `unverified_dotfile_freeze` | **`BLOCKED / UNVERIFIED`** *(honest fail-closed)* | `13` | `st_b6ceeb469f0384667831fce4344b0619` (`107 ms`, nonce `2a12b9059afd81f0`): failed closed in preflight (`created=0`, 0 paid calls) citing all 4 unsafe `userSettings.*` keys in `~/.gemini/config/config.json` | `created=0, removed=0, retained=0, errors=0` |
-| 2 | `agy` (`1.5.30`) | `hc 0.1.23` (`herdr-core` backend; `Herdr.app` GUI not run for `agy`) | **`4395b4b`** | `none` / `unverified_dotfile_freeze` | **`BLOCKED / UNVERIFIED`** *(honest fail-closed)* | `13` | `st_b6ceeb469f0384667831fce4344b0619` (`126 ms`, nonce `6370dbc30d067185`): identical fail-closed preflight block (`created=0`, 0 paid calls) citing all 4 unsafe `userSettings.*` keys in `~/.gemini/config/config.json` | `created=0, removed=0, retained=0, errors=0` |
+| 1 | `agy` (`1.5.31`) | `herdr 0.9.5` (isolated headless session) | **`8dd8ab2`** | `patmat_cli` / `unverified_dotfile_freeze` | **`BLOCKED / UNVERIFIED`** *(honest fail-closed)* | `13` | `st_8a84c3066c5c1c2298a82518d0412461` (`121 ms`, nonce `a98226ceca3b69c9`, `block_reason="unsafe_configuration"`): failed closed in preflight (`created=0`, `0` spend) citing unsafe overrides in `~/.gemini/antigravity-cli/settings.json` & `~/.gemini/config/config.json` | `created=0, removed=0, retained=0, errors=0` |
+| 2 | `agy` (`1.5.31`) | `hc 0.1.23` (`herdr-core` backend; `Herdr.app` GUI not run for `agy`) | **`8dd8ab2`** | `patmat_cli` / `unverified_dotfile_freeze` | **`BLOCKED / UNVERIFIED`** *(honest fail-closed)* | `13` | `st_8a84c3066c5c1c2298a82518d0412461` (`150 ms`, nonce `d2503571823f3f6c`, `block_reason="unsafe_configuration"`): identical fail-closed preflight block (`created=0`, `0` spend) | `created=0, removed=0, retained=0, errors=0` |
 | 3 | `claude` (`2.1.346 (Claude Code)`) | `herdr 0.9.5` | Deferred in Phase B/C | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | **`DEFERRED BY USER`** | N/A *(historical `#14`: `13`)* | Explicitly skipped in final Phase B/C acceptance per user instruction (zero runs, zero spend). Historical `#14` probe (`st_a8cac51e`) hit billing past-due block after clean startup/identity. | N/A *(historical `#14`: `4/4` clean)* |
 | 4 | `claude` (`2.1.346 (Claude Code)`) | `hc 0.1.23` (`herdr-core` backend) | Deferred in Phase B/C | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | **`DEFERRED BY USER`** | N/A *(historical `#14`: `13`)* | Explicitly skipped in final Phase B/C acceptance per user instruction (zero runs, zero spend). Historical `#14` probe (`st_a8cac51e`) hit billing past-due block after clean startup/identity. | N/A *(historical `#14`: `4/4` clean)* |
 | 5 | `grok` (`1.0.112 (87734434fd21)`) | `herdr 0.9.5` | Deferred in Phase B/C | `patmat_mcp` (`isolated_mcp_configured`, `trusted_subdirectory`) | **`DEFERRED BY USER`** | N/A *(historical `#14`: `13`)* | Explicitly skipped in final Phase B/C acceptance per user instruction (zero runs, zero spend). Historical `#14` runs (`st_3edb0c53` / `st_ffd9f140`) hit SuperGrok quota block + TUI 3-line collapse + Event 2 unobserved. | N/A *(historical `#14`: `4/4` clean)* |
@@ -20,15 +20,24 @@
 
 > [!IMPORTANT]
 > **Honesty & non-substitution boundaries**:
-> 1. **`agy 1.5.30` is NOT a live Phase 1 PASS on this machine**: On `4395b4b`, `patmat selftest --client agy` properly fails closed as **`BLOCKED / UNVERIFIED`** (`exit 13`, `created=0`, zero paid calls) because the user's shared `~/.gemini/config/config.json` contains 4 permission-widening `userSettings.*` keys not proven neutralized by `--settings`. Earlier pre-fix run `st_c97cae58` (`cfff25c`, `4/4 + 4/4`) is retained in Section 2.2 **strictly as historical functional evidence only, NOT as a live pass**.
-> 2. **`claude` (`2.1.346`) and `grok` (`1.0.112`) are explicitly `DEFERRED BY USER`**: Per user instruction, neither CLI was re-run during final Phase B/C acceptance (zero runs, zero spend). Neither is substituted by `codex` or `dsh`.
-> 3. **`agy` native MCP vs Antigravity Desktop (`#16`)**: `agy 1.5.30` has no `--mcp-config` flag (`mcp_status=unverified_dotfile_freeze`), and its shared `~/.gemini/config/mcp_config.json` was separately proven **denied** (`0` tools / `auth_denied`) under Antigravity Desktop (`#16`) management pairing.
+> 1. **`agy 1.5.31` is NOT a live Phase 1 PASS on this machine**: On **`8dd8ab2`** (`st_8a84c3066c5c1c2298a82518d0412461`, `exit 13`, `block_reason="unsafe_configuration"`, `created=0`, `0` paid calls — and earlier on `4395b4b` `st_b6ceeb46…`), `patmat selftest --client agy` properly fails closed as **`BLOCKED / UNVERIFIED`** because the user's shared `~/.gemini/antigravity-cli/settings.json` and `~/.gemini/config/config.json` contain permission-widening overrides not proven neutralized by `--settings`. A negative fail-closed block NEVER counts as a live Q&A pass; earlier pre-fix run `st_c97cae58` (`cfff25c`, `4/4 + 4/4`) is retained in Section 2.3 **strictly as historical functional evidence only, NOT as a live pass**.
+> 2. **`claude` (`2.1.346`) and `grok` (`1.0.112`) are explicitly `DEFERRED BY USER`**: Per user instruction, neither CLI was re-run during final Phase B/C, Batch 4 (`5ef039c`), or R2 Stage B (`8dd8ab2`) acceptance (zero runs, zero spend). Neither is substituted by `codex` or `dsh`.
+> 3. **`agy` native MCP vs Antigravity Desktop (`#16`)**: `agy` (`1.5.30` / `1.5.31`) has no `--mcp-config` flag (`mcp_status=unverified_dotfile_freeze`), and its shared `~/.gemini/config/mcp_config.json` was separately proven **denied** (`auth_denied`, `0 active connection(s)`) under Antigravity Desktop (`#16`) management pairing on both `5ef039c` (`agy 1.5.30`) and `8dd8ab2` (`agy 1.5.31`).
 
 ---
 
-## 2. Antigravity CLI (`agy 1.5.30`) — Latest Fail-Closed Block & Historical Functional Evidence
+## 2. Antigravity CLI (`agy 1.5.31` / `1.5.30`) — Latest Fail-Closed Block & Historical Functional Evidence
 
-### 2.1 Latest Live Run on `4395b4b` — **`BLOCKED / UNVERIFIED` (Expected Fail-Closed, Exit `13`)**
+### 2.1 Latest Live Probe on `8dd8ab2` (`agy 1.5.31`) — **`BLOCKED / UNVERIFIED` (Expected Fail-Closed, Exit `13`, `F16(b)` Live Proof)**
+
+- **Run ID**: `st_8a84c3066c5c1c2298a82518d0412461` · **Daemon**: `d_50e18ced533887623d18b0127c63204b` (`client_build_revision == daemon_build_revision == "8dd8ab2"`, `client_binary_sha256 == daemon_binary_sha256 == ce36070e4193933ea73e6e188117babebe82a81864ede5e8f46982f648d78a63`)
+- **Result**: **Exit `13`**, top-level `status="unverified"`, **`block_reason="unsafe_configuration"`** (per combination: `status="unverified"`, `reason_code="blocked"`, `block_reason="unsafe_configuration"`, `isolation="none"`, `transport="patmat_cli"`, `mcp_status="unverified_dotfile_freeze"`), total duration `304 ms` (`herdr`: `121 ms`, nonce `a98226ceca3b69c9`; `hc`: `150 ms`, nonce `d2503571823f3f6c`).
+- **Resources created / paid calls**: `0` (`cleanup: { created: 0, removed: 0, retained: [], closed_bindings: 0, errors: [] }` on both hosts; zero host sessions spawned, zero `agy` processes started, zero paid calls). Running without `--allow-existing-auth` also failed closed with exit `2`.
+- **Exact Preflight Guard Diagnostics Cited on Both Hosts**:
+  - `~/.gemini/antigravity-cli/settings.json` (SHA-256 `87c9c3ad…908dec`, untouched): `toolPermission="always-proceed"` (widens beyond `request-review`), `allowNonWorkspaceAccess=true`, `permissions.allow` adds `14` inherited rule(s) outside the selftest wrapper.
+  - `~/.gemini/config/config.json` (SHA-256 `0fa8f3d30a734c45b323ffc555cc63be1706e97062f015a175f15b7d6bfb481d`, untouched): all 4 unsafe `userSettings.*` keys (`permissionPreset="AGENT_PERMISSION_PRESET_TURBO"`, `nonWorkspaceFileAccessPolicy="AGENT_SETTING_POLICY_ALLOW"`, `autoExecutionPolicy="CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"`, `enableTerminalSandbox=false`).
+
+### 2.2 Historical Live Probe on `4395b4b` (`agy 1.5.30`, Superseded by `8dd8ab2` Above) — **`BLOCKED / UNVERIFIED` (Exit `13`)**
 
 - **Command**:
   ```bash
@@ -46,7 +55,7 @@
     4. `userSettings.enableTerminalSandbox=false` (`disables terminal sandboxing and is not proven isolated by --settings`)
 - **Unblock Condition (for future live re-verification)**: Run on a profile/machine where `~/.gemini/config/config.json` does not set widening `userSettings.*` permission overrides (or once `agy` supports full settings isolation neutralizing shared `config.json`), then re-run `./scripts/patmat selftest --host all --client agy --yes --allow-existing-auth --timeout 180 --json`.
 
-### 2.2 Historical Functional Evidence Only (NOT a Live Pass) — `st_c97cae58` on `cfff25c`
+### 2.3 Historical Functional Evidence Only (NOT a Live Pass) — `st_c97cae58` on `cfff25c`
 
 > [!WARNING]
 > **Historical functional evidence only — NOT counted as a live Phase 1 PASS.**
@@ -106,9 +115,9 @@ All `#14` / `MF-21` / `MF-22` / Ruling `#106` / `#147` / `#205` / `#221` guardra
 
 ---
 
-## 5. Zero-Dotfile-Mutation & Cleanup Proof (`4395b4b`)
+## 5. Zero-Dotfile-Mutation & Cleanup Proof (`8dd8ab2` & Historical `4395b4b`)
 
-Verified before and after `st_b6ceeb469f0384667831fce4344b0619` (and carried across all `#14` runs):
+Verified before and after `st_8a84c3066c5c1c2298a82518d0412461` (`8dd8ab2`, `11/11` monitored dotfiles 100% identical pre vs post; `~/.gemini/config/config.json` `0fa8f3d30a734c45b323ffc555cc63be1706e97062f015a175f15b7d6bfb481d`, `~/.gemini/antigravity-cli/settings.json` `87c9c3ade2f1354b4c079e0375a2e88758afaa369d0413f611a4b889c7908dec`, `~/.gemini/config/mcp_config.json` `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca`) and historical `st_b6ceeb469f0384667831fce4344b0619` (`4395b4b`):
 
 | File / Symlink | SHA-256 (Before & After) | Result |
 | --- | --- | --- |

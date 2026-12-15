@@ -91,21 +91,23 @@ In Phase 1, `dsh` (`0.2.2-rc.5`) is **not** enabled for ordinary production spaw
 
 `patmat doctor --no-start` passively compares local host and CLI versions against a static tested-version baseline table. A version change emits a non-blocking notice so you can still choose to continue; matching a historical baseline version alone does not prove live round-trip compatibility on your machine.
 
-### Historical Tested Baselines vs. Current Phase 1 Candidate (`5ef039c`)
+### Historical Tested Baselines vs. Current Phase 1 Candidate (`8dd8ab2`)
 
 - **Static tested baselines checked by `patmat doctor`**:
   - Hosts: `herdr 0.9.5`, `hc 0.1.23` (`herdr-core` backend), `Herdr.app 0.1.21` GUI *(legacy pre-daemon README baseline was `herdr 0.9.5` and `Herdr app 0.1.18` / `herdr-core 0.1.22`)*.
   - CLIs with Phase 1 live functional pass: `codex 0.177.3` (ordinary CLI + isolated selftest S1–S4 on `herdr` and `hc`), `dsh 0.2.2-rc.5` (`dsh_acp` controlled ACP selftest only; ordinary `spawn dsh` disabled).
-- **Current Phase 1 locked code candidate (`5ef039c`) live verification scope**:
-  - **Passed live on `5ef039c`**: `codex 0.177.3` dual-host S1–S4 selftest (`8/8`), `dsh 0.2.2-rc.5` ACP dual-host zero-auth probe + S1–S4 (`8/8`, zero pane-input) + isolated `hc` mid-launch cleanup, dual-host `spawn`/`dismiss` (`herdr` pre-turn-1 & turn-1 in-place upgrade; `hc` busy protection), explicit Management CLI (`patmat manage` in plain terminal, `herdr`, `hc` + Touch ID cancel negative), passive `doctor --no-start`, and all **4 Desktop clients × 2 hosts (`8/8` live GUI)**:
-    - Claude Desktop `19.9903.1` (`claude-desktop`, policy v2 `disclaimer`, offline late reply + reconnect + live credential rotation)
-    - Antigravity Desktop `2.40.0` (`antigravity-desktop`, `language_server`, real `agy` CLI denial)
-    - Codex Desktop `26.1209.41427` (`codex-desktop`, **Codex view only**, 2-hop provenance, concurrent reverse-order, real `codex` CLI denial)
-    - DeepSeek Harness Desktop `0.3.0-rc.2` (`deepseek-desktop`, Connectors UI 4-item args, live toggle OFF `1 -> 0` + UI delete restore)
-  - **Historical retained surface**: `Herdr.app 0.1.21` GUI overlay & Chinese cards (`8/8` live checks on `a6cce2f`; `mods/patmat/main.js` unchanged since `a6cce2f`).
+- **Current Phase 1 locked code candidate (`8dd8ab2`, release binary SHA-256 `ce36070e…`) live verification scope**:
+  - **R2 security & reliability hardening closed on `8dd8ab2`**: `S1` credential dir-FD `*at` recovery & `PreparedCredentialRemoval` checks (`Cargo.lock` `+1` line `patmat-store -> "libc"`), `S2`/`P5` isolated `dsh` dir permissions & dual-layer fail-closed `hc` cleanup, `S3` Store mutex self-deadlock & SQLite error-swallowing elimination, `S4` bounded `known_dsh_instances` (`4096`) with atomic RAII reservation, `S5`/`P4` `test-support` commit-fault gating, live `hc 0.1.23` `hc get` PID backfill, independent dual-axis `/code-review` APPROVE (`0` MUST-FIX, `0` SHOULD-FIX), and 9/9 offline CI gates (`361` unique Rust tests + `64` Bash tests, `0` retries). `P3` (`doctor --no-start` `prod_runtime_isolated` for Release install smoke-test isolation) is adjudicated `DEFER` and kept intact.
+  - **Passed live from scratch on `8dd8ab2`**: `codex 0.177.3` dual-host S1–S4 selftest (`8/8`), `dsh 0.2.2-rc.5` ACP dual-host zero-auth probe + S1–S4 (`8/8`, zero pane-input) + isolated `hc` mid-launch cleanup + `hc` status-unavailable fail-closed refusal (`0` `kill`/`rm`/`stop`), dual-host `spawn`/`dismiss` (`herdr` pre-turn-1 & turn-1 in-place upgrade; `hc` busy protection), explicit Management CLI (`patmat manage` in plain terminal, `herdr`, `hc` + Touch ID cancel negative), passive `doctor --no-start` (cold `36` / warm `41` checks), `Herdr.app 0.1.21` native smoke test (Chinese cards, sub-agent `tell`/`ask`/`reply`/`dismiss`), and all **4 Desktop clients × 2 hosts (`8/8` live GUI)**:
+    - Claude Desktop `19.9903.1` (`claude-desktop`, policy v2 `disclaimer`, offline late reply + reconnect, **live F7 credential rotation**, and **live real Touch ID `patmat manage revoke`** + re-pair recovery)
+    - Antigravity Desktop `2.41.1` (`antigravity-desktop`, `language_server`, real `agy 1.5.31` CLI denial, `1 -> 0` closeout; live Touch ID `revoke` `NOT EXECUTED`, isolated `5/5` PASS)
+    - Codex Desktop `26.1212.21740` (`codex-desktop`, **Codex view only**, 2-hop provenance, concurrent reverse-order, real `codex 0.177.3` CLI denial, `1 -> 0` closeout; live Touch ID `revoke` `NOT EXECUTED`, isolated `7/7` PASS)
+    - DeepSeek Harness Desktop `0.3.0-rc.2` (`deepseek-desktop`, Connectors UI 4-item args, live toggle OFF `1 -> 0` + direct byte-for-byte UI delete restore; live Touch ID `revoke` `NOT EXECUTED`, isolated `5/5` PASS)
+  - **Historical retained surface**: `Herdr.app 0.1.21` full GUI overlay & Chinese cards (`8/8` live checks on `a6cce2f`; `mods/patmat/main.js` unchanged since `a6cce2f`, supplemented by the `8dd8ab2` native smoke test above), plus the prior `5ef039c` baseline preserved in the ledger.
 - **Explicit deferrals & non-substitutions** (never counted as current Phase 1 live pass):
-  - **`agy` CLI (`1.5.30`)**: fail-closed `BLOCKED / UNVERIFIED` (exit `13`) under unsafe host `~/.gemini/config/config.json` overrides; safety guard is intentionally kept fail-closed.
+  - **`agy` CLI (`1.5.31`)**: fail-closed `BLOCKED / UNVERIFIED` (exit `13`, `block_reason="unsafe_configuration"`, `created=0`, `0` spend on `8dd8ab2`) under unsafe host `~/.gemini/antigravity-cli/settings.json` and `~/.gemini/config/config.json` overrides; safety guard is intentionally kept fail-closed.
   - **`claude` (`2.1.346`) and `grok` (`1.0.112`) CLIs**: explicitly deferred by user during Phase 1 final acceptance (including concurrent Claude Code CLI sender separation; earlier legacy shell-era tests on `Herdr app 0.1.18` do not substitute for Phase 1 daemon acceptance).
+  - **Live Touch ID `revoke` on `#16`–`#18`**: verified via isolated integration tests (`desktop_*` `24/24`) and proved live end-to-end on `#19` Claude Desktop, but real Touch ID `manage revoke` on Antigravity / Codex / DeepSeek Desktop was **`NOT EXECUTED`** (Claude Desktop’s live revoke never substitutes for them).
   - **ChatGPT Work**: out of scope and never substitutes for Codex Desktop (`ChatGPT.app` Codex view only).
   - **Gemini** and **Kimi**: not yet tested.
 

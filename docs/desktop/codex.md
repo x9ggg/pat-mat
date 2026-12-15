@@ -36,7 +36,7 @@
   - 任何错误 Bundle ID、错误 Team ID、ad-hoc 或未签名进程。
 
 > **为什么 `safe_to_suggest_shared_write` 仍必须保持 `false`（裁决 #234）：**
-> Phase C 已在 `/Applications/ChatGPT.app`（`26.1209.41427`，build `40556`）实机验证了严格双跳链、Codex 视图并发 A/B 倒序问答与独立 `codex` CLI 拒绝；但实机观察到 `ChatGPT.app` 启动即拉起全局 `CodexCLI.app/.../codex app-server`，而 **ChatGPT Work 或其他共享 broker 无法冒用该通道的负例尚未实机验证（`UNVERIFIED`）**。因此代码继续保持 `safe_to_suggest_shared_write = false`，后续获授权补齐 Work/broker 隔离及默认 CLI / `--no-daemon` 负测前不得放开共享写入建议；若证实无法区分来源，运行时也必须拒绝该共享 broker。
+> Phase C、`5ef039c`（`26.1209.41427` build `40556`）与 `8dd8ab2`（`26.1212.21740`）已在 `/Applications/ChatGPT.app` 实机验证了严格双跳链、Codex 视图并发倒序问答与独立 `codex` CLI 拒绝；但实机观察到 `ChatGPT.app` 启动即拉起全局 `CodexCLI.app/.../codex app-server`，而 **ChatGPT Work 或其他共享 broker 无法冒用该通道的负例尚未实机验证（`UNVERIFIED`）**。因此代码继续保持 `safe_to_suggest_shared_write = false`，后续获授权补齐 Work/broker 隔离及默认 CLI / `--no-daemon` 负测前不得放开共享写入建议；若证实无法区分来源，运行时也必须拒绝该共享 broker。
 
 ## 2. 共享配置安全与注册片段（`~/.codex/config.toml`）
 

@@ -91,21 +91,23 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
 
 `patmat doctor --no-start` 会以被动、非阻断方式将本机宿主和 CLI 版本与静态已测版本基线表比对。若版本发生变化会给出提示，但仍保留继续使用的选择；仅版本号匹配本身不等于证明当前机器已完成实机往返。
 
-### 历史已测基线 vs. 当前第一期候选（`5ef039c`）
+### 历史已测基线 vs. 当前第一期候选（`8dd8ab2`）
 
 - **`patmat doctor` 静态已测基线表**：
   - 宿主：`herdr 0.9.5`、`hc 0.1.23`（`herdr-core` 后端）、`Herdr.app 0.1.21` GUI（*第一期守护进程重构前的旧 README 基线为 `herdr 0.9.5` 与 `Herdr app 0.1.18` / `herdr-core 0.1.22`*）。
   - 第一期有实机功能通过记录的 CLI：`codex 0.177.3`（普通 CLI + `herdr`/`hc` 隔离自检 S1–S4）、`dsh 0.2.2-rc.5`（仅限受控 `dsh_acp` ACP 自检；普通 `spawn dsh` 禁用）。
-- **当前第一期锁定代码候选（`5ef039c`）实机验证范围**：
-  - **`5ef039c` 同版本实机通过**：`codex 0.177.3` 双宿主 S1–S4 自检（`8/8`）、`dsh 0.2.2-rc.5` ACP 双宿主零凭据探针 + S1–S4（`8/8`，零窗格写入）+ 隔离 `hc` 半途失败清理、双宿主 `spawn`/`dismiss`（`herdr` 首回合前绑定与首回合原地升级；`hc` 忙碌保护）、显式管理 CLI（普通终端 / `herdr` / `hc` + Touch ID 取消负测）、被动 `doctor --no-start`，以及全部 **4 桌面端 × 2 宿主（`8/8` 真实 GUI）**：
-    - Claude Desktop `19.9903.1`（`claude-desktop`，策略 v2 `disclaimer`、离线迟到回复重连、在线凭据轮换）
-    - Antigravity Desktop `2.40.0`（`antigravity-desktop`，`language_server`、真实 `agy` CLI 拒绝）
-    - Codex Desktop `26.1209.41427`（`codex-desktop`，**仅限 Codex 视图**，双跳 provenance、并发倒序、真实 `codex` CLI 拒绝）
-    - DeepSeek Harness Desktop `0.3.0-rc.2`（`deepseek-desktop`，连接器 UI 四项参数配置、在线开关关闭 `1 -> 0` 与 UI 删除逐字节恢复）
-  - **沿用历史实机面**：`Herdr.app 0.1.21` 浮动名片窗与中文名片（`a6cce2f` 上 `8/8` 实机通过；`mods/patmat/main.js` 自 `a6cce2f` 以来零改动）。
+- **当前第一期锁定代码候选（`8dd8ab2`，发布二进制 SHA-256 `ce36070e…`）实机验证范围**：
+  - **`8dd8ab2` 完成的 R2 安全与可靠性加固**：`S1` 凭据目录 FD `*at` 恢复与 `PreparedCredentialRemoval` 校验（`Cargo.lock` 严格仅增 1 行 `patmat-store -> "libc"`）、`S2`/`P5` 隔离 `dsh` 目录权限与双层 fail-closed `hc` 清理、`S3` Store 互斥锁自死锁与 SQLite 吞错消除、`S4` `known_dsh_instances` 容量上限（`4096`）与原子 RAII 预留、`S5`/`P4` `test-support` 故障注入门控、`hc 0.1.23` 实机 `hc get` PID 回填、独立双轴 `/code-review` APPROVE（`0` MUST-FIX、`0` SHOULD-FIX）及 9/9 离线 CI 门禁一次全绿（`361` 条唯一 Rust 测试 + `64` 条 Bash 契约测试，0 重试）。`P3`（`doctor --no-start` 的 `prod_runtime_isolated` 隔离契约）经架构裁决为 `DEFER` 并原样保留。
+  - **`8dd8ab2` 从零全量同版本实机通过**：`codex 0.177.3` 双宿主 S1–S4 自检（`8/8`）、`dsh 0.2.2-rc.5` ACP 双宿主零凭据探针 + S1–S4（`8/8`，零窗格写入）+ 隔离 `hc` 半途失败清理 + `hc` status 不可用安全拒绝（零 `kill`/`rm`/`stop`）、双宿主 `spawn`/`dismiss`（`herdr` 首回合前绑定与首回合原地升级；`hc` 忙碌保护）、显式管理 CLI（普通终端 / `herdr` / `hc` + Touch ID 取消负测）、被动 `doctor --no-start`（冷启动 `36` 项 / 热启动 `41` 项）、`Herdr.app 0.1.21` 原生轻量烟测（中文名片、子代理 `tell`/`ask`/`reply`/`dismiss`），以及全部 **4 桌面端 × 2 宿主（`8/8` 真实 GUI）**：
+    - Claude Desktop `19.9903.1`（`claude-desktop`，策略 v2 `disclaimer`、离线迟到回复重连、**在线 F7 凭据轮换**，以及**真实 Touch ID `patmat manage revoke`** 端到端撤销与重新配对恢复）
+    - Antigravity Desktop `2.41.1`（`antigravity-desktop`，`language_server`、真实 `agy 1.5.31` CLI 拒绝、`1 -> 0` 收口；真实 Touch ID `revoke` 为 `NOT EXECUTED`，隔离 `5/5` 通过）
+    - Codex Desktop `26.1212.21740`（`codex-desktop`，**仅限 Codex 视图**，双跳 provenance、并发倒序、真实 `codex 0.177.3` CLI 拒绝、`1 -> 0` 收口；真实 Touch ID `revoke` 为 `NOT EXECUTED`，隔离 `7/7` 通过）
+    - DeepSeek Harness Desktop `0.3.0-rc.2`（`deepseek-desktop`，连接器 UI 四项参数配置、在线开关关闭 `1 -> 0` 与 UI 删除逐字节直接还原；真实 Touch ID `revoke` 为 `NOT EXECUTED`，隔离 `5/5` 通过）
+  - **沿用历史实机面**：`Herdr.app 0.1.21` 完整浮动名片窗与中文名片（`a6cce2f` 上 `8/8` 实机通过；`mods/patmat/main.js` 自 `a6cce2f` 以来零改动，并由 `8dd8ab2` 上述原生烟测补充验证），以及总账保留的上一轮 `5ef039c` 历史基线。
 - **明确延期与不可替代项**（均不计入当前第一期实机通过）：
-  - **`agy` CLI（`1.5.30`）**：本机 `~/.gemini/config/config.json` 含不安全配置覆写，自检保持 fail-closed `BLOCKED / UNVERIFIED`（退出码 `13`），不降低安全策略换取通过。
+  - **`agy` CLI（`1.5.31`）**：本机 `~/.gemini/antigravity-cli/settings.json` 与 `~/.gemini/config/config.json` 含不安全配置覆写，`8dd8ab2` 实机探针保持 fail-closed `BLOCKED / UNVERIFIED`（退出码 `13`，`block_reason="unsafe_configuration"`，`created=0`，零费用），不降低安全策略换取通过。
   - **`claude`（`2.1.346`）与 `grok`（`1.0.112`）CLI**：第一期最终验收按用户要求明确延期（含与 Claude Desktop 并发的 Claude Code CLI 发送者分离；旧壳层时代在 `Herdr app 0.1.18` 的历史测试不替代第一期守护进程验收）。
+  - **`#16`–`#18` 真实 Touch ID `revoke`**：4 个桌面端均已通过隔离/离线 `revoke` 集成测试（`desktop_*` `24/24`），且 `#19` Claude Desktop 已通过真实 Touch ID `manage revoke` 端到端实机验证；但 Antigravity / Codex / DeepSeek 桌面端的真实 Touch ID `revoke` 为 **`NOT EXECUTED`**（Claude 实机结果不代验其他三个桌面端）。
   - **ChatGPT Work**：不在本次范围内，且不可冒充 Codex Desktop（仅验收 `ChatGPT.app` 的 Codex 视图）。
   - **Gemini** 与 **Kimi**：尚未实测。
 

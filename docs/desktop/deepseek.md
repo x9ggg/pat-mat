@@ -13,7 +13,7 @@ This guide covers connecting **DeepSeek Harness Desktop** (`/Applications/DeepSe
 | Management client ID | `deepseek-desktop` |
 | Management identity | `mgr:deepseek-desktop` (`pane_id=null`, `session_id=null`) |
 | Application bundle | `/Applications/DeepSeek Harness.app` |
-| Observed versions | `0.3.0-rc.1` (Phase C), `0.3.0-rc.2` (Phase 1 candidate `5ef039c`) |
+| Observed versions | `0.3.0-rc.1` (Phase C), `0.3.0-rc.2` (Phase 1 candidates `5ef039c` & `8dd8ab2`) |
 | `CFBundleIdentifier` / Signing ID | `com.deepseek.dsh` |
 | Apple Developer Team ID | `NAN929V4UM` (`Developer ID Application: Hangzhou DeepSeek Artificial Intelligence Co., Ltd`) |
 | Main executable (anchor) | `Contents/MacOS/DeepSeek Harness` |
