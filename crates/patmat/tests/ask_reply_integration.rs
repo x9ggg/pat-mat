@@ -1576,3 +1576,425 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
         "target pane delivery count must NEVER increase during recovery"
     );
 }
+
+#[test]
+fn s3_ask_and_reply_get_operation_failure_returns_store_failure_with_zero_card_writes_and_zero_deliveries()
+ {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+
+    let count_herdr_card_writes = || -> usize {
+        let Ok(raw) = fs::read_to_string(sb.mock_state.join("herdr.log")) else {
+            return 0;
+        };
+        raw.lines()
+            .filter(|l| l.starts_with("pane report-metadata ") || l.starts_with("agent rename "))
+            .count()
+    };
+
+    // Unclaimed Codex caller (`w1:p1`, missing `name` & `tokens.sid`) and unclaimed Codex
+    // recipient (`w1:p2`, missing `tokens.sid`) on `herdr`: if `get_operation` error were
+    // swallowed as `false`, `project_codex_caller_identity` would immediately write host cards!
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": null, "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/cxweb", "state_change_seq": 1,
+                        "terminal_id": "term_p1",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-cx-web"
+                        },
+                        "tokens": {}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "cxdb", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/cxdb", "state_change_seq": 1,
+                        "terminal_id": "term_p2",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-cx-db"
+                        },
+                        "tokens": {}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Start daemon cleanly before injecting DB query failures (`who` is read-only and auto-starts).
+    let warm = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "warm-up who failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+
+    // Keep one SQLite handle open to inject & restore faults without triggering Store::open checks.
+    let db = Store::open(&sb.state_dir, 0).unwrap();
+
+    // 1. Fresh `ask`: break `operations` table -> `get_operation` fails -> `store_failure` (exit 10),
+    //    ZERO host card writes, ZERO message deliveries!
+    db.connection()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE operations RENAME TO operations_bak;",
+        )
+        .unwrap();
+    let writes_before = count_herdr_card_writes();
+    let delivs_before = sb.deliveries().len();
+    let ask_fail = sb.run_with_stdin(
+        &["ask", "cxdb", "-s", "DB down ask", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("CODEX_THREAD_ID", "uuid-cx-web"),
+        ],
+        "must not write card or deliver",
+    );
+    assert_eq!(
+        ask_fail.status.code(),
+        Some(10),
+        "ask get_operation DB failure must exit 10 store_failure; stdout={}",
+        String::from_utf8_lossy(&ask_fail.stdout)
+    );
+    let ask_fail_json: Value = serde_json::from_slice(&ask_fail.stdout).unwrap();
+    assert_eq!(ask_fail_json["error"]["code"], "store_failure");
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before,
+        "ask get_operation failure must cause ZERO host card writes"
+    );
+    assert_eq!(
+        sb.deliveries().len(),
+        delivs_before,
+        "ask get_operation failure must cause ZERO message deliveries"
+    );
+
+    // 2. Restore `operations` -> normal fresh `ask` completes F8 identity projection and delivers!
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE operations_bak RENAME TO operations;
+             PRAGMA legacy_alter_table = OFF;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    let ask_op_id = "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01";
+    let ask_ok = ipc_call_raw(
+        &sb.socket_path,
+        "ask",
+        json!({
+            "operation_id": ask_op_id,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "thread_id": "uuid-cx-web",
+                "cwd": "/tmp/cxweb",
+                "pid": std::process::id()
+            },
+            "args": {
+                "to": "cxdb",
+                "subject": "Fresh ask",
+                "body": "normal ask succeeds"
+            }
+        }),
+    );
+    assert!(
+        ask_ok["result"].is_object(),
+        "expected fresh ask to succeed, got: {ask_ok}"
+    );
+    let ask_id = ask_ok["result"]["id"].as_str().unwrap().to_string();
+    assert!(
+        count_herdr_card_writes() > writes_before,
+        "fresh Codex ask should complete F8 identity projection"
+    );
+    assert_eq!(sb.deliveries().len(), delivs_before + 1);
+
+    // 3. Recorded `ask` replay with corrupted `operations.created_at` (causes `get_operation` Err):
+    //    even after clearing `tokens.sid` on host so projection WOULD write if invoked, replay MUST
+    //    fail closed with `store_failure`, ZERO card writes, ZERO extra deliveries!
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == "w1:p1" {
+            a["tokens"] = json!({});
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let orig_ask_created_at: i64 = db
+        .connection()
+        .query_row(
+            "SELECT created_at FROM operations WHERE operation_id = ?1",
+            [ask_op_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE operations SET created_at = 'corrupt' WHERE operation_id = ?1",
+            [ask_op_id],
+        )
+        .unwrap();
+
+    let writes_before_replay = count_herdr_card_writes();
+    let delivs_before_replay = sb.deliveries().len();
+    let ask_replay_err = ipc_call_raw(
+        &sb.socket_path,
+        "ask",
+        json!({
+            "operation_id": ask_op_id,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "thread_id": "uuid-cx-web",
+                "cwd": "/tmp/cxweb",
+                "pid": std::process::id()
+            },
+            "args": {
+                "to": "cxdb",
+                "subject": "Fresh ask",
+                "body": "normal ask succeeds"
+            }
+        }),
+    );
+    assert_eq!(
+        ask_replay_err["error"]["data"]["code"], "store_failure",
+        "corrupt get_operation on ask replay must return store_failure: {ask_replay_err}"
+    );
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before_replay,
+        "ask replay get_operation failure must perform ZERO host card writes"
+    );
+    assert_eq!(
+        sb.deliveries().len(),
+        delivs_before_replay,
+        "ask replay get_operation failure must perform ZERO deliveries"
+    );
+
+    // Restore `created_at` -> exact replay succeeds with ZERO card writes and ZERO extra deliveries!
+    db.connection()
+        .execute(
+            "UPDATE operations SET created_at = ?1 WHERE operation_id = ?2",
+            (orig_ask_created_at, ask_op_id),
+        )
+        .unwrap();
+    let ask_replay_ok = ipc_call_raw(
+        &sb.socket_path,
+        "ask",
+        json!({
+            "operation_id": ask_op_id,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p1",
+                "thread_id": "uuid-cx-web",
+                "cwd": "/tmp/cxweb",
+                "pid": std::process::id()
+            },
+            "args": {
+                "to": "cxdb",
+                "subject": "Fresh ask",
+                "body": "normal ask succeeds"
+            }
+        }),
+    );
+    assert_eq!(ask_replay_ok["result"]["id"], ask_id);
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before_replay,
+        "valid ask replay must perform ZERO host card writes"
+    );
+    assert_eq!(sb.deliveries().len(), delivs_before_replay);
+
+    // 4. `reply` from unclaimed Codex recipient (`w1:p2`): break `operations` -> `store_failure`
+    //    (exit 10), ZERO host card writes, ZERO notifications/deliveries, ZERO reply rows!
+    db.connection()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE operations RENAME TO operations_bak;",
+        )
+        .unwrap();
+    let writes_before_reply = count_herdr_card_writes();
+    let delivs_before_reply = sb.deliveries().len();
+    let reply_fail = sb.run_with_stdin(
+        &["reply", "--re", &ask_id, "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p2"),
+            ("CODEX_THREAD_ID", "uuid-cx-db"),
+        ],
+        "must not write card or commit reply",
+    );
+    assert_eq!(
+        reply_fail.status.code(),
+        Some(10),
+        "reply get_operation DB failure must exit 10 store_failure; stdout={}",
+        String::from_utf8_lossy(&reply_fail.stdout)
+    );
+    let reply_fail_json: Value = serde_json::from_slice(&reply_fail.stdout).unwrap();
+    assert_eq!(reply_fail_json["error"]["code"], "store_failure");
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before_reply,
+        "reply get_operation failure must perform ZERO host card writes"
+    );
+    assert_eq!(
+        sb.deliveries().len(),
+        delivs_before_reply,
+        "reply get_operation failure must perform ZERO notifications/deliveries"
+    );
+    let reply_rows: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM replies WHERE ask_id = ?1",
+            [&ask_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reply_rows, 0);
+
+    // 5. Restore `operations` -> normal `reply` succeeds and projects recipient card; then corrupt
+    //    its `operations.created_at` and clear `tokens.sid` -> replay fails with `store_failure`,
+    //    ZERO card writes, ZERO extra notifications!
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE operations_bak RENAME TO operations;
+             PRAGMA legacy_alter_table = OFF;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    let reply_op_id = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02";
+    let reply_ok = ipc_call_raw(
+        &sb.socket_path,
+        "reply",
+        json!({
+            "operation_id": reply_op_id,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p2",
+                "thread_id": "uuid-cx-db",
+                "cwd": "/tmp/cxdb",
+                "pid": std::process::id()
+            },
+            "args": {
+                "re": ask_id,
+                "body": "clean reply answer",
+                "refuse": false
+            }
+        }),
+    );
+    assert!(
+        reply_ok["result"].is_object(),
+        "expected fresh reply to succeed, got: {reply_ok}"
+    );
+    assert!(
+        count_herdr_card_writes() > writes_before_reply,
+        "fresh Codex reply should complete F8 identity projection"
+    );
+    assert_eq!(sb.deliveries().len(), delivs_before_reply + 1);
+
+    let mut agents_doc2: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc2["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == "w1:p2" {
+            a["tokens"] = json!({});
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc2.to_string()).unwrap();
+
+    let orig_reply_created_at: i64 = db
+        .connection()
+        .query_row(
+            "SELECT created_at FROM operations WHERE operation_id = ?1",
+            [reply_op_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE operations SET created_at = 'corrupt' WHERE operation_id = ?1",
+            [reply_op_id],
+        )
+        .unwrap();
+
+    let writes_before_rep_replay = count_herdr_card_writes();
+    let delivs_before_rep_replay = sb.deliveries().len();
+    let reply_replay_err = ipc_call_raw(
+        &sb.socket_path,
+        "reply",
+        json!({
+            "operation_id": reply_op_id,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p2",
+                "thread_id": "uuid-cx-db",
+                "cwd": "/tmp/cxdb",
+                "pid": std::process::id()
+            },
+            "args": {
+                "re": ask_id,
+                "body": "clean reply answer",
+                "refuse": false
+            }
+        }),
+    );
+    assert_eq!(
+        reply_replay_err["error"]["data"]["code"], "store_failure",
+        "corrupt get_operation on reply replay must return store_failure: {reply_replay_err}"
+    );
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before_rep_replay,
+        "reply replay get_operation failure must perform ZERO host card writes"
+    );
+    assert_eq!(
+        sb.deliveries().len(),
+        delivs_before_rep_replay,
+        "reply replay get_operation failure must perform ZERO extra notifications"
+    );
+
+    db.connection()
+        .execute(
+            "UPDATE operations SET created_at = ?1 WHERE operation_id = ?2",
+            (orig_reply_created_at, reply_op_id),
+        )
+        .unwrap();
+    let reply_replay_ok = ipc_call_raw(
+        &sb.socket_path,
+        "reply",
+        json!({
+            "operation_id": reply_op_id,
+            "caller": {
+                "host": "herdr",
+                "pane_id": "w1:p2",
+                "thread_id": "uuid-cx-db",
+                "cwd": "/tmp/cxdb",
+                "pid": std::process::id()
+            },
+            "args": {
+                "re": ask_id,
+                "body": "clean reply answer",
+                "refuse": false
+            }
+        }),
+    );
+    assert!(reply_replay_ok["result"].is_object());
+    assert_eq!(count_herdr_card_writes(), writes_before_rep_replay);
+    assert_eq!(sb.deliveries().len(), delivs_before_rep_replay);
+}

@@ -280,15 +280,17 @@ pub fn handle_spawn(
     .map_err(|e| RpcError::application(&e))?;
     if caller_agent.name != prev_name {
         let mut store = state.store();
-        let _ = store.reconcile_instance(
-            &sess_rec.session_id,
-            &caller_pane,
-            &caller_agent.kind,
-            &caller_incarnation,
-            caller_agent.name.as_deref(),
-            now,
-            random_16,
-        );
+        store
+            .reconcile_instance(
+                &sess_rec.session_id,
+                &caller_pane,
+                &caller_agent.kind,
+                &caller_incarnation,
+                caller_agent.name.as_deref(),
+                now,
+                random_16,
+            )
+            .map_err(|e| RpcError::application(&e))?;
     }
 
     let reservation = {

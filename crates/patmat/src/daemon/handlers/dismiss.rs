@@ -208,15 +208,17 @@ pub fn handle_dismiss(
         .map_err(|e| RpcError::application(&e))?;
         if caller_agent.name != prev_name {
             let mut store = state.store();
-            let _ = store.reconcile_instance(
-                &sess_rec.session_id,
-                &caller_pane,
-                &caller_agent.kind,
-                &caller_incarnation,
-                caller_agent.name.as_deref(),
-                now,
-                random_16,
-            );
+            store
+                .reconcile_instance(
+                    &sess_rec.session_id,
+                    &caller_pane,
+                    &caller_agent.kind,
+                    &caller_incarnation,
+                    caller_agent.name.as_deref(),
+                    now,
+                    random_16,
+                )
+                .map_err(|e| RpcError::application(&e))?;
         }
     }
 
@@ -294,15 +296,43 @@ pub fn handle_dismiss(
                 } else {
                     // Terminal was replaced (`term_Y != term_X`) or pane reverted to cold codex:
                     // end the stale live row immediately and fail closed with 0 host closes.
-                    let _ = store.end_instance(&inst.instance_id, now);
-                    let owned_prior = store
-                        .has_replaced_child_on_pane(
-                            &sess_rec.session_id,
-                            &target_agent.pane_id,
-                            &caller_rec.instance_id,
-                            "",
-                        )
-                        .unwrap_or(false);
+                    // Never auto-escalate to `end_spawn_relation`, never delete historical
+                    // parent-child evidence, and never swallow `end_instance` or ownership query
+                    // failures.
+                    let end_res = store.end_instance(&inst.instance_id, now);
+                    let owned_prior_res = store.has_replaced_child_on_pane(
+                        &sess_rec.session_id,
+                        &target_agent.pane_id,
+                        &caller_rec.instance_id,
+                        "",
+                    );
+                    if let Err(end_err) = end_res {
+                        let msg = match owned_prior_res {
+                            Ok(true) => format!(
+                                "{target_input} at {} is a replacement instance (stale_instance) and was not closed, but failed to mark prior stale instance {} ended: {}",
+                                target_agent.pane_id, inst.instance_id, end_err.message
+                            ),
+                            Ok(false) => format!(
+                                "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended: {}",
+                                target_agent.pane_id, inst.instance_id, end_err.message
+                            ),
+                            Err(query_err) => format!(
+                                "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended ({}) and failed to verify prior ownership ({})",
+                                target_agent.pane_id,
+                                inst.instance_id,
+                                end_err.message,
+                                query_err.message
+                            ),
+                        };
+                        return Err(RpcError::application(
+                            &PatmatError::new(ErrorCode::StoreFailure, msg)
+                                .with_stage("store")
+                                .with_host(host_kind.as_str())
+                                .with_target(&target_agent.pane_id)
+                                .with_operation_id(&operation_id),
+                        ));
+                    }
+                    let owned_prior = owned_prior_res.map_err(|e| RpcError::application(&e))?;
                     if owned_prior {
                         ResolvedDismissTarget::ReplacedPreTurnChild {
                             pane_id: target_agent.pane_id.clone(),
@@ -329,7 +359,7 @@ pub fn handle_dismiss(
                         &caller_rec.instance_id,
                         "",
                     )
-                    .unwrap_or(false);
+                    .map_err(|e| RpcError::application(&e))?;
                 if owned_prior {
                     ResolvedDismissTarget::ReplacedPreTurnChild {
                         pane_id: target_agent.pane_id.clone(),
@@ -402,16 +432,7 @@ pub fn handle_dismiss(
             .with_stage("authorization")
             .with_host(host_kind.as_str())
             .with_target(target_input);
-            let err_json = serde_json::to_string(&err).ok();
-            let mut store = state.store();
-            let _ = store.finish_operation(
-                &operation_id,
-                "failed",
-                None,
-                err_json.as_deref(),
-                now_utc_ms(),
-            );
-            return Err(RpcError::application(&err));
+            return Err(finish_dismiss_op_err(state, &operation_id, "failed", err));
         }
     };
 
@@ -449,58 +470,39 @@ pub fn handle_dismiss(
     }
 
     let fail_op = |err: PatmatError| -> RpcError {
-        let err_json = serde_json::to_string(&err).ok();
-        let mut store = state.store();
-        let _ = store.finish_operation(
-            &operation_id,
-            "failed",
-            None,
-            err_json.as_deref(),
-            now_utc_ms(),
-        );
-        RpcError::application(&err)
+        finish_dismiss_op_err(state, &operation_id, "failed", err)
     };
 
     // 4. Verify daemon-recorded authoritative parent-child ownership (rulings Q24 steps 2–3).
     //    Host labels/tokens alone NEVER authorize dismissal, and `--force` NEVER bypasses this!
-    let relation = {
+    //    Always drop the `Store` mutex guard BEFORE invoking `fail_op`, which re-acquires it.
+    let relation_res = {
         let store = state.store();
-        store
-            .get_active_spawn_relation(&child_rec.instance_id)
-            .map_err(fail_op)?
+        store.get_active_spawn_relation(&child_rec.instance_id)
     };
+    let relation = relation_res.map_err(fail_op)?;
 
     let Some(rel) = relation else {
-        let (replaced, already_closed_by_parent) = {
+        let ownership_res = {
             let store = state.store();
-            let replaced = store
+            store
                 .has_replaced_child_on_pane(
                     &sess_rec.session_id,
                     &target_agent.pane_id,
                     &caller_rec.instance_id,
                     &child_rec.instance_id,
                 )
-                .unwrap_or(false);
-            let ended_own_child = store
-                .connection()
-                .query_row(
-                    "SELECT 1 FROM spawn_relations
-                     WHERE child_instance_id = ?1
-                       AND parent_instance_id = ?2
-                       AND session_id = ?3
-                       AND ended_at IS NOT NULL
-                     LIMIT 1",
-                    [
-                        child_rec.instance_id.as_str(),
-                        caller_rec.instance_id.as_str(),
-                        sess_rec.session_id.as_str(),
-                    ],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-                .is_some();
-            (replaced, ended_own_child)
+                .and_then(|replaced| {
+                    store
+                        .has_ended_spawn_relation(
+                            &child_rec.instance_id,
+                            &caller_rec.instance_id,
+                            &sess_rec.session_id,
+                        )
+                        .map(|ended_own_child| (replaced, ended_own_child))
+                })
         };
+        let (replaced, already_closed_by_parent) = ownership_res.map_err(fail_op)?;
         if replaced {
             return Err(fail_op(
                 PatmatError::new(
@@ -554,13 +556,14 @@ pub fn handle_dismiss(
     }
 
     // Re-verify inside the instance lock that the child instance is still live in SQLite.
-    let child_inst_live = {
+    // Drop the `Store` mutex guard BEFORE invoking `fail_op` so a query error cannot self-deadlock.
+    let child_inst_res = {
         let store = state.store();
-        store
-            .get_instance(&child_rec.instance_id)
-            .map_err(fail_op)?
-            .filter(|inst| inst.ended_at.is_none())
+        store.get_instance(&child_rec.instance_id)
     };
+    let child_inst_live = child_inst_res
+        .map_err(fail_op)?
+        .filter(|inst| inst.ended_at.is_none());
     let Some(child_inst_live) = child_inst_live else {
         return Err(fail_op(
             PatmatError::new(
@@ -726,16 +729,7 @@ pub fn handle_dismiss(
             } else {
                 "failed"
             };
-            let err_json = serde_json::to_string(&err).ok();
-            let mut store = state.store();
-            let _ = store.finish_operation(
-                &operation_id,
-                op_state,
-                None,
-                err_json.as_deref(),
-                now_utc_ms(),
-            );
-            RpcError::application(&err)
+            finish_dismiss_op_err(state, &operation_id, op_state, err)
         })?;
 
     let resolved_name = target_agent
@@ -782,6 +776,9 @@ pub fn handle_dismiss(
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
     // 8. Mark the relation and child instance ended after confirmed termination (Q24 step 8).
+    //    If persistence fails after confirmed host closure, surface `StoreFailure` explicitly and
+    //    leave `operations.state = 'pending'` so replay reports `OperationUnknown` with zero
+    //    automatic re-close attempts.
     {
         let mut store = state.store();
         store
@@ -791,10 +788,57 @@ pub fn handle_dismiss(
                 &outcome_json,
                 now_utc_ms(),
             )
-            .map_err(|e| RpcError::application(&e))?;
+            .map_err(|e| {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        format!(
+                            "Sub-agent {target_input} ({}) was closed on the host, but persisting dismissal failed: {}",
+                            target_agent.pane_id, e.message
+                        ),
+                    )
+                    .with_stage("store")
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_agent.pane_id)
+                    .with_operation_id(&operation_id)
+                    .with_next_step(
+                        "Inspect the roster before taking further action; do not automatically retry closing.",
+                    ),
+                )
+            })?;
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+/// Persist a failed/unknown dismiss operation outcome without ever holding a nested `Store` lock.
+/// Preserves the original error code (including `OperationUnknown`) while making any persistence
+/// error explicitly observable in the returned message.
+fn finish_dismiss_op_err(
+    state: &DaemonState,
+    operation_id: &str,
+    op_state: &str,
+    mut err: PatmatError,
+) -> RpcError {
+    let err_json = serde_json::to_string(&err).ok();
+    let finish_res = {
+        let mut store = state.store();
+        store.finish_operation(
+            operation_id,
+            op_state,
+            None,
+            err_json.as_deref(),
+            now_utc_ms(),
+        )
+    };
+    if let Err(persist_err) = finish_res {
+        err = err.with_operation_id(operation_id);
+        err.message = format!(
+            "{} (additionally, failed to persist dismiss operation {operation_id} state '{op_state}': {})",
+            err.message, persist_err.message
+        );
+    }
+    RpcError::application(&err)
 }
 
 fn replay_dismiss_outcome(

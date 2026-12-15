@@ -682,3 +682,216 @@ esac
         "must not deliver when caller incarnation changed mid-tell"
     );
 }
+
+#[test]
+fn s3_tell_get_operation_failure_returns_store_failure_with_zero_card_writes_and_zero_deliveries() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+
+    let count_herdr_card_writes = || -> usize {
+        let Ok(raw) = fs::read_to_string(sb.mock_state.join("herdr.log")) else {
+            return 0;
+        };
+        raw.lines()
+            .filter(|l| l.starts_with("pane report-metadata ") || l.starts_with("agent rename "))
+            .count()
+    };
+    let count_deliveries = || -> usize {
+        let Ok(raw) = fs::read_to_string(sb.mock_state.join("deliveries")) else {
+            return 0;
+        };
+        raw.lines().filter(|l| !l.trim().is_empty()).count()
+    };
+    let ipc_tell = |op_id: &str, body: &str| -> Value {
+        let stream = UnixStream::connect(&sb.socket_path).unwrap();
+        let mut w = BufWriter::new(stream.try_clone().unwrap());
+        let mut r = BufReader::new(stream);
+        write_frame(
+            &mut w,
+            br#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"proto":1,"client_version":"0.1.0","client_kind":"cli"}}"#,
+        )
+        .unwrap();
+        let _ = read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tell",
+            "params": {
+                "operation_id": op_id,
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1",
+                    "thread_id": "uuid-cx-sender",
+                    "cwd": "/tmp/cxsender",
+                    "pid": std::process::id()
+                },
+                "args": {"to": "db", "body": body}
+            }
+        });
+        write_frame(&mut w, &serde_json::to_vec(&req).unwrap()).unwrap();
+        serde_json::from_slice(&read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap()).unwrap()
+    };
+
+    // Unclaimed Codex sender (`w1:p1`, missing `name` & `tokens.sid`): if `get_operation` failure
+    // were swallowed, `project_codex_caller_identity` would write host card metadata!
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": null, "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp/cxsender", "state_change_seq": 1,
+                        "terminal_id": "term_p1",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-cx-sender"
+                        },
+                        "tokens": {}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "db", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp/db", "state_change_seq": 1,
+                        "agent_session": {"value": "sess-db-1"},
+                        "tokens": {"name": "db"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Start daemon cleanly first (`who` is read-only and auto-starts the daemon).
+    let warm = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "warm-up who failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+
+    let db = Store::open(&sb.state_dir, 0).unwrap();
+
+    // 1. Fresh `tell` with broken `operations` table -> exit 10 `store_failure`, ZERO card writes,
+    //    ZERO message deliveries!
+    db.connection()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE operations RENAME TO operations_bak;",
+        )
+        .unwrap();
+    let writes_before = count_herdr_card_writes();
+    let delivs_before = count_deliveries();
+    let tell_fail = sb.run_with_stdin(
+        &["tell", "db", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("CODEX_THREAD_ID", "uuid-cx-sender"),
+        ],
+        "must not write card or deliver notice",
+    );
+    assert_eq!(
+        tell_fail.status.code(),
+        Some(10),
+        "tell get_operation DB failure must exit 10 store_failure; stdout={}",
+        String::from_utf8_lossy(&tell_fail.stdout)
+    );
+    let tell_fail_json: Value = serde_json::from_slice(&tell_fail.stdout).unwrap();
+    assert_eq!(tell_fail_json["error"]["code"], "store_failure");
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before,
+        "tell get_operation failure must perform ZERO host card writes"
+    );
+    assert_eq!(
+        count_deliveries(),
+        delivs_before,
+        "tell get_operation failure must perform ZERO message deliveries"
+    );
+
+    // 2. Restore `operations` -> fresh `tell` completes F8 projection and delivers once!
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE operations_bak RENAME TO operations;
+             PRAGMA legacy_alter_table = OFF;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    let tell_op_id = "op_cccccccccccccccccccccccccccccc03";
+    let tell_ok = ipc_tell(tell_op_id, "normal tell notice");
+    assert!(
+        tell_ok["result"].is_object(),
+        "expected fresh tell to succeed, got: {tell_ok}"
+    );
+    let notice_id = tell_ok["result"]["id"].as_str().unwrap().to_string();
+    assert!(
+        count_herdr_card_writes() > writes_before,
+        "fresh Codex tell should complete F8 identity projection"
+    );
+    assert_eq!(count_deliveries(), delivs_before + 1);
+
+    // 3. Recorded `tell` replay with corrupted `operations.created_at` (and cleared host `tokens`):
+    //    MUST return `store_failure` with ZERO card writes and ZERO extra deliveries!
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == "w1:p1" {
+            a["tokens"] = json!({});
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let orig_created_at: i64 = db
+        .connection()
+        .query_row(
+            "SELECT created_at FROM operations WHERE operation_id = ?1",
+            [tell_op_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE operations SET created_at = 'corrupt' WHERE operation_id = ?1",
+            [tell_op_id],
+        )
+        .unwrap();
+
+    let writes_before_replay = count_herdr_card_writes();
+    let delivs_before_replay = count_deliveries();
+    let tell_replay_err = ipc_tell(tell_op_id, "normal tell notice");
+    assert_eq!(
+        tell_replay_err["error"]["data"]["code"], "store_failure",
+        "corrupt get_operation on tell replay must return store_failure: {tell_replay_err}"
+    );
+    assert_eq!(
+        count_herdr_card_writes(),
+        writes_before_replay,
+        "tell replay get_operation failure must perform ZERO host card writes"
+    );
+    assert_eq!(
+        count_deliveries(),
+        delivs_before_replay,
+        "tell replay get_operation failure must perform ZERO deliveries"
+    );
+
+    // Restore `created_at` -> replay returns original notice ID with ZERO card writes & deliveries.
+    db.connection()
+        .execute(
+            "UPDATE operations SET created_at = ?1 WHERE operation_id = ?2",
+            (orig_created_at, tell_op_id),
+        )
+        .unwrap();
+    let tell_replay_ok = ipc_tell(tell_op_id, "normal tell notice");
+    assert_eq!(tell_replay_ok["result"]["id"], notice_id);
+    assert_eq!(count_herdr_card_writes(), writes_before_replay);
+    assert_eq!(count_deliveries(), delivs_before_replay);
+}

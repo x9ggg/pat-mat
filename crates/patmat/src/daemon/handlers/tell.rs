@@ -128,7 +128,10 @@ pub fn handle_tell(
     //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
     let op_already_recorded = {
         let store = state.store();
-        store.get_operation(op_id).ok().flatten().is_some()
+        store
+            .get_operation(op_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
     };
     if !op_already_recorded {
         caller_agent = project_codex_caller_identity(

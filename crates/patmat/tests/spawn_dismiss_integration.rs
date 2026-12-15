@@ -372,7 +372,13 @@ esac
     }
 
     fn rpc_call(&self, req: &Value) -> Value {
+        self.rpc_call_with_timeout(req, None)
+    }
+
+    fn rpc_call_with_timeout(&self, req: &Value, timeout: Option<Duration>) -> Value {
         let stream = UnixStream::connect(&self.socket_path).unwrap();
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
         let mut w = BufWriter::new(stream.try_clone().unwrap());
         let mut r = BufReader::new(stream);
         let hello = json!({
@@ -388,7 +394,9 @@ esac
         write_frame(&mut w, &serde_json::to_vec(&hello).unwrap()).unwrap();
         let _hello_resp = read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap();
         write_frame(&mut w, &serde_json::to_vec(req).unwrap()).unwrap();
-        let resp_bytes = read_frame(&mut r, MAX_FRAME_BYTES).unwrap().unwrap();
+        let resp_bytes = read_frame(&mut r, MAX_FRAME_BYTES)
+            .expect("IPC response must arrive within timeout without deadlocking")
+            .unwrap();
         serde_json::from_slice(&resp_bytes).unwrap()
     }
 
@@ -3177,5 +3185,1008 @@ fn herdr_spawn_codex_post_upgrade_new_isolates_and_malformed_session_fails_close
             "expected created_unverified_incarnation outcome, got {}",
             op_state_and_outcome.1
         );
+    }
+}
+
+#[test]
+fn s3_dismiss_query_failures_do_not_deadlock_and_daemon_recovers() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                        "agent_session": {"value": "sess-parent", "source": "herdr:agent_session"},
+                        "tokens": {"name": "parent"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Spawn a verified child on the live daemon and record `daemon_id`.
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "dlchild",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(
+        sp.status.success(),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stdout)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_id = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let status_before = sb.rpc_call_with_timeout(
+        &json!({"jsonrpc": "2.0", "id": 10, "method": "daemon_status", "params": {}}),
+        Some(Duration::from_secs(5)),
+    );
+    let daemon_id = status_before["result"]["daemon_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let db = Store::open(&sb.state_dir, 0).unwrap();
+    let log_path = sb.mock_state.join("herdr.log");
+
+    // 2. Deadlock path #1 (`dismiss.rs:get_active_spawn_relation`): corrupt `spawn_relations.created_at`
+    //    so `get_active_spawn_relation` returns `Err(StoreFailure)` and invokes `fail_op`.
+    //    Before S3 fix this self-deadlocked on `state.store()`.
+    let orig_rel_created_at: i64 = db
+        .connection()
+        .query_row(
+            "SELECT created_at FROM spawn_relations WHERE child_instance_id = ?1",
+            [&child_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE spawn_relations SET created_at = 'corrupt' WHERE child_instance_id = ?1",
+            [&child_id],
+        )
+        .unwrap();
+
+    let op_rel_fail = "op_dddddddddddddddddddddddddddddd01";
+    let t0 = Instant::now();
+    let resp_rel_fail = sb.rpc_call_with_timeout(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "dismiss",
+            "params": {
+                "operation_id": op_rel_fail,
+                "caller": {"host": "herdr", "pane_id": "w1:p1", "pid": std::process::id()},
+                "args": {"full_name": "dlchild", "force": false}
+            }
+        }),
+        Some(Duration::from_secs(5)),
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "get_active_spawn_relation failure must return promptly without deadlock"
+    );
+    assert_eq!(
+        resp_rel_fail["error"]["data"]["code"], "store_failure",
+        "expected store_failure on get_active_spawn_relation fault, got: {resp_rel_fail}"
+    );
+    assert!(
+        resp_rel_fail["error"]["data"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("select spawn_relation"),
+        "fault must hit get_active_spawn_relation specifically: {resp_rel_fail}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+    let op_state_1: String = db
+        .connection()
+        .query_row(
+            "SELECT state FROM operations WHERE operation_id = ?1",
+            [op_rel_fail],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op_state_1, "failed");
+
+    // Restore `spawn_relations.created_at` and prove the SAME daemon is completely healthy!
+    db.connection()
+        .execute(
+            "UPDATE spawn_relations SET created_at = ?1 WHERE child_instance_id = ?2",
+            (orig_rel_created_at, &child_id),
+        )
+        .unwrap();
+    let status_mid = sb.rpc_call_with_timeout(
+        &json!({"jsonrpc": "2.0", "id": 12, "method": "daemon_status", "params": {}}),
+        Some(Duration::from_secs(5)),
+    );
+    assert_eq!(status_mid["result"]["daemon_id"], daemon_id);
+
+    // 3. Deadlock path #2 (`dismiss.rs:get_instance`): install an `AFTER INSERT ON operations`
+    //    trigger for dismiss that corrupts `instances.last_seen_at` AFTER `reconcile_instance`
+    //    and `reserve_operation` succeed, so `get_active_spawn_relation` passes and `get_instance`
+    //    returns `Err(StoreFailure)` into `fail_op`.
+    let orig_inst_last_seen: i64 = db
+        .connection()
+        .query_row(
+            "SELECT last_seen_at FROM instances WHERE instance_id = ?1",
+            [&child_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER corrupt_child_after_reserve
+             AFTER INSERT ON operations
+             WHEN NEW.method = 'dismiss'
+             BEGIN
+               UPDATE instances SET last_seen_at = 'corrupt' WHERE instance_id = '{child_id}';
+             END;"
+        ))
+        .unwrap();
+
+    let op_inst_fail = "op_dddddddddddddddddddddddddddddd02";
+    let t1 = Instant::now();
+    let resp_inst_fail = sb.rpc_call_with_timeout(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "dismiss",
+            "params": {
+                "operation_id": op_inst_fail,
+                "caller": {"host": "herdr", "pane_id": "w1:p1", "pid": std::process::id()},
+                "args": {"full_name": "dlchild", "force": false}
+            }
+        }),
+        Some(Duration::from_secs(5)),
+    );
+    assert!(
+        t1.elapsed() < Duration::from_secs(5),
+        "get_instance failure must return promptly without deadlock"
+    );
+    assert_eq!(
+        resp_inst_fail["error"]["data"]["code"], "store_failure",
+        "expected store_failure on get_instance fault, got: {resp_inst_fail}"
+    );
+    assert!(
+        resp_inst_fail["error"]["data"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("get_instance"),
+        "fault must hit get_instance specifically: {resp_inst_fail}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+    let op_state_2: String = db
+        .connection()
+        .query_row(
+            "SELECT state FROM operations WHERE operation_id = ?1",
+            [op_inst_fail],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op_state_2, "failed");
+
+    // 4. Clean up fault trigger & restore `last_seen_at`: a subsequent normal `dismiss` on the
+    //    EXACT SAME daemon succeeds cleanly!
+    db.connection()
+        .execute_batch("DROP TRIGGER corrupt_child_after_reserve;")
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE instances SET last_seen_at = ?1 WHERE instance_id = ?2",
+            (orig_inst_last_seen, &child_id),
+        )
+        .unwrap();
+
+    let status_after = sb.rpc_call_with_timeout(
+        &json!({"jsonrpc": "2.0", "id": 14, "method": "daemon_status", "params": {}}),
+        Some(Duration::from_secs(5)),
+    );
+    assert_eq!(status_after["result"]["daemon_id"], daemon_id);
+
+    let op_ok = "op_dddddddddddddddddddddddddddddd03";
+    let resp_ok = sb.rpc_call_with_timeout(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "dismiss",
+            "params": {
+                "operation_id": op_ok,
+                "caller": {"host": "herdr", "pane_id": "w1:p1", "pid": std::process::id()},
+                "args": {"full_name": "dlchild", "force": false}
+            }
+        }),
+        Some(Duration::from_secs(5)),
+    );
+    assert!(
+        resp_ok["result"].is_object(),
+        "subsequent dismiss on same daemon must succeed, got: {resp_ok}"
+    );
+    assert_eq!(resp_ok["result"]["child_instance_id"], child_id);
+    assert_eq!(resp_ok["result"]["closed_tab"], true);
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 1);
+}
+
+#[test]
+fn s3_dismiss_ownership_replacement_and_end_instance_failures_never_close_or_lose_evidence() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "codex",
+                        "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                        "terminal_id": "term_parent",
+                        "agent_session": {
+                            "agent": "codex", "source": "herdr:codex",
+                            "kind": "id", "value": "uuid-parent"
+                        },
+                        "tokens": {"name": "parent", "sid": "uuid-parent"}
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Spawn a pre-turn-1 `herdr` `codex` child (`term_orig`).
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_orig").unwrap();
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "prechild",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(
+        sp.status.success(),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stdout)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let orig_child_id = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // Replace the pre-turn-1 terminal on `child_pane` with `term_replacement` (`term_Y != term_X`).
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["terminal_id"] = json!("term_replacement");
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    let db = Store::open(&sb.state_dir, 0).unwrap();
+    let log_path = sb.mock_state.join("herdr.log");
+
+    // 2. Inject `end_instance` write failure at `dismiss.rs:297`:
+    //    MUST return observable `store_failure` retaining `stale_instance` business context,
+    //    execute ZERO host closes, leave replacement target alive, NEVER escalate to
+    //    `end_spawn_relation`, and NEVER delete historical parent-child evidence!
+    db.connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_end_instance
+             BEFORE UPDATE OF ended_at ON instances
+             WHEN NEW.ended_at IS NOT NULL
+             BEGIN
+               SELECT RAISE(ABORT, 'injected end_instance failure');
+             END;",
+        )
+        .unwrap();
+
+    let dis_end_fail = sb
+        .cmd(&["dismiss", "--force", "prechild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dis_end_fail.status.code(),
+        Some(10),
+        "end_instance write failure must exit 10 store_failure; stdout={}",
+        String::from_utf8_lossy(&dis_end_fail.stdout)
+    );
+    let end_fail_doc: Value = serde_json::from_slice(&dis_end_fail.stdout).unwrap();
+    assert_eq!(end_fail_doc["error"]["code"], "store_failure");
+    let end_fail_msg = end_fail_doc["error"]["message"].as_str().unwrap();
+    assert!(
+        end_fail_msg.contains("stale_instance")
+            && end_fail_msg.contains("injected end_instance failure"),
+        "end_instance error must preserve stale_instance context AND persistence failure: {end_fail_msg}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // Replacement target MUST still be alive on host, and historical `spawn_relations` & `instances`
+    // evidence MUST remain intact (NOT escalated to `end_spawn_relation`, NOT deleted)!
+    let live_agents: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    assert!(
+        live_agents["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["pane_id"] == child_pane && a["terminal_id"] == "term_replacement"),
+        "replacement target must remain untouched on host"
+    );
+    let rel_after_end_fail: (i64, Option<i64>) = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*), MAX(ended_at) FROM spawn_relations WHERE child_instance_id = ?1",
+            [&orig_child_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        rel_after_end_fail.0, 1,
+        "historical spawn_relation must be preserved"
+    );
+    assert!(
+        rel_after_end_fail.1.is_none(),
+        "end_instance failure must NEVER auto-escalate to end_spawn_relation"
+    );
+    let inst_still_exists: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM instances WHERE instance_id = ?1",
+            [&orig_child_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inst_still_exists, 1);
+
+    // Drop `fail_end_instance` trigger.
+    db.connection()
+        .execute_batch("DROP TRIGGER fail_end_instance;")
+        .unwrap();
+
+    // 3. Inject `has_replaced_child_on_pane` query failure at `dismiss.rs:305` (with live stale row)
+    //    AND `dismiss.rs:332` (after stale row is ended): BOTH must return `store_failure` (exit 10)
+    //    with ZERO host closes!
+    db.connection()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE spawn_relations RENAME TO spawn_relations_bak;",
+        )
+        .unwrap();
+
+    // First call hits L305 (`existing = Some(inst)` -> `end_instance` succeeds -> `has_replaced_child_on_pane` fails).
+    let dis_305 = sb
+        .cmd(&["dismiss", "--force", "prechild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dis_305.status.code(),
+        Some(10),
+        "L305 has_replaced_child_on_pane failure must exit 10 store_failure; stdout={}",
+        String::from_utf8_lossy(&dis_305.stdout)
+    );
+    let doc_305: Value = serde_json::from_slice(&dis_305.stdout).unwrap();
+    assert_eq!(doc_305["error"]["code"], "store_failure");
+    assert!(
+        doc_305["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("check replaced child on pane"),
+        "L305 fault must hit has_replaced_child_on_pane: {doc_305}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // Second call hits L332 (`existing = None` because `orig_child_id` was ended -> `has_replaced_child_on_pane` fails).
+    let dis_332 = sb
+        .cmd(&["dismiss", "--force", "prechild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dis_332.status.code(),
+        Some(10),
+        "L332 has_replaced_child_on_pane failure must exit 10 store_failure; stdout={}",
+        String::from_utf8_lossy(&dis_332.stdout)
+    );
+    let doc_332: Value = serde_json::from_slice(&dis_332.stdout).unwrap();
+    assert_eq!(doc_332["error"]["code"], "store_failure");
+    assert!(
+        doc_332["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("check replaced child on pane"),
+        "L332 fault must hit has_replaced_child_on_pane: {doc_332}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // Restore `spawn_relations` -> now `dismiss` classifies replacement accurately as `stale_instance` with 0 closes!
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE spawn_relations_bak RENAME TO spawn_relations;
+             PRAGMA legacy_alter_table = OFF;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    let dis_stale = sb
+        .cmd(&["dismiss", "--force", "prechild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(dis_stale.status.code(), Some(9));
+    let doc_stale: Value = serde_json::from_slice(&dis_stale.stdout).unwrap();
+    assert_eq!(doc_stale["error"]["code"], "stale_instance");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // 4. Verified replacement child (`relation == None` path at `dismiss.rs:483` & `has_ended_spawn_relation`):
+    //    Upgrade the replacement on `child_pane` to a verified session (`sess-rep-verified`), so
+    //    `reconcile_instance` creates a new `child_rec` with `get_active_spawn_relation == Ok(None)`.
+    //    Use a view over `spawn_relations_bak` that faults when `has_replaced_child_on_pane` scans
+    //    `orig_child_id` -> MUST NOT deadlock, MUST return `store_failure` (exit 10), 0 host closes!
+    for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == child_pane {
+            a["agent_session"] = json!({
+                "agent": "codex", "source": "herdr:codex",
+                "kind": "id", "value": "uuid-replacement-verified"
+            });
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+    // First ensure the new replacement row is reconciled (`dismiss` would see `stale_instance` normally),
+    // then install a view that errors ONLY when `orig_child_id` is inspected by `has_replaced_child_on_pane`.
+    db.connection()
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE spawn_relations RENAME TO spawn_relations_bak;
+             CREATE VIEW spawn_relations AS
+             SELECT
+               child_instance_id,
+               parent_instance_id,
+               session_id,
+               operation_id,
+               created_tab_id,
+               created_at,
+               ended_at
+             FROM spawn_relations_bak
+             WHERE CASE WHEN child_instance_id = '{orig_child_id}' THEN json('invalid') ELSE 1 END;"
+        ))
+        .unwrap();
+
+    let op_483 = "op_eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01";
+    let t483 = Instant::now();
+    let resp_483 = sb.rpc_call_with_timeout(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "dismiss",
+            "params": {
+                "operation_id": op_483,
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1",
+                    "thread_id": "uuid-parent",
+                    "pid": std::process::id()
+                },
+                "args": {"full_name": "prechild", "force": true}
+            }
+        }),
+        Some(Duration::from_secs(5)),
+    );
+    assert!(t483.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        resp_483["error"]["data"]["code"], "store_failure",
+        "L483 has_replaced_child_on_pane failure must return store_failure without deadlock: {resp_483}"
+    );
+    assert!(
+        resp_483["error"]["data"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("check replaced child on pane"),
+        "L483 fault must hit has_replaced_child_on_pane specifically: {resp_483}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // 5. Restore `spawn_relations`, and test `has_ended_spawn_relation` DB error specifically
+    //    (proving `get_active_spawn_relation` AND `has_replaced_child_on_pane` both succeed while
+    //    `has_ended_spawn_relation` fails -> returns `store_failure` without deadlock & 0 closes!).
+    //    We add an ended `spawn_relations` row for the current verified replacement instance on
+    //    `child_pane` (higher rowid than `orig_child_id` so `has_replaced_child_on_pane`'s `LIMIT 1`
+    //    matches `orig_child_id` first, then `has_ended_spawn_relation` evaluates the target row's
+    //    faulting `session_id` expression!).
+    db.connection()
+        .execute_batch(
+            "DROP VIEW spawn_relations;
+             ALTER TABLE spawn_relations_bak RENAME TO spawn_relations;
+             PRAGMA legacy_alter_table = OFF;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+    let (rep_child_id, parent_inst_id, sess_id): (String, String, String) = db
+        .connection()
+        .query_row(
+            "SELECT i.instance_id, sr.parent_instance_id, sr.session_id
+             FROM instances i
+             JOIN spawn_relations sr ON sr.child_instance_id = ?1
+             WHERE i.pane_id = ?2 AND i.ended_at IS NULL",
+            (&orig_child_id, &child_pane),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let ended_rel_op = "op_eeeeeeeeeeeeeeeeeeeeeeeeeeeeee09";
+    db.connection()
+        .execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'spawn', '00', 'completed', NULL, NULL, 1000, 1000)",
+            (ended_rel_op, &parent_inst_id),
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO spawn_relations (child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, 1000, 123456)",
+            (&rep_child_id, &parent_inst_id, &sess_id, ended_rel_op),
+        )
+        .unwrap();
+    db.connection()
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             ALTER TABLE spawn_relations RENAME TO spawn_relations_bak;
+             CREATE VIEW spawn_relations AS
+             SELECT
+               child_instance_id,
+               parent_instance_id,
+               CASE
+                 WHEN child_instance_id = '{rep_child_id}' AND ended_at IS NOT NULL
+                 THEN json('invalid')
+                 ELSE session_id
+               END AS session_id,
+               operation_id,
+               created_tab_id,
+               created_at,
+               ended_at
+             FROM spawn_relations_bak;"
+        ))
+        .unwrap();
+
+    let op_ended_err = "op_eeeeeeeeeeeeeeeeeeeeeeeeeeeeee02";
+    let t_ended = Instant::now();
+    let resp_ended_err = sb.rpc_call_with_timeout(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "dismiss",
+            "params": {
+                "operation_id": op_ended_err,
+                "caller": {
+                    "host": "herdr",
+                    "pane_id": "w1:p1",
+                    "thread_id": "uuid-parent",
+                    "pid": std::process::id()
+                },
+                "args": {"full_name": "prechild", "force": true}
+            }
+        }),
+        Some(Duration::from_secs(5)),
+    );
+    assert!(t_ended.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        resp_ended_err["error"]["data"]["code"], "store_failure",
+        "has_ended_spawn_relation DB failure must return store_failure without deadlock: {resp_ended_err}"
+    );
+    assert!(
+        resp_ended_err["error"]["data"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("check ended spawn relation"),
+        "fault must hit has_ended_spawn_relation specifically: {resp_ended_err}"
+    );
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+
+    // 6. Restore `spawn_relations`, spawn a fresh verified child `endedchild`, mark its relation
+    //    ended in SQLite (`ended_at IS NOT NULL`), and verify `has_ended_spawn_relation` returns
+    //    `Ok(true)` -> `target_gone` (exit 6) with ZERO host closes!
+    db.connection()
+        .execute_batch(
+            "DROP VIEW spawn_relations;
+             ALTER TABLE spawn_relations_bak RENAME TO spawn_relations;
+             PRAGMA legacy_alter_table = OFF;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+    fs::remove_file(sb.mock_state.join("spawn_codex_pre_turn1")).unwrap();
+    let sp2 = sb
+        .cmd(&[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "endedchild",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert!(sp2.status.success());
+    let sp2_doc: Value = serde_json::from_slice(&sp2.stdout).unwrap();
+    let ended_child_id = sp2_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    db.connection()
+        .execute(
+            "UPDATE spawn_relations SET ended_at = 123456 WHERE child_instance_id = ?1",
+            [&ended_child_id],
+        )
+        .unwrap();
+    let dis_gone = sb
+        .cmd(&["dismiss", "--force", "endedchild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(dis_gone.status.code(), Some(6));
+    let doc_gone: Value = serde_json::from_slice(&dis_gone.stdout).unwrap();
+    assert_eq!(doc_gone["error"]["code"], "target_gone");
+    assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+    assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+}
+
+#[test]
+fn s3_post_projection_reconcile_failure_and_post_close_semantics() {
+    // Part A: `spawn.rs:281-292` and `dismiss.rs:211` propagate `store_failure` when post-projection
+    // `reconcile_instance` fails (with ZERO host spawn or close calls).
+    {
+        let sb = SpawnSandbox::new();
+        sb.install_mock_herdr();
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            json!({
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": null, "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                            "terminal_id": "term_parent",
+                            "agent_session": {
+                                "agent": "codex", "source": "herdr:codex",
+                                "kind": "id", "value": "uuid-proj-parent"
+                            },
+                            "tokens": {}
+                        },
+                        {
+                            "pane_id": "w1:p2", "name": "peer", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp", "tab_id": "t2",
+                            "agent_session": {"value": "sess-peer", "source": "herdr:agent_session"},
+                            "tokens": {"name": "peer"}
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let warm = sb
+            .cmd(&["who", "--json"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .output()
+            .unwrap();
+        assert!(
+            warm.status.success(),
+            "warm-up who failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&warm.stdout),
+            String::from_utf8_lossy(&warm.stderr)
+        );
+
+        let db = Store::open(&sb.state_dir, 0).unwrap();
+        // Fail ONLY the post-projection `reconcile_instance` update (when `current_name` transitions
+        // from NULL to non-NULL after F8 assigns an auto-name).
+        db.connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_post_proj_reconcile
+                 BEFORE UPDATE OF current_name ON instances
+                 WHEN OLD.current_name IS NULL AND NEW.current_name IS NOT NULL
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected post-projection reconcile failure');
+                 END;",
+            )
+            .unwrap();
+
+        let log_path = sb.mock_state.join("herdr.log");
+
+        // 1. `spawn` fails with `store_failure` (exit 10) and creates ZERO tabs/agents!
+        let sp_fail = sb
+            .cmd(&["spawn", "claude", "--cwd", "/tmp", "--json"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .env("CODEX_THREAD_ID", "uuid-proj-parent")
+            .output()
+            .unwrap();
+        assert_eq!(
+            sp_fail.status.code(),
+            Some(10),
+            "spawn post-projection reconcile failure must exit 10 store_failure; stdout={}",
+            String::from_utf8_lossy(&sp_fail.stdout)
+        );
+        let sp_fail_doc: Value = serde_json::from_slice(&sp_fail.stdout).unwrap();
+        assert_eq!(sp_fail_doc["error"]["code"], "store_failure");
+        assert_eq!(count_log_prefix(&log_path, "tab create"), 0);
+        assert_eq!(count_log_prefix(&log_path, "agent start"), 0);
+
+        // Reset `w1:p1` name/tokens back to unclaimed so `dismiss` also triggers F8 auto-name projection.
+        let mut agents_doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == "w1:p1" {
+                a["name"] = Value::Null;
+                a["tokens"] = json!({});
+            }
+        }
+        fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
+
+        // 2. `dismiss` fails with `store_failure` (exit 10) and performs ZERO host closes!
+        let dis_fail = sb
+            .cmd(&["dismiss", "peer", "--json"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .env("CODEX_THREAD_ID", "uuid-proj-parent")
+            .output()
+            .unwrap();
+        assert_eq!(
+            dis_fail.status.code(),
+            Some(10),
+            "dismiss post-projection reconcile failure must exit 10 store_failure; stdout={}",
+            String::from_utf8_lossy(&dis_fail.stdout)
+        );
+        let dis_fail_doc: Value = serde_json::from_slice(&dis_fail.stdout).unwrap();
+        assert_eq!(dis_fail_doc["error"]["code"], "store_failure");
+        assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
+        assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
+    }
+
+    // Part B: `dismiss.rs:731` preserves `OperationUnknown` even when persisting op state fails,
+    // and `dismiss.rs:788-794` reports `StoreFailure` after confirmed host closure while replay
+    // returns `OperationUnknown` with ZERO automatic re-close!
+    {
+        let sb = SpawnSandbox::new();
+        sb.install_mock_hc();
+        let test_pid = std::process::id();
+        fs::write(
+            sb.mock_state.join("terminals.json"),
+            json!({
+                "result": {
+                    "terminals": [
+                        {
+                            "address": "t1", "name": "parent", "state": "live", "reported": true,
+                            "turn": 1, "pid": test_pid, "created_ms": 1700000100000i64, "cwd": "/tmp",
+                            "foreground": {"name": "claude", "cwd": "/tmp"},
+                            "status": {"app": "claude", "state": "idle"},
+                            "labels": {"patmat.name": "parent"}
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sp = sb
+            .cmd(&[
+                "spawn",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--full-name",
+                "unkchild",
+                "--json",
+            ])
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .output()
+            .unwrap();
+        assert!(sp.status.success());
+
+        let db = Store::open(&sb.state_dir, 0).unwrap();
+        // Make `finish_operation(..., "unknown", ...)` fail while `hc kill` leaves terminal live!
+        db.connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_finish_unknown_op
+                 BEFORE UPDATE OF state ON operations
+                 WHEN NEW.state = 'unknown'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected finish_operation unknown failure');
+                 END;",
+            )
+            .unwrap();
+        fs::write(sb.mock_state.join("kill_leaves_live"), "1").unwrap();
+        fs::write(sb.mock_state.join("hc.log"), "").unwrap();
+
+        let dis_unk = sb
+            .cmd(&["dismiss", "unkchild", "--json"])
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            dis_unk.status.code(),
+            Some(7),
+            "OperationUnknown semantics must be preserved even if finish_operation fails; stdout={}",
+            String::from_utf8_lossy(&dis_unk.stdout)
+        );
+        let unk_doc: Value = serde_json::from_slice(&dis_unk.stdout).unwrap();
+        assert_eq!(unk_doc["error"]["code"], "operation_unknown");
+        assert!(
+            unk_doc["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("injected finish_operation unknown failure"),
+            "persistence failure should also be surfaced in message: {unk_doc}"
+        );
+        let hc_log = fs::read_to_string(sb.mock_state.join("hc.log")).unwrap();
+        assert!(!hc_log.contains("rm t91"));
+    }
+
+    // Part C: `dismiss.rs:788-794` post-close `end_spawn_relation` failure returns `store_failure`
+    // and replaying the same `operation_id` returns `operation_unknown` with ZERO auto-reclose!
+    {
+        let sb = SpawnSandbox::new();
+        sb.install_mock_herdr();
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            json!({
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "parent", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp", "tab_id": "t1",
+                            "agent_session": {"value": "sess-parent", "source": "herdr:agent_session"},
+                            "tokens": {"name": "parent"}
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sp = sb
+            .cmd(&[
+                "spawn",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--full-name",
+                "reclosechild",
+                "--json",
+            ])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .output()
+            .unwrap();
+        assert!(sp.status.success());
+
+        let db = Store::open(&sb.state_dir, 0).unwrap();
+        db.connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_end_spawn_relation
+                 BEFORE UPDATE OF ended_at ON spawn_relations
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected post-close end_spawn_relation failure');
+                 END;",
+            )
+            .unwrap();
+
+        let log_path = sb.mock_state.join("herdr.log");
+        let op_post_close = "op_ffffffffffffffffffffffffffffff01";
+        let resp1 = sb.rpc_call_with_timeout(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "dismiss",
+                "params": {
+                    "operation_id": op_post_close,
+                    "caller": {"host": "herdr", "pane_id": "w1:p1", "pid": std::process::id()},
+                    "args": {"full_name": "reclosechild", "force": false}
+                }
+            }),
+            Some(Duration::from_secs(5)),
+        );
+        assert_eq!(
+            resp1["error"]["data"]["code"], "store_failure",
+            "post-close end_spawn_relation failure must return store_failure: {resp1}"
+        );
+        assert_eq!(
+            count_log_prefix(&log_path, "tab close"),
+            1,
+            "host confirmed close happened exactly once"
+        );
+
+        // Drop trigger and replay the EXACT SAME `operation_id`: MUST return `operation_unknown`
+        // with ZERO additional host close calls (no auto-reclose)!
+        db.connection()
+            .execute_batch("DROP TRIGGER fail_end_spawn_relation;")
+            .unwrap();
+        let resp2 = sb.rpc_call_with_timeout(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "dismiss",
+                "params": {
+                    "operation_id": op_post_close,
+                    "caller": {"host": "herdr", "pane_id": "w1:p1", "pid": std::process::id()},
+                    "args": {"full_name": "reclosechild", "force": false}
+                }
+            }),
+            Some(Duration::from_secs(5)),
+        );
+        assert_eq!(
+            resp2["error"]["data"]["code"], "operation_unknown",
+            "replay after post-close persistence failure must return operation_unknown: {resp2}"
+        );
+        assert_eq!(
+            count_log_prefix(&log_path, "tab close"),
+            1,
+            "replay must NEVER auto-reclose after host already closed"
+        );
+        assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
     }
 }

@@ -1265,6 +1265,38 @@ impl Store {
         Ok(found.is_some())
     }
 
+    /// Returns true if an ended (`ended_at IS NOT NULL`) authoritative parent-child ownership
+    /// record exists for `(child_instance_id, parent_instance_id, session_id)`.
+    ///
+    /// Strictly distinguishes "not found" (`Ok(false)`) from database errors (`Err(StoreFailure)`).
+    pub fn has_ended_spawn_relation(
+        &self,
+        child_instance_id: &str,
+        parent_instance_id: &str,
+        session_id: &str,
+    ) -> Result<bool, PatmatError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM spawn_relations
+                 WHERE child_instance_id = ?1
+                   AND parent_instance_id = ?2
+                   AND session_id = ?3
+                   AND ended_at IS NOT NULL
+                 LIMIT 1",
+                params![child_instance_id, parent_instance_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check ended spawn relation: {e}"),
+                )
+            })?;
+        Ok(found.is_some())
+    }
+
     /// Mark an authoritative parent-child relation and its child instance ended after confirmed
     /// host termination, and complete the `dismiss` operation atomically (rulings Q24 step 8).
     pub fn end_spawn_relation(
@@ -7273,5 +7305,141 @@ mod tests {
             "DO_NOT_FOLLOW_OR_OVERWRITE"
         );
         fs::remove_file(&tmp_link).unwrap();
+    }
+
+    #[test]
+    fn s3_has_ended_spawn_relation_distinguishes_found_not_found_and_db_error() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "main",
+                "/tmp/herdr.sock",
+                "gen1",
+                1_000,
+                || [0x11; 16],
+            )
+            .unwrap();
+        let other_sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "other",
+                "/tmp/herdr2.sock",
+                "gen2",
+                1_000,
+                || [0x12; 16],
+            )
+            .unwrap();
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-parent".into(),
+                    source: "herdr".into(),
+                },
+                Some("parent"),
+                1_000,
+                || [0x21; 16],
+            )
+            .unwrap();
+        let other_parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-other".into(),
+                    source: "herdr".into(),
+                },
+                Some("other"),
+                1_000,
+                || [0x22; 16],
+            )
+            .unwrap();
+
+        let spawn_op = "op_11111111111111111111111111111111";
+        store
+            .reserve_operation(spawn_op, &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+        let (child, _rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p91",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-child".into(),
+                    source: "herdr".into(),
+                },
+                Some("child"),
+                spawn_op,
+                Some("tab-1"),
+                1_200,
+                || [0x31; 16],
+                |_| "{}".into(),
+            )
+            .unwrap();
+
+        // 1. Not-found paths: active relation (`ended_at IS NULL`), nonexistent child, wrong parent, wrong session.
+        assert!(
+            !store
+                .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_ended_spawn_relation("i_nonexistent", &parent.instance_id, &sess.session_id)
+                .unwrap()
+        );
+
+        // 2. End the spawn relation -> found (`Ok(true)`) ONLY for exact `(child, parent, session)`.
+        let dismiss_op = "op_22222222222222222222222222222222";
+        store
+            .reserve_operation(dismiss_op, &parent.instance_id, "dismiss", b"{}", 1_300)
+            .unwrap();
+        store
+            .end_spawn_relation(&child.instance_id, dismiss_op, "{}", 1_400)
+            .unwrap();
+
+        assert!(
+            store
+                .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_ended_spawn_relation(
+                    &child.instance_id,
+                    &other_parent.instance_id,
+                    &sess.session_id,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_ended_spawn_relation(
+                    &child.instance_id,
+                    &parent.instance_id,
+                    &other_sess.session_id,
+                )
+                .unwrap()
+        );
+
+        // 3. DB error path -> MUST return `Err(StoreFailure)`, NOT `Ok(false)`.
+        store
+            .connection()
+            .execute_batch("DROP TABLE spawn_relations;")
+            .unwrap();
+        let err = store
+            .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
     }
 }
