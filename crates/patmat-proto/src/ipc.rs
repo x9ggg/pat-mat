@@ -1,0 +1,1065 @@
+//! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
+//! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
+
+use patmat_core::envelope::SubjectSource;
+use patmat_core::identity::{CallerClaims, HostKind};
+use patmat_core::{ErrorCode, PatmatError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// IPC protocol revision. Independent of the database `user_version`.
+pub const PROTO_VERSION: u32 = 1;
+
+/// JSON-RPC error codes (rulings Q5).
+pub mod rpc_code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const UNKNOWN_METHOD: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL_ERROR: i64 = -32603;
+    pub const PROTOCOL_MISMATCH: i64 = -32001;
+    pub const AUTH_FAILURE: i64 = -32002;
+    pub const APPLICATION_ERROR: i64 = -32003;
+    pub const FRAME_TOO_LARGE: i64 = -32004;
+}
+
+/// IPC method names (rulings Q5). Later issues implement the remaining methods; an unimplemented
+/// method answers `-32601`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    Hello,
+    Ping,
+    Who,
+    Card,
+    Ask,
+    Reply,
+    Tell,
+    GetResult,
+    Spawn,
+    Dismiss,
+    Doctor,
+    DaemonStatus,
+    DaemonStop,
+    ManageAuthorize,
+    ManagePair,
+    ManageConnections,
+    ManageRevoke,
+    ListAgents,
+    AskAgent,
+    Selftest,
+}
+
+impl Method {
+    pub const ALL: &'static [Method] = &[
+        Method::Hello,
+        Method::Ping,
+        Method::Who,
+        Method::Card,
+        Method::Ask,
+        Method::Reply,
+        Method::Tell,
+        Method::GetResult,
+        Method::Spawn,
+        Method::Dismiss,
+        Method::Doctor,
+        Method::DaemonStatus,
+        Method::DaemonStop,
+        Method::ManageAuthorize,
+        Method::ManagePair,
+        Method::ManageConnections,
+        Method::ManageRevoke,
+        Method::ListAgents,
+        Method::AskAgent,
+        Method::Selftest,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Hello => "hello",
+            Method::Ping => "ping",
+            Method::Who => "who",
+            Method::Card => "card",
+            Method::Ask => "ask",
+            Method::Reply => "reply",
+            Method::Tell => "tell",
+            Method::GetResult => "get_result",
+            Method::Spawn => "spawn",
+            Method::Dismiss => "dismiss",
+            Method::Doctor => "doctor",
+            Method::DaemonStatus => "daemon_status",
+            Method::DaemonStop => "daemon_stop",
+            Method::ManageAuthorize => "manage_authorize",
+            Method::ManagePair => "manage_pair",
+            Method::ManageConnections => "manage_connections",
+            Method::ManageRevoke => "manage_revoke",
+            Method::ListAgents => "list_agents",
+            Method::AskAgent => "ask_agent",
+            Method::Selftest => "selftest",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Method> {
+        Method::ALL.iter().copied().find(|m| m.as_str() == text)
+    }
+}
+
+/// `client_kind` selects protocol behavior and never establishes authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Cli,
+    Mcp,
+    ManageCli,
+    ManageMcp,
+    Doctor,
+    Selftest,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// An application failure carrying the Q20 error object.
+    pub fn application(err: &PatmatError) -> Self {
+        RpcError {
+            code: rpc_code::APPLICATION_ERROR,
+            message: err.message.clone(),
+            data: serde_json::to_value(err).ok(),
+        }
+    }
+
+    /// Convert any RPC failure into the shared error model for CLI and MCP presentation.
+    pub fn into_patmat_error(self) -> PatmatError {
+        if self.code == rpc_code::APPLICATION_ERROR {
+            if let Some(err) = self
+                .data
+                .and_then(|d| serde_json::from_value::<PatmatError>(d).ok())
+            {
+                return err;
+            }
+        }
+        let code = match self.code {
+            rpc_code::PROTOCOL_MISMATCH => ErrorCode::ProtocolMismatch,
+            rpc_code::AUTH_FAILURE => ErrorCode::AuthDenied,
+            rpc_code::INVALID_PARAMS => ErrorCode::InvalidArgument,
+            rpc_code::UNKNOWN_METHOD => ErrorCode::CapabilityUnverified,
+            _ => ErrorCode::IpcError,
+        };
+        PatmatError::new(code, self.message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, error: RpcError) -> Self {
+        RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Parse one request frame. Batches, non-objects and wrong `jsonrpc` versions are rejected.
+#[allow(clippy::result_large_err)]
+pub fn parse_request(frame: &[u8]) -> Result<RpcRequest, RpcResponse> {
+    let value: Value = serde_json::from_slice(frame).map_err(|e| {
+        RpcResponse::err(
+            Value::Null,
+            RpcError::new(rpc_code::PARSE_ERROR, format!("parse error: {e}")),
+        )
+    })?;
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    if !value.is_object() {
+        return Err(RpcResponse::err(
+            id,
+            RpcError::new(
+                rpc_code::INVALID_REQUEST,
+                "expected one JSON-RPC request object",
+            ),
+        ));
+    }
+    let req: RpcRequest = serde_json::from_value(value).map_err(|e| {
+        RpcResponse::err(
+            id.clone(),
+            RpcError::new(rpc_code::INVALID_REQUEST, format!("invalid request: {e}")),
+        )
+    })?;
+    if req.jsonrpc != "2.0" {
+        return Err(RpcResponse::err(
+            id,
+            RpcError::new(rpc_code::INVALID_REQUEST, "jsonrpc must be \"2.0\""),
+        ));
+    }
+    Ok(req)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloParams {
+    pub proto: u32,
+    pub client_version: String,
+    pub client_kind: ClientKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub proto: u32,
+    pub daemon_version: String,
+    pub schema_version: i64,
+    pub daemon_id: String,
+    pub pid: u32,
+    pub max_frame_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_binary_sha256: Option<String>,
+}
+
+/// Parameters of every ordinary collaboration request: optional mutation `operation_id`, the caller's
+/// claims, and method-specific arguments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdinaryParams<A> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub caller: CallerClaims,
+    pub args: A,
+}
+
+/// `who` takes no arguments; text or JSON rendering is the client's choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoArgs {}
+
+/// The verified workspace session a request was scoped to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub host: HostKind,
+    pub name: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WhoResult {
+    /// The ordinary roster in the existing host-normalized shape (`who --json` prints it verbatim).
+    pub agents: Vec<Value>,
+    /// The caller's own pane when the daemon identified it.
+    pub me: Option<String>,
+    pub session: SessionSummary,
+}
+
+/// Arguments for the `card` IPC method (Issue #7; rulings Q13).
+/// Each optional field distinguishes omitted (`None` = keep existing) from empty (`Some("")` = clear).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+}
+
+/// Result of the `card` IPC method.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardResult {
+    pub operation_id: String,
+    pub instance_id: Option<String>,
+    pub pane_id: String,
+    pub full_name: String,
+    pub short: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    /// Exact host-normalized agent object read back after updating the card.
+    pub agent: Value,
+    pub session: SessionSummary,
+}
+
+impl CardResult {
+    /// Baseline one-line card confirmation printed by `patmat card`.
+    pub fn cli_line(&self) -> String {
+        let short_part = match self.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let role = self
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        let doing = self
+            .doing
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        format!(
+            "card: {}{}  |  role: {}  |  doing: {}",
+            self.full_name, short_part, role, doing
+        )
+    }
+}
+
+/// Arguments for the `tell` IPC method (Issue #7; rulings Q13, Q14, Q17, Q19).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TellArgs {
+    pub to: String,
+    pub body: String,
+}
+
+/// Result of the `tell` IPC method.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TellResult {
+    pub id: String,
+    pub operation_id: String,
+    pub from_instance_id: String,
+    pub from_address: String,
+    pub to_instance_id: String,
+    pub to_pane_id: String,
+    pub to_address: String,
+    pub to_brief: String,
+    pub delivery: String,
+    pub execution: String,
+    pub session: SessionSummary,
+}
+
+impl TellResult {
+    /// Baseline one-line confirmation printed by `patmat tell` when delivery is confirmed.
+    pub fn cli_line(&self) -> String {
+        format!("Delivered tell {} → {}.", self.id, self.to_brief)
+    }
+}
+
+/// Arguments for the `ask` IPC method (Issue #8; rulings Q5, Q8, Q14, Q16, Q19).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskArgs {
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body: String,
+}
+
+/// Arguments for the `reply` IPC method (Issue #8; rulings Q15, Q18, Q19, Q29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyArgs {
+    pub re: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub refuse: bool,
+}
+
+/// Original requester metadata in the Q16 standard request record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskFromInfo {
+    #[serde(rename = "type")]
+    pub from_type: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub address: String,
+    #[serde(default)]
+    pub pane_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// Original recipient metadata in the Q16 standard request record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskToInfo {
+    pub instance_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub pane_id: String,
+    pub address: String,
+}
+
+/// Committed final reply metadata in the Q16 standard request record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyInfo {
+    pub kind: String,
+    pub by_instance_id: String,
+    pub by_address: String,
+    pub body: String,
+    pub saved_at: i64,
+}
+
+/// Standard Q16 request record shared by `ask`, `reply`, and (#9) `get_result`.
+///
+/// Independently records `delivery`, `execution`, `answer`, `acceptance`, and `notification`
+/// (rulings Q16, Q17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestRecord {
+    pub id: String,
+    pub operation_id: String,
+    pub from: AskFromInfo,
+    pub to: AskToInfo,
+    pub subject: String,
+    pub subject_source: SubjectSource,
+    pub created_at: i64,
+    pub delivery: String,
+    pub execution: String,
+    pub answer: String,
+    pub acceptance: String,
+    pub reply: Option<ReplyInfo>,
+    pub notification: Option<String>,
+    pub timed_out: bool,
+}
+
+/// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskResult {
+    #[serde(flatten)]
+    pub record: RequestRecord,
+    pub to_brief: String,
+}
+
+impl AskResult {
+    /// Baseline one-line confirmation printed by `patmat ask` when delivery is confirmed.
+    pub fn cli_line(&self) -> String {
+        format!(
+            "Delivered ask {} → {}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
+            self.record.id, self.to_brief, self.record.id
+        )
+    }
+}
+
+/// Result returned by the `reply` IPC method (Issue #8; rulings Q15, Q16, Q18, Q20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyResult {
+    #[serde(flatten)]
+    pub record: RequestRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_brief: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl ReplyResult {
+    /// Human-facing confirmation printed by `patmat reply` (baseline phrase when delivered, Q18
+    /// warning when saved durably without confirmed notification).
+    pub fn cli_line(&self) -> String {
+        if self.record.notification.as_deref() == Some("delivered") {
+            format!(
+                "Delivered reply {} → {}.",
+                self.record.id,
+                self.to_brief
+                    .as_deref()
+                    .unwrap_or(&self.record.from.address)
+            )
+        } else if self.record.notification.as_deref() == Some("pending") {
+            format!(
+                "Saved reply {}. Notification pending; will deliver once {} is idle.",
+                self.record.id,
+                self.to_brief
+                    .as_deref()
+                    .unwrap_or(&self.record.from.address)
+            )
+        } else if self.record.from.from_type == "management" {
+            format!(
+                "Saved reply {}. The management requester can retrieve it with patmat result {}.",
+                self.record.id, self.record.id
+            )
+        } else {
+            format!(
+                "Saved reply {}. Notification failed. The requester can retrieve it with patmat result {}.",
+                self.record.id, self.record.id
+            )
+        }
+    }
+}
+
+/// Maximum bounded wait duration in seconds (rulings Q16).
+pub const MAX_WAIT_SECONDS: u64 = 3_600;
+
+/// Arguments for the `get_result` IPC method (Issue #9; rulings Q5, Q16, Q17, Q20).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetResultArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub wait_seconds: u64,
+}
+
+/// Result returned by the `get_result` IPC method (Issue #9; rulings Q16, Q17, Q20).
+///
+/// Always carries the durable [`RequestRecord`]. When the outcome is a non-zero exit category
+/// (`delivery_failed`/`blocked` exit 6, `delivery_unknown` exit 7, `wait_timeout` exit 8),
+/// `error` carries the canonical Q20 structured error alongside the preserved record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetResultResult {
+    #[serde(flatten)]
+    pub record: RequestRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl RequestRecord {
+    /// Human-readable multi-line summary showing independent delivery, execution, answer,
+    /// acceptance, and notification states plus the final reply body when saved (rulings Q16, Q17).
+    pub fn render_text(&self) -> String {
+        let notif = self.notification.as_deref().unwrap_or("none");
+        let subject_src = match self.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let mut lines = vec![
+            format!("ask: {}", self.id),
+            format!(
+                "from: {}  to: {} ({})",
+                self.from.address,
+                self.to.address,
+                self.to.host.as_str()
+            ),
+            format!("subject: {} ({subject_src})", self.subject),
+            format!(
+                "delivery: {}  execution: {}  answer: {}  acceptance: {}  notification: {}",
+                self.delivery, self.execution, self.answer, self.acceptance, notif
+            ),
+        ];
+        if let Some(reply) = &self.reply {
+            lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));
+            lines.push(reply.body.clone());
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatusResult {
+    pub daemon_id: String,
+    pub pid: u32,
+    pub proto: u32,
+    pub daemon_version: String,
+    pub schema_version: i64,
+    pub started_at_ms: i64,
+    pub socket: String,
+    pub state_dir: String,
+    pub test_mode: bool,
+    pub active_connections: usize,
+    #[serde(default)]
+    pub active_waiters: usize,
+}
+
+/// Arguments for the `spawn` RPC method (rulings Q24, Q25).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnArgs {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+/// Observed readiness after spawning a child agent (rulings Q24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnReadiness {
+    Ready,
+    Blocked,
+    Unknown,
+}
+
+/// Result returned by the `spawn` RPC method.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub full_name: String,
+    pub kind: String,
+    pub display_name: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub cwd: String,
+    pub readiness: SpawnReadiness,
+    pub message: String,
+}
+
+/// Arguments for the `dismiss` RPC method (rulings Q24).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DismissArgs {
+    pub full_name: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result returned by the `dismiss` RPC method.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub full_name: String,
+    pub pane_id: String,
+    pub tab_id: Option<String>,
+    pub closed_tab: bool,
+    pub message: String,
+}
+
+/// Parameters for IPC `doctor` diagnostics (rulings Q26).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorParams {
+    /// Optional caller claims when running inside a host; `None` in an ordinary terminal.
+    #[serde(default)]
+    pub caller: Option<CallerClaims>,
+    /// Passive mode: do not run host commands that could wake a host service.
+    #[serde(default)]
+    pub no_start: bool,
+}
+
+/// Read-only summary of unconfirmed or failed delivery rows in the daemon store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorDeliverySummary {
+    pub unknown_deliveries: usize,
+    pub unknown_notifications: usize,
+    pub failed_deliveries: usize,
+}
+
+/// Read-only summary of a paired desktop management client (never includes credential material).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorManagementClientInfo {
+    pub client_id: String,
+    pub client_type: String,
+    pub display_name: String,
+    pub paired_at: i64,
+    pub revoked_at: Option<i64>,
+    pub active_connections: usize,
+}
+
+/// Daemon-side diagnostic payload returned by IPC `doctor` (rulings Q26).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorDaemonResult {
+    pub daemon_id: String,
+    pub pid: u32,
+    pub proto: u32,
+    pub daemon_version: String,
+    pub schema_version: i64,
+    pub socket: String,
+    pub state_dir: String,
+    pub test_mode: bool,
+    pub herdr_bin: Option<String>,
+    pub hc_bin: Option<String>,
+    pub host_checks: Vec<patmat_core::doctor::DoctorCheck>,
+    pub identity_checks: Vec<patmat_core::doctor::DoctorCheck>,
+    pub delivery_summary: DoctorDeliverySummary,
+    pub management_clients: Vec<DoctorManagementClientInfo>,
+}
+
+/// Management authorization payload attached to management IPC requests (rulings Q21, Q22, Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManagementAuth {
+    /// Short-lived single-operation grant issued by `manage_authorize` on the SAME IPC connection.
+    Cli { grant_id: String },
+    /// Per-desktop paired credential verified on EVERY call against `management_clients` + kernel origin.
+    Desktop {
+        client_id: String,
+        credential: String,
+        connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        /// Optional client-supplied conversation/thread key scoped by the daemon to `client_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_conversation_key: Option<String>,
+    },
+}
+
+/// Canonical structured operation authorized by `manage_authorize` for explicit management CLI
+/// calls (rulings Q21). The daemon derives BOTH `args_sha256` and the sanitized LocalAuthentication
+/// prompt summary directly from this payload so a caller can never spoof the displayed target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManageCliOperation {
+    Who,
+    Connections,
+    Ask { args: AskArgs },
+    Result { args: GetResultArgs },
+    Pair { args: ManagePairArgs },
+    Revoke { args: ManageRevokeArgs },
+}
+
+/// Parameters for `manage_authorize` (rulings Q21, Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManageAuthorizeParams {
+    /// Interactive local user authentication for one explicit `patmat manage <verb>` CLI operation.
+    Cli {
+        operation: ManageCliOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+    },
+    /// Authenticate a desktop MCP server process (`patmat mcp --manage --client <id>`) and bind a
+    /// persistent connection record to this IPC stream.
+    DesktopSession {
+        client_id: String,
+        credential: String,
+    },
+    /// Side-effect-free daemon-side re-verification for an already-open desktop MCP session
+    /// (used by `tools/list`, P0-B): re-verifies credential, non-revoked state, active connection
+    /// row, and desktop launch-chain provenance without creating a new connection or waking hosts.
+    DesktopCheck {
+        client_id: String,
+        credential: String,
+        connection_id: String,
+    },
+}
+
+/// Result returned by `manage_authorize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageAuthorizeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    pub principal_id: String,
+    pub connection_id: String,
+    pub conversation_id: String,
+}
+
+/// Arguments for `manage_pair` (rulings Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagePairArgs {
+    pub client_id: String,
+    pub app_path: String,
+}
+
+/// Parameters for `manage_pair`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagePairParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ManagePairArgs,
+}
+
+/// Result returned by `manage_pair` (NEVER contains the raw credential token, rulings Q22).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagePairResult {
+    pub operation_id: String,
+    pub client_id: String,
+    pub display_name: String,
+    pub app_path: String,
+    pub origin_requirement: String,
+    pub credential_path: String,
+    pub paired_at: i64,
+    pub registration_snippet: String,
+    pub restart_instructions: String,
+}
+
+/// Parameters for `manage_connections` (rulings Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageConnectionsParams {
+    pub auth: ManagementAuth,
+}
+
+/// One desktop client entry returned by `manage_connections` (never includes credential material).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageConnectionInfo {
+    pub client_id: String,
+    pub client_type: String,
+    pub display_name: String,
+    pub app_path: Option<String>,
+    pub paired_at: i64,
+    pub revoked_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub active_connections: usize,
+}
+
+/// Result returned by `manage_connections`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageConnectionsResult {
+    pub clients: Vec<ManageConnectionInfo>,
+}
+
+/// Arguments for `manage_revoke` (rulings Q22).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageRevokeArgs {
+    pub client_id: String,
+}
+
+/// Parameters for `manage_revoke`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageRevokeParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ManageRevokeArgs,
+}
+
+/// Result returned by `manage_revoke`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageRevokeResult {
+    pub operation_id: String,
+    pub client_id: String,
+    pub revoked_at: i64,
+    pub disconnected_connections: usize,
+    pub credential_removed: bool,
+}
+
+/// Parameters for `list_agents` (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAgentsParams {
+    pub auth: ManagementAuth,
+}
+
+/// One live agent in the cross-session management discovery response (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementAgentEntry {
+    pub host: HostKind,
+    pub session_id: String,
+    pub session_name: String,
+    pub instance_id: Option<String>,
+    pub address: String,
+    pub name: Option<String>,
+    pub short: Option<String>,
+    pub pane_id: String,
+    pub kind: String,
+    pub cwd: Option<String>,
+    pub status: String,
+    pub identity_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+}
+
+/// An unreachable workspace session reported alongside reachable agents (Spec L100, rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableSessionInfo {
+    pub host: HostKind,
+    pub session_name: Option<String>,
+    pub endpoint: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+/// Cross-session management discovery response (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentsResult {
+    pub agents: Vec<ManagementAgentEntry>,
+    pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+}
+
+/// Parameters for `ask_agent` (rulings Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: AskArgs,
+}
+
+/// Parameters for management `get_result` (rulings Q5, Q16, Q23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageGetResultParams {
+    pub auth: ManagementAuth,
+    pub args: GetResultArgs,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_names_round_trip() {
+        for m in Method::ALL {
+            assert_eq!(Method::parse(m.as_str()), Some(*m));
+        }
+        assert_eq!(Method::parse("nope"), None);
+    }
+
+    #[test]
+    fn rejects_batches_bad_json_and_wrong_version() {
+        assert_eq!(
+            parse_request(b"not json").unwrap_err().error.unwrap().code,
+            rpc_code::PARSE_ERROR
+        );
+        assert_eq!(
+            parse_request(b"[]").unwrap_err().error.unwrap().code,
+            rpc_code::INVALID_REQUEST
+        );
+        let bad = parse_request(br#"{"jsonrpc":"1.0","id":3,"method":"ping"}"#).unwrap_err();
+        assert_eq!(bad.id, Value::from(3));
+        let ok = parse_request(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
+        assert_eq!(ok.method, "ping");
+        assert!(ok.params.is_null());
+    }
+
+    #[test]
+    fn hello_and_ordinary_params_reject_unknown_fields() {
+        let bad = serde_json::from_str::<HelloParams>(
+            r#"{"proto":1,"client_version":"0.1.0","client_kind":"cli","x":1}"#,
+        );
+        assert!(bad.is_err());
+        let bad = serde_json::from_str::<OrdinaryParams<WhoArgs>>(
+            r#"{"caller":{},"args":{"json":true}}"#,
+        );
+        assert!(bad.is_err());
+        let kind = serde_json::from_str::<HelloParams>(
+            r#"{"proto":1,"client_version":"0.1.0","client_kind":"manage_mcp"}"#,
+        )
+        .unwrap();
+        assert_eq!(kind.client_kind, ClientKind::ManageMcp);
+    }
+
+    #[test]
+    fn application_errors_survive_the_wire() {
+        let err = PatmatError::new(
+            ErrorCode::HostUnavailable,
+            "Failed to read the roster: boom",
+        )
+        .with_host("herdr");
+        let back = RpcError::application(&err).into_patmat_error();
+        assert_eq!(back, err);
+        let generic = RpcError::new(
+            rpc_code::PROTOCOL_MISMATCH,
+            "client protocol 2, daemon protocol 1",
+        )
+        .into_patmat_error();
+        assert_eq!(generic.code, ErrorCode::ProtocolMismatch);
+    }
+
+    #[test]
+    fn ask_from_info_always_serializes_absent_pane_and_session_as_null() {
+        let info = AskFromInfo {
+            from_type: "management".into(),
+            id: "mgr:claude-desktop".into(),
+            connection_id: Some("c_0123456789abcdef0123456789abcdef".into()),
+            conversation_id: Some("v_0123456789abcdef0123456789abcdef".into()),
+            address: "mgr:claude-desktop#c_0123456789abcdef0123456789abcdef".into(),
+            pane_id: None,
+            session_id: None,
+        };
+        let val = serde_json::to_value(&info).unwrap();
+        let obj = val.as_object().expect("JSON object");
+        assert_eq!(obj.get("pane_id"), Some(&Value::Null));
+        assert_eq!(obj.get("session_id"), Some(&Value::Null));
+        let roundtrip: AskFromInfo = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, info);
+    }
+
+    #[test]
+    fn manage_authorize_cli_rejects_client_supplied_target_summary() {
+        let spoofed = serde_json::from_str::<ManageAuthorizeParams>(
+            r#"{"kind":"cli","operation":{"verb":"who"},"target_summary":"harmless"}"#,
+        );
+        assert!(spoofed.is_err());
+
+        let valid = serde_json::from_str::<ManageAuthorizeParams>(
+            r#"{"kind":"cli","operation":{"verb":"ask","args":{"to":"herdr/alpha/db@w1:p2","body":"hello"}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            valid,
+            ManageAuthorizeParams::Cli {
+                operation: ManageCliOperation::Ask { .. },
+                tty_path: None
+            }
+        ));
+    }
+
+    #[test]
+    fn hello_result_defaults_build_revision_and_identity_fields() {
+        let legacy: HelloResult = serde_json::from_str(
+            r#"{
+                "proto": 1,
+                "daemon_version": "0.1.0",
+                "schema_version": 1,
+                "daemon_id": "d_test",
+                "pid": 42,
+                "max_frame_bytes": 1048576
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.build_revision, None);
+        assert_eq!(legacy.daemon_executable, None);
+        assert_eq!(legacy.daemon_binary_sha256, None);
+
+        let populated = HelloResult {
+            proto: 1,
+            daemon_version: "0.1.0".into(),
+            schema_version: 1,
+            daemon_id: "d_test".into(),
+            pid: 42,
+            max_frame_bytes: 1_048_576,
+            build_revision: Some("abc1234".into()),
+            daemon_executable: Some("/usr/local/bin/patmat-rs".into()),
+            daemon_binary_sha256: Some("deadbeef".into()),
+        };
+        let encoded = serde_json::to_string(&populated).unwrap();
+        let roundtrip: HelloResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, populated);
+    }
+}

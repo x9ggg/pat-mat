@@ -1,0 +1,416 @@
+//! Shared tool registry for ordinary MCP (rulings Q20, Q28, and board #25).
+//!
+//! Both `patmat-rs mcp` (and any transitional shim) and the contract tests derive tool schemas from
+//! this single source of truth so Bash and Rust never drift.
+
+use patmat_core::spawn::{SPAWN_KIND_ALIASES, SPAWNABLE_KINDS};
+use serde_json::{Value, json};
+
+/// Regex for agent full names (`NAME_RE` in baseline `scripts/patmat`).
+pub const FULL_NAME_PATTERN: &str = "^[a-z][a-z0-9_-]{0,31}$";
+
+/// Maximum display columns for `--name` / short label.
+pub const MAX_DISPLAY_COLS: usize = patmat_core::spawn::MAX_DISPLAY_COLS;
+
+/// Returns the ordered list of spawnable kind strings (canonical + aliases) for the MCP `spawn`
+/// enum. Sourced directly from `patmat-core::spawn` (keeps `dsh` excluded per Q25).
+pub fn spawn_kind_enum() -> Vec<&'static str> {
+    // Preserve baseline ordering: claude, claude-code, codex, gemini, grok, kimi, agy,
+    // antigravity, antigravity-cli, pi, ...
+    let mut out = Vec::with_capacity(SPAWNABLE_KINDS.len() + SPAWN_KIND_ALIASES.len());
+    for &kind in SPAWNABLE_KINDS {
+        out.push(kind);
+        for &(alias, target) in SPAWN_KIND_ALIASES {
+            if target == kind {
+                out.push(alias);
+            }
+        }
+    }
+    out
+}
+
+/// Ordinary in-host MCP tools for Phase 1 (#6 baseline 7 tools + #12 `doctor` + #9 `get_result`).
+pub fn ordinary_mcp_tools() -> Value {
+    let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
+    json!([
+        {
+            "name": "who",
+            "description": "List online agents (full name, label, CLI, status, cwd, role, doing).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "json": {
+                        "type": "boolean",
+                        "description": "Return raw JSON including pane_id."
+                    }
+                }
+            }
+        },
+        {
+            "name": "card",
+            "description": "Post or update your roster card. Write name, role, doing in the user's language.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "User-facing label (<=12 display cols)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "Agent address; derived from project dir when omitted."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "What you own (key point in first ~20 cols)."
+                    },
+                    "doing": {
+                        "type": "string",
+                        "description": "Current task (empty clears it)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "ask",
+            "description": "Send a question or work request; async by default (returns ask id; reply arrives later as [pat&mat reply <id>]), or optionally wait up to wait_seconds for the final reply.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target full name, label, or pane id."
+                    },
+                    "subject": {
+                        "type": "string"
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Self-contained Markdown in user's language: goal, context (paths/errors/facts), boundary (read-only vs allowed edits), and expected return."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the final reply (0 = async default, max 3600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "reply",
+            "description": "Deliver the final result (or refusal) of an ask back to the asker.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["re", "body"],
+                "properties": {
+                    "re": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Ask id from the ask header."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Optional legacy reply address from the ask footer (verified against the original asker)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Outcome first, then evidence (paths, diffs, checks) and open risks/blockers."
+                    },
+                    "refuse": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Mark this final reply as an explicit refusal."
+                    }
+                }
+            }
+        },
+        {
+            "name": "get_result",
+            "description": "Query the current or historical status and final reply of an ask by id or operation_id, with optional bounded waiting.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original ask id returned by ask."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Client operation_id when the ask id was not received due to an interrupted request."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the final reply (0 = immediate read, max 3600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tell",
+            "description": "Send a one-way notice; no reply expected.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target full name, label, or pane id."
+                    },
+                    "body": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        {
+            "name": "spawn",
+            "description": "Start another CLI as a sub-agent; assign its task with ask afterwards.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": kinds,
+                        "description": "Coding agent CLI to start."
+                    },
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "User-facing label (<=12 display cols)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "Agent address; derived from yours when omitted."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Working directory; yours when omitted."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "What it owns."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Extra CLI flags (e.g. model choice)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "dismiss",
+            "description": "Close a sub-agent you started after verifying its work.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["full_name"],
+                "properties": {
+                    "full_name": {
+                        "type": "string"
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Close even if still working."
+                    }
+                }
+            }
+        },
+        {
+            "name": "doctor",
+            "description": "Run layered pat&mat diagnostics (install, version, daemon, host, identity, login, management) without calling paid models.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "no_start": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Passive inspection: do not start the daemon or wake host services."
+                    }
+                }
+            }
+        }
+    ])
+}
+
+/// Phase 1 management MCP tools (rulings Q23, Issue #11 AC3):
+/// Strictly exposes ONLY `list_agents`, `ask_agent`, and `get_result`.
+/// Phase 3 controls (tell, read_screen, send_message, spawn_main, interrupt, answer_dialog,
+/// rename, dismiss/kill) are deliberately omitted.
+pub fn management_mcp_tools() -> Value {
+    json!([
+        {
+            "name": "list_agents",
+            "description": "Discover live agents across local workspace sessions (herdr sessions and the Herdr app) with session-qualified addresses and instance selectors.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        },
+        {
+            "name": "ask_agent",
+            "description": "Ask a disambiguated live agent across local workspace sessions. Async by default (returns ask id) or optionally waits up to wait_seconds for the final reply.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject (auto-summarized from body when omitted)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Self-contained Markdown request in the user's language."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the final reply (0 = async default, max 3600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "get_result",
+            "description": "Query the current or historical status and final reply of an ask by id or operation_id across sessions, with optional bounded waiting.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original ask id returned by ask_agent."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Client operation_id when the ask id was not received due to an interrupted request."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the final reply (0 = immediate read, max 3600)."
+                    }
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_tools_include_doctor_get_result_and_exclude_dsh() {
+        let tools = ordinary_mcp_tools();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 9);
+        let doctor = arr.iter().find(|t| t["name"] == "doctor").unwrap();
+        assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            doctor["inputSchema"]["properties"]["no_start"]["type"],
+            "boolean"
+        );
+        let ask = arr.iter().find(|t| t["name"] == "ask").unwrap();
+        assert_eq!(
+            ask["inputSchema"]["properties"]["wait_seconds"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
+        let get_result = arr.iter().find(|t| t["name"] == "get_result").unwrap();
+        assert_eq!(get_result["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            get_result["inputSchema"]["properties"]["id"]["pattern"],
+            "^\\S+$"
+        );
+        assert_eq!(
+            get_result["inputSchema"]["properties"]["operation_id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            get_result["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
+        let spawn = arr.iter().find(|t| t["name"] == "spawn").unwrap();
+        let kinds: Vec<&str> = spawn["inputSchema"]["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"claude"));
+        assert!(kinds.contains(&"claude-code"));
+        assert!(kinds.contains(&"agy"));
+        assert!(kinds.contains(&"antigravity"));
+        assert!(kinds.contains(&"antigravity-cli"));
+        assert!(!kinds.contains(&"dsh"));
+
+        // Q15: reply requires only ["re", "body"]; "to" is optional and "refuse" is boolean.
+        let reply = arr.iter().find(|t| t["name"] == "reply").unwrap();
+        assert_eq!(reply["inputSchema"]["required"], json!(["re", "body"]));
+        assert_eq!(reply["inputSchema"]["properties"]["re"]["maxLength"], 128);
+        assert_eq!(
+            reply["inputSchema"]["properties"]["refuse"]["type"],
+            "boolean"
+        );
+        assert_eq!(reply["inputSchema"]["properties"]["to"]["type"], "string");
+    }
+
+    #[test]
+    fn management_tools_are_strictly_phase_1_three_tool_surface() {
+        let tools = management_mcp_tools();
+        let arr = tools.as_array().unwrap();
+        let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["list_agents", "ask_agent", "get_result"]);
+        for t in arr {
+            assert_eq!(t["inputSchema"]["type"], "object");
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        }
+        let ask = arr.iter().find(|t| t["name"] == "ask_agent").unwrap();
+        assert_eq!(ask["inputSchema"]["required"], json!(["to", "body"]));
+        assert_eq!(
+            ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
+    }
+}

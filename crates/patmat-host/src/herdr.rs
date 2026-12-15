@@ -1,0 +1,2293 @@
+//! `herdr` CLI host adapter (rulings Q3, Q4, Q11, Q12, Q13).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use patmat_core::DOING_TTL_MS;
+use patmat_core::address::validate_full_name;
+use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
+use patmat_core::evidence::{HerdrDeliveryObservation, classify_herdr_delivery};
+use patmat_core::identity::{
+    CallerClaims, HostKind, Incarnation, is_shell_name, recognize_agent_name,
+};
+use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
+use serde_json::Value;
+
+use crate::process::{
+    DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT,
+    SubprocessLimiter, endpoint_generation, normalize_socket_path, run_host_command,
+    run_host_command_checked,
+};
+use crate::{
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
+    HostAddress, HostAgent, HostResult, HostSpawnReadiness, SpawnEvidence, SpawnSpec,
+    VerifiedInstance, WorkspaceSession,
+};
+
+pub struct HerdrAdapter {
+    exec_env: HostExecEnv,
+    limiter: Arc<SubprocessLimiter>,
+    /// True in `test-support` isolated test mode, where mock `herdr` may not implement
+    /// `herdr session list --json` and uses a logical default session.
+    test_mode: bool,
+}
+
+impl HerdrAdapter {
+    pub fn new(exec_env: HostExecEnv, limiter: Arc<SubprocessLimiter>, test_mode: bool) -> Self {
+        HerdrAdapter {
+            exec_env,
+            limiter,
+            test_mode,
+        }
+    }
+
+    fn bin(&self) -> HostResult<&PathBuf> {
+        self.exec_env.herdr_bin.as_ref().ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::HostUnavailable,
+                "herdr not found. Install it from https://herdr.dev",
+            )
+            .with_stage("host")
+            .with_host("herdr")
+        })
+    }
+
+    fn call_with_timeout(
+        &self,
+        session: Option<&WorkspaceSession>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Value, Box<(Option<String>, PatmatError)>> {
+        let bin = self.bin().map_err(|e| Box::new((None, e)))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if let Some(s) = session {
+            if !s.endpoint.is_empty() {
+                extra.push(("HERDR_SOCKET_PATH", &s.endpoint));
+            }
+        }
+        let out = run_host_command(
+            bin,
+            args,
+            &self.exec_env,
+            &extra,
+            None,
+            timeout,
+            &self.limiter,
+        )
+        .map_err(|e| Box::new((None, e)))?;
+        if out.status == Some(0) {
+            if out.stdout.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str::<Value>(&out.stdout).map_err(|e| {
+                Box::new((
+                    None,
+                    PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!("herdr returned malformed JSON: {e}"),
+                    )
+                    .with_stage("host")
+                    .with_host("herdr"),
+                ))
+            });
+        }
+        Err(Box::new(classify_herdr_error_with_code(&out.stderr)))
+    }
+
+    fn call(&self, session: Option<&WorkspaceSession>, args: &[&str]) -> HostResult<Value> {
+        self.call_with_timeout(session, args, INSPECT_TIMEOUT)
+            .map_err(|e| e.1)
+    }
+
+    /// Resolve the session for an ordinary caller against daemon-discovered sessions (rulings Q12).
+    fn resolve_caller_session(&self, claims: &CallerClaims) -> HostResult<WorkspaceSession> {
+        let discovered = self.discover_sessions()?;
+        let claimed_socket = claims.socket_path.as_deref().filter(|s| !s.is_empty());
+
+        if let Some(sock) = claimed_socket {
+            let norm_sock = normalize_path_str(sock);
+            if let Some(found) = discovered
+                .iter()
+                .find(|s| normalize_path_str(&s.endpoint) == norm_sock)
+            {
+                return Ok(found.clone());
+            }
+            // In non-mock production with real discovered sessions, an unknown endpoint is forged
+            // or stopped -> fail closed (rulings Q12).
+            if !discovered.is_empty() {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    format!("claimed herdr socket {sock} does not match any running herdr session"),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+            if !self.test_mode {
+                return Err(PatmatError::new(
+                    ErrorCode::HostUnavailable,
+                    format!("no running herdr session discovered for socket {sock}"),
+                )
+                .with_stage("host")
+                .with_host("herdr"));
+            }
+            return Ok(WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: sock.to_string(),
+                host_generation: endpoint_generation(sock),
+            });
+        }
+
+        // Caller did NOT supply `HERDR_SOCKET_PATH`.
+        // Safe ONLY when exactly one distinct running session exists; when multiple named sessions
+        // are running, pane addresses (e.g. `w1:p1`) can collide across sessions, so fail closed
+        // instead of guessing `"default"` or the first session.
+        let mut unique_sessions: Vec<&WorkspaceSession> = Vec::new();
+        for s in &discovered {
+            let norm = normalize_path_str(&s.endpoint);
+            if !unique_sessions
+                .iter()
+                .any(|u| normalize_path_str(&u.endpoint) == norm)
+            {
+                unique_sessions.push(s);
+            }
+        }
+        if unique_sessions.len() == 1 {
+            return Ok(unique_sessions[0].clone());
+        }
+        if unique_sessions.len() > 1 {
+            let names = unique_sessions
+                .iter()
+                .map(|s| s.session_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pane_hint = claims
+                .pane_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(unknown)");
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "multiple running herdr sessions ({names}) exist and HERDR_SOCKET_PATH is not set; refusing to guess which session owns pane {pane_hint}"
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr")
+            .with_next_step("Ensure HERDR_SOCKET_PATH is passed from the active herdr pane before retrying."));
+        }
+
+        if self.test_mode {
+            let default_sock = self
+                .exec_env
+                .home
+                .as_deref()
+                .map(|h| format!("{h}/.config/herdr/herdr.sock"))
+                .unwrap_or_else(|| "default".to_string());
+            return Ok(WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: default_sock.clone(),
+                host_generation: endpoint_generation(&default_sock),
+            });
+        }
+
+        Err(PatmatError::new(
+            ErrorCode::HostUnavailable,
+            "no running herdr session discovered",
+        )
+        .with_stage("host")
+        .with_host("herdr"))
+    }
+}
+
+impl HostAdapter for HerdrAdapter {
+    fn host_kind(&self) -> HostKind {
+        HostKind::Herdr
+    }
+
+    fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>> {
+        let bin = self.bin()?;
+        let out = run_host_command(
+            bin,
+            &["session", "list", "--json"],
+            &self.exec_env,
+            &[],
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            // In test mode, legacy mock `herdr` may not implement `session list`.
+            if self.test_mode {
+                return Ok(Vec::new());
+            }
+            return Err(classify_herdr_error(&out.stderr));
+        }
+        let trimmed = out.stdout.trim();
+        if trimmed.is_empty() {
+            if self.test_mode {
+                return Ok(Vec::new());
+            }
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr session list --json returned empty output",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        }
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                format!("herdr session list --json returned unrecognized format: {e}"),
+            )
+            .with_stage("host")
+            .with_host("herdr")
+        })?;
+        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr session list --json missing \"sessions\" array",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        };
+        let mut out_sessions = Vec::new();
+        for s in sessions {
+            if s.get("running").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(name) = s.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(socket_path) = s.get("socket_path").and_then(Value::as_str) else {
+                continue;
+            };
+            let host_gen = s
+                .get("generation")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| endpoint_generation(socket_path));
+            out_sessions.push(WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: name.to_string(),
+                endpoint: socket_path.to_string(),
+                host_generation: host_gen,
+            });
+        }
+        Ok(out_sessions)
+    }
+
+    fn roster(&self, session: &WorkspaceSession, _now_ms: i64) -> HostResult<Vec<HostAgent>> {
+        let val = self.call(Some(session), &["agent", "list"])?;
+        let Some(arr) = val
+            .get("result")
+            .and_then(|r| r.get("agents"))
+            .and_then(Value::as_array)
+        else {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr agent list did not return result.agents",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|v| parse_herdr_agent(v, self.test_mode))
+            .collect())
+    }
+
+    fn inspect(&self, target: &HostAddress, _now_ms: i64) -> HostResult<HostAgent> {
+        let val = self.call(Some(&target.session), &["agent", "get", &target.pane_id])?;
+        let Some(agent_val) = val.get("result").and_then(|r| r.get("agent")) else {
+            return Err(PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("no agent {}", target.pane_id),
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        };
+        parse_herdr_agent(agent_val, self.test_mode).ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                format!(
+                    "herdr agent get {} returned invalid agent record",
+                    target.pane_id
+                ),
+            )
+            .with_stage("host")
+            .with_host("herdr")
+        })
+    }
+
+    fn identify_caller(
+        &self,
+        claims: &CallerClaims,
+        peer_pid: Option<u32>,
+        now_ms: i64,
+    ) -> HostResult<CallerEvidence> {
+        // Compare claimed PID with kernel-reported peer PID when both are present (rulings Q12).
+        if let (Some(claimed), Some(actual)) = (claims.pid, peer_pid) {
+            if claimed != actual {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    format!("claimed caller pid {claimed} does not match peer pid {actual}"),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+        }
+
+        let Some(claimed_pane) = claims.pane_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(PatmatError::new(
+                ErrorCode::MissingPane,
+                "HERDR_ENV=1 is set, but HERDR_PANE_ID is empty.",
+            )
+            .with_stage("identity")
+            .with_host("herdr"));
+        };
+
+        let session = self.resolve_caller_session(claims)?;
+
+        // Codex thread disambiguation on herdr (rulings Q12, board #25):
+        // Never blindly trust inherited HERDR_PANE_ID when a thread_id is present; retry up to 6
+        // times (500ms apart in production, 50ms in test mode) before returning identity_ambiguous.
+        if let Some(thread_id) = claims.thread_id.as_deref().filter(|s| !s.is_empty()) {
+            let sleep_ms = if self.test_mode { 50 } else { 500 };
+            let mut last_err = None;
+            for attempt in 0..6 {
+                let agents = self.roster(&session, now_ms)?;
+                match resolve_codex_caller_with_mode(&agents, thread_id, self.test_mode) {
+                    Ok(agent) => {
+                        return Ok(CallerEvidence {
+                            session,
+                            pane_id: Some(agent.pane_id.clone()),
+                            agent: Some(agent),
+                        });
+                    }
+                    Err(e) => {
+                        let retryable = matches!(e.code, ErrorCode::IdentityAmbiguous);
+                        last_err = Some(e);
+                        if !retryable || attempt == 5 {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::IdentityAmbiguous,
+                    "cannot disambiguate Codex caller pane",
+                )
+                .with_stage("identity")
+                .with_host("herdr")
+            }));
+        }
+
+        // Standard herdr caller: verify pane exists on the session's live roster.
+        let agents = self.roster(&session, now_ms)?;
+        if let Some(found) = agents.into_iter().find(|a| a.pane_id == claimed_pane) {
+            return Ok(CallerEvidence {
+                session,
+                pane_id: Some(found.pane_id.clone()),
+                agent: Some(found),
+            });
+        }
+
+        // Not on agent roster -> fail closed on non-agent/plain-shell/non-existent panes (rulings Q12 & board #25).
+        let msg = match self.call(Some(&session), &["pane", "get", claimed_pane]) {
+            Ok(v) if v.get("result").and_then(|r| r.get("pane")).is_some() => {
+                format!("pane {claimed_pane} is not running a verified agent in this herdr session")
+            }
+            _ => {
+                format!("claimed pane {claimed_pane} does not exist in this herdr session")
+            }
+        };
+        Err(PatmatError::new(ErrorCode::IdentityUnverified, msg)
+            .with_stage("identity")
+            .with_host("herdr"))
+    }
+
+    fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {
+        let final_name = if let Some(explicit) = card.full_name.as_deref() {
+            validate_full_name(explicit)?;
+            if card.current_name.as_deref() != Some(explicit) {
+                self.rename_pane(&target.session, &target.pane_id, explicit)?;
+            }
+            explicit.to_string()
+        } else if let Some(cur) = card.current_name.as_deref().filter(|s| !s.is_empty()) {
+            cur.to_string()
+        } else {
+            self.auto_name_pane(&target.session, &target.pane_id, &card.auto_name_candidates)?
+        };
+
+        let mut meta_args: Vec<String> = vec![
+            "pane".into(),
+            "report-metadata".into(),
+            target.pane_id.clone(),
+            "--source".into(),
+            "patmat".into(),
+            "--token".into(),
+            format!("name={final_name}"),
+        ];
+        if let Some(sid) = card.codex_thread_id.as_deref().filter(|s| !s.is_empty()) {
+            meta_args.push("--token".into());
+            meta_args.push(format!("sid={sid}"));
+        }
+        if let Some(short_opt) = &card.short {
+            match short_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    meta_args.push("--token".into());
+                    meta_args.push(format!("short={s}"));
+                }
+                None => {
+                    meta_args.push("--clear-token".into());
+                    meta_args.push("short".into());
+                }
+            }
+        }
+        if let Some(role_opt) = &card.role {
+            match role_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(r) => {
+                    meta_args.push("--token".into());
+                    meta_args.push(format!("role={r}"));
+                }
+                None => {
+                    meta_args.push("--clear-token".into());
+                    meta_args.push("role".into());
+                }
+            }
+        }
+        let arg_refs: Vec<&str> = meta_args.iter().map(String::as_str).collect();
+        self.call(Some(&target.session), &arg_refs)?;
+
+        if let Some(doing_opt) = &card.doing {
+            let ttl_str = DOING_TTL_MS.to_string();
+            match doing_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(d) => {
+                    let tok = format!("doing={d}");
+                    self.call(
+                        Some(&target.session),
+                        &[
+                            "pane",
+                            "report-metadata",
+                            &target.pane_id,
+                            "--source",
+                            "patmat",
+                            "--token",
+                            &tok,
+                            "--ttl-ms",
+                            &ttl_str,
+                        ],
+                    )?;
+                }
+                None => {
+                    self.call(
+                        Some(&target.session),
+                        &[
+                            "pane",
+                            "report-metadata",
+                            &target.pane_id,
+                            "--source",
+                            "patmat",
+                            "--clear-token",
+                            "doing",
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        self.inspect(
+            &HostAddress {
+                session: target.session.clone(),
+                pane_id: target.pane_id.clone(),
+            },
+            card.now_ms,
+        )
+    }
+
+    fn deliver(
+        &self,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+    ) -> HostResult<DeliveryEvidence> {
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+
+        // Baseline herdr invocation (rulings Q17): NEVER retry automatically after an attempt.
+        let args = [
+            "agent",
+            "prompt",
+            target.pane_id.as_str(),
+            envelope.text.as_str(),
+            "--wait",
+            "--until",
+            "working",
+            "--until",
+            "blocked",
+            "--timeout",
+            "30000",
+        ];
+
+        // MF-13: pre-dispatch rejections (Busy, E2BIG, cmd.spawn failure) propagate as definitive
+        // pre-dispatch errors instead of `delivery_unknown`; post-spawn timeout/wait errors stay
+        // `delivery_unknown`.
+        let out = match run_host_command_checked(
+            bin,
+            &args,
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(cmd_err) => {
+                let e = cmd_err.err;
+                let obs = if e.message.contains("timed out") {
+                    let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
+                    HerdrDeliveryObservation::StalledOrTimeout {
+                        host_code: "timeout".into(),
+                        seq_before: envelope.seq_before,
+                        seq_after,
+                        observed_status,
+                        marker_on_screen: None,
+                    }
+                } else {
+                    HerdrDeliveryObservation::TransportLost {
+                        message: e.message.clone(),
+                    }
+                };
+                return Ok(DeliveryEvidence {
+                    classification: classify_herdr_delivery(&envelope.target_label, &obs),
+                });
+            }
+        };
+
+        if out.status == Some(0) {
+            let obs = match serde_json::from_str::<Value>(&out.stdout) {
+                Ok(parsed) if parsed.get("result").is_some_and(Value::is_object) => {
+                    let observed_working = parsed
+                        .get("result")
+                        .and_then(|r| {
+                            r.get("agent_status")
+                                .or_else(|| r.get("status"))
+                                .and_then(Value::as_str)
+                        })
+                        .is_some_and(|s| s == "working");
+                    HerdrDeliveryObservation::PromptAccepted { observed_working }
+                }
+                Ok(_) => HerdrDeliveryObservation::TransportLost {
+                    message: "herdr agent prompt exited 0 without a valid result receipt".into(),
+                },
+                Err(e) => HerdrDeliveryObservation::TransportLost {
+                    message: format!("herdr agent prompt exited 0 with malformed JSON: {e}"),
+                },
+            };
+            return Ok(DeliveryEvidence {
+                classification: classify_herdr_delivery(&envelope.target_label, &obs),
+            });
+        }
+
+        let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+            let code = v
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let msg = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(out.stderr.trim())
+                .to_string();
+            match code {
+                "agent_blocked" => HerdrDeliveryObservation::ExplicitBlocked { message: msg },
+                "agent_prompt_stalled" | "timeout" => {
+                    // At most one read-only host inspection; NEVER auto-retry (rulings Q17).
+                    let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
+                    HerdrDeliveryObservation::StalledOrTimeout {
+                        host_code: code.to_string(),
+                        seq_before: envelope.seq_before,
+                        seq_after,
+                        observed_status,
+                        marker_on_screen: None,
+                    }
+                }
+                "" => HerdrDeliveryObservation::TransportLost { message: msg },
+                other => HerdrDeliveryObservation::ExplicitRejected {
+                    host_code: Some(other.to_string()),
+                    message: msg,
+                },
+            }
+        } else {
+            HerdrDeliveryObservation::TransportLost {
+                message: out.stderr.trim().to_string(),
+            }
+        };
+
+        Ok(DeliveryEvidence {
+            classification: classify_herdr_delivery(&envelope.target_label, &obs),
+        })
+    }
+
+    fn claim_codex_thread(
+        &self,
+        target: &VerifiedInstance,
+        thread_id: &str,
+        full_name: &str,
+    ) -> HostResult<()> {
+        let sid_tok = format!("sid={thread_id}");
+        let name_tok = format!("name={full_name}");
+        self.call(
+            Some(&target.session),
+            &[
+                "pane",
+                "report-metadata",
+                &target.pane_id,
+                "--source",
+                "patmat",
+                "--token",
+                &sid_tok,
+                "--token",
+                &name_tok,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn spawn(&self, parent: &VerifiedInstance, spec: &SpawnSpec) -> HostResult<SpawnEvidence> {
+        let session = &parent.session;
+
+        // 1. Resolve the verified caller's workspace ID in the same named herdr session.
+        let pane_val = self
+            .call(Some(session), &["pane", "get", &parent.pane_id])
+            .map_err(|e| {
+                PatmatError::new(
+                    e.code,
+                    format!("Failed to look up your pane: {}", e.message),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+                .with_target(&parent.pane_id)
+            })?;
+        let ws_id = pane_val
+            .get("result")
+            .and_then(|r| r.get("pane"))
+            .and_then(|p| p.get("workspace_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    format!("herdr pane get {} missing workspace_id", parent.pane_id),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+
+        // 2. Create a new unfocused tab in the caller's workspace with the requested cwd & label.
+        let tab_label = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&spec.base_name);
+        let tab_val = self
+            .call(
+                Some(session),
+                &[
+                    "tab",
+                    "create",
+                    "--workspace",
+                    &ws_id,
+                    "--cwd",
+                    &spec.cwd,
+                    "--label",
+                    tab_label,
+                    "--no-focus",
+                ],
+            )
+            .map_err(|e| {
+                PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
+                    .with_stage("spawn")
+                    .with_host("herdr")
+            })?;
+        let tab_id = tab_val
+            .get("result")
+            .and_then(|r| r.get("tab"))
+            .and_then(|t| t.get("tab_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.tab.tab_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+        let new_pane = tab_val
+            .get("result")
+            .and_then(|r| r.get("root_pane"))
+            .and_then(|p| p.get("pane_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.root_pane.pane_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+
+        // 3. Start the requested CLI with Codex startup flags and collision fallback (rulings Q24).
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let cli_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
+        let mut started: Option<String> = None;
+        let mut readiness = HostSpawnReadiness::Ready;
+        let mut last_err: Option<PatmatError> = None;
+
+        for candidate in &candidates {
+            let mut argv: Vec<&str> = vec![
+                "agent",
+                "start",
+                candidate.as_str(),
+                "--kind",
+                &spec.kind,
+                "--pane",
+                &new_pane,
+            ];
+            if !cli_args.is_empty() {
+                argv.push("--");
+                for a in &cli_args {
+                    argv.push(a.as_str());
+                }
+            }
+            match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
+                Ok(_) => {
+                    started = Some(candidate.clone());
+                    readiness = HostSpawnReadiness::Ready;
+                    break;
+                }
+                Err(boxed) => match *boxed {
+                    (Some(code), _) if code == "agent_not_ready" => {
+                        started = Some(candidate.clone());
+                        readiness = HostSpawnReadiness::Blocked;
+                        break;
+                    }
+                    (Some(code), err) if code == "agent_name_taken" => {
+                        last_err = Some(err);
+                        if spec.explicit_name.is_some() {
+                            break;
+                        }
+                    }
+                    (_, err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                },
+            }
+        }
+
+        let Some(started_name) = started else {
+            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+            let why = last_err
+                .as_ref()
+                .map(|e| e.message.as_str())
+                .unwrap_or("unknown error");
+            let code = last_err
+                .as_ref()
+                .map(|e| e.code)
+                .unwrap_or(ErrorCode::HostUnavailable);
+            return Err(
+                PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
+                    .with_stage("spawn")
+                    .with_host("herdr"),
+            );
+        };
+
+        // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
+        if spec.short.as_deref().unwrap_or("").is_empty() && started_name != spec.base_name {
+            let _ = self.call(Some(session), &["tab", "rename", &tab_id, &started_name]);
+        }
+
+        // 5. Project corroborating metadata onto the new pane (parent token is projection only;
+        //    daemon SQLite `spawn_relations` is authoritative per Q24).
+        let tok_name = format!("name={started_name}");
+        let tok_parent = format!("parent={}", parent.pane_id);
+        let tok_short = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("short={s}"));
+        let tok_role = spec
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("role={r}"));
+        let mut meta_args: Vec<&str> = vec![
+            "pane",
+            "report-metadata",
+            &new_pane,
+            "--source",
+            "patmat",
+            "--token",
+            &tok_name,
+            "--token",
+            &tok_parent,
+        ];
+        if let Some(ref s) = tok_short {
+            meta_args.push("--token");
+            meta_args.push(s);
+        }
+        if let Some(ref r) = tok_role {
+            meta_args.push("--token");
+            meta_args.push(r);
+        }
+        let _ = self.call(Some(session), &meta_args);
+
+        // 6. Inspect the newly spawned child to capture its verified Q11 incarnation.
+        let child_agent = self
+            .inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: new_pane.clone(),
+                },
+                0,
+            )
+            .ok()
+            .or_else(|| {
+                self.roster(session, 0)
+                    .ok()
+                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane))
+            });
+
+        Ok(SpawnEvidence {
+            pane_id: new_pane,
+            tab_id: Some(tab_id),
+            name: started_name,
+            readiness,
+            child_agent,
+            native_parent: Some(parent.pane_id.clone()),
+        })
+    }
+
+    fn dismiss(&self, child: &VerifiedInstance, spec: &DismissSpec) -> HostResult<CloseEvidence> {
+        let session = &child.session;
+
+        // Per Q24 step 6 (MF-06 fail closed): close the original created tab ONLY when:
+        // 1. Live `current_tab_id` positively equals `created_tab` (never fail open on `None`), AND
+        // 2. `herdr tab get <created_tab>` confirms `tab.tab_id == created_tab`, `pane_count == 1`,
+        //    and if `result.tab.panes` or `result.panes` is present it positively lists solely
+        //    `child.pane_id` (real herdr 0.9.5 `tab_info` omits `panes` and proves sole membership
+        //    via `current_tab_id == created_tab` + `pane_count == 1`).
+        // Otherwise close only the child pane so peers/unrelated panes are never affected.
+        let mut close_created_tab: Option<String> = None;
+        if let Some(ref created_tab) = spec.created_tab_id {
+            let tab_still_matches = spec.current_tab_id.as_deref() == Some(created_tab.as_str());
+            if tab_still_matches {
+                if let Ok(tab_val) = self.call_with_timeout(
+                    Some(session),
+                    &["tab", "get", created_tab],
+                    DISMISS_TIMEOUT,
+                ) {
+                    let result_obj = tab_val.get("result");
+                    let tab_obj = result_obj.and_then(|r| r.get("tab"));
+                    let tab_id_matches = tab_obj
+                        .and_then(|t| t.get("tab_id"))
+                        .and_then(Value::as_str)
+                        == Some(created_tab.as_str());
+                    let pane_count = tab_obj
+                        .and_then(|t| t.get("pane_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let raw_panes = tab_obj
+                        .and_then(|t| t.get("panes"))
+                        .filter(|v| !v.is_null())
+                        .or_else(|| {
+                            result_obj
+                                .and_then(|r| r.get("panes"))
+                                .filter(|v| !v.is_null())
+                        });
+                    let panes_match = match raw_panes {
+                        Some(Value::Array(panes)) => {
+                            panes.len() == 1
+                                && panes[0]
+                                    .get("pane_id")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| panes[0].as_str())
+                                    == Some(child.pane_id.as_str())
+                        }
+                        Some(_) => false,
+                        None => true,
+                    };
+                    if tab_id_matches && pane_count == 1 && panes_match {
+                        close_created_tab = Some(created_tab.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(tab_id) = close_created_tab {
+            self.call_with_timeout(Some(session), &["tab", "close", &tab_id], DISMISS_TIMEOUT)
+                .map_err(|boxed| {
+                    let e = boxed.1;
+                    PatmatError::new(
+                        e.code,
+                        format!("Failed to close {}: {}", child.pane_id, e.message),
+                    )
+                    .with_stage("dismiss")
+                    .with_host("herdr")
+                    .with_target(&child.pane_id)
+                })?;
+            Ok(CloseEvidence {
+                closed_tab: true,
+                closed_tab_id: Some(tab_id),
+            })
+        } else {
+            self.call_with_timeout(
+                Some(session),
+                &["pane", "close", &child.pane_id],
+                DISMISS_TIMEOUT,
+            )
+            .map_err(|boxed| {
+                let e = boxed.1;
+                PatmatError::new(
+                    e.code,
+                    format!("Failed to close {}: {}", child.pane_id, e.message),
+                )
+                .with_stage("dismiss")
+                .with_host("herdr")
+                .with_target(&child.pane_id)
+            })?;
+            Ok(CloseEvidence {
+                closed_tab: false,
+                closed_tab_id: None,
+            })
+        }
+    }
+}
+
+impl HerdrAdapter {
+    fn rename_pane(&self, session: &WorkspaceSession, pane_id: &str, name: &str) -> HostResult<()> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &session.endpoint));
+        }
+        let out = run_host_command(
+            bin,
+            &["agent", "rename", pane_id, name],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status == Some(0) {
+            return Ok(());
+        }
+        Err(classify_herdr_error(&out.stderr))
+    }
+
+    fn auto_name_pane(
+        &self,
+        session: &WorkspaceSession,
+        pane_id: &str,
+        candidates: &[String],
+    ) -> HostResult<String> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &session.endpoint));
+        }
+        for cand in candidates {
+            let out = run_host_command(
+                bin,
+                &["agent", "rename", pane_id, cand],
+                &self.exec_env,
+                &extra,
+                None,
+                INSPECT_TIMEOUT,
+                &self.limiter,
+            )?;
+            if out.status == Some(0) {
+                return Ok(cand.clone());
+            }
+            let code = serde_json::from_str::<Value>(out.stderr.trim())
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            if code.as_deref() == Some("agent_name_taken") {
+                continue;
+            }
+            return Err(classify_herdr_error(&out.stderr));
+        }
+        Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "Automatic naming failed (all candidate names are taken); set one with --full-name.",
+        )
+        .with_stage("card")
+        .with_host("herdr"))
+    }
+
+    fn inspect_after_inconclusive(
+        &self,
+        target: &VerifiedInstance,
+    ) -> (Option<i64>, Option<String>) {
+        let addr = HostAddress {
+            session: target.session.clone(),
+            pane_id: target.pane_id.clone(),
+        };
+        match self.inspect(&addr, 0) {
+            Ok(agent) => {
+                let seq = agent.raw.get("state_change_seq").and_then(Value::as_i64);
+                (seq, Some(agent.status))
+            }
+            Err(_) => (None, None),
+        }
+    }
+}
+
+/// Strictly validate a live `herdr:codex` native `agent_session` object (ruling #82 §①):
+/// requires `agent == "codex"`, `agent_session.agent == "codex"`, `agent_session.source == "herdr:codex"`,
+/// `agent_session.kind == "id"`, and a non-empty `agent_session.value`.
+fn verified_herdr_codex_session(val: &Value) -> Option<&str> {
+    if val.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    let sess = val.get("agent_session")?.as_object()?;
+    if sess.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    if sess.get("source").and_then(Value::as_str) != Some("herdr:codex") {
+        return None;
+    }
+    if sess.get("kind").and_then(Value::as_str) != Some("id") {
+        return None;
+    }
+    sess.get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Canonicalize an agent identifier for comparing `agent_session.agent` with a pane's `agent`.
+fn canonical_session_agent(raw: &str) -> String {
+    let hyphenated = raw.trim().to_ascii_lowercase().replace('_', "-");
+    recognize_agent_name(&hyphenated)
+        .map(str::to_string)
+        .unwrap_or(hyphenated)
+}
+
+/// Strictly validate a non-Codex live `herdr` `agent_session` object in production (MF-05):
+/// requires non-empty `value`, `kind == "id"`, `source` starting with `"herdr:"` (and not the
+/// synthetic mock `"herdr:agent_session"`), and `agent` matching the pane's canonical agent kind.
+fn verified_herdr_non_codex_session<'a>(
+    val: &'a Value,
+    pane_kind: &str,
+) -> Option<(&'a str, &'a str)> {
+    let sess = val.get("agent_session")?.as_object()?;
+    let sess_agent = sess
+        .get("agent")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let source = sess
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let kind = sess.get("kind").and_then(Value::as_str)?;
+    let value = sess
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    if !source.starts_with("herdr:") || source == "herdr:agent_session" {
+        return None;
+    }
+    if kind != "id" {
+        return None;
+    }
+    if canonical_session_agent(sess_agent) != canonical_session_agent(pane_kind) {
+        return None;
+    }
+    Some((value, source))
+}
+
+/// Minimal offline mock fixture form (`{"value":"sess-1"}` or
+/// `{"value":"sess-1","source":"herdr:agent_session"}` with no `agent`/`kind`).
+/// Allowed ONLY when `test_mode == true` (MF-05).
+fn minimal_mock_session_value(sess: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
+    let val = sess
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let has_agent = sess.contains_key("agent");
+    let has_kind = sess.contains_key("kind");
+    let source = sess.get("source").and_then(Value::as_str);
+    if !has_agent && !has_kind && matches!(source, None | Some("herdr:agent_session")) {
+        return Some((val, source.unwrap_or("herdr:agent_session")));
+    }
+    None
+}
+
+/// True when a Codex agent carries an `agent_session` field that violates the `herdr:codex`
+/// schema (wrong/missing agent, source, kind, empty value, or non-object).
+/// Minimal offline test fixtures are permitted ONLY when `test_mode == true` (MF-05).
+fn has_malformed_codex_session(val: &Value, test_mode: bool) -> bool {
+    let Some(raw_sess) = val.get("agent_session") else {
+        return false;
+    };
+    if raw_sess.is_null() {
+        return false;
+    }
+    let Some(sess) = raw_sess.as_object() else {
+        return true;
+    };
+    if verified_herdr_codex_session(val).is_some() {
+        return false;
+    }
+    if test_mode && minimal_mock_session_value(sess).is_some() {
+        return false;
+    }
+    true
+}
+
+/// Disambiguate a Codex caller on herdr per rulings Q12 & ruling #82 §① (strict production mode).
+pub fn resolve_codex_caller(agents: &[HostAgent], thread_id: &str) -> HostResult<HostAgent> {
+    resolve_codex_caller_with_mode(agents, thread_id, false)
+}
+
+/// Disambiguate a Codex caller on herdr per rulings Q12 & ruling #82 §①:
+///
+/// Always scans ALL Codex panes and checks ALL conflicts BEFORE returning:
+/// 1. Exact host-verified `herdr:codex` `agent_session.value == thread_id` (works even when `idle`):
+///    - Rejects duplicate session matches (`>1` pane).
+///    - Rejects same-pane `tokens.sid` conflict (non-empty `sid != thread_id`).
+///    - Rejects cross-pane `tokens.sid` conflict (another pane holds `sid == thread_id`).
+/// 2. Otherwise exact unique `tokens.sid == thread_id`:
+///    - Rejects duplicate `sid` claims.
+///    - Rejects if that pane has a verified `agent_session` pointing to a DIFFERENT thread,
+///      or a malformed `agent_session`.
+/// 3. Otherwise initial claim ONLY if there is exactly one `working` unclaimed Codex pane
+///    (empty `tokens.sid` — name changes never invalidate a live claim — and no conflicting or
+///    malformed `agent_session`).
+/// 4. Otherwise fails closed with `IdentityAmbiguous`.
+fn resolve_codex_caller_with_mode(
+    agents: &[HostAgent],
+    thread_id: &str,
+    test_mode: bool,
+) -> HostResult<HostAgent> {
+    if thread_id.is_empty() {
+        return Err(
+            PatmatError::new(ErrorCode::IdentityAmbiguous, "Codex thread_id is empty")
+                .with_stage("identity")
+                .with_host("herdr"),
+        );
+    }
+
+    let codex: Vec<&HostAgent> = agents.iter().filter(|a| a.kind == "codex").collect();
+
+    let session_matches: Vec<&HostAgent> = codex
+        .iter()
+        .copied()
+        .filter(|a| verified_herdr_codex_session(&a.raw) == Some(thread_id))
+        .collect();
+    let sid_matches: Vec<&HostAgent> = codex
+        .iter()
+        .copied()
+        .filter(|a| token_str(&a.raw, "sid") == Some(thread_id))
+        .collect();
+
+    // Check 1: Host-verified `herdr:codex` agent_session binding (full conflict scan first).
+    if session_matches.len() > 1 {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityAmbiguous,
+            format!("multiple Codex panes report agent_session {thread_id}"),
+        )
+        .with_stage("identity")
+        .with_host("herdr"));
+    }
+    if session_matches.len() == 1 {
+        let pane = session_matches[0];
+        if let Some(pane_sid) = token_str(&pane.raw, "sid").filter(|s| !s.is_empty()) {
+            if pane_sid != thread_id {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityAmbiguous,
+                    format!(
+                        "pane {} reports agent_session {thread_id} but holds conflicting sid {pane_sid}",
+                        pane.pane_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+        }
+        if sid_matches
+            .iter()
+            .any(|other| other.pane_id != pane.pane_id)
+        {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "thread {thread_id} matches agent_session on {} but tokens.sid on another pane",
+                    pane.pane_id
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr"));
+        }
+        return Ok(pane.clone());
+    }
+
+    // Check 2: Existing `tokens.sid` binding (reject duplicates and session contradictions).
+    if sid_matches.len() > 1 {
+        return Err(PatmatError::new(
+            ErrorCode::IdentityAmbiguous,
+            format!("multiple Codex panes claim thread {thread_id}"),
+        )
+        .with_stage("identity")
+        .with_host("herdr"));
+    }
+    if sid_matches.len() == 1 {
+        let pane = sid_matches[0];
+        if has_malformed_codex_session(&pane.raw, test_mode) {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityAmbiguous,
+                format!(
+                    "pane {} has a malformed agent_session; refusing weak sid fallback",
+                    pane.pane_id
+                ),
+            )
+            .with_stage("identity")
+            .with_host("herdr"));
+        }
+        if let Some(other_sess) = verified_herdr_codex_session(&pane.raw) {
+            if other_sess != thread_id {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityAmbiguous,
+                    format!(
+                        "pane {} holds sid {thread_id} but verified agent_session points to {other_sess}",
+                        pane.pane_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+        }
+        return Ok(pane.clone());
+    }
+
+    // Check 3: Initial claim on sole working unclaimed Codex pane (name change NEVER invalidates
+    // an existing non-empty `sid`; panes with malformed or other verified sessions are excluded).
+    let free: Vec<&HostAgent> = codex
+        .iter()
+        .copied()
+        .filter(|a| a.status == "working")
+        .filter(|a| {
+            let sid = token_str(&a.raw, "sid").unwrap_or("");
+            sid.is_empty()
+                && !has_malformed_codex_session(&a.raw, test_mode)
+                && verified_herdr_codex_session(&a.raw).is_none()
+        })
+        .collect();
+
+    if free.len() == 1 {
+        return Ok(free[0].clone());
+    }
+
+    Err(PatmatError::new(
+        ErrorCode::IdentityAmbiguous,
+        "Cannot tell which pane this Codex session is in: several Codex sessions are working at once or another live thread holds the pane.",
+    )
+    .with_stage("identity")
+    .with_host("herdr"))
+}
+
+fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
+    let pane_id = val.get("pane_id")?.as_str()?.to_string();
+    let kind = val
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .to_string();
+    // Shell exclusion safety even if a host ever reports a shell name.
+    if is_shell_name(&kind) {
+        return None;
+    }
+    let status = val
+        .get("agent_status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Incarnation extraction (rulings Q11, ruling #82 §② & MF-05):
+    // - For Codex: bare `terminal_id` without verified `agent_session` yields `None`
+    //   (`identity_verified = false`, read-only discovery only).
+    // - Verified `herdr:codex` session binds deterministic `v1:<terminal_id>:<uuid>` when
+    //   `terminal_id` is present so BOTH `/new` session change and terminal replacement are caught.
+    // - Minimal mock `agent_session` fixtures are accepted ONLY when `test_mode == true`.
+    let incarnation = extract_herdr_incarnation(val, &kind, test_mode);
+    let identity_verified = incarnation.is_some();
+
+    Some(HostAgent {
+        pane_id,
+        name,
+        kind,
+        status,
+        incarnation,
+        listed: true,
+        identity_verified,
+        delivery_eligible: true,
+        raw: val.clone(),
+    })
+}
+
+/// Incarnation `kind` persisted for a freshly spawned pre-turn-1 `herdr` `codex` child before
+/// `herdr:codex` reports its first conversation `agent_session`.
+pub const HERDR_SPAWN_TERMINAL_KIND: &str = "host_terminal";
+
+/// Incarnation `source` distinguishing a spawn-time terminal-scoped `herdr` `codex` placeholder
+/// from a verified `herdr:codex` session incarnation.
+pub const HERDR_SPAWN_TERMINAL_SOURCE: &str = "herdr:spawn_terminal";
+
+/// Extract a terminal-scoped spawn placeholder incarnation ONLY for a clean pre-turn-1 `herdr`
+/// `codex` agent:
+/// - `agent.listed == true`, `!agent.identity_verified`, `agent.incarnation.is_none()`
+/// - `agent.kind == "codex"` and `raw.agent == "codex"`
+/// - `raw.agent_session` is absent or JSON `null` (NEVER malformed per MF-05!)
+/// - `raw.terminal_id` is a non-empty string (`term_X`)
+///
+/// NOTE: `extract_herdr_incarnation` intentionally keeps returning `None` (`identity_verified = false`)
+/// so `ask`/`tell`/`reply`/`card`/`manage ask` remain fail-closed (Ruling #82 §②). This helper is
+/// used SOLELY for `spawn` child binding, pre-turn-1 roster preservation, and parent `dismiss`.
+pub fn herdr_codex_spawn_terminal_incarnation(agent: &HostAgent) -> Option<Incarnation> {
+    if !agent.listed || agent.identity_verified || agent.incarnation.is_some() {
+        return None;
+    }
+    if agent.kind != "codex" || agent.raw.get("agent").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    if !matches!(agent.raw.get("agent_session"), None | Some(Value::Null)) {
+        return None;
+    }
+    let tid = agent
+        .raw
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some(Incarnation {
+        kind: HERDR_SPAWN_TERMINAL_KIND.into(),
+        value: tid.to_string(),
+        source: HERDR_SPAWN_TERMINAL_SOURCE.into(),
+    })
+}
+
+fn extract_herdr_incarnation(val: &Value, kind: &str, test_mode: bool) -> Option<Incarnation> {
+    let terminal_id = val
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    if kind == "codex" {
+        if has_malformed_codex_session(val, test_mode) {
+            return None;
+        }
+        if let Some(sess_val) = verified_herdr_codex_session(val) {
+            let encoded = match terminal_id {
+                Some(tid) => format!("v1:{tid}:{sess_val}"),
+                None => sess_val.to_string(),
+            };
+            return Some(Incarnation {
+                kind: "host_session".into(),
+                value: encoded,
+                source: "herdr:codex".into(),
+            });
+        }
+        // Minimal offline fixture compatibility ONLY when `test_mode == true` (MF-05).
+        if test_mode {
+            if let Some(sess) = val.get("agent_session").and_then(Value::as_object) {
+                if let Some((v, source)) = minimal_mock_session_value(sess) {
+                    let encoded = match terminal_id {
+                        Some(tid) => format!("v1:{tid}:{v}"),
+                        None => v.to_string(),
+                    };
+                    return Some(Incarnation {
+                        kind: "host_session".into(),
+                        value: encoded,
+                        source: source.to_string(),
+                    });
+                }
+            }
+        }
+        // Ruling #82 §②: bare `terminal_id` alone is NEVER a verified Codex incarnation!
+        return None;
+    }
+
+    if let Some(raw_sess) = val.get("agent_session").filter(|v| !v.is_null()) {
+        if let Some((v, source)) = verified_herdr_non_codex_session(val, kind) {
+            return Some(Incarnation {
+                kind: "host_session".into(),
+                value: v.to_string(),
+                source: source.to_string(),
+            });
+        }
+        if test_mode {
+            if let Some(sess) = raw_sess.as_object() {
+                if let Some((v, source)) = minimal_mock_session_value(sess) {
+                    return Some(Incarnation {
+                        kind: "host_session".into(),
+                        value: v.to_string(),
+                        source: source.to_string(),
+                    });
+                }
+            }
+        }
+        // MF-05: reject malformed/wrong-agent/wrong-source/wrong-kind `agent_session` in
+        // production instead of silently falling back to weaker evidence.
+        return None;
+    }
+
+    if let Some(tid) = terminal_id {
+        return Some(Incarnation {
+            kind: "host_terminal".into(),
+            value: tid.to_string(),
+            source: "herdr:terminal_id".into(),
+        });
+    }
+    None
+}
+
+fn token_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get("tokens")?.get(key)?.as_str()
+}
+
+fn normalize_path_str(path: &str) -> String {
+    normalize_socket_path(path)
+}
+
+fn classify_herdr_error(stderr: &str) -> PatmatError {
+    classify_herdr_error_with_code(stderr).1
+}
+
+fn classify_herdr_error_with_code(stderr: &str) -> (Option<String>, PatmatError) {
+    if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
+        let code = v
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let msg = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or(stderr.trim());
+        let mapped = match code {
+            "not_found" => ErrorCode::TargetNotFound,
+            "agent_blocked" => ErrorCode::Blocked,
+            "ambiguous" => ErrorCode::AmbiguousTarget,
+            "agent_name_taken" => ErrorCode::OperationConflict,
+            _ => ErrorCode::HostUnavailable,
+        };
+        let host_code = if code.is_empty() {
+            None
+        } else {
+            Some(code.to_string())
+        };
+        return (
+            host_code,
+            PatmatError::new(mapped, msg.to_string())
+                .with_stage("host")
+                .with_host("herdr"),
+        );
+    }
+    let msg = stderr.trim();
+    if msg.contains("Operation not permitted") {
+        return (
+            None,
+            PatmatError::new(
+                ErrorCode::HostUnavailable,
+                "cannot reach the herdr socket (Operation not permitted)",
+            )
+            .with_stage("host")
+            .with_host("herdr"),
+        );
+    }
+    (
+        None,
+        PatmatError::new(
+            ErrorCode::HostUnavailable,
+            if msg.is_empty() {
+                "herdr command failed".to_string()
+            } else {
+                msg.to_string()
+            },
+        )
+        .with_stage("host")
+        .with_host("herdr"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mk_codex(
+        pane: &str,
+        name: Option<&str>,
+        status: &str,
+        sid: Option<&str>,
+        tname: Option<&str>,
+    ) -> HostAgent {
+        let mut tokens = serde_json::Map::new();
+        if let Some(s) = sid {
+            tokens.insert("sid".into(), json!(s));
+        }
+        if let Some(t) = tname {
+            tokens.insert("name".into(), json!(t));
+        }
+        let raw = json!({
+            "pane_id": pane,
+            "name": name,
+            "agent": "codex",
+            "agent_status": status,
+            "tokens": Value::Object(tokens),
+        });
+        parse_herdr_agent(&raw, false).unwrap()
+    }
+
+    #[test]
+    fn codex_disambiguation_matches_bound_thread_and_never_steals_live_claim() {
+        let agents = vec![
+            mk_codex("w1:p1", Some("a"), "working", Some("t-a"), Some("a")),
+            mk_codex("w1:p2", Some("b"), "idle", Some("t-b"), Some("b")),
+        ];
+        assert_eq!(
+            resolve_codex_caller(&agents, "t-b").unwrap().pane_id,
+            "w1:p2"
+        );
+        // Unknown thread t-c must NOT steal w1:p1's live claim even though w1:p1 is the sole busy pane!
+        let err = resolve_codex_caller(&agents, "t-c").unwrap_err();
+        assert_eq!(err.code, ErrorCode::IdentityAmbiguous);
+    }
+
+    #[test]
+    fn codex_duplicate_sid_fails_closed() {
+        let agents = vec![
+            mk_codex("w1:p1", Some("a"), "working", Some("dup"), Some("a")),
+            mk_codex("w1:p2", Some("b"), "working", Some("dup"), Some("b")),
+        ];
+        let err = resolve_codex_caller(&agents, "dup").unwrap_err();
+        assert_eq!(err.code, ErrorCode::IdentityAmbiguous);
+    }
+
+    #[test]
+    fn codex_initial_claim_succeeds_for_sole_working_unclaimed_and_rejects_multiple() {
+        let single = vec![
+            mk_codex("w1:p1", None, "working", None, None),
+            mk_codex("w1:p2", Some("other"), "idle", None, None),
+        ];
+        assert_eq!(
+            resolve_codex_caller(&single, "t-new").unwrap().pane_id,
+            "w1:p1"
+        );
+
+        let multiple = vec![
+            mk_codex("w1:p1", None, "working", None, None),
+            mk_codex("w1:p2", None, "working", None, None),
+        ];
+        assert_eq!(
+            resolve_codex_caller(&multiple, "t-new").unwrap_err().code,
+            ErrorCode::IdentityAmbiguous
+        );
+    }
+
+    fn mk_codex_full(
+        pane: &str,
+        name: Option<&str>,
+        status: &str,
+        sid: Option<&str>,
+        terminal_id: Option<&str>,
+        agent_session: Option<Value>,
+    ) -> HostAgent {
+        let mut tokens = serde_json::Map::new();
+        if let Some(s) = sid {
+            tokens.insert("sid".into(), json!(s));
+        }
+        if let Some(n) = name {
+            tokens.insert("name".into(), json!(n));
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("pane_id".into(), json!(pane));
+        obj.insert("name".into(), json!(name));
+        obj.insert("agent".into(), json!("codex"));
+        obj.insert("agent_status".into(), json!(status));
+        obj.insert("tokens".into(), Value::Object(tokens));
+        if let Some(tid) = terminal_id {
+            obj.insert("terminal_id".into(), json!(tid));
+        }
+        if let Some(sess) = agent_session {
+            obj.insert("agent_session".into(), sess);
+        }
+        parse_herdr_agent(&Value::Object(obj), false).unwrap()
+    }
+
+    fn valid_codex_sess(uuid: &str) -> Value {
+        json!({
+            "agent": "codex",
+            "source": "herdr:codex",
+            "kind": "id",
+            "value": uuid,
+        })
+    }
+
+    #[test]
+    fn ruling_82_codex_session_priority_conflict_matrix_and_incarnation() {
+        // 1. Unique valid herdr:codex session resolves even when status == "idle" and sid is absent!
+        let a_idle = mk_codex_full(
+            "w1:p1",
+            Some("a"),
+            "idle",
+            None,
+            Some("term_1"),
+            Some(valid_codex_sess("uuid-a")),
+        );
+        let b_working = mk_codex_full(
+            "w1:p2",
+            Some("b"),
+            "working",
+            None,
+            Some("term_2"),
+            Some(valid_codex_sess("uuid-b")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[a_idle.clone(), b_working.clone()], "uuid-a")
+                .unwrap()
+                .pane_id,
+            "w1:p1"
+        );
+        // Incarnation binds BOTH terminal_id and session UUID deterministically.
+        assert_eq!(
+            a_idle.incarnation.as_ref().unwrap().value,
+            "v1:term_1:uuid-a"
+        );
+        assert!(a_idle.identity_verified);
+
+        // 2. Duplicate agent_session UUID across two panes -> IdentityAmbiguous.
+        let dup = mk_codex_full(
+            "w1:p3",
+            Some("c"),
+            "idle",
+            None,
+            Some("term_3"),
+            Some(valid_codex_sess("uuid-a")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[a_idle.clone(), dup], "uuid-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 3. Same-pane conflict: agent_session == uuid-a, tokens.sid == uuid-other -> IdentityAmbiguous.
+        let same_pane_conflict = mk_codex_full(
+            "w1:p1",
+            Some("a"),
+            "idle",
+            Some("uuid-other"),
+            Some("term_1"),
+            Some(valid_codex_sess("uuid-a")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[same_pane_conflict], "uuid-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 4. Cross-pane conflict: pane A has agent_session == uuid-a, pane B has sid == uuid-a -> IdentityAmbiguous.
+        let cross_b = mk_codex_full(
+            "w1:p2",
+            Some("b"),
+            "idle",
+            Some("uuid-a"),
+            Some("term_2"),
+            None,
+        );
+        assert_eq!(
+            resolve_codex_caller(&[a_idle.clone(), cross_b], "uuid-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 5. sid matches pane, but pane's verified agent_session points to another thread -> IdentityAmbiguous.
+        let sid_mismatch = mk_codex_full(
+            "w1:p1",
+            Some("a"),
+            "idle",
+            Some("uuid-old"),
+            Some("term_1"),
+            Some(valid_codex_sess("uuid-new")),
+        );
+        assert_eq!(
+            resolve_codex_caller(&[sid_mismatch], "uuid-old")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // 6. Malformed / wrong-source / wrong-agent / wrong-kind agent_session -> rejected & identity_verified=false.
+        for bad_sess in [
+            json!({"agent": "claude", "source": "herdr:codex", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "patmat", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "title", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "id", "value": ""}),
+            json!("not-an-object"),
+        ] {
+            let bad = mk_codex_full(
+                "w1:p1",
+                Some("a"),
+                "working",
+                Some("uuid-x"),
+                Some("term_1"),
+                Some(bad_sess),
+            );
+            assert!(!bad.identity_verified);
+            assert!(bad.incarnation.is_none());
+            assert_eq!(
+                resolve_codex_caller(&[bad], "uuid-x").unwrap_err().code,
+                ErrorCode::IdentityAmbiguous
+            );
+        }
+
+        // 7. Bare terminal_id without agent_session on Codex -> listed read-only, identity_verified=false!
+        let bare = mk_codex_full("w1:p9", Some("cold"), "idle", None, Some("term_9"), None);
+        assert!(bare.listed);
+        assert!(!bare.identity_verified);
+        assert!(bare.incarnation.is_none());
+
+        // 8. Name change alone must NOT allow another thread to steal an existing non-empty `sid`!
+        let renamed_raw = json!({
+            "pane_id": "w1:p1",
+            "name": "renamed-a",
+            "agent": "codex",
+            "agent_status": "working",
+            "tokens": {"sid": "uuid-owner", "name": "old-name-a"},
+        });
+        let renamed = parse_herdr_agent(&renamed_raw, false).unwrap();
+        assert_eq!(
+            resolve_codex_caller(&[renamed], "uuid-thief")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+    }
+
+    #[test]
+    fn mf05_production_rejects_minimal_agent_session_for_codex_and_non_codex() {
+        // Production (test_mode=false): Codex with minimal {"value":"other-thread"} + tokens.sid
+        // MUST fail closed (malformed agent_session cannot bypass via weak sid!).
+        let codex_minimal_raw = json!({
+            "pane_id": "w1:p1",
+            "name": "cx",
+            "agent": "codex",
+            "agent_status": "idle",
+            "terminal_id": "term_1",
+            "agent_session": {"value": "other-thread"},
+            "tokens": {"sid": "thread-A"},
+        });
+        let codex_prod = parse_herdr_agent(&codex_minimal_raw, false).unwrap();
+        assert!(!codex_prod.identity_verified);
+        assert!(codex_prod.incarnation.is_none());
+        assert_eq!(
+            resolve_codex_caller(&[codex_prod], "thread-A")
+                .unwrap_err()
+                .code,
+            ErrorCode::IdentityAmbiguous
+        );
+
+        // In test_mode=true, offline mock minimal fixture remains accepted.
+        let codex_test = parse_herdr_agent(&codex_minimal_raw, true).unwrap();
+        assert!(codex_test.identity_verified);
+        assert!(codex_test.incarnation.is_some());
+
+        // Production (test_mode=false): Non-Codex with missing/wrong agent/source/kind MUST be rejected.
+        for bad_sess in [
+            json!({"value": "sess-1"}),
+            json!({"value": "sess-1", "source": "herdr:agent_session"}),
+            json!({"agent": "codex", "source": "herdr:claude", "kind": "id", "value": "sess-1"}),
+            json!({"agent": "claude", "source": "patmat", "kind": "id", "value": "sess-1"}),
+            json!({"agent": "claude", "source": "herdr:claude", "kind": "title", "value": "sess-1"}),
+        ] {
+            let raw = json!({
+                "pane_id": "w1:p2",
+                "name": "cl",
+                "agent": "claude",
+                "agent_status": "idle",
+                "terminal_id": "term_2",
+                "agent_session": bad_sess,
+            });
+            let a = parse_herdr_agent(&raw, false).unwrap();
+            assert!(
+                !a.identity_verified,
+                "must reject malformed non-codex session {bad_sess}"
+            );
+            assert!(a.incarnation.is_none());
+        }
+
+        // Valid production non-Codex sessions (including agy / antigravity_cli) are accepted.
+        let claude_ok = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p3", "name": "cl", "agent": "claude", "agent_status": "idle",
+                "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "uuid-c1"}
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(claude_ok.identity_verified);
+        assert_eq!(claude_ok.incarnation.unwrap().value, "uuid-c1");
+
+        let agy_ok = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p4", "name": "ag", "agent": "agy", "agent_status": "idle",
+                "agent_session": {"agent": "antigravity_cli", "source": "herdr:antigravity_cli", "kind": "id", "value": "uuid-a1"}
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(agy_ok.identity_verified);
+        assert_eq!(agy_ok.incarnation.unwrap().value, "uuid-a1");
+    }
+
+    #[test]
+    fn mf06_herdr_dismiss_fails_closed_when_tab_id_missing_or_panes_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let tab_resp_file = dir.path().join("tab_resp.json");
+        let cmd_log = dir.path().join("herdr.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = tab ] && [ \"$2\" = get ]; then\n  cat '{}'\n  exit 0\nfi\nprintf '{{\"result\":{{\"ok\":true}}}}\\n'\n",
+            cmd_log.display(),
+            tab_resp_file.display(),
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let child = VerifiedInstance {
+            instance_id: "inst_c".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: "/tmp/test.sock".into(),
+                host_generation: "logical:/tmp/test.sock".into(),
+            },
+            pane_id: "w1:p99".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "s1".into(),
+                source: "herdr:claude".into(),
+            },
+        };
+
+        // Case 1: current_tab_id is None (child tab unknown) -> MUST close pane only, NOT tab!
+        std::fs::write(
+            &tab_resp_file,
+            r#"{"result":{"tab":{"tab_id":"tab-1","pane_count":1}}}"#,
+        )
+        .unwrap();
+        std::fs::write(&cmd_log, "").unwrap();
+        let ev1 = adapter
+            .dismiss(
+                &child,
+                &DismissSpec {
+                    force: false,
+                    created_tab_id: Some("tab-1".into()),
+                    current_tab_id: None,
+                },
+            )
+            .unwrap();
+        assert!(!ev1.closed_tab);
+        let log1 = std::fs::read_to_string(&cmd_log).unwrap();
+        assert!(log1.contains("pane close w1:p99"));
+        assert!(!log1.contains("tab close"));
+
+        // Case 2: sibling result.panes lists a different pane -> MUST close pane only, NOT tab!
+        std::fs::write(
+            &tab_resp_file,
+            r#"{"result":{"tab":{"tab_id":"tab-1","pane_count":1},"panes":[{"pane_id":"w1:p2"}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(&cmd_log, "").unwrap();
+        let ev2 = adapter
+            .dismiss(
+                &child,
+                &DismissSpec {
+                    force: false,
+                    created_tab_id: Some("tab-1".into()),
+                    current_tab_id: Some("tab-1".into()),
+                },
+            )
+            .unwrap();
+        assert!(!ev2.closed_tab);
+        let log2 = std::fs::read_to_string(&cmd_log).unwrap();
+        assert!(log2.contains("pane close w1:p99"));
+        assert!(!log2.contains("tab close"));
+
+        // Case 3: current_tab_id == created_tab_id, pane_count == 1, and result.panes == [child] -> closes tab!
+        std::fs::write(
+            &tab_resp_file,
+            r#"{"result":{"tab":{"tab_id":"tab-1","pane_count":1},"panes":[{"pane_id":"w1:p99"}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(&cmd_log, "").unwrap();
+        let ev3 = adapter
+            .dismiss(
+                &child,
+                &DismissSpec {
+                    force: false,
+                    created_tab_id: Some("tab-1".into()),
+                    current_tab_id: Some("tab-1".into()),
+                },
+            )
+            .unwrap();
+        assert!(ev3.closed_tab);
+        assert_eq!(ev3.closed_tab_id.as_deref(), Some("tab-1"));
+        let log3 = std::fs::read_to_string(&cmd_log).unwrap();
+        assert!(log3.contains("tab close tab-1"));
+    }
+
+    #[test]
+    fn mf13_herdr_deliver_propagates_pre_dispatch_busy_and_spawn_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = VerifiedInstance {
+            instance_id: "inst_t".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: "/tmp/test.sock".into(),
+                host_generation: "logical:/tmp/test.sock".into(),
+            },
+            pane_id: "w1:p2".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "s1".into(),
+                source: "herdr:claude".into(),
+            },
+        };
+        let envl = Envelope {
+            marker: "[pat&mat ask a1]".into(),
+            text: "hi".into(),
+            seq_before: None,
+            target_label: "db".into(),
+        };
+
+        // Pre-dispatch Busy (zero limiter slots) -> Err(Busy), NOT DeliveryUnknown.
+        let env_busy = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(PathBuf::from("/usr/bin/true")),
+            hc_bin: None,
+        };
+        let busy_adapter = HerdrAdapter::new(env_busy, Arc::new(SubprocessLimiter::new(0)), false);
+        let err = busy_adapter.deliver(&target, &envl).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+        assert_eq!(err.delivery, Some(DeliveryCertainty::Failed));
+
+        // Pre-spawn HostUnavailable (missing executable) -> Err(HostUnavailable), NOT DeliveryUnknown.
+        let env_missing = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(dir.path().join("no-such-herdr")),
+            hc_bin: None,
+        };
+        let missing_adapter =
+            HerdrAdapter::new(env_missing, Arc::new(SubprocessLimiter::new(4)), false);
+        let err = missing_adapter.deliver(&target, &envl).unwrap_err();
+        assert_eq!(err.code, ErrorCode::HostUnavailable);
+        assert_eq!(err.delivery, Some(DeliveryCertainty::Failed));
+    }
+
+    #[test]
+    fn p1_herdr_multi_session_same_pane_without_socket_refuses_to_guess() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_default = dir.path().join("herdr-default.sock");
+        let sock_work = dir.path().join("herdr-work.sock");
+        std::fs::write(&sock_default, "").unwrap();
+        std::fs::write(&sock_work, "").unwrap();
+        let canon_default = std::fs::canonicalize(&sock_default)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_work = std::fs::canonicalize(&sock_work)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let sessions_file = dir.path().join("sessions.json");
+        let mock_herdr = dir.path().join("herdr");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  session)
+    cat '{sessions}'
+    ;;
+  agent)
+    if [ "$2" = list ]; then
+      if [ "${{HERDR_SOCKET_PATH:-}}" = "{sock_w}" ]; then
+        printf '{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"bob","agent":"claude","agent_status":"idle","terminal_id":"term_w1","agent_session":{{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-bob"}},"tokens":{{"name":"bob"}}}}]}}}}\n'
+      else
+        printf '{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"alice","agent":"claude","agent_status":"idle","terminal_id":"term_d1","agent_session":{{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-alice"}},"tokens":{{"name":"alice"}}}}]}}}}\n'
+      fi
+    fi
+    ;;
+esac
+"#,
+            sessions = sessions_file.display(),
+            sock_w = canon_work,
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+
+        // Case 1: Two running sessions (`default` + `work`) share pane `w1:p1`; caller lacks
+        // `HERDR_SOCKET_PATH` -> MUST fail closed with `IdentityAmbiguous` (never guess `default`!).
+        std::fs::write(
+            &sessions_file,
+            json!({
+                "sessions": [
+                    {"name": "default", "running": true, "socket_path": canon_default},
+                    {"name": "work", "running": true, "socket_path": canon_work},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let no_sock_claims = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            ..CallerClaims::default()
+        };
+        let err1 = adapter
+            .identify_caller(&no_sock_claims, None, 0)
+            .unwrap_err();
+        assert_eq!(
+            err1.code,
+            ErrorCode::IdentityAmbiguous,
+            "multi-session caller without socket must fail closed instead of picking default: {err1:?}"
+        );
+
+        // Case 2: Same multi-session setup with Codex thread_id and missing socket -> STILL fails closed.
+        let codex_no_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            thread_id: Some("uuid-thread-1".into()),
+            ..CallerClaims::default()
+        };
+        let err_cx = adapter
+            .identify_caller(&codex_no_sock, None, 0)
+            .unwrap_err();
+        assert_eq!(err_cx.code, ErrorCode::IdentityAmbiguous);
+
+        // Case 3: Supplying the exact session socket resolves `work`'s `w1:p1` (`bob`) cleanly.
+        let with_work_sock = CallerClaims {
+            host: Some(HostKind::Herdr),
+            pane_id: Some("w1:p1".into()),
+            socket_path: Some(canon_work.clone()),
+            ..CallerClaims::default()
+        };
+        let ev_work = adapter.identify_caller(&with_work_sock, None, 0).unwrap();
+        assert_eq!(ev_work.session.session_name, "work");
+        assert_eq!(ev_work.agent.unwrap().name.as_deref(), Some("bob"));
+
+        // Case 4: Two non-default sessions (`alpha` + `beta`) share pane `w1:p1`; missing socket ->
+        // MUST fail closed instead of picking the first session!
+        std::fs::write(
+            &sessions_file,
+            json!({
+                "sessions": [
+                    {"name": "alpha", "running": true, "socket_path": canon_default},
+                    {"name": "beta", "running": true, "socket_path": canon_work},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err2 = adapter
+            .identify_caller(&no_sock_claims, None, 0)
+            .unwrap_err();
+        assert_eq!(
+            err2.code,
+            ErrorCode::IdentityAmbiguous,
+            "two non-default sessions without socket must not guess first session: {err2:?}"
+        );
+
+        // Case 5: Only ONE running session (`work`) -> missing socket resolves unambiguously.
+        std::fs::write(
+            &sessions_file,
+            json!({
+                "sessions": [
+                    {"name": "work", "running": true, "socket_path": canon_work},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let single_ev = adapter.identify_caller(&no_sock_claims, None, 0).unwrap();
+        assert_eq!(single_ev.session.session_name, "work");
+        assert_eq!(single_ev.agent.unwrap().name.as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn herdr_codex_spawn_terminal_placeholder_accepts_only_clean_pre_turn1_and_keeps_ruling_82() {
+        // 1. Clean pre-turn-1 codex (`agent_session: null` or absent + non-empty `terminal_id`):
+        //    `parse_herdr_agent` STILL keeps `identity_verified == false` & `incarnation == None`
+        //    (Ruling #82 §②), while `herdr_codex_spawn_terminal_incarnation` yields the terminal-
+        //    scoped spawn placeholder.
+        for raw in [
+            json!({
+                "pane_id": "w1:p2", "name": "b4child", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_6629483cc96762", "agent_session": null, "tokens": {}
+            }),
+            json!({
+                "pane_id": "w1:p2", "name": "b4child", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_6629483cc96762", "tokens": {}
+            }),
+        ] {
+            let agent = parse_herdr_agent(&raw, false).unwrap();
+            assert!(agent.listed);
+            assert!(!agent.identity_verified);
+            assert!(agent.incarnation.is_none());
+            assert_eq!(
+                herdr_codex_spawn_terminal_incarnation(&agent),
+                Some(Incarnation {
+                    kind: HERDR_SPAWN_TERMINAL_KIND.into(),
+                    value: "term_6629483cc96762".into(),
+                    source: HERDR_SPAWN_TERMINAL_SOURCE.into(),
+                })
+            );
+        }
+
+        // 2. Malformed `agent_session` (MF-05) MUST be rejected even with a valid `terminal_id`!
+        for bad_sess in [
+            json!({"agent": "claude", "source": "herdr:codex", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "patmat", "kind": "id", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "title", "value": "uuid-x"}),
+            json!({"agent": "codex", "source": "herdr:codex", "kind": "id", "value": ""}),
+            json!({"value": "minimal-only"}),
+            json!("not-an-object"),
+            json!(42),
+            json!([]),
+        ] {
+            let raw = json!({
+                "pane_id": "w1:p2", "name": "bad", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_1", "agent_session": bad_sess, "tokens": {}
+            });
+            let agent = parse_herdr_agent(&raw, false).unwrap();
+            assert!(!agent.identity_verified);
+            assert!(agent.incarnation.is_none());
+            assert!(
+                herdr_codex_spawn_terminal_incarnation(&agent).is_none(),
+                "MF-05: malformed agent_session {bad_sess} must NOT fall back to spawn placeholder"
+            );
+        }
+
+        // 3. Missing or empty `terminal_id` -> rejected.
+        for bad_tid in [None, Some(json!(null)), Some(json!("")), Some(json!(123))] {
+            let mut obj = serde_json::Map::new();
+            obj.insert("pane_id".into(), json!("w1:p2"));
+            obj.insert("name".into(), json!("no-tid"));
+            obj.insert("agent".into(), json!("codex"));
+            obj.insert("agent_status".into(), json!("idle"));
+            obj.insert("agent_session".into(), Value::Null);
+            if let Some(tid) = bad_tid {
+                obj.insert("terminal_id".into(), tid);
+            }
+            let agent = parse_herdr_agent(&Value::Object(obj), false).unwrap();
+            assert!(herdr_codex_spawn_terminal_incarnation(&agent).is_none());
+        }
+
+        // 4. Non-codex agent or already-verified codex or unlisted agent -> rejected.
+        let claude = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p3", "name": "cl", "agent": "claude", "agent_status": "idle",
+                "terminal_id": "term_cl", "agent_session": null
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(herdr_codex_spawn_terminal_incarnation(&claude).is_none());
+
+        let verified_codex = mk_codex_full(
+            "w1:p4",
+            Some("cx"),
+            "idle",
+            None,
+            Some("term_v"),
+            Some(valid_codex_sess("uuid-v")),
+        );
+        assert!(verified_codex.identity_verified);
+        assert!(herdr_codex_spawn_terminal_incarnation(&verified_codex).is_none());
+
+        let mut unlisted = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p5", "name": "u", "agent": "codex", "agent_status": "idle",
+                "terminal_id": "term_u", "agent_session": null
+            }),
+            false,
+        )
+        .unwrap();
+        unlisted.listed = false;
+        assert!(herdr_codex_spawn_terminal_incarnation(&unlisted).is_none());
+    }
+}

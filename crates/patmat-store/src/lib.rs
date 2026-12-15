@@ -1,0 +1,7856 @@
+//! SQLite WAL persistence, forward-only migrations, online backups, session/instance
+//! reconciliation, durable operation admission and retention cleanup (rulings Q8–Q11).
+
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use patmat_core::address::{RosterCandidate, validate_legacy_reply_target};
+use patmat_core::envelope::SubjectSource;
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::{DeliveryState, ExecutionState, NotificationState, ReplyKind};
+use patmat_core::identity::{HostKind, Incarnation};
+use patmat_core::ids::{IdKind, format_id, format_message_id, is_legacy_ask_id};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
+};
+use sha2::{Digest, Sha256};
+
+/// Current schema `PRAGMA user_version` supported by this build.
+pub const SCHEMA_VERSION: i64 = 1;
+
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/0001_initial.sql"))];
+
+const DAY_MS: i64 = 86_400_000;
+/// Retention windows (rulings Q10).
+pub const RETENTION_NOTICE_MS: i64 = 7 * DAY_MS;
+pub const RETENTION_TOMBSTONE_MS: i64 = 7 * DAY_MS;
+pub const RETENTION_ENDED_INSTANCE_MS: i64 = 30 * DAY_MS;
+pub const RETENTION_ANSWERED_MS: i64 = 30 * DAY_MS;
+pub const RETENTION_OPEN_MS: i64 = 90 * DAY_MS;
+pub const MAX_MIGRATION_BACKUPS: usize = 2;
+pub const RETENTION_BACKUP_MS: i64 = 7 * DAY_MS;
+
+/// A persisted workspace session record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub host: HostKind,
+    pub session_name: String,
+    pub endpoint: String,
+    pub host_generation: String,
+    pub last_seen_at: i64,
+}
+
+/// A persisted agent instance record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceRecord {
+    pub instance_id: String,
+    pub session_id: String,
+    pub pane_id: String,
+    pub kind: String,
+    pub incarnation_kind: String,
+    pub incarnation_value: String,
+    pub current_name: Option<String>,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+/// Result of reserving an `operation_id` (rulings Q5, Q8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationReservation {
+    /// Newly reserved in `pending` state.
+    Admitted,
+    /// Exact replay (same `operation_id`, `principal_id`, `method`, and canonical `args_sha256`).
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Result of Transaction A for a one-way `tell` notice (rulings Q8, Q14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoticeAdmission {
+    /// Newly admitted in `deliveries.state = 'queued'` with a unique Q14 message ID.
+    Admitted { message_id: String },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Parameters for Transaction A of a persistent `ask` (rulings Q8, Q10, Q14, Q19 & board #61).
+#[derive(Clone, Debug)]
+pub struct NewAskParams<'a> {
+    pub operation_id: &'a str,
+    pub principal_id: &'a str,
+    pub canonical_args: &'a [u8],
+    pub from_type: &'a str,
+    pub from_id: &'a str,
+    pub from_connection_id: Option<&'a str>,
+    pub from_conversation_id: Option<&'a str>,
+    pub from_address: &'a str,
+    pub from_session_id: Option<&'a str>,
+    pub from_pane_id: Option<&'a str>,
+    pub to_instance_id: &'a str,
+    pub to_session_id: &'a str,
+    pub to_pane_id: &'a str,
+    pub to_address: &'a str,
+    /// Unescaped single-line subject or 80-scalar summary (board #61).
+    pub subject: &'a str,
+    pub subject_source: SubjectSource,
+    /// Normalized, unescaped body (rulings Q19).
+    pub body: &'a str,
+    pub id_prefix: &'a str,
+    pub now_ms: i64,
+}
+
+/// Expected active desktop pairing & connection state re-verified atomically inside the
+/// management `ask` admission transaction (`TransactionBehavior::Immediate`) so any concurrent
+/// `manage revoke`, re-pair credential rotation, or connection disconnect rejects unadmitted asks
+/// cleanly (F7).
+#[derive(Clone, Debug)]
+pub struct DesktopAdmissionCheck<'a> {
+    pub client_id: &'a str,
+    pub expected_credential_hash: &'a [u8],
+    pub expected_paired_at: i64,
+    pub connection_id: &'a str,
+}
+
+/// Result of Transaction A for a persistent `ask`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskAdmission {
+    /// Newly admitted in `asks` + `deliveries(state='queued')` with a unique Q14 ask ID.
+    Admitted { ask_id: String },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// Read-only snapshot of a persisted ask alongside its delivery, optional final reply, and
+/// optional notification status (foundation for both #8 and #9 `get_result`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedAskRecord {
+    pub id: String,
+    pub operation_id: String,
+    pub from_type: String,
+    pub from_id: String,
+    pub from_connection_id: Option<String>,
+    pub from_conversation_id: Option<String>,
+    pub from_address: String,
+    pub from_session_id: Option<String>,
+    pub from_pane_id: Option<String>,
+    pub to_instance_id: String,
+    pub to_host: HostKind,
+    pub to_session_id: String,
+    pub to_pane_id: String,
+    pub to_address: String,
+    pub subject: String,
+    pub subject_source: SubjectSource,
+    pub body: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub delivery: String,
+    pub delivery_host_code: Option<String>,
+    pub execution: String,
+    pub acceptance: String,
+    pub reply: Option<PersistedReplyRecord>,
+    pub notification_state: Option<String>,
+    pub notification_error: Option<String>,
+}
+
+/// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationRecord {
+    pub operation_id: String,
+    pub principal_id: String,
+    pub method: String,
+    pub state: String,
+    pub request_id: Option<String>,
+    pub outcome_json: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Persisted final reply row from `replies`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedReplyRecord {
+    pub ask_id: String,
+    pub operation_id: String,
+    pub by_instance_id: String,
+    pub by_address: String,
+    pub kind: ReplyKind,
+    pub body: String,
+    pub saved_at: i64,
+}
+
+/// Parameters for the atomic `reply` validation & commit transaction (rulings Q15, Q18, Q29 & board #61).
+#[derive(Clone, Debug)]
+pub struct CommitReplyParams<'a> {
+    pub operation_id: &'a str,
+    pub ask_id: &'a str,
+    pub canonical_args: &'a [u8],
+    pub caller_inst: &'a InstanceRecord,
+    pub caller_by_address: &'a str,
+    pub explicit_target: Option<&'a str>,
+    pub live_roster: &'a [RosterCandidate],
+    pub kind: ReplyKind,
+    pub body: &'a str,
+    pub now_ms: i64,
+}
+
+/// Outcome of [`Store::commit_reply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyCommitOutcome {
+    /// Reply and notification row committed atomically; caller may now attempt post-commit notification.
+    Committed(Box<PersistedAskRecord>),
+    /// Exact replay of an already committed `reply` operation_id.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+}
+
+/// A persisted authoritative parent-child ownership record (rulings Q8, Q24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnRelationRecord {
+    pub child_instance_id: String,
+    pub parent_instance_id: String,
+    pub session_id: String,
+    pub operation_id: String,
+    pub created_tab_id: Option<String>,
+    pub created_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+/// A persisted paired desktop management client (rulings Q8, Q22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagementClientRecord {
+    pub client_id: String,
+    pub client_type: String,
+    pub display_name: String,
+    pub origin_requirement: String,
+    pub credential_hash: Vec<u8>,
+    pub paired_at: i64,
+    pub revoked_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+}
+
+/// A persisted management connection session (rulings Q8, Q22, Q23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagementConnectionRecord {
+    pub connection_id: String,
+    pub client_id: String,
+    pub conversation_id: Option<String>,
+    pub connected_at: i64,
+    pub disconnected_at: Option<i64>,
+}
+
+/// Summary returned by [`Store::run_cleanup`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub expired_asks: usize,
+    pub expired_notices: usize,
+    pub expired_tombstones: usize,
+    pub expired_spawn_relations: usize,
+    pub expired_instances: usize,
+    pub expired_operations: usize,
+    pub expired_management_connections: usize,
+    pub expired_management_clients: usize,
+    pub pruned_backups: usize,
+}
+
+/// Sanitized diagnostic record emitted when startup credential recovery observes an unsafe
+/// permission anomaly on a client credential file (F7 / S1). Contains no raw credential bytes,
+/// hashes, or user home directory paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRecoveryAnomaly {
+    pub client_id: String,
+    pub observed_mode: u32,
+    pub restored_from_backup: bool,
+    pub credential_rotated: bool,
+    pub message: String,
+}
+
+/// Dedicated SQLite database handle owned by the daemon's serialized writer.
+pub struct Store {
+    conn: Connection,
+    db_path: PathBuf,
+    backup_dir: PathBuf,
+    schema_version: i64,
+    credential_recovery_anomalies: Vec<CredentialRecoveryAnomaly>,
+}
+
+impl Store {
+    /// Open or initialize `state.sqlite3`, verify schema version, create an online backup when
+    /// upgrading an existing database, apply pending migrations transactionally, and run
+    /// `foreign_key_check` + `quick_check` (rulings Q8, Q9).
+    pub fn open(state_dir: &Path, now_ms: i64) -> Result<Self, PatmatError> {
+        Self::open_with_migrations(state_dir, now_ms, SCHEMA_VERSION, MIGRATIONS)
+    }
+
+    fn open_with_migrations(
+        state_dir: &Path,
+        now_ms: i64,
+        target_version: i64,
+        migrations: &[(i64, &str)],
+    ) -> Result<Self, PatmatError> {
+        let db_path = state_dir.join("state.sqlite3");
+        let backup_dir = state_dir.join("backups");
+
+        // Reject symlinked database path before SQLite touches it (rulings Q6).
+        let existed = match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PatmatError::new(
+                        ErrorCode::StoreCorrupt,
+                        format!("refusing symlinked database path {}", db_path.display()),
+                    )
+                    .with_stage("store"));
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        // MF-12 (rulings Q9): inspect existing `PRAGMA user_version` read-only BEFORE opening RW
+        // or running `PRAGMA journal_mode = WAL`, so refusing a newer schema never mutates the
+        // database header or creates `-wal`/`-shm` sidecars.
+        if existed {
+            let ro = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!("failed to inspect {}: {e}", db_path.display()),
+                )
+                .with_stage("store")
+            })?;
+            let probe_version: i64 = ro
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreCorrupt,
+                        format!("cannot read user_version: {e}"),
+                    )
+                })?;
+            drop(ro);
+            if probe_version > target_version {
+                return Err(PatmatError::new(
+                    ErrorCode::SchemaTooNew,
+                    format!(
+                        "database schema version {probe_version} is newer than supported version {target_version}"
+                    ),
+                )
+                .with_stage("store")
+                .with_next_step("Upgrade patmat to a version supporting this database schema."));
+            }
+        }
+
+        let mut conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!("failed to open {}: {e}", db_path.display()),
+            )
+            .with_stage("store")
+        })?;
+
+        // Enforce 0600 on database and sidecars where present (rulings Q6).
+        set_private_mode(&db_path);
+
+        let current_version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreCorrupt,
+                    format!("cannot read user_version: {e}"),
+                )
+            })?;
+
+        if current_version > target_version {
+            return Err(PatmatError::new(
+                ErrorCode::SchemaTooNew,
+                format!(
+                    "database schema version {current_version} is newer than supported version {target_version}"
+                ),
+            )
+            .with_stage("store")
+            .with_next_step("Upgrade patmat to a version supporting this database schema."));
+        }
+
+        apply_pragmas(&conn)?;
+
+        // If upgrading an existing database (version > 0 and < target_version), back up online first.
+        let mut created_backup: Option<PathBuf> = None;
+        if current_version > 0 && current_version < target_version {
+            fs::create_dir_all(&backup_dir).map_err(|e| {
+                store_err(
+                    ErrorCode::SchemaBackupFailed,
+                    format!("failed to create backup dir {}: {e}", backup_dir.display()),
+                )
+            })?;
+            let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
+            let backup_path = backup_dir.join(format!("state-v{current_version}-{now_ms}.sqlite3"));
+            create_online_backup(&conn, &backup_path)?;
+            created_backup = Some(backup_path);
+        }
+
+        let attach_backup = |mut err: PatmatError, version: Option<i64>| -> PatmatError {
+            if let Some(ref bp) = created_backup {
+                let ver_note = version
+                    .map(|v| format!(" (migration v{current_version} -> v{v})"))
+                    .unwrap_or_default();
+                err.message = format!(
+                    "{}{ver_note}; backup preserved at {}",
+                    err.message,
+                    bp.display()
+                );
+                err = err.with_next_step(format!(
+                    "Original database was preserved; backup is at {}.",
+                    bp.display()
+                ));
+            }
+            err
+        };
+
+        for &(version, sql) in migrations {
+            if version <= current_version || version > target_version {
+                continue;
+            }
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    attach_backup(
+                        store_err(
+                            ErrorCode::SchemaMigrationFailed,
+                            format!("cannot start migration v{version}: {e}"),
+                        ),
+                        Some(version),
+                    )
+                })?;
+            tx.execute_batch(sql).map_err(|e| {
+                attach_backup(
+                    store_err(
+                        ErrorCode::SchemaMigrationFailed,
+                        format!("migration v{version} failed: {e}"),
+                    ),
+                    Some(version),
+                )
+            })?;
+            tx.pragma_update(None, "user_version", version)
+                .map_err(|e| {
+                    attach_backup(
+                        store_err(
+                            ErrorCode::SchemaMigrationFailed,
+                            format!("failed to set user_version={version}: {e}"),
+                        ),
+                        Some(version),
+                    )
+                })?;
+            tx.commit().map_err(|e| {
+                attach_backup(
+                    store_err(
+                        ErrorCode::SchemaMigrationFailed,
+                        format!("migration v{version} commit failed: {e}"),
+                    ),
+                    Some(version),
+                )
+            })?;
+        }
+
+        // Integrity checks before opening the listener (rulings Q9 step 7).
+        run_integrity_checks(&conn).map_err(|e| attach_backup(e, None))?;
+        tighten_sidecars(&db_path);
+
+        let mut store = Store {
+            conn,
+            db_path,
+            backup_dir,
+            schema_version: target_version,
+            credential_recovery_anomalies: Vec::new(),
+        };
+        store.recover_interrupted_on_startup(now_ms)?;
+        let credentials_dir = state_dir.join("credentials");
+        store.reconcile_management_credentials(&credentials_dir)?;
+        Ok(store)
+    }
+
+    pub fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
+    pub fn credential_recovery_anomalies(&self) -> &[CredentialRecoveryAnomaly] {
+        &self.credential_recovery_anomalies
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Borrow the underlying SQLite connection for crate-internal or downstream-ticket queries.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Mutably borrow the underlying connection for transactional operations in #7–#11.
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Mark incomplete Phase 1 deliveries/notifications interrupted by a prior daemon crash
+    /// without resending automatically (rulings Q8, Q18).
+    fn recover_interrupted_on_startup(&mut self, now_ms: i64) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("startup recovery tx: {e}")))?;
+        tx.execute(
+            "UPDATE operations SET state = 'failed', updated_at = ?1
+             WHERE state = 'pending'
+               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'queued')",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover queued operations: {e}"),
+            )
+        })?;
+        tx.execute(
+            "UPDATE operations SET state = 'unknown', updated_at = ?1
+             WHERE state = 'pending'
+               AND operation_id IN (SELECT operation_id FROM deliveries WHERE state = 'sending')",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover sending operations: {e}"),
+            )
+        })?;
+        tx.execute(
+            "UPDATE deliveries SET state = 'failed', host_code = 'interrupted_before_send', finished_at = ?1 WHERE state = 'queued'",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover queued deliveries: {e}")))?;
+        tx.execute(
+            "UPDATE deliveries SET state = 'unknown', host_code = 'interrupted_during_send', finished_at = ?1 WHERE state = 'sending'",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover sending deliveries: {e}")))?;
+        tx.execute(
+            "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = 'interrupted_before_notify' WHERE state = 'pending'",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover pending notifications: {e}"),
+            )
+        })?;
+        tx.execute(
+            "UPDATE notifications SET state = 'unknown', finished_at = ?1, error_code = 'interrupted_during_notify' WHERE state = 'claimed'",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("recover claimed notifications: {e}")))?;
+        tx.execute(
+            "UPDATE management_connections SET disconnected_at = ?1 WHERE disconnected_at IS NULL",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover management connections: {e}"),
+            )
+        })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("startup recovery commit: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Upsert a verified workspace session. Reuses the persisted `session_id` only when
+    /// `(host, endpoint, host_generation)` still matches (rulings Q11).
+    pub fn upsert_workspace_session(
+        &mut self,
+        host: HostKind,
+        session_name: &str,
+        endpoint: &str,
+        host_generation: &str,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<SessionRecord, PatmatError> {
+        let host_str = host.as_str();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("session tx: {e}")))?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT session_id FROM workspace_sessions WHERE host = ?1 AND endpoint = ?2 AND host_generation = ?3",
+                params![host_str, endpoint, host_generation],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select session: {e}")))?;
+
+        let session_id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE workspace_sessions SET session_name = ?1, last_seen_at = ?2 WHERE session_id = ?3",
+                params![session_name, now_ms, id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update session: {e}")))?;
+            id
+        } else {
+            let id = format_id(IdKind::Session, new_random());
+            tx.execute(
+                "INSERT INTO workspace_sessions (session_id, host, session_name, endpoint, host_generation, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, host_str, session_name, endpoint, host_generation, now_ms],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert session: {e}")))?;
+            id
+        };
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit session: {e}")))?;
+
+        Ok(SessionRecord {
+            session_id,
+            host,
+            session_name: session_name.to_string(),
+            endpoint: endpoint.to_string(),
+            host_generation: host_generation.to_string(),
+            last_seen_at: now_ms,
+        })
+    }
+
+    /// Read-only lookup of an already-recorded matching live `(workspace_session, instance)` row
+    /// without opening a write transaction or triggering `F_FULLFSYNC` (used by read-only
+    /// `get_result` queries to avoid redundant write fsyncs when identity has not changed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matching_live_instance(
+        &self,
+        host: HostKind,
+        session_name: &str,
+        endpoint: &str,
+        host_generation: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+    ) -> Result<Option<InstanceRecord>, PatmatError> {
+        let host_str = host.as_str();
+        let row = self
+            .conn
+            .query_row(
+                "SELECT
+                    i.instance_id, i.session_id, i.pane_id, i.kind,
+                    i.incarnation_kind, i.incarnation_value, i.current_name,
+                    i.first_seen_at, i.last_seen_at, i.ended_at, ws.session_name
+                 FROM workspace_sessions ws
+                 JOIN instances i ON i.session_id = ws.session_id
+                 WHERE ws.host = ?1
+                   AND ws.endpoint = ?2
+                   AND ws.host_generation = ?3
+                   AND i.pane_id = ?4
+                   AND i.ended_at IS NULL",
+                params![host_str, endpoint, host_generation, pane_id],
+                |row| {
+                    let stored_sess_name: String = row.get(10)?;
+                    let rec = InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    };
+                    Ok((stored_sess_name, rec))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("find matching live instance: {e}"),
+                )
+            })?;
+        match row {
+            Some((stored_sess_name, rec))
+                if stored_sess_name == session_name
+                    && rec.kind == kind
+                    && rec.incarnation_kind == incarnation.kind
+                    && rec.incarnation_value == incarnation.value
+                    && rec.current_name.as_deref() == current_name =>
+            {
+                Ok(Some(rec))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Read-only check for an existing `operation_id` before performing target resolution or host
+    /// inspection (MF-15 / rulings Q5):
+    /// - `Ok(None)` if `operation_id` is new.
+    /// - `Ok(Some(OperationReservation::Replay { .. }))` on exact match of `(principal_id, method, canonical_args)`.
+    /// - `Err(OperationConflict)` if `operation_id` was already used with a different principal, method, or args.
+    pub fn check_operation_replay(
+        &self,
+        operation_id: &str,
+        principal_id: &str,
+        method: &str,
+        canonical_args: &[u8],
+    ) -> Result<Option<OperationReservation>, PatmatError> {
+        let digest = sha256_hex(canonical_args);
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = self
+            .conn
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check_operation_replay: {e}"),
+                )
+            })?;
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+        if row.principal_id == principal_id && row.method == method && row.args_sha256 == digest {
+            return Ok(Some(OperationReservation::Replay {
+                state: row.state,
+                request_id: row.request_id,
+                outcome_json: row.outcome_json,
+            }));
+        }
+        Err(PatmatError::new(
+            ErrorCode::OperationConflict,
+            format!("operation_id {operation_id} was already used for a different request"),
+        )
+        .with_stage("admission")
+        .with_operation_id(operation_id))
+    }
+
+    /// Reconcile a live agent instance in `session_id` at `pane_id` (rulings Q11).
+    ///
+    /// - Same `(kind, incarnation_kind, incarnation_value)` preserves `instance_id` even if
+    ///   `current_name` changed (rename continuity).
+    /// - For a pre-turn-1 spawned `herdr` `codex` row (`kind == "codex"`,
+    ///   `incarnation_kind == "host_terminal"`, `incarnation_value == term_X`), when its first
+    ///   verified `herdr:codex` session arrives (`incarnation_kind == "host_session"`,
+    ///   `incarnation.source == "herdr:codex"`, `incarnation_value == "v1:<term_X>:<uuid>"`),
+    ///   upgrades the row IN PLACE preserving the exact `instance_id` (and thus `spawn_relations`
+    ///   and F6 single-lock-key continuity). Once upgraded to `host_session`, a subsequent `/new`
+    ///   (`v1:<term_X>:<uuid2>`) will NOT match this upgrade path and creates a fresh `instance_id`.
+    /// - Different kind or incarnation ends the old live instance and creates a fresh `instance_id`
+    ///   (fail closed on replacement).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_instance(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<InstanceRecord, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("instance tx: {e}")))?;
+
+        let existing: Option<(String, String, String, String, i64)> = tx
+            .query_row(
+                "SELECT instance_id, kind, incarnation_kind, incarnation_value, first_seen_at
+                 FROM instances
+                 WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
+                params![session_id, pane_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select instance: {e}")))?;
+
+        let record = match existing {
+            Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
+                if old_kind == kind
+                    && old_inc_kind == incarnation.kind
+                    && old_inc_val == incarnation.value =>
+            {
+                tx.execute(
+                    "UPDATE instances SET current_name = ?1, last_seen_at = ?2 WHERE instance_id = ?3",
+                    params![current_name, now_ms, id],
+                )
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update instance: {e}")))?;
+                InstanceRecord {
+                    instance_id: id,
+                    session_id: session_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                    kind: kind.to_string(),
+                    incarnation_kind: incarnation.kind.clone(),
+                    incarnation_value: incarnation.value.clone(),
+                    current_name: current_name.map(str::to_string),
+                    first_seen_at,
+                    last_seen_at: now_ms,
+                    ended_at: None,
+                }
+            }
+            Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
+                if is_herdr_codex_spawn_upgrade(
+                    &tx,
+                    session_id,
+                    &old_kind,
+                    &old_inc_kind,
+                    &old_inc_val,
+                    kind,
+                    incarnation,
+                )? =>
+            {
+                tx.execute(
+                    "UPDATE instances
+                     SET incarnation_kind = ?1, incarnation_value = ?2, current_name = ?3, last_seen_at = ?4
+                     WHERE instance_id = ?5",
+                    params![
+                        incarnation.kind,
+                        incarnation.value,
+                        current_name,
+                        now_ms,
+                        id
+                    ],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("upgrade spawn instance: {e}"),
+                    )
+                })?;
+                InstanceRecord {
+                    instance_id: id,
+                    session_id: session_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                    kind: kind.to_string(),
+                    incarnation_kind: incarnation.kind.clone(),
+                    incarnation_value: incarnation.value.clone(),
+                    current_name: current_name.map(str::to_string),
+                    first_seen_at,
+                    last_seen_at: now_ms,
+                    ended_at: None,
+                }
+            }
+            Some((old_id, _, _, _, _)) => {
+                tx.execute(
+                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                    params![now_ms, old_id],
+                )
+                .map_err(|e| {
+                    store_err(ErrorCode::StoreFailure, format!("end old instance: {e}"))
+                })?;
+                let id = format_id(IdKind::Instance, new_random());
+                tx.execute(
+                    "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                    params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
+                )
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert replacement instance: {e}")))?;
+                InstanceRecord {
+                    instance_id: id,
+                    session_id: session_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                    kind: kind.to_string(),
+                    incarnation_kind: incarnation.kind.clone(),
+                    incarnation_value: incarnation.value.clone(),
+                    current_name: current_name.map(str::to_string),
+                    first_seen_at: now_ms,
+                    last_seen_at: now_ms,
+                    ended_at: None,
+                }
+            }
+            None => {
+                let id = format_id(IdKind::Instance, new_random());
+                tx.execute(
+                    "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                    params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
+                )
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert instance: {e}")))?;
+                InstanceRecord {
+                    instance_id: id,
+                    session_id: session_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                    kind: kind.to_string(),
+                    incarnation_kind: incarnation.kind.clone(),
+                    incarnation_value: incarnation.value.clone(),
+                    current_name: current_name.map(str::to_string),
+                    first_seen_at: now_ms,
+                    last_seen_at: now_ms,
+                    ended_at: None,
+                }
+            }
+        };
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit instance: {e}")))?;
+        Ok(record)
+    }
+
+    /// Mark any live instances in `session_id` whose `pane_id` is not in `live_panes` as ended
+    /// (rulings Q11: disappearance invalidates the old instance so reappearance gets a new ID).
+    pub fn mark_missing_instances_ended(
+        &mut self,
+        session_id: &str,
+        live_panes: &[&str],
+        now_ms: i64,
+    ) -> Result<usize, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end missing tx: {e}")))?;
+
+        let current_live: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT instance_id, pane_id FROM instances WHERE session_id = ?1 AND ended_at IS NULL")
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select live instances: {e}")))?;
+            let rows = stmt
+                .query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query live instances: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+                store_err(ErrorCode::StoreFailure, format!("read live instances: {e}"))
+            })?
+        };
+
+        let mut ended = 0usize;
+        for (instance_id, pane_id) in current_live {
+            if !live_panes.iter().any(|&p| p == pane_id) {
+                tx.execute(
+                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                    params![now_ms, instance_id],
+                )
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("mark ended: {e}")))?;
+                ended += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit end missing: {e}")))?;
+        Ok(ended)
+    }
+
+    /// Reserve a client-generated `operation_id` before any external side effect (rulings Q5, Q8).
+    ///
+    /// - Replaying with identical `(principal_id, method, canonical_args)` returns `Replay`.
+    /// - Reusing with different principal/method/args returns `operation_conflict` (exit 11).
+    pub fn reserve_operation(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        method: &str,
+        canonical_args: &[u8],
+        now_ms: i64,
+    ) -> Result<OperationReservation, PatmatError> {
+        let digest = sha256_hex(canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reserve_operation tx: {e}"),
+                )
+            })?;
+
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select operation: {e}")))?;
+
+        if let Some(row) = existing {
+            if row.principal_id == principal_id && row.method == method && row.args_sha256 == digest
+            {
+                return Ok(OperationReservation::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!("operation_id {operation_id} was already used for a different request"),
+            )
+            .with_stage("admission"));
+        }
+
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', NULL, NULL, ?5, ?5)",
+            params![operation_id, principal_id, method, digest, now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert operation: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit operation: {e}")))?;
+        Ok(OperationReservation::Admitted)
+    }
+
+    /// Record the final outcome of an admitted operation.
+    pub fn finish_operation(
+        &mut self,
+        operation_id: &str,
+        state: &str,
+        request_id: Option<&str>,
+        outcome_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE operations SET state = ?1, request_id = COALESCE(?2, request_id), outcome_json = ?3, updated_at = ?4 WHERE operation_id = ?5",
+                params![state, request_id, outcome_json, now_ms, operation_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("finish operation: {e}")))?;
+        Ok(())
+    }
+
+    /// Atomically bind a newly spawned child instance, its authoritative parent-child ownership
+    /// row (`spawn_relations`), and the completed `spawn` operation in one transaction (rulings Q8,
+    /// Q24).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_spawn_child(
+        &mut self,
+        parent_instance_id: &str,
+        session_id: &str,
+        child_pane_id: &str,
+        child_kind: &str,
+        child_incarnation: &Incarnation,
+        child_name: Option<&str>,
+        operation_id: &str,
+        created_tab_id: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("commit_spawn_child tx: {e}"),
+                )
+            })?;
+
+        // End any stale live instance previously recorded at `(session_id, child_pane_id)`.
+        tx.execute(
+            "UPDATE instances SET ended_at = ?1 WHERE session_id = ?2 AND pane_id = ?3 AND ended_at IS NULL",
+            params![now_ms, session_id, child_pane_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end stale child pane instance: {e}")))?;
+
+        let child_instance_id = format_id(IdKind::Instance, new_random());
+        tx.execute(
+            "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![
+                child_instance_id,
+                session_id,
+                child_pane_id,
+                child_kind,
+                child_incarnation.kind,
+                child_incarnation.value,
+                child_name,
+                now_ms,
+                now_ms
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert child instance: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO spawn_relations (child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                child_instance_id,
+                parent_instance_id,
+                session_id,
+                operation_id,
+                created_tab_id,
+                now_ms
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert spawn_relation: {e}")))?;
+
+        let outcome_json = build_outcome_json(&child_instance_id);
+        tx.execute(
+            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+            params![outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete spawn operation: {e}")))?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit_spawn_child commit: {e}"),
+            )
+        })?;
+
+        let child_rec = InstanceRecord {
+            instance_id: child_instance_id.clone(),
+            session_id: session_id.to_string(),
+            pane_id: child_pane_id.to_string(),
+            kind: child_kind.to_string(),
+            incarnation_kind: child_incarnation.kind.clone(),
+            incarnation_value: child_incarnation.value.clone(),
+            current_name: child_name.map(str::to_string),
+            first_seen_at: now_ms,
+            last_seen_at: now_ms,
+            ended_at: None,
+        };
+        let rel_rec = SpawnRelationRecord {
+            child_instance_id,
+            parent_instance_id: parent_instance_id.to_string(),
+            session_id: session_id.to_string(),
+            operation_id: operation_id.to_string(),
+            created_tab_id: created_tab_id.map(str::to_string),
+            created_at: now_ms,
+            ended_at: None,
+        };
+        Ok((child_rec, rel_rec))
+    }
+
+    /// Look up the active authoritative parent-child ownership record for `child_instance_id`
+    /// (rulings Q24). Returns `None` if this instance was not spawned through the daemon or its
+    /// relation has already ended.
+    pub fn get_active_spawn_relation(
+        &self,
+        child_instance_id: &str,
+    ) -> Result<Option<SpawnRelationRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at
+                 FROM spawn_relations
+                 WHERE child_instance_id = ?1 AND ended_at IS NULL",
+                params![child_instance_id],
+                |row| {
+                    Ok(SpawnRelationRecord {
+                        child_instance_id: row.get(0)?,
+                        parent_instance_id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        operation_id: row.get(3)?,
+                        created_tab_id: row.get(4)?,
+                        created_at: row.get(5)?,
+                        ended_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select spawn_relation: {e}")))
+    }
+
+    /// Returns true if `parent_instance_id` previously owned a different (now-ended) child
+    /// instance on `(session_id, pane_id)`, indicating the pane now holds a replacement
+    /// incarnation (`stale_instance`, rulings Q11 & Q24).
+    pub fn has_replaced_child_on_pane(
+        &self,
+        session_id: &str,
+        pane_id: &str,
+        parent_instance_id: &str,
+        current_child_instance_id: &str,
+    ) -> Result<bool, PatmatError> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sr.child_instance_id
+                 FROM spawn_relations sr
+                 JOIN instances i ON i.instance_id = sr.child_instance_id
+                 WHERE sr.session_id = ?1
+                   AND i.pane_id = ?2
+                   AND sr.parent_instance_id = ?3
+                   AND sr.child_instance_id != ?4
+                 LIMIT 1",
+                params![
+                    session_id,
+                    pane_id,
+                    parent_instance_id,
+                    current_child_instance_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check replaced child on pane: {e}"),
+                )
+            })?;
+        Ok(found.is_some())
+    }
+
+    /// Returns true if an ended (`ended_at IS NOT NULL`) authoritative parent-child ownership
+    /// record exists for `(child_instance_id, parent_instance_id, session_id)`.
+    ///
+    /// Strictly distinguishes "not found" (`Ok(false)`) from database errors (`Err(StoreFailure)`).
+    pub fn has_ended_spawn_relation(
+        &self,
+        child_instance_id: &str,
+        parent_instance_id: &str,
+        session_id: &str,
+    ) -> Result<bool, PatmatError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM spawn_relations
+                 WHERE child_instance_id = ?1
+                   AND parent_instance_id = ?2
+                   AND session_id = ?3
+                   AND ended_at IS NOT NULL
+                 LIMIT 1",
+                params![child_instance_id, parent_instance_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check ended spawn relation: {e}"),
+                )
+            })?;
+        Ok(found.is_some())
+    }
+
+    /// Mark an authoritative parent-child relation and its child instance ended after confirmed
+    /// host termination, and complete the `dismiss` operation atomically (rulings Q24 step 8).
+    pub fn end_spawn_relation(
+        &mut self,
+        child_instance_id: &str,
+        dismiss_operation_id: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("end_spawn_relation tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id = ?2 AND ended_at IS NULL",
+            params![now_ms, child_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end spawn_relation: {e}")))?;
+
+        tx.execute(
+            "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+            params![now_ms, child_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
+
+        tx.execute(
+            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+            params![outcome_json, now_ms, dismiss_operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete dismiss operation: {e}")))?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("end_spawn_relation commit: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Atomically persist `instances.current_name` and mark the card operation `completed`
+    /// (board #43 Q4; keeps SCHEMA_VERSION=1 without a separate cards table).
+    pub fn complete_card_update(
+        &mut self,
+        operation_id: &str,
+        instance_id: &str,
+        current_name: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete_card tx: {e}")))?;
+        let inst_rows = tx
+            .execute(
+                "UPDATE instances SET current_name = ?1, last_seen_at = ?2 WHERE instance_id = ?3",
+                params![current_name, now_ms, instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update instance name: {e}"),
+                )
+            })?;
+        if inst_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 instance row for {instance_id}, updated {inst_rows}"),
+            ));
+        }
+        let op_rows = tx
+            .execute(
+                "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+                params![outcome_json, now_ms, operation_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete card op: {e}")))?;
+        if op_rows != 1 {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("expected 1 operation row for {operation_id}, updated {op_rows}"),
+            ));
+        }
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit card update: {e}")))?;
+        Ok(())
+    }
+
+    /// Transaction A for one-way `tell` notices (rulings Q8, Q10, Q14):
+    /// - Reserves `operation_id` (handling replay / `operation_conflict`).
+    /// - Allocates a unique Q14 message ID (retrying up to 3 times on collision; `id_generation_failed` on exhaustion).
+    /// - Inserts into `notices` (7-day retention, body discarded per Q10) and `deliveries` (`state='queued'`).
+    /// - NEVER inserts into `asks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<NoticeAdmission, PatmatError> {
+        let digest = sha256_hex(canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("admit_notice tx: {e}")))?;
+
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select notice op: {e}")))?;
+
+        if let Some(row) = existing {
+            if row.principal_id == principal_id && row.method == "tell" && row.args_sha256 == digest
+            {
+                return Ok(NoticeAdmission::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!("operation_id {operation_id} was already used for a different request"),
+            )
+            .with_stage("admission"));
+        }
+
+        // Q14: allocate unique message ID in the shared deliveries namespace (up to 3 retries).
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deliveries WHERE message_id = ?1 UNION ALL SELECT 1 FROM notices WHERE id = ?1)",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(ErrorCode::StoreFailure, format!("check message_id uniqueness: {e}"))
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(message_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique notice id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'tell', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![operation_id, principal_id, digest, message_id, now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notice op: {e}")))?;
+
+        let expires_at = now_ms.saturating_add(RETENTION_NOTICE_MS);
+        tx.execute(
+            "INSERT INTO notices (id, operation_id, from_instance_id, to_instance_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                message_id,
+                operation_id,
+                from_instance_id,
+                to_instance_id,
+                now_ms,
+                expires_at
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notice: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'tell', ?3, 'queued', NULL, NULL, NULL, NULL)",
+            params![message_id, operation_id, to_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert delivery: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_notice: {e}")))?;
+
+        Ok(NoticeAdmission::Admitted { message_id })
+    }
+
+    /// Transaction B: conditionally claim `deliveries.state = 'sending'` before invoking the host
+    /// (rulings Q8). Returns `false` if another worker or restart already claimed/finished it.
+    pub fn claim_delivery_sending(
+        &mut self,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("claim_delivery tx: {e}")))?;
+        let changed = tx
+            .execute(
+                "UPDATE deliveries SET state = 'sending', started_at = ?1 WHERE message_id = ?2 AND state = 'queued'",
+                params![now_ms, message_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("claim_delivery update: {e}")))?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("claim_delivery commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Transaction C: persist the observed delivery evidence and finish the operation record
+    /// (rulings Q8, Q17).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_delivery_outcome(
+        &mut self,
+        message_id: &str,
+        operation_id: &str,
+        delivery_state: DeliveryState,
+        host_code: Option<&str>,
+        evidence_json: &str,
+        op_state: &str,
+        outcome_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("record_delivery tx: {e}")))?;
+        tx.execute(
+            "UPDATE deliveries SET state = ?1, host_code = ?2, evidence_json = ?3, finished_at = ?4 WHERE message_id = ?5",
+            params![delivery_state.as_str(), host_code, evidence_json, now_ms, message_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update delivery: {e}")))?;
+        tx.execute(
+            "UPDATE operations SET state = ?1, request_id = ?2, outcome_json = ?3, updated_at = ?4 WHERE operation_id = ?5",
+            params![op_state, message_id, outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update delivery op: {e}")))?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit record_delivery: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Transaction A for persistent `ask` requests (rulings Q8, Q10, Q14, Q19 & board #61):
+    /// - Reserves `operation_id` (handling exact replay and `operation_conflict`).
+    /// - Allocates a unique Q14 ask ID across `deliveries`/`asks`/`notices`/`expired_tombstones`
+    ///   (retrying up to 3 times on collision; `id_generation_failed` on exhaustion).
+    /// - Persists `asks` (unescaped subject, normalized body, 90-day open retention,
+    ///   `execution = 'unknown'`, `acceptance = 'unverified'`) and `deliveries(state = 'queued')`.
+    pub fn admit_ask(
+        &mut self,
+        req: &NewAskParams<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_ask_inner(req, None, next_random)
+    }
+
+    /// Transaction A for management `ask_agent` requests (F7): executes the same atomic admission
+    /// transaction as [`Store::admit_ask`], AND when `desktop_check` is `Some`, atomically
+    /// re-verifies inside the `IMMEDIATE` transaction that the desktop pairing generation
+    /// (`revoked_at IS NULL`, matching `paired_at` and `credential_hash`) AND the active
+    /// `management_connections` row (`client_id` match, `disconnected_at IS NULL`) are still valid
+    /// before admitting any unpersisted ask.
+    pub fn admit_management_ask(
+        &mut self,
+        req: &NewAskParams<'_>,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_ask_inner(req, desktop_check, next_random)
+    }
+
+    fn admit_ask_inner(
+        &mut self,
+        req: &NewAskParams<'_>,
+        desktop_check: Option<&DesktopAdmissionCheck<'_>>,
+        mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        let digest = sha256_hex(req.canonical_args);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("admit_ask tx: {e}")))?;
+
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select ask op: {e}")))?;
+
+        if let Some(row) = existing {
+            if row.principal_id == req.principal_id
+                && row.method == "ask"
+                && row.args_sha256 == digest
+            {
+                return Ok(AskAdmission::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // F7: For desktop management asks, re-verify pairing generation AND active connection
+        // validity inside the IMMEDIATE admission transaction so a concurrent `manage revoke`,
+        // re-pair credential rotation, or connection disconnect cannot admit an unpersisted ask.
+        if let Some(chk) = desktop_check {
+            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT credential_hash, paired_at, revoked_at
+                     FROM management_clients WHERE client_id = ?1",
+                    params![chk.client_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop client in admit_management_ask: {e}"),
+                    )
+                })?;
+            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "desktop client {} is no longer paired; ask was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            };
+            if revoked_at.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} was revoked before ask admission; ask was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            if paired_at != chk.expected_paired_at
+                || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} pairing generation changed before ask admission; ask was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let conn_row: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT client_id, disconnected_at
+                     FROM management_connections WHERE connection_id = ?1",
+                    params![chk.connection_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify management connection in admit_management_ask: {e}"),
+                    )
+                })?;
+            let Some((conn_client_id, disconnected_at)) = conn_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "management connection is no longer valid; ask was not admitted.",
+                )
+                .with_stage("auth"));
+            };
+            if conn_client_id != chk.client_id || disconnected_at.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "management connection was disconnected or revoked before ask admission; ask was not admitted.",
+                )
+                .with_stage("auth"));
+            }
+        }
+
+        // Ruling #82 §②: verify inside Transaction A that recipient (and agent sender) are still
+        // live (`ended_at IS NULL`) before admitting the ask!
+        let to_live: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                params![req.to_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify live recipient in admit_ask: {e}"),
+                )
+            })?;
+        if !matches!(to_live, Some(None)) {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "recipient instance {} is no longer live; ask was not admitted.",
+                    req.to_instance_id
+                ),
+            )
+            .with_stage("admission")
+            .with_target(req.to_address));
+        }
+        if req.from_type == "agent" {
+            let from_live: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                    params![req.from_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify live sender in admit_ask: {e}"),
+                    )
+                })?;
+            if !matches!(from_live, Some(None)) {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "sender instance {} is no longer live; ask was not admitted.",
+                        req.from_id
+                    ),
+                )
+                .with_stage("admission"));
+            }
+        }
+
+        // Q14: allocate unique ask ID in the shared message namespace (up to 3 retries).
+        let mut allocated: Option<String> = None;
+        for _ in 0..3 {
+            let bytes = next_random().map_err(|e| {
+                PatmatError::new(ErrorCode::IdGenerationFailed, e.message).with_stage("admission")
+            })?;
+            let cand = format_message_id(req.id_prefix, bytes);
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM deliveries WHERE message_id = ?1
+                        UNION ALL SELECT 1 FROM asks WHERE id = ?1
+                        UNION ALL SELECT 1 FROM notices WHERE id = ?1
+                        UNION ALL SELECT 1 FROM expired_tombstones WHERE id = ?1
+                    )",
+                    params![cand],
+                    |row| row.get(0),
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check ask id uniqueness: {e}"),
+                    )
+                })?;
+            if !taken {
+                allocated = Some(cand);
+                break;
+            }
+        }
+        let Some(ask_id) = allocated else {
+            return Err(PatmatError::new(
+                ErrorCode::IdGenerationFailed,
+                "failed to allocate a unique ask id after 3 attempts",
+            )
+            .with_stage("admission"));
+        };
+
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'ask', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![req.operation_id, req.principal_id, digest, ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask op: {e}")))?;
+
+        let subject_source_str = match req.subject_source {
+            SubjectSource::Explicit => "explicit",
+            SubjectSource::Summary => "summary",
+        };
+        let expires_at = req.now_ms.saturating_add(RETENTION_OPEN_MS);
+        tx.execute(
+            "INSERT INTO asks (
+                id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                execution, execution_evidence_json, acceptance
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'unknown', NULL, 'unverified')",
+            params![
+                ask_id,
+                req.operation_id,
+                req.from_type,
+                req.from_id,
+                req.from_connection_id,
+                req.from_conversation_id,
+                req.from_address,
+                req.from_session_id,
+                req.from_pane_id,
+                req.to_instance_id,
+                req.to_session_id,
+                req.to_pane_id,
+                req.to_address,
+                req.subject,
+                subject_source_str,
+                req.body,
+                req.now_ms,
+                expires_at,
+            ],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+             VALUES (?1, ?2, 'ask', ?3, 'queued', NULL, NULL, NULL, NULL)",
+            params![ask_id, req.operation_id, req.to_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask delivery: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_ask: {e}")))?;
+
+        Ok(AskAdmission::Admitted { ask_id })
+    }
+
+    /// Transaction C for persistent `ask` requests (rulings Q8, Q10, Q17 & board #61):
+    /// updates `deliveries`, `asks.execution`/`execution_evidence_json` (and 30-day expiry on
+    /// definite failure if still unanswered), and `operations`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_ask_delivery_outcome(
+        &mut self,
+        ask_id: &str,
+        operation_id: &str,
+        delivery_state: DeliveryState,
+        execution_state: ExecutionState,
+        host_code: Option<&str>,
+        evidence_json: &str,
+        op_state: &str,
+        outcome_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("record_ask_delivery tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE deliveries SET state = ?1, host_code = ?2, evidence_json = ?3, finished_at = ?4 WHERE message_id = ?5",
+            params![delivery_state.as_str(), host_code, evidence_json, now_ms, ask_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update ask delivery: {e}")))?;
+
+        tx.execute(
+            "UPDATE asks SET execution = ?1, execution_evidence_json = ?2 WHERE id = ?3",
+            params![execution_state.as_str(), evidence_json, ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update ask execution: {e}"),
+            )
+        })?;
+
+        if delivery_state == DeliveryState::Failed {
+            let failed_expires_at = now_ms.saturating_add(RETENTION_ANSWERED_MS);
+            tx.execute(
+                "UPDATE asks SET expires_at = ?1 WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+                params![failed_expires_at, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("update failed ask expiry: {e}"),
+                )
+            })?;
+        }
+
+        tx.execute(
+            "UPDATE operations SET state = ?1, request_id = ?2, outcome_json = ?3, updated_at = ?4 WHERE operation_id = ?5",
+            params![op_state, ask_id, outcome_json, now_ms, operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update ask op: {e}")))?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit record_ask_delivery: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Atomically verify and commit a final reply inside one `BEGIN IMMEDIATE` SQLite transaction
+    /// (rulings Q10, Q15, Q18, Q29 & board #61):
+    ///
+    /// 1. Check `operation_id` replay / `operation_conflict`.
+    /// 2. Load the ask (or return `request_expired`, `legacy_unlinked`, or `unknown_id`).
+    /// 3. Re-verify inside the transaction that `caller_inst` is still live (`ended_at IS NULL`)
+    ///    with matching incarnation and `caller_inst.instance_id == ask.to_instance_id`.
+    ///    - Replacement on the same pane or same-name replacement after end -> `stale_instance`.
+    ///    - Any other caller -> `not_recipient` (never leaking ask body or sender details).
+    /// 4. Validate optional legacy `explicit_target` against original requester (`target_mismatch`).
+    /// 5. Insert into `replies ... ON CONFLICT(ask_id) DO NOTHING`; if 0 rows changed, rollback
+    ///    and return `already_answered` (exit 11).
+    /// 6. Recalculate `asks.expires_at` (30 days from `saved_at`), insert one `notifications` row
+    ///    (`pending` for agent requester, `skipped / no_pane` for management requester), complete
+    ///    `operations`, and `COMMIT`.
+    pub fn commit_reply(
+        &mut self,
+        req: &CommitReplyParams<'_>,
+    ) -> Result<ReplyCommitOutcome, PatmatError> {
+        let digest = sha256_hex(req.canonical_args);
+        let principal_id = req.caller_inst.instance_id.as_str();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit_reply tx: {e}")))?;
+
+        // 1. Check operation_id replay / conflict.
+        struct OpRow {
+            principal_id: String,
+            method: String,
+            args_sha256: String,
+            state: String,
+            request_id: Option<String>,
+            outcome_json: Option<String>,
+        }
+        let existing_op: Option<OpRow> = tx
+            .query_row(
+                "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
+                 FROM operations WHERE operation_id = ?1",
+                params![req.operation_id],
+                |row| {
+                    Ok(OpRow {
+                        principal_id: row.get(0)?,
+                        method: row.get(1)?,
+                        args_sha256: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select reply op: {e}")))?;
+
+        if let Some(row) = existing_op {
+            if row.principal_id == principal_id
+                && row.method == "reply"
+                && row.args_sha256 == digest
+            {
+                return Ok(ReplyCommitOutcome::Replay {
+                    state: row.state,
+                    request_id: row.request_id,
+                    outcome_json: row.outcome_json,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "operation_id {} was already used for a different request",
+                    req.operation_id
+                ),
+            )
+            .with_stage("admission")
+            .with_operation_id(req.operation_id));
+        }
+
+        // 2. Load the ask (or classify missing ID as expired / legacy_unlinked / unknown_id).
+        let Some(mut ask) = load_ask_in_conn(&tx, req.ask_id)? else {
+            let has_tombstone: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM expired_tombstones WHERE id = ?1)",
+                    params![req.ask_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone: {e}")))?;
+            if has_tombstone {
+                return Err(PatmatError::new(
+                    ErrorCode::RequestExpired,
+                    format!("ask {} has expired and no longer accepts replies.", req.ask_id),
+                )
+                .with_stage("request")
+                .with_request_id(req.ask_id)
+                .with_delivery(DeliveryState::Failed)
+                .with_next_step(
+                    "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+                ));
+            }
+            if is_legacy_ask_id(req.ask_id) {
+                return Err(PatmatError::new(
+                    ErrorCode::LegacyUnlinked,
+                    format!(
+                        "ask {} has no durable request record. It may have been sent by an older patmat installation.",
+                        req.ask_id
+                    ),
+                )
+                .with_stage("request")
+                .with_request_id(req.ask_id)
+                .with_delivery(DeliveryState::Failed)
+                .with_next_step(
+                    "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+                ));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::UnknownId,
+                format!("ask {} has no durable request record.", req.ask_id),
+            )
+            .with_stage("request")
+            .with_request_id(req.ask_id)
+            .with_delivery(DeliveryState::Failed)
+            .with_next_step(
+                "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+            ));
+        };
+
+        // 3. Check open-request expiry before accepting a reply (rulings Q10).
+        if ask.reply.is_none() && ask.expires_at <= req.now_ms {
+            return Err(PatmatError::new(
+                ErrorCode::RequestExpired,
+                format!("ask {} has expired and no longer accepts replies.", req.ask_id),
+            )
+            .with_stage("request")
+            .with_request_id(req.ask_id)
+            .with_delivery(DeliveryState::Failed)
+            .with_next_step(
+                "No reply was delivered. Ask the original sender to verify the request or send a new recorded ask.",
+            ));
+        }
+
+        // 4. Recheck ALL 6 caller instance fields inside `BEGIN IMMEDIATE` (MF-11 / board #60):
+        //    `ended_at IS NULL`, `session_id`, `pane_id`, `kind`, `incarnation_kind`, `incarnation_value`.
+        type StoredCallerRow = (String, String, String, String, String, Option<i64>);
+        let stored_caller: Option<StoredCallerRow> = tx
+            .query_row(
+                "SELECT session_id, pane_id, kind, incarnation_kind, incarnation_value, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![req.caller_inst.instance_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check caller instance: {e}"),
+                )
+            })?;
+
+        match stored_caller {
+            Some((sess_id, pane_id, kind, inc_kind, inc_val, None))
+                if sess_id == req.caller_inst.session_id
+                    && pane_id == req.caller_inst.pane_id
+                    && kind == req.caller_inst.kind
+                    && inc_kind == req.caller_inst.incarnation_kind
+                    && inc_val == req.caller_inst.incarnation_value => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "caller instance is no longer live or identity changed; reply to {} refused.",
+                        req.ask_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_request_id(req.ask_id));
+            }
+        }
+
+        // 5. Verify caller IS the recorded original recipient instance (Q15: never leak body/sender).
+        if req.caller_inst.instance_id != ask.to_instance_id {
+            let orig_recipient: Option<(Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT current_name, ended_at FROM instances WHERE instance_id = ?1",
+                    params![ask.to_instance_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("check orig recipient: {e}"),
+                    )
+                })?;
+
+            let same_pane_replacement = req.caller_inst.session_id == ask.to_session_id
+                && req.caller_inst.pane_id == ask.to_pane_id;
+            let same_name_replacement = req.caller_inst.session_id == ask.to_session_id
+                && (matches!(
+                    orig_recipient,
+                    Some((Some(ref orig_name), Some(_ended)))
+                        if req.caller_inst.current_name.as_deref() == Some(orig_name.as_str())
+                ) || (matches!(orig_recipient, Some((_, Some(_ended))))
+                    && ask
+                        .to_address
+                        .split_once('@')
+                        .map(|(n, _)| n)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|n| req.caller_inst.current_name.as_deref() == Some(n))));
+
+            if same_pane_replacement || same_name_replacement {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "this agent is a replacement instance and cannot inherit ask {}; no reply was saved or delivered.",
+                        req.ask_id
+                    ),
+                )
+                .with_stage("identity")
+                .with_request_id(req.ask_id));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::NotRecipient,
+                format!(
+                    "caller is not the original recipient of ask {}; no reply was saved or delivered.",
+                    req.ask_id
+                ),
+            )
+            .with_stage("identity")
+            .with_request_id(req.ask_id));
+        }
+
+        // Also confirm the recipient's persisted session/pane still matches the ask's recorded target.
+        if req.caller_inst.session_id != ask.to_session_id
+            || req.caller_inst.pane_id != ask.to_pane_id
+        {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "caller session/pane no longer matches ask {}; reply refused.",
+                    req.ask_id
+                ),
+            )
+            .with_stage("identity")
+            .with_request_id(req.ask_id));
+        }
+
+        // 6. Validate optional legacy explicit target against original requester (Q15).
+        if let Some(target) = req.explicit_target {
+            validate_legacy_reply_target(
+                target,
+                &ask.from_type,
+                &ask.from_id,
+                &ask.from_address,
+                ask.from_pane_id.as_deref(),
+                req.live_roster,
+            )
+            .map_err(|e| e.with_request_id(req.ask_id))?;
+        }
+
+        // 7. Reserve operation_id and atomically claim the single final reply slot via
+        //    `INSERT INTO replies ... ON CONFLICT(ask_id) DO NOTHING` (board #61).
+        tx.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+             VALUES (?1, ?2, 'reply', ?3, 'pending', ?4, NULL, ?5, ?5)",
+            params![req.operation_id, principal_id, digest, req.ask_id, req.now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert reply op: {e}")))?;
+
+        let inserted = tx
+            .execute(
+                "INSERT INTO replies (ask_id, operation_id, by_instance_id, by_address, kind, body, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(ask_id) DO NOTHING",
+                params![
+                    req.ask_id,
+                    req.operation_id,
+                    req.caller_inst.instance_id,
+                    req.caller_by_address,
+                    req.kind.as_str(),
+                    req.body,
+                    req.now_ms,
+                ],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert reply: {e}")))?;
+
+        if inserted == 0 {
+            // Rollback Tx (dropping `tx` rolls back the `operations` insert cleanly).
+            return Err(PatmatError::new(
+                ErrorCode::AlreadyAnswered,
+                format!(
+                    "ask {} already has a committed final reply; duplicate reply rejected.",
+                    req.ask_id
+                ),
+            )
+            .with_stage("state")
+            .with_request_id(req.ask_id)
+            .with_operation_id(req.operation_id));
+        }
+
+        // 8. Recalculate answered ask retention (30 days from saved_at, Q10).
+        let answered_expires_at = req.now_ms.saturating_add(RETENTION_ANSWERED_MS);
+        tx.execute(
+            "UPDATE asks SET expires_at = ?1 WHERE id = ?2",
+            params![answered_expires_at, req.ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update answered expiry: {e}"),
+            )
+        })?;
+
+        // 9. Insert exactly one notification row (Q18).
+        let (notif_state, notif_error) = if ask.from_type == "agent" {
+            tx.execute(
+                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                 VALUES (?1, ?2, 'pending', NULL, NULL, NULL)",
+                params![req.ask_id, ask.from_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notification: {e}")))?;
+            ("pending".to_string(), None)
+        } else {
+            tx.execute(
+                "INSERT INTO notifications (ask_id, target_instance_id, state, claimed_at, finished_at, error_code)
+                 VALUES (?1, NULL, 'skipped', NULL, ?2, 'no_pane')",
+                params![req.ask_id, req.now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("insert management notification: {e}"),
+                )
+            })?;
+            ("skipped".to_string(), Some("no_pane".to_string()))
+        };
+
+        tx.execute(
+            "UPDATE operations SET state = 'completed', updated_at = ?1 WHERE operation_id = ?2",
+            params![req.now_ms, req.operation_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete reply op: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit reply tx: {e}")))?;
+
+        ask.expires_at = answered_expires_at;
+        ask.reply = Some(PersistedReplyRecord {
+            ask_id: req.ask_id.to_string(),
+            operation_id: req.operation_id.to_string(),
+            by_instance_id: req.caller_inst.instance_id.clone(),
+            by_address: req.caller_by_address.to_string(),
+            kind: req.kind,
+            body: req.body.to_string(),
+            saved_at: req.now_ms,
+        });
+        ask.notification_state = Some(notif_state);
+        ask.notification_error = notif_error;
+
+        Ok(ReplyCommitOutcome::Committed(Box::new(ask)))
+    }
+
+    /// Atomically claim a `pending` notification before invoking the host (rulings Q18).
+    /// Only the worker for which this returns `Ok(true)` may submit the reply envelope.
+    pub fn claim_notification(&mut self, ask_id: &str, now_ms: i64) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim_notification tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE notifications SET state = 'claimed', claimed_at = ?1 WHERE ask_id = ?2 AND state = 'pending'",
+                params![now_ms, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("claim_notification update: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("claim_notification commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Mark a `pending` notification as `skipped` without invoking the host (e.g. requester gone
+    /// or replaced, rulings Q18).
+    pub fn skip_notification(
+        &mut self,
+        ask_id: &str,
+        error_code: &str,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("skip_notification tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE notifications SET state = 'skipped', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                params![now_ms, error_code, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("skip_notification update: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("skip_notification commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Mark a `pending` notification as `failed` without invoking the host (e.g. bounded async
+    /// reply notification queue full or TTL expired before ACP slot claim; #205 B1).
+    pub fn fail_pending_notification(
+        &mut self,
+        ask_id: &str,
+        error_code: &str,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("fail_pending_notification tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE notifications SET state = 'failed', finished_at = ?1, error_code = ?2 WHERE ask_id = ?3 AND state = 'pending'",
+                params![now_ms, error_code, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("fail_pending_notification update: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("fail_pending_notification commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Record the final outcome of a claimed notification (`delivered`, `failed`, or `unknown`,
+    /// rulings Q18).
+    pub fn finish_notification(
+        &mut self,
+        ask_id: &str,
+        state: NotificationState,
+        error_code: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finish_notification tx: {e}"),
+                )
+            })?;
+        tx.execute(
+            "UPDATE notifications SET state = ?1, finished_at = ?2, error_code = ?3 WHERE ask_id = ?4",
+            params![state.as_str(), now_ms, error_code, ask_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish_notification update: {e}"),
+            )
+        })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finish_notification commit: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Fetch an instance row by `instance_id`.
+    pub fn get_instance(&self, instance_id: &str) -> Result<Option<InstanceRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at
+                 FROM instances WHERE instance_id = ?1",
+                params![instance_id],
+                |row| {
+                    Ok(InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_instance: {e}")))
+    }
+
+    /// Fetch the currently live (`ended_at IS NULL`) instance row on `(session_id, pane_id)`, if any.
+    pub fn get_live_instance_on_pane(
+        &self,
+        session_id: &str,
+        pane_id: &str,
+    ) -> Result<Option<InstanceRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at
+                 FROM instances
+                 WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
+                params![session_id, pane_id],
+                |row| {
+                    Ok(InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("get_live_instance_on_pane: {e}"),
+                )
+            })
+    }
+
+    /// Mark a single instance row as ended if it is still live.
+    pub fn end_instance(&mut self, instance_id: &str, now_ms: i64) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+                params![now_ms, instance_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
+        Ok(())
+    }
+
+    /// Fetch a workspace session row by `session_id`.
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT session_id, host, session_name, endpoint, host_generation, last_seen_at
+                 FROM workspace_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    let host_str: String = row.get(1)?;
+                    let host = if host_str == "hc" {
+                        HostKind::Hc
+                    } else {
+                        HostKind::Herdr
+                    };
+                    Ok(SessionRecord {
+                        session_id: row.get(0)?,
+                        host,
+                        session_name: row.get(2)?,
+                        endpoint: row.get(3)?,
+                        host_generation: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_session: {e}")))
+    }
+
+    /// Read-only lookup of a persisted ask alongside its delivery, reply, and notification state
+    /// (shared by #8 and #9 `get_result`).
+    pub fn get_ask_record(&self, ask_id: &str) -> Result<Option<PersistedAskRecord>, PatmatError> {
+        load_ask_in_conn(&self.conn, ask_id)
+    }
+
+    /// Read-only lookup of an operation row by `operation_id` (rulings Q5, Q16).
+    pub fn get_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT operation_id, principal_id, method, state, request_id, outcome_json, created_at, updated_at
+                 FROM operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(OperationRecord {
+                        operation_id: row.get(0)?,
+                        principal_id: row.get(1)?,
+                        method: row.get(2)?,
+                        state: row.get(3)?,
+                        request_id: row.get(4)?,
+                        outcome_json: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_operation: {e}")))
+    }
+
+    /// Read-only lookup of a persisted ask by its admitting `operation_id` (rulings Q5, Q16).
+    pub fn get_ask_by_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<PersistedAskRecord>, PatmatError> {
+        let ask_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM asks WHERE operation_id = ?1",
+                params![operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("lookup ask by operation: {e}"),
+                )
+            })?;
+        match ask_id {
+            Some(id) => load_ask_in_conn(&self.conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    /// Check whether an expired open ask tombstone exists for `id` (rulings Q10).
+    pub fn has_expired_tombstone(&self, id: &str) -> Result<bool, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM expired_tombstones WHERE id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone: {e}")))
+    }
+
+    /// Pair or re-pair a desktop management client atomically (rulings Q8, Q22).
+    /// Re-pairing replaces the credential hash and invalidates any previously active connections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_management_client(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        self.upsert_management_client_coordinated(
+            client_id,
+            client_type,
+            display_name,
+            origin_requirement,
+            credential_hash,
+            now_ms,
+            || Ok(()),
+            || {},
+        )
+    }
+
+    /// Pair or re-pair a desktop management client coordinated with atomic credential-file
+    /// publishing (F7):
+    /// - Runs SQLite updates inside a short `IMMEDIATE` transaction.
+    /// - Invokes `publish_file` right before `tx.commit()`; if `publish_file` fails, SQLite rolls
+    ///   back automatically so the previous pairing and active connections remain intact.
+    /// - If `tx.commit()` fails AFTER `publish_file` succeeded, rolls back SQLite and invokes
+    ///   `restore_file` so the previous credential file is restored atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_management_client_coordinated(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+        publish_file: impl FnOnce() -> Result<(), PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        self.upsert_management_client_coordinated_inner(
+            client_id,
+            client_type,
+            display_name,
+            origin_requirement,
+            credential_hash,
+            now_ms,
+            publish_file,
+            restore_file,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point that triggers a real SQLite deferred-FK `COMMIT`
+    /// failure AFTER `publish_file` succeeds, exercising real WAL rollback + `restore_file` (F7).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_management_client_coordinated_with_commit_fault(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+        publish_file: impl FnOnce() -> Result<(), PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        self.upsert_management_client_coordinated_inner(
+            client_id,
+            client_type,
+            display_name,
+            origin_requirement,
+            credential_hash,
+            now_ms,
+            publish_file,
+            restore_file,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_management_client_coordinated_inner(
+        &mut self,
+        client_id: &str,
+        client_type: &str,
+        display_name: &str,
+        origin_requirement: &str,
+        credential_hash: &[u8],
+        now_ms: i64,
+        publish_file: impl FnOnce() -> Result<(), PatmatError>,
+        restore_file: impl FnOnce(),
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        let mut restore_file = Some(restore_file);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("pair client tx: {e}")))?;
+
+        let disconnected = tx
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE client_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("disconnect old management connections: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "INSERT INTO management_clients (
+                client_id, client_type, display_name, origin_requirement,
+                credential_hash, paired_at, revoked_at, last_used_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)
+             ON CONFLICT(client_id) DO UPDATE SET
+                client_type = excluded.client_type,
+                display_name = excluded.display_name,
+                origin_requirement = excluded.origin_requirement,
+                credential_hash = excluded.credential_hash,
+                paired_at = excluded.paired_at,
+                revoked_at = NULL,
+                last_used_at = NULL",
+            params![
+                client_id,
+                client_type,
+                display_name,
+                origin_requirement,
+                credential_hash,
+                now_ms
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("upsert management client: {e}"),
+            )
+        })?;
+
+        // Publish the prepared private credential file BEFORE committing SQLite. If publishing
+        // fails, dropping `tx` rolls back the SQLite updates automatically.
+        publish_file()?;
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            if let Err(e) = tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_pair_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            ) {
+                drop(tx);
+                if let Some(restore) = restore_file.take() {
+                    restore();
+                }
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject pair commit fault: {e}"),
+                ));
+            }
+        }
+
+        if let Err(e) = tx.commit() {
+            if let Some(restore) = restore_file.take() {
+                restore();
+            }
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("commit management client: {e}"),
+            ));
+        }
+
+        Ok((
+            ManagementClientRecord {
+                client_id: client_id.to_string(),
+                client_type: client_type.to_string(),
+                display_name: display_name.to_string(),
+                origin_requirement: origin_requirement.to_string(),
+                credential_hash: credential_hash.to_vec(),
+                paired_at: now_ms,
+                revoked_at: None,
+                last_used_at: None,
+            },
+            disconnected,
+        ))
+    }
+
+    /// Fetch a paired management client by `client_id`.
+    pub fn get_management_client(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ManagementClientRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT client_id, client_type, display_name, origin_requirement,
+                        credential_hash, paired_at, revoked_at, last_used_at
+                 FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| {
+                    Ok(ManagementClientRecord {
+                        client_id: row.get(0)?,
+                        client_type: row.get(1)?,
+                        display_name: row.get(2)?,
+                        origin_requirement: row.get(3)?,
+                        credential_hash: row.get(4)?,
+                        paired_at: row.get(5)?,
+                        revoked_at: row.get(6)?,
+                        last_used_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("get management client: {e}"),
+                )
+            })
+    }
+
+    /// List all paired desktop management clients along with their active connection counts (Q22).
+    pub fn list_management_clients_with_active_counts(
+        &self,
+    ) -> Result<Vec<(ManagementClientRecord, usize)>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.client_id, c.client_type, c.display_name, c.origin_requirement,
+                        c.credential_hash, c.paired_at, c.revoked_at, c.last_used_at,
+                        (SELECT COUNT(*) FROM management_connections mc
+                         WHERE mc.client_id = c.client_id AND mc.disconnected_at IS NULL)
+                 FROM management_clients c
+                 ORDER BY c.client_id",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("list management clients: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let rec = ManagementClientRecord {
+                    client_id: row.get(0)?,
+                    client_type: row.get(1)?,
+                    display_name: row.get(2)?,
+                    origin_requirement: row.get(3)?,
+                    credential_hash: row.get(4)?,
+                    paired_at: row.get(5)?,
+                    revoked_at: row.get(6)?,
+                    last_used_at: row.get(7)?,
+                };
+                let count = row.get::<_, i64>(8).unwrap_or(0).max(0) as usize;
+                Ok((rec, count))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query management clients: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read management clients: {e}"),
+            )
+        })
+    }
+
+    /// Update `last_used_at` on a verified management client.
+    pub fn touch_management_client_last_used(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE management_clients SET last_used_at = ?1 WHERE client_id = ?2",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("touch management client: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Revoke a paired management client atomically: commit `revoked_at` and mark all active
+    /// connections for `client_id` as disconnected (rulings Q22).
+    pub fn revoke_management_client(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+    ) -> Result<(i64, usize), PatmatError> {
+        let (revoked_at, disconnected, _) =
+            self.revoke_management_client_coordinated(client_id, now_ms, || Ok(false), || {})?;
+        Ok((revoked_at, disconnected))
+    }
+
+    /// Revoke a paired management client coordinated with reversible credential-file staging (F7):
+    /// - Verifies the client exists and updates `revoked_at` + active connections in an `IMMEDIATE`
+    ///   transaction.
+    /// - Invokes `stage_remove_file` right before `tx.commit()`; if staging fails, SQLite rolls
+    ///   back automatically.
+    /// - If `tx.commit()` fails after staging succeeded, invokes `restore_file` so the existing
+    ///   credential file is restored atomically.
+    pub fn revoke_management_client_coordinated(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(i64, usize, bool), PatmatError> {
+        self.revoke_management_client_coordinated_inner(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during revocation after `stage_remove_file` succeeds (F7).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn revoke_management_client_coordinated_with_commit_fault(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<(i64, usize, bool), PatmatError> {
+        self.revoke_management_client_coordinated_inner(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+            true,
+        )
+    }
+
+    fn revoke_management_client_coordinated_inner(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<(i64, usize, bool), PatmatError> {
+        let mut restore_file = Some(restore_file);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("revoke client tx: {e}")))?;
+
+        let existing: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT revoked_at FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select revoke client: {e}"),
+                )
+            })?;
+
+        let Some(prev_revoked) = existing else {
+            return Err(PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("management client {client_id} is not paired"),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        };
+
+        let effective_revoked = prev_revoked.unwrap_or(now_ms);
+        if prev_revoked.is_none() {
+            tx.execute(
+                "UPDATE management_clients SET revoked_at = ?1 WHERE client_id = ?2",
+                params![effective_revoked, client_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update revoked_at: {e}")))?;
+        }
+
+        let disconnected = tx
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE client_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("disconnect revoked connections: {e}"),
+                )
+            })?;
+
+        let credential_removed = stage_remove_file()?;
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            if let Err(e) = tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_revoke_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            ) {
+                drop(tx);
+                if let Some(restore) = restore_file.take() {
+                    restore();
+                }
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject revoke commit fault: {e}"),
+                ));
+            }
+        }
+
+        if let Err(e) = tx.commit() {
+            if let Some(restore) = restore_file.take() {
+                restore();
+            }
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("commit revoke client: {e}"),
+            ));
+        }
+
+        Ok((effective_revoked, disconnected, credential_removed))
+    }
+
+    /// Reconcile per-desktop credential files in `credentials_dir` against the authoritative
+    /// `management_clients` table in SQLite after a crash or startup (F7 / S1).
+    ///
+    /// Guarantees single-generation consistency and fail-closed security validation:
+    /// - If `credentials_dir` does not exist yet, returns `Ok(0)` (preserving cold-start policy).
+    /// - Rejects symlinked, non-directory, foreign-owned, or group/world-accessible
+    ///   `credentials_dir` with an explicit [`ErrorCode::StoreFailure`].
+    /// - Removes safe regular `.*.tmp` leftovers (refusing unsafe symlinks/non-regular/foreign
+    ///   entries with an explicit error).
+    /// - For an active client (`revoked_at IS NULL`):
+    ///   - Keeps a private matching `<cid>.token` and cleans up safe `.<cid>.prev` residue.
+    ///   - If `<cid>.token` has unsafe permissions (`(mode & 0o077) != 0`) and a private `.<cid>.prev`
+    ///     matches SQLite's active hash, atomically restores `.<cid>.prev` -> `<cid>.token` and
+    ///     emits a sanitized permission anomaly record explicitly noting permissions & consistency
+    ///     were restored without rotating the credential.
+    ///   - If `<cid>.token` has unsafe permissions and no valid private backup matches, retains the
+    ///     original `<cid>.token` (does NOT delete it) and emits a sanitized anomaly diagnostic
+    ///     while runtime `read_credential_file` refuses to use it.
+    ///   - If `<cid>.token` is missing, malformed, or private-mismatched and a private `.<cid>.prev`
+    ///     matches SQLite's active hash, atomically restores `.<cid>.prev` -> `<cid>.token`;
+    ///     otherwise removes stale/mismatched safe regular leftovers.
+    ///   - On any `UnsafeFile` (symlink, non-regular/FIFO, wrong owner) or `IoError`, refuses to
+    ///     follow, overwrite, or delete and returns an explicit [`ErrorCode::StoreFailure`].
+    /// - For revoked or absent clients, removes safe-owned regular `<cid>.token` and `.<cid>.prev`
+    ///   residue (refusing unsafe symlinks/non-regular/foreign-owned files with an explicit error).
+    ///
+    /// Returns the number of filesystem repair/cleanup actions performed.
+    pub fn reconcile_management_credentials(
+        &mut self,
+        credentials_dir: &Path,
+    ) -> Result<usize, PatmatError> {
+        let db_meta = fs::symlink_metadata(&self.db_path).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect db metadata during credential recovery: {e}"),
+            )
+        })?;
+        self.reconcile_management_credentials_for_uid(credentials_dir, db_meta.uid())
+    }
+
+    fn reconcile_management_credentials_for_uid(
+        &mut self,
+        credentials_dir: &Path,
+        expected_uid: u32,
+    ) -> Result<usize, PatmatError> {
+        self.credential_recovery_anomalies.clear();
+        let Some(verified_dir) = open_verified_credentials_dir(credentials_dir, expected_uid)?
+        else {
+            return Ok(0);
+        };
+        let dir_file = verified_dir.file;
+        let dir_identity = verified_dir.identity;
+
+        let mut actions = 0usize;
+        let result = (|| -> Result<(), PatmatError> {
+            let mut candidates = BTreeSet::new();
+
+            for (rec, _) in self.list_management_clients_with_active_counts()? {
+                candidates.insert(rec.client_id);
+            }
+
+            let entry_names = read_dir_entry_names_at(&dir_file).map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cannot read credentials directory during recovery: {e}"),
+                )
+            })?;
+            for name in entry_names {
+                if name.starts_with('.') && name.ends_with(".tmp") {
+                    if remove_safe_regular_file_at(
+                        &dir_file,
+                        dir_identity,
+                        &name,
+                        expected_uid,
+                        "credential temp file",
+                    )? {
+                        actions += 1;
+                    }
+                } else if let Some(cid) = name.strip_suffix(".token") {
+                    if is_safe_credential_client_id(cid) {
+                        candidates.insert(cid.to_string());
+                    }
+                } else if let Some(cid) =
+                    name.strip_prefix('.').and_then(|s| s.strip_suffix(".prev"))
+                {
+                    if is_safe_credential_client_id(cid) {
+                        candidates.insert(cid.to_string());
+                    }
+                }
+            }
+
+            for cid in candidates {
+                if !is_safe_credential_client_id(&cid) {
+                    continue;
+                }
+                let token_name = format!("{cid}.token");
+                let prev_name = format!(".{cid}.prev");
+                let active_hash = self
+                    .get_management_client(&cid)?
+                    .filter(|r| r.revoked_at.is_none())
+                    .map(|r| r.credential_hash);
+
+                match active_hash {
+                    Some(expected_hash) => {
+                        verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
+                        let token_obs =
+                            read_safe_credential_hash_at(&dir_file, &token_name, expected_uid);
+                        match token_obs {
+                            CredentialObservation::UnsafeFile => {
+                                return Err(store_err(
+                                    ErrorCode::StoreFailure,
+                                    format!(
+                                        "refusing unsafe credential file for client {cid} during recovery (symlink, non-regular file, or wrong owner)"
+                                    ),
+                                ));
+                            }
+                            CredentialObservation::IoError(e) => {
+                                return Err(store_err(
+                                    ErrorCode::StoreFailure,
+                                    format!(
+                                        "cannot read credential file for client {cid} during recovery: {e}"
+                                    ),
+                                ));
+                            }
+                            CredentialObservation::Valid(h)
+                                if constant_time_eq(&h, &expected_hash) =>
+                            {
+                                if remove_safe_regular_file_at(
+                                    &dir_file,
+                                    dir_identity,
+                                    &prev_name,
+                                    expected_uid,
+                                    &format!("credential backup for client {cid}"),
+                                )? {
+                                    actions += 1;
+                                }
+                            }
+                            CredentialObservation::UnsafePermissions(mode) => {
+                                verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
+                                let prev_obs = read_safe_credential_hash_at(
+                                    &dir_file,
+                                    &prev_name,
+                                    expected_uid,
+                                );
+                                match prev_obs {
+                                    CredentialObservation::Valid(h)
+                                        if constant_time_eq(&h, &expected_hash) =>
+                                    {
+                                        restore_private_prev_to_token_at(
+                                            &dir_file,
+                                            dir_identity,
+                                            &prev_name,
+                                            &token_name,
+                                            expected_uid,
+                                            &cid,
+                                        )?;
+                                        actions += 1;
+                                        emit_credential_recovery_anomaly(
+                                            &mut self.credential_recovery_anomalies,
+                                            &cid,
+                                            mode,
+                                            true,
+                                            "restored private file permissions and SQLite consistency from backup; credential was NOT rotated—re-pair or revoke if exposure is suspected",
+                                        );
+                                    }
+                                    CredentialObservation::UnsafeFile => {
+                                        return Err(store_err(
+                                            ErrorCode::StoreFailure,
+                                            format!(
+                                                "refusing unsafe credential backup for client {cid} during recovery (symlink, non-regular file, or wrong owner)"
+                                            ),
+                                        ));
+                                    }
+                                    CredentialObservation::IoError(e) => {
+                                        return Err(store_err(
+                                            ErrorCode::StoreFailure,
+                                            format!(
+                                                "cannot read credential backup for client {cid} during recovery: {e}"
+                                            ),
+                                        ));
+                                    }
+                                    CredentialObservation::Missing
+                                    | CredentialObservation::UnsafePermissions(_) => {
+                                        emit_credential_recovery_anomaly(
+                                            &mut self.credential_recovery_anomalies,
+                                            &cid,
+                                            mode,
+                                            false,
+                                            "credential file has unsafe permissions and no valid private backup; original file retained and refused by runtime—re-pair or revoke this client",
+                                        );
+                                    }
+                                    CredentialObservation::Valid(_)
+                                    | CredentialObservation::Malformed => {
+                                        if remove_safe_regular_file_at(
+                                            &dir_file,
+                                            dir_identity,
+                                            &prev_name,
+                                            expected_uid,
+                                            &format!("stale credential backup for client {cid}"),
+                                        )? {
+                                            actions += 1;
+                                        }
+                                        emit_credential_recovery_anomaly(
+                                            &mut self.credential_recovery_anomalies,
+                                            &cid,
+                                            mode,
+                                            false,
+                                            "credential file has unsafe permissions and no valid private backup; original file retained and refused by runtime—re-pair or revoke this client",
+                                        );
+                                    }
+                                }
+                            }
+                            CredentialObservation::Missing
+                            | CredentialObservation::Valid(_)
+                            | CredentialObservation::Malformed => {
+                                verify_credentials_dir_fd(&dir_file, expected_uid, dir_identity)?;
+                                let prev_obs = read_safe_credential_hash_at(
+                                    &dir_file,
+                                    &prev_name,
+                                    expected_uid,
+                                );
+                                match prev_obs {
+                                    CredentialObservation::Valid(h)
+                                        if constant_time_eq(&h, &expected_hash) =>
+                                    {
+                                        // Crash occurred after file publish / revoke staging before
+                                        // SQLite commit: atomically restore the verified private
+                                        // backup matching SQLite's active hash.
+                                        restore_private_prev_to_token_at(
+                                            &dir_file,
+                                            dir_identity,
+                                            &prev_name,
+                                            &token_name,
+                                            expected_uid,
+                                            &cid,
+                                        )?;
+                                        actions += 1;
+                                    }
+                                    CredentialObservation::UnsafeFile => {
+                                        return Err(store_err(
+                                            ErrorCode::StoreFailure,
+                                            format!(
+                                                "refusing unsafe credential backup for client {cid} during recovery (symlink, non-regular file, or wrong owner)"
+                                            ),
+                                        ));
+                                    }
+                                    CredentialObservation::IoError(e) => {
+                                        return Err(store_err(
+                                            ErrorCode::StoreFailure,
+                                            format!(
+                                                "cannot read credential backup for client {cid} during recovery: {e}"
+                                            ),
+                                        ));
+                                    }
+                                    CredentialObservation::UnsafePermissions(prev_mode) => {
+                                        if !matches!(token_obs, CredentialObservation::Missing)
+                                            && remove_safe_regular_file_at(
+                                                &dir_file,
+                                                dir_identity,
+                                                &token_name,
+                                                expected_uid,
+                                                &format!("stale credential file for client {cid}"),
+                                            )?
+                                        {
+                                            actions += 1;
+                                        }
+                                        emit_credential_recovery_anomaly(
+                                            &mut self.credential_recovery_anomalies,
+                                            &cid,
+                                            prev_mode,
+                                            false,
+                                            "credential backup has unsafe permissions and cannot be restored; backup retained and refused—re-pair or revoke this client",
+                                        );
+                                    }
+                                    CredentialObservation::Missing
+                                    | CredentialObservation::Valid(_)
+                                    | CredentialObservation::Malformed => {
+                                        // Neither file matches DB's active generation: purge
+                                        // stale/mismatched safe regular leftovers so two
+                                        // generations can never coexist.
+                                        if !matches!(prev_obs, CredentialObservation::Missing)
+                                            && remove_safe_regular_file_at(
+                                                &dir_file,
+                                                dir_identity,
+                                                &prev_name,
+                                                expected_uid,
+                                                &format!(
+                                                    "stale credential backup for client {cid}"
+                                                ),
+                                            )?
+                                        {
+                                            actions += 1;
+                                        }
+                                        if !matches!(token_obs, CredentialObservation::Missing)
+                                            && remove_safe_regular_file_at(
+                                                &dir_file,
+                                                dir_identity,
+                                                &token_name,
+                                                expected_uid,
+                                                &format!("stale credential file for client {cid}"),
+                                            )?
+                                        {
+                                            actions += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if remove_safe_regular_file_at(
+                            &dir_file,
+                            dir_identity,
+                            &token_name,
+                            expected_uid,
+                            &format!("revoked/orphan credential file for client {cid}"),
+                        )? {
+                            actions += 1;
+                        }
+                        if remove_safe_regular_file_at(
+                            &dir_file,
+                            dir_identity,
+                            &prev_name,
+                            expected_uid,
+                            &format!("revoked/orphan credential backup for client {cid}"),
+                        )? {
+                            actions += 1;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if actions > 0 {
+            let _ = dir_file.sync_all();
+        }
+        result.map(|()| actions)
+    }
+
+    /// Record a new active desktop management connection after atomically re-verifying inside the
+    /// `IMMEDIATE` transaction that the paired client is still active (`revoked_at IS NULL`) and
+    /// matches the exact `(expected_credential_hash, expected_paired_at)` pairing generation (F7).
+    pub fn open_management_connection(
+        &mut self,
+        connection_id: &str,
+        client_id: &str,
+        conversation_id: Option<&str>,
+        expected_credential_hash: &[u8],
+        expected_paired_at: i64,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("open mgmt conn tx: {e}")))?;
+
+        let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT credential_hash, paired_at, revoked_at
+                 FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("verify mgmt client in open_management_connection: {e}"),
+                )
+            })?;
+        let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!("desktop client {client_id} is no longer paired; connection rejected."),
+            )
+            .with_stage("auth"));
+        };
+        if revoked_at.is_some()
+            || paired_at != expected_paired_at
+            || !constant_time_eq(&cred_hash, expected_credential_hash)
+        {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!(
+                    "desktop client {client_id} was revoked or re-paired during handshake; connection rejected."
+                ),
+            )
+            .with_stage("auth"));
+        }
+
+        tx.execute(
+            "INSERT INTO management_connections (connection_id, client_id, conversation_id, connected_at, disconnected_at)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![connection_id, client_id, conversation_id, now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert mgmt conn: {e}")))?;
+        tx.execute(
+            "UPDATE management_clients SET last_used_at = ?1 WHERE client_id = ?2",
+            params![now_ms, client_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("touch mgmt client: {e}")))?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit open mgmt conn: {e}"),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Mark an active management connection disconnected.
+    pub fn close_management_connection(
+        &mut self,
+        connection_id: &str,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        self.conn
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE connection_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, connection_id],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("close mgmt conn: {e}")))?;
+        Ok(())
+    }
+
+    /// Look up a management connection record by `connection_id`.
+    pub fn get_management_connection(
+        &self,
+        connection_id: &str,
+    ) -> Result<Option<ManagementConnectionRecord>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 FROM management_connections WHERE connection_id = ?1",
+                params![connection_id],
+                |row| {
+                    Ok(ManagementConnectionRecord {
+                        connection_id: row.get(0)?,
+                        client_id: row.get(1)?,
+                        conversation_id: row.get(2)?,
+                        connected_at: row.get(3)?,
+                        disconnected_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get mgmt conn: {e}")))
+    }
+
+    /// Run retention cleanup per rulings Q10. Preserves rows referenced by foreign keys.
+    pub fn run_cleanup(&mut self, now_ms: i64) -> Result<CleanupReport, PatmatError> {
+        let mut report = CleanupReport::default();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tx: {e}")))?;
+
+        let tombstone_cutoff = now_ms - RETENTION_TOMBSTONE_MS;
+        report.expired_tombstones = tx
+            .execute(
+                "DELETE FROM expired_tombstones WHERE expired_at <= ?1",
+                params![tombstone_cutoff],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tombstones: {e}")))?;
+
+        let inst_cutoff = now_ms - RETENTION_ENDED_INSTANCE_MS;
+
+        // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
+        tx.execute(
+            "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
+             SELECT a.id, ?1
+             FROM asks a
+             LEFT JOIN replies r ON r.ask_id = a.id
+             WHERE a.expires_at <= ?1 AND r.ask_id IS NULL",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("tombstone expired asks: {e}"),
+            )
+        })?;
+
+        // MF-08 (rulings Q10): bump `operations.updated_at = now_ms` for every operation detaching
+        // from an expiring ask/reply/notice or closing spawn_relation right now, so detached
+        // operations survive for 7 additional days post-expiry (`result --operation` tombstone window).
+        tx.execute(
+            "UPDATE operations
+             SET updated_at = ?1
+             WHERE operation_id IN (
+                 SELECT operation_id FROM asks WHERE expires_at <= ?1
+                 UNION
+                 SELECT operation_id FROM replies WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)
+                 UNION
+                 SELECT operation_id FROM notices WHERE expires_at <= ?1
+                 UNION
+                 SELECT operation_id FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?2
+             )",
+            params![now_ms, inst_cutoff],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("extend detaching operations retention: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "DELETE FROM notifications WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask notifications: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM replies WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask replies: {e}")))?;
+
+        tx.execute(
+            "DELETE FROM deliveries
+             WHERE message_kind = 'ask'
+               AND message_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cleanup ask deliveries: {e}"),
+            )
+        })?;
+
+        report.expired_asks = tx
+            .execute("DELETE FROM asks WHERE expires_at <= ?1", params![now_ms])
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup asks: {e}")))?;
+
+        // Delete notice delivery metadata alongside expired notices (rulings Q10: 7 days).
+        tx.execute(
+            "DELETE FROM deliveries
+             WHERE message_kind = 'tell'
+               AND message_id IN (SELECT id FROM notices WHERE expires_at <= ?1)",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cleanup notice deliveries: {e}"),
+            )
+        })?;
+
+        report.expired_notices = tx
+            .execute(
+                "DELETE FROM notices WHERE expires_at <= ?1",
+                params![now_ms],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup notices: {e}")))?;
+
+        // MF-08 (rulings Q10): delete closed spawn_relations after 30 days BEFORE cleaning ended
+        // instances and detached operations so closed relations do not pin instances/ops forever.
+        report.expired_spawn_relations = tx
+            .execute(
+                "DELETE FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?1",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup spawn relations: {e}"),
+                )
+            })?;
+
+        report.expired_instances = tx
+            .execute(
+                "DELETE FROM instances
+                 WHERE ended_at IS NOT NULL AND ended_at <= ?1
+                   AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+                   AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+                   AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+                   AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+                   AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+                   AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+                   AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+                   AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+                   AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)",
+                params![inst_cutoff],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup instances: {e}")))?;
+
+        let op_cutoff = now_ms - RETENTION_NOTICE_MS;
+        report.expired_operations = tx
+            .execute(
+                "DELETE FROM operations
+                 WHERE updated_at <= ?1
+                   AND operation_id NOT IN (SELECT operation_id FROM asks)
+                   AND operation_id NOT IN (SELECT operation_id FROM deliveries)
+                   AND operation_id NOT IN (SELECT operation_id FROM replies)
+                   AND operation_id NOT IN (SELECT operation_id FROM notices)
+                   AND operation_id NOT IN (SELECT operation_id FROM spawn_relations)",
+                params![op_cutoff],
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup operations: {e}")))?;
+
+        // Q10: Disconnected management connections and revoked client metadata expire after 30 days
+        // unless still referenced by live asks or connections.
+        report.expired_management_connections = tx
+            .execute(
+                "DELETE FROM management_connections
+                 WHERE disconnected_at IS NOT NULL AND disconnected_at <= ?1
+                   AND connection_id NOT IN (SELECT from_connection_id FROM asks WHERE from_connection_id IS NOT NULL)",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup management connections: {e}"),
+                )
+            })?;
+
+        report.expired_management_clients = tx
+            .execute(
+                "DELETE FROM management_clients
+                 WHERE revoked_at IS NOT NULL AND revoked_at <= ?1
+                   AND client_id NOT IN (SELECT client_id FROM management_connections)
+                   AND ('mgr:' || client_id) NOT IN (SELECT from_id FROM asks WHERE from_type = 'management')",
+                params![inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("cleanup management clients: {e}"),
+                )
+            })?;
+
+        tx.commit()
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup commit: {e}")))?;
+
+        report.pruned_backups = prune_backups(&self.backup_dir, now_ms);
+        Ok(report)
+    }
+}
+
+fn load_ask_in_conn(
+    conn: &Connection,
+    ask_id: &str,
+) -> Result<Option<PersistedAskRecord>, PatmatError> {
+    let row_opt = conn
+        .query_row(
+            "SELECT
+                a.id, a.operation_id, a.from_type, a.from_id, a.from_connection_id,
+                a.from_conversation_id, a.from_address, a.from_session_id, a.from_pane_id,
+                a.to_instance_id, ws.host, a.to_session_id, a.to_pane_id, a.to_address,
+                a.subject, a.subject_source, a.body, a.created_at, a.expires_at,
+                COALESCE(d.state, 'unknown'), d.host_code, a.execution, a.acceptance,
+                r.operation_id, r.by_instance_id, r.by_address, r.kind, r.body, r.saved_at,
+                n.state, n.error_code
+             FROM asks a
+             JOIN workspace_sessions ws ON ws.session_id = a.to_session_id
+             LEFT JOIN deliveries d ON d.message_id = a.id
+             LEFT JOIN replies r ON r.ask_id = a.id
+             LEFT JOIN notifications n ON n.ask_id = a.id
+             WHERE a.id = ?1",
+            params![ask_id],
+            |row| {
+                let host_str: String = row.get(10)?;
+                let to_host = if host_str == "hc" {
+                    HostKind::Hc
+                } else {
+                    HostKind::Herdr
+                };
+                let src_str: String = row.get(15)?;
+                let subject_source = if src_str == "explicit" {
+                    SubjectSource::Explicit
+                } else {
+                    SubjectSource::Summary
+                };
+                let reply_op: Option<String> = row.get(23)?;
+                let reply = match reply_op {
+                    Some(op) => {
+                        let kind_str: String = row.get(26)?;
+                        let kind = if kind_str == "refusal" {
+                            ReplyKind::Refusal
+                        } else {
+                            ReplyKind::Answer
+                        };
+                        Some(PersistedReplyRecord {
+                            ask_id: row.get(0)?,
+                            operation_id: op,
+                            by_instance_id: row.get(24)?,
+                            by_address: row.get(25)?,
+                            kind,
+                            body: row.get(27)?,
+                            saved_at: row.get(28)?,
+                        })
+                    }
+                    None => None,
+                };
+                Ok(PersistedAskRecord {
+                    id: row.get(0)?,
+                    operation_id: row.get(1)?,
+                    from_type: row.get(2)?,
+                    from_id: row.get(3)?,
+                    from_connection_id: row.get(4)?,
+                    from_conversation_id: row.get(5)?,
+                    from_address: row.get(6)?,
+                    from_session_id: row.get(7)?,
+                    from_pane_id: row.get(8)?,
+                    to_instance_id: row.get(9)?,
+                    to_host,
+                    to_session_id: row.get(11)?,
+                    to_pane_id: row.get(12)?,
+                    to_address: row.get(13)?,
+                    subject: row.get(14)?,
+                    subject_source,
+                    body: row.get(16)?,
+                    created_at: row.get(17)?,
+                    expires_at: row.get(18)?,
+                    delivery: row.get(19)?,
+                    delivery_host_code: row.get(20)?,
+                    execution: row.get(21)?,
+                    acceptance: row.get(22)?,
+                    reply,
+                    notification_state: row.get(29)?,
+                    notification_error: row.get(30)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("load ask {ask_id}: {e}")))?;
+    Ok(row_opt)
+}
+
+/// Create a consistent SQLite online backup (including committed WAL contents) atomically via a
+/// sibling temp file + rename, enforcing mode `0600` and cleaning up on failure (MF-12 / Q9, Q10).
+pub fn create_online_backup(src: &Connection, dest_path: &Path) -> Result<(), PatmatError> {
+    if let Ok(meta) = fs::symlink_metadata(dest_path) {
+        if meta.file_type().is_symlink() {
+            return Err(store_err(
+                ErrorCode::SchemaBackupFailed,
+                format!("refusing symlinked backup path {}", dest_path.display()),
+            ));
+        }
+    }
+    let parent = dest_path.parent().ok_or_else(|| {
+        store_err(
+            ErrorCode::SchemaBackupFailed,
+            format!("backup path {} has no parent dir", dest_path.display()),
+        )
+    })?;
+    let fname = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.sqlite3");
+    static BACKUP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{fname}.{}.{seq}.{nanos}.tmp", std::process::id()));
+
+    let cleanup_tmp = |p: &Path| {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(s));
+        }
+    };
+
+    let res = (|| -> Result<(), PatmatError> {
+        {
+            let mut dst = Connection::open(&tmp_path).map_err(|e| {
+                store_err(
+                    ErrorCode::SchemaBackupFailed,
+                    format!("cannot create backup temp {}: {e}", tmp_path.display()),
+                )
+            })?;
+            set_private_mode(&tmp_path);
+            {
+                let backup = Backup::new(src, &mut dst).map_err(|e| {
+                    store_err(
+                        ErrorCode::SchemaBackupFailed,
+                        format!("backup init failed: {e}"),
+                    )
+                })?;
+                backup
+                    .run_to_completion(128, Duration::from_millis(10), None)
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::SchemaBackupFailed,
+                            format!("backup copy failed: {e}"),
+                        )
+                    })?;
+            }
+            // Drop `dst` cleanly before rename so all pages are flushed and sidecars closed.
+        }
+        set_private_mode(&tmp_path);
+        fs::rename(&tmp_path, dest_path).map_err(|e| {
+            store_err(
+                ErrorCode::SchemaBackupFailed,
+                format!(
+                    "cannot atomically commit backup {}: {e}",
+                    dest_path.display()
+                ),
+            )
+        })?;
+        set_private_mode(dest_path);
+        Ok(())
+    })();
+
+    if res.is_err() {
+        cleanup_tmp(&tmp_path);
+    }
+    res
+}
+
+fn apply_pragmas(conn: &Connection) -> Result<(), PatmatError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA secure_delete = ON;",
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to configure SQLite PRAGMAs: {e}"),
+        )
+    })
+}
+
+fn run_integrity_checks(conn: &Connection) -> Result<(), PatmatError> {
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;").map_err(|e| {
+        store_err(
+            ErrorCode::StoreCorrupt,
+            format!("foreign_key_check prepare: {e}"),
+        )
+    })?;
+    let fk_bad = fk_stmt.exists([]).map_err(|e| {
+        store_err(
+            ErrorCode::StoreCorrupt,
+            format!("foreign_key_check query: {e}"),
+        )
+    })?;
+    if fk_bad {
+        return Err(store_err(
+            ErrorCode::StoreCorrupt,
+            "SQLite foreign_key_check reported constraint violations",
+        ));
+    }
+
+    let quick: String = conn
+        .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+        .map_err(|e| store_err(ErrorCode::StoreCorrupt, format!("quick_check failed: {e}")))?;
+    if quick != "ok" {
+        return Err(store_err(
+            ErrorCode::StoreCorrupt,
+            format!("SQLite quick_check failed: {quick}"),
+        ));
+    }
+    Ok(())
+}
+
+fn set_private_mode(path: &Path) {
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+fn tighten_sidecars(db_path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = db_path.as_os_str().to_os_string();
+        p.push(suffix);
+        let path = PathBuf::from(p);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() {
+                set_private_mode(&path);
+            }
+        }
+    }
+}
+
+fn prune_backups(backup_dir: &Path, now_ms: i64) -> usize {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(i64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("state-v") || !name.ends_with(".sqlite3") {
+                return None;
+            }
+            let ts = name
+                .trim_end_matches(".sqlite3")
+                .rsplit('-')
+                .next()?
+                .parse::<i64>()
+                .ok()?;
+            Some((ts, path))
+        })
+        .collect();
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut removed = 0usize;
+    for (idx, (ts, path)) in files.into_iter().enumerate() {
+        let too_many = idx >= MAX_MIGRATION_BACKUPS;
+        let too_old = now_ms - ts > RETENTION_BACKUP_MS;
+        if (too_many || too_old) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Compute the raw 32-byte SHA-256 digest.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Compute the lowercase hexadecimal SHA-256 digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    patmat_core::ids::hex(&sha256_bytes(bytes))
+}
+
+/// Constant-time byte-slice comparison for credential hash verification.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn is_safe_credential_client_id(cid: &str) -> bool {
+    !cid.is_empty()
+        && cid.len() <= 64
+        && cid
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_valid_credential_hex_token(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 128;
+
+#[derive(Debug)]
+enum CredentialObservation {
+    Missing,
+    Valid([u8; 32]),
+    UnsafePermissions(u32),
+    UnsafeFile,
+    Malformed,
+    IoError(std::io::Error),
+}
+
+struct VerifiedCredentialsDir {
+    file: fs::File,
+    identity: (u64, u64),
+}
+
+fn open_verified_credentials_dir(
+    credentials_dir: &Path,
+    expected_uid: u32,
+) -> Result<Option<VerifiedCredentialsDir>, PatmatError> {
+    let dir_meta = match fs::symlink_metadata(credentials_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect credentials directory during recovery: {e}"),
+            ));
+        }
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing symlinked credentials directory during recovery",
+        ));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "refusing non-directory credentials path during recovery",
+        ));
+    }
+    if dir_meta.uid() != expected_uid {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "refusing foreign-owned credentials directory during recovery (uid={}, expected={expected_uid})",
+                dir_meta.uid()
+            ),
+        ));
+    }
+    let dir_mode = dir_meta.permissions().mode() & 0o777;
+    if (dir_mode & 0o077) != 0 {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "refusing credentials directory with unsafe permissions {dir_mode:04o}; expected 0700"
+            ),
+        ));
+    }
+
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(credentials_dir)
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot safely open credentials directory during recovery: {e}"),
+            )
+        })?;
+    let fd_meta = dir_file.metadata().map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot stat opened credentials directory during recovery: {e}"),
+        )
+    })?;
+    if !fd_meta.file_type().is_dir()
+        || fd_meta.uid() != expected_uid
+        || fd_meta.dev() != dir_meta.dev()
+        || fd_meta.ino() != dir_meta.ino()
+    {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory identity or ownership changed during recovery",
+        ));
+    }
+    let fd_mode = fd_meta.permissions().mode() & 0o777;
+    if (fd_mode & 0o077) != 0 {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "refusing credentials directory with unsafe permissions {fd_mode:04o}; expected 0700"
+            ),
+        ));
+    }
+    Ok(Some(VerifiedCredentialsDir {
+        file: dir_file,
+        identity: (fd_meta.dev(), fd_meta.ino()),
+    }))
+}
+
+fn verify_credentials_dir_fd(
+    dir_file: &fs::File,
+    expected_uid: u32,
+    expected_identity: (u64, u64),
+) -> Result<(), PatmatError> {
+    let fd_meta = dir_file.metadata().map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot re-verify credentials directory fd during recovery: {e}"),
+        )
+    })?;
+    if !fd_meta.file_type().is_dir() {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory fd is no longer a directory during recovery",
+        ));
+    }
+    if fd_meta.uid() != expected_uid
+        || (fd_meta.permissions().mode() & 0o077) != 0
+        || (fd_meta.dev(), fd_meta.ino()) != expected_identity
+    {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            "credentials directory ownership, permissions, or identity changed during recovery",
+        ));
+    }
+    Ok(())
+}
+
+fn single_component_cstring(name: &str) -> Result<CString, std::io::Error> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.as_bytes().contains(&b'/')
+        || name.as_bytes().contains(&0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid single-component credential filename",
+        ));
+    }
+    CString::new(name).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "credential filename contains interior NUL",
+        )
+    })
+}
+
+fn stat_is_regular(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+}
+
+fn stat_is_symlink(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_perm_mode(st: &libc::stat) -> u32 {
+    (st.st_mode as u32) & 0o777
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn clear_errno() {
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on BSD/macOS targets.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clear_errno() {
+    // SAFETY: `__errno_location()` returns a valid thread-local pointer to `errno` on Linux/Android.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+struct OwnedDirStream(*mut libc::DIR);
+
+impl Drop for OwnedDirStream {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned non-null by `fdopendir` and is closed exactly once here.
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+fn read_dir_entry_names_at(dir_file: &fs::File) -> Result<Vec<String>, std::io::Error> {
+    // SAFETY: `dir_file` is an open directory FD borrowed for the call duration.
+    let dup_fd = unsafe { libc::fcntl(dir_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is a newly duplicated owned FD for an open directory; on success
+    // `fdopendir` takes ownership of `dup_fd` (closed by `OwnedDirStream::drop`).
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so ownership of `dup_fd` remains ours and must be closed.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+    let stream = OwnedDirStream(dir_ptr);
+    // SAFETY: `stream.0` is a valid, exclusively owned `DIR*` stream.
+    unsafe {
+        libc::rewinddir(stream.0);
+    }
+    let mut names = Vec::new();
+    loop {
+        clear_errno();
+        // SAFETY: `stream.0` is a valid, exclusively owned `DIR*` stream; the returned pointer
+        // remains valid until the next `readdir`/`closedir` call on `stream.0`.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(0) {
+                break;
+            }
+            return Err(err);
+        }
+        // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string inside the entry.
+        // Using `&raw const` avoids forming a Rust reference to the fixed-size `d_name` array on
+        // platforms where `dirent` is dynamically sized.
+        let name_ptr = unsafe { (&raw const (*entry).d_name).cast::<libc::c_char>() };
+        let c_name = unsafe { CStr::from_ptr(name_ptr) };
+        let Ok(name) = c_name.to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+fn fstatat_nofollow(dir_file: &fs::File, name: &str) -> Result<libc::stat, std::io::Error> {
+    let c_name = single_component_cstring(name)?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_file` is an open directory FD borrowed for the call duration, `c_name` is a
+    // valid NUL-terminated single-component filename, and `st` points to writable `libc::stat`
+    // storage.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_file.as_raw_fd(),
+            c_name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` returned 0 and fully initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn fstat_file(file: &fs::File) -> Result<libc::stat, std::io::Error> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `file` is an open FD borrowed for the call duration and `st` points to writable
+    // `libc::stat` storage.
+    let rc = unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0 and fully initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn openat_readonly_nofollow_nonblock(
+    dir_file: &fs::File,
+    name: &str,
+) -> Result<fs::File, std::io::Error> {
+    let c_name = single_component_cstring(name)?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `dir_file` is an open directory FD borrowed for the call duration, `c_name` is a
+        // valid NUL-terminated single-component filename, and `O_CREAT` is unset so no mode arg is
+        // read by `openat`.
+        let fd = unsafe { libc::openat(dir_file.as_raw_fd(), c_name.as_ptr(), flags) };
+        if fd >= 0 {
+            // SAFETY: `openat` returned a newly allocated, owned file descriptor with `O_CLOEXEC`.
+            return Ok(unsafe { fs::File::from_raw_fd(fd) });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn unlinkat_file(dir_file: &fs::File, name: &str) -> Result<(), std::io::Error> {
+    let c_name = single_component_cstring(name)?;
+    // SAFETY: `dir_file` is an open directory FD borrowed for the call duration and `c_name` is a
+    // valid NUL-terminated single-component filename; flags=0 unlinks non-directories only.
+    let rc = unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_name.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn renameat_in_dir(
+    dir_file: &fs::File,
+    from_name: &str,
+    to_name: &str,
+) -> Result<(), std::io::Error> {
+    let c_from = single_component_cstring(from_name)?;
+    let c_to = single_component_cstring(to_name)?;
+    let dir_fd = dir_file.as_raw_fd();
+    // SAFETY: `dir_file` is an open directory FD borrowed for the call duration and both
+    // `c_from` and `c_to` are valid NUL-terminated single-component filenames inside that dir.
+    let rc = unsafe { libc::renameat(dir_fd, c_from.as_ptr(), dir_fd, c_to.as_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn emit_credential_recovery_anomaly(
+    anomalies: &mut Vec<CredentialRecoveryAnomaly>,
+    client_id: &str,
+    observed_mode: u32,
+    restored_from_backup: bool,
+    detail: &str,
+) {
+    let action = if restored_from_backup {
+        "restored_from_private_backup"
+    } else {
+        "retained_refused"
+    };
+    let message = format!(
+        "client={client_id} observed_mode={observed_mode:04o} action={action} credential_rotated=false detail=\"{detail}\""
+    );
+    eprintln!("patmat-store: credential_recovery_anomaly: {message}");
+    anomalies.push(CredentialRecoveryAnomaly {
+        client_id: client_id.to_string(),
+        observed_mode,
+        restored_from_backup,
+        credential_rotated: false,
+        message,
+    });
+}
+
+fn read_safe_credential_hash_at(
+    dir_file: &fs::File,
+    name: &str,
+    expected_uid: u32,
+) -> CredentialObservation {
+    let pre_st = match fstatat_nofollow(dir_file, name) {
+        Ok(st) => st,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialObservation::Missing;
+        }
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+    if stat_is_symlink(&pre_st) || !stat_is_regular(&pre_st) || pre_st.st_uid != expected_uid {
+        return CredentialObservation::UnsafeFile;
+    }
+    let pre_mode = stat_perm_mode(&pre_st);
+    if (pre_mode & 0o077) != 0 {
+        return CredentialObservation::UnsafePermissions(pre_mode);
+    }
+
+    let file = match openat_readonly_nofollow_nonblock(dir_file, name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialObservation::Missing;
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return CredentialObservation::UnsafeFile;
+        }
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+
+    let opened_st = match fstat_file(&file) {
+        Ok(st) => st,
+        Err(e) => return CredentialObservation::IoError(e),
+    };
+    if !stat_is_regular(&opened_st)
+        || opened_st.st_uid != expected_uid
+        || opened_st.st_dev != pre_st.st_dev
+        || opened_st.st_ino != pre_st.st_ino
+    {
+        return CredentialObservation::UnsafeFile;
+    }
+    let opened_mode = stat_perm_mode(&opened_st);
+    if (opened_mode & 0o077) != 0 {
+        return CredentialObservation::UnsafePermissions(opened_mode);
+    }
+    if opened_st.st_size < 0 || (opened_st.st_size as u64) > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        return CredentialObservation::IoError(e);
+    }
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return CredentialObservation::Malformed;
+    }
+    let Ok(raw) = std::str::from_utf8(&buf) else {
+        return CredentialObservation::Malformed;
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if !is_valid_credential_hex_token(trimmed) {
+        return CredentialObservation::Malformed;
+    }
+    CredentialObservation::Valid(sha256_bytes(trimmed.as_bytes()))
+}
+
+fn remove_safe_regular_file_at(
+    dir_file: &fs::File,
+    expected_dir_identity: (u64, u64),
+    name: &str,
+    expected_uid: u32,
+    label: &str,
+) -> Result<bool, PatmatError> {
+    verify_credentials_dir_fd(dir_file, expected_uid, expected_dir_identity)?;
+    let st = match fstatat_nofollow(dir_file, name) {
+        Ok(st) => st,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot inspect {label} during credential recovery: {e}"),
+            ));
+        }
+    };
+    if stat_is_symlink(&st) || !stat_is_regular(&st) || st.st_uid != expected_uid {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "refusing unsafe {label} during credential recovery (symlink, non-regular file, or wrong owner)"
+            ),
+        ));
+    }
+    verify_credentials_dir_fd(dir_file, expected_uid, expected_dir_identity)?;
+    match unlinkat_file(dir_file, name) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("failed to remove {label} during credential recovery: {e}"),
+        )),
+    }
+}
+
+fn ensure_safe_target_for_replace_at(
+    dir_file: &fs::File,
+    name: &str,
+    expected_uid: u32,
+    client_id: &str,
+) -> Result<(), PatmatError> {
+    match fstatat_nofollow(dir_file, name) {
+        Ok(st) => {
+            if stat_is_symlink(&st) || !stat_is_regular(&st) || st.st_uid != expected_uid {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "refusing to overwrite unsafe credential file for client {client_id} during recovery"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect credential target for client {client_id} before restore: {e}"),
+        )),
+    }
+}
+
+fn restore_private_prev_to_token_at(
+    dir_file: &fs::File,
+    expected_dir_identity: (u64, u64),
+    prev_name: &str,
+    token_name: &str,
+    expected_uid: u32,
+    client_id: &str,
+) -> Result<(), PatmatError> {
+    verify_credentials_dir_fd(dir_file, expected_uid, expected_dir_identity)?;
+    let prev_st = fstatat_nofollow(dir_file, prev_name).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "cannot re-verify credential backup for client {client_id} before restore: {e}"
+            ),
+        )
+    })?;
+    if stat_is_symlink(&prev_st)
+        || !stat_is_regular(&prev_st)
+        || prev_st.st_uid != expected_uid
+        || (stat_perm_mode(&prev_st) & 0o077) != 0
+    {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "refusing to restore unsafe credential backup for client {client_id} during recovery"
+            ),
+        ));
+    }
+    let prev_file = openat_readonly_nofollow_nonblock(dir_file, prev_name).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "cannot safely open credential backup for client {client_id} before restore: {e}"
+            ),
+        )
+    })?;
+    let opened_st = fstat_file(&prev_file).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("cannot fstat credential backup for client {client_id} before restore: {e}"),
+        )
+    })?;
+    if !stat_is_regular(&opened_st)
+        || opened_st.st_uid != expected_uid
+        || opened_st.st_dev != prev_st.st_dev
+        || opened_st.st_ino != prev_st.st_ino
+        || (stat_perm_mode(&opened_st) & 0o077) != 0
+    {
+        return Err(store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "refusing to restore changed or unsafe credential backup for client {client_id} during recovery"
+            ),
+        ));
+    }
+    drop(prev_file);
+
+    ensure_safe_target_for_replace_at(dir_file, token_name, expected_uid, client_id)?;
+    verify_credentials_dir_fd(dir_file, expected_uid, expected_dir_identity)?;
+    renameat_in_dir(dir_file, prev_name, token_name).map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!(
+                "failed to restore credential file for client {client_id} during recovery: {e}"
+            ),
+        )
+    })
+}
+
+fn is_herdr_codex_spawn_upgrade(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    old_kind: &str,
+    old_inc_kind: &str,
+    old_inc_val: &str,
+    new_kind: &str,
+    new_inc: &Incarnation,
+) -> Result<bool, PatmatError> {
+    if old_kind != "codex"
+        || new_kind != "codex"
+        || old_inc_kind != "host_terminal"
+        || old_inc_val.is_empty()
+        || new_inc.kind != "host_session"
+        || new_inc.source != "herdr:codex"
+    {
+        return Ok(false);
+    }
+    let prefix = format!("v1:{old_inc_val}:");
+    let Some(sess_suffix) = new_inc.value.strip_prefix(&prefix) else {
+        return Ok(false);
+    };
+    if sess_suffix.is_empty() {
+        return Ok(false);
+    }
+    let host: Option<String> = tx
+        .query_row(
+            "SELECT host FROM workspace_sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select session host: {e}")))?;
+    Ok(host.as_deref() == Some("herdr"))
+}
+
+fn store_err(code: ErrorCode, msg: impl Into<String>) -> PatmatError {
+    PatmatError::new(code, msg).with_stage("store")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn initializes_wal_schema_and_rejects_newer_version() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 1_000).unwrap();
+        assert_eq!(store.schema_version(), SCHEMA_VERSION);
+        let mode: String = store
+            .connection()
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        drop(store);
+
+        // Bump user_version past SCHEMA_VERSION -> must fail with schema_too_new (exit 10).
+        let raw = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        raw.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(raw);
+
+        let err = Store::open(dir.path(), 2_000).err().unwrap();
+        assert_eq!(err.code, ErrorCode::SchemaTooNew);
+        assert_eq!(err.exit_code, 10);
+    }
+
+    #[test]
+    fn rejects_symlinked_db_path() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("other.sqlite3");
+        fs::write(&target, b"").unwrap();
+        symlink(&target, dir.path().join("state.sqlite3")).unwrap();
+        let err = Store::open(dir.path(), 1_000).err().unwrap();
+        assert_eq!(err.code, ErrorCode::StoreCorrupt);
+    }
+
+    #[test]
+    fn session_and_instance_continuity_and_replacement() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let s1 = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/s/herdr.sock",
+                "gen-1",
+                1_000,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let s1_again = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/s/herdr.sock",
+                "gen-1",
+                2_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+        assert_eq!(s1.session_id, s1_again.session_id);
+
+        // Host restart changes generation -> new session_id even with same name & endpoint.
+        let s2 = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/s/herdr.sock",
+                "gen-2",
+                3_000,
+                || [3u8; 16],
+            )
+            .unwrap();
+        assert_ne!(s1.session_id, s2.session_id);
+
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-a".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let i1 = store
+            .reconcile_instance(
+                &s1.session_id,
+                "w1:p1",
+                "codex",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+        // Rename preserves instance_id
+        let i1_renamed = store
+            .reconcile_instance(
+                &s1.session_id,
+                "w1:p1",
+                "codex",
+                &inc_a,
+                Some("frontend"),
+                2_000,
+                || [5u8; 16],
+            )
+            .unwrap();
+        assert_eq!(i1.instance_id, i1_renamed.instance_id);
+        assert_eq!(i1_renamed.current_name.as_deref(), Some("frontend"));
+
+        // Different incarnation on same pane -> ends old instance, allocates new instance_id.
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let i2 = store
+            .reconcile_instance(
+                &s1.session_id,
+                "w1:p1",
+                "codex",
+                &inc_b,
+                Some("frontend"),
+                3_000,
+                || [6u8; 16],
+            )
+            .unwrap();
+        assert_ne!(i1.instance_id, i2.instance_id);
+
+        // Disappearance + reappearance -> ends i2 and creates a new instance even with same incarnation.
+        assert_eq!(
+            store
+                .mark_missing_instances_ended(&s1.session_id, &[], 4_000)
+                .unwrap(),
+            1
+        );
+        let i3 = store
+            .reconcile_instance(
+                &s1.session_id,
+                "w1:p1",
+                "codex",
+                &inc_b,
+                Some("frontend"),
+                5_000,
+                || [7u8; 16],
+            )
+            .unwrap();
+        assert_ne!(i2.instance_id, i3.instance_id);
+    }
+
+    #[test]
+    fn operation_id_replay_and_conflict() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        assert_eq!(
+            store
+                .reserve_operation("op_1", "i_a", "ask", b"{\"to\":\"db\"}", 1_000)
+                .unwrap(),
+            OperationReservation::Admitted
+        );
+        store
+            .finish_operation(
+                "op_1",
+                "completed",
+                Some("web-123"),
+                Some("{\"ok\":true}"),
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .reserve_operation("op_1", "i_a", "ask", b"{\"to\":\"db\"}", 2_000)
+                .unwrap(),
+            OperationReservation::Replay {
+                state: "completed".into(),
+                request_id: Some("web-123".into()),
+                outcome_json: Some("{\"ok\":true}".into()),
+            }
+        );
+        let err = store
+            .reserve_operation("op_1", "i_a", "ask", b"{\"to\":\"other\"}", 2_000)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::OperationConflict);
+        assert_eq!(err.exit_code, 11);
+    }
+
+    #[test]
+    fn cleanup_respects_clock_and_foreign_key_references() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        let s = store
+            .upsert_workspace_session(HostKind::Hc, "app", "/s/hc.sock", "g1", 1_000, || [1u8; 16])
+            .unwrap();
+        let inc = Incarnation {
+            kind: "process".into(),
+            value: "100:1".into(),
+            source: "hc".into(),
+        };
+        let i1 = store
+            .reconcile_instance(
+                &s.session_id,
+                "t1",
+                "claude",
+                &inc,
+                Some("app"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+        store
+            .mark_missing_instances_ended(&s.session_id, &[], 1_000)
+            .unwrap();
+
+        // Insert a tombstone and a detached operation.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO expired_tombstones (id, expired_at) VALUES ('old-1', 1000)",
+                [],
+            )
+            .unwrap();
+        store
+            .reserve_operation("op_old", &i1.instance_id, "card", b"{}", 1_000)
+            .unwrap();
+
+        // Before expiry -> nothing deleted.
+        let r0 = store.run_cleanup(1_000 + DAY_MS).unwrap();
+        assert_eq!(r0.expired_tombstones, 0);
+        assert_eq!(r0.expired_instances, 0);
+        assert_eq!(r0.expired_operations, 0);
+
+        // After 31 days -> all three expired.
+        let r1 = store.run_cleanup(1_000 + 31 * DAY_MS).unwrap();
+        assert_eq!(r1.expired_tombstones, 1);
+        assert_eq!(r1.expired_instances, 1);
+        assert_eq!(r1.expired_operations, 1);
+    }
+
+    #[test]
+    fn card_update_and_notice_lifecycle_create_zero_asks_and_respect_q10_and_q14() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        let s = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-a".into(),
+            source: "herdr".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b".into(),
+            source: "herdr".into(),
+        };
+        let a = store
+            .reconcile_instance(
+                &s.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let b = store
+            .reconcile_instance(
+                &s.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                1_000,
+                || [3u8; 16],
+            )
+            .unwrap();
+
+        // Card update atomically updates current_name and completes operation without changing instance_id.
+        store
+            .reserve_operation(
+                "op_card1",
+                &a.instance_id,
+                "card",
+                b"{\"full_name\":\"web2\"}",
+                1_100,
+            )
+            .unwrap();
+        store
+            .complete_card_update("op_card1", &a.instance_id, "web2", "{\"ok\":true}", 1_200)
+            .unwrap();
+        let a_after = store
+            .reconcile_instance(
+                &s.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web2"),
+                1_300,
+                || [9u8; 16],
+            )
+            .unwrap();
+        assert_eq!(a_after.instance_id, a.instance_id);
+        assert_eq!(a_after.current_name.as_deref(), Some("web2"));
+
+        // Notice admission (Tx A -> Tx B -> Tx C) creates zero ask records.
+        let adm = store
+            .admit_notice(
+                "op_tell1",
+                &a.instance_id,
+                b"{\"to\":\"db\"}",
+                &a.instance_id,
+                &b.instance_id,
+                "web2",
+                2_000,
+                || Ok([0xaa; 16]),
+            )
+            .unwrap();
+        let msg_id = match adm {
+            NoticeAdmission::Admitted { message_id } => message_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(msg_id, "web2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(store.claim_delivery_sending(&msg_id, 2_100).unwrap());
+        // Second claim must fail (already sending).
+        assert!(!store.claim_delivery_sending(&msg_id, 2_150).unwrap());
+        store
+            .record_delivery_outcome(
+                &msg_id,
+                "op_tell1",
+                DeliveryState::Delivered,
+                None,
+                "{\"receipt\":true}",
+                "completed",
+                Some("{\"id\":\"ok\"}"),
+                2_200,
+            )
+            .unwrap();
+
+        let ask_count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM asks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ask_count, 0, "tell MUST create zero ask records");
+
+        // Q14 collision retry: first attempt collides with [0xaa; 16], second [0xbb; 16] succeeds.
+        let mut seq = 0u8;
+        let adm2 = store
+            .admit_notice(
+                "op_tell2",
+                &a.instance_id,
+                b"{\"to\":\"db\",\"n\":2}",
+                &a.instance_id,
+                &b.instance_id,
+                "web2",
+                2_500,
+                || {
+                    seq += 1;
+                    Ok(if seq == 1 { [0xaa; 16] } else { [0xbb; 16] })
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            adm2,
+            NoticeAdmission::Admitted { ref message_id } if message_id == "web2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ));
+
+        // 3 consecutive collisions -> id_generation_failed (exit 10).
+        let err = store
+            .admit_notice(
+                "op_tell3",
+                &a.instance_id,
+                b"{\"to\":\"db\",\"n\":3}",
+                &a.instance_id,
+                &b.instance_id,
+                "web2",
+                2_600,
+                || Ok([0xaa; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IdGenerationFailed);
+        assert_eq!(err.exit_code, 10);
+
+        // Q10 retention: notices and their tell deliveries expire after 7 days.
+        let before = store.run_cleanup(2_000 + 6 * DAY_MS).unwrap();
+        assert_eq!(before.expired_notices, 0);
+        let after = store.run_cleanup(2_500 + 7 * DAY_MS).unwrap();
+        assert_eq!(after.expired_notices, 2);
+        let deliv_count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE message_kind = 'tell'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            deliv_count, 0,
+            "notice delivery metadata must expire with notices"
+        );
+    }
+
+    #[test]
+    fn spawn_relations_persist_ownership_detect_replacement_and_end_atomically() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let parent_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "p-sess-1".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &parent_inc,
+                Some("web"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+
+        store
+            .reserve_operation("op_spawn_1", &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+
+        let child_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "c-sess-1".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let (child, rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p99",
+                "codex",
+                &child_inc,
+                Some("web-codex"),
+                "op_spawn_1",
+                Some("tab-99"),
+                1_200,
+                || [3u8; 16],
+                |cid| format!("{{\"child\":\"{cid}\"}}"),
+            )
+            .unwrap();
+
+        assert_eq!(rel.parent_instance_id, parent.instance_id);
+        assert_eq!(rel.child_instance_id, child.instance_id);
+        assert_eq!(rel.created_tab_id.as_deref(), Some("tab-99"));
+
+        let loaded = store
+            .get_active_spawn_relation(&child.instance_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, rel);
+
+        // Replacement incarnation on same pane creates a NEW instance_id with NO active relation,
+        // and `has_replaced_child_on_pane` flags it as a replaced child (`stale_instance`).
+        let child_inc2 = Incarnation {
+            kind: "host_session".into(),
+            value: "c-sess-2".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let replacement = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p99",
+                "codex",
+                &child_inc2,
+                Some("web-codex"),
+                2_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+        assert_ne!(replacement.instance_id, child.instance_id);
+        assert!(
+            store
+                .get_active_spawn_relation(&replacement.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .has_replaced_child_on_pane(
+                    &sess.session_id,
+                    "w1:p99",
+                    &parent.instance_id,
+                    &replacement.instance_id,
+                )
+                .unwrap()
+        );
+
+        // Ending the original relation marks it inactive and records the dismiss operation.
+        store
+            .reserve_operation("op_dismiss_1", &parent.instance_id, "dismiss", b"{}", 3_000)
+            .unwrap();
+        store
+            .end_spawn_relation(&child.instance_id, "op_dismiss_1", "{\"ok\":true}", 3_100)
+            .unwrap();
+        assert!(
+            store
+                .get_active_spawn_relation(&child.instance_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ask_reply_lifecycle_validation_refusal_replacement_and_expiry_tombstones() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-a".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let inc_c = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-c".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                1_000,
+                || [3u8; 16],
+            )
+            .unwrap();
+        let c = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p3",
+                "grok",
+                &inc_c,
+                Some("other"),
+                1_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+
+        // 1. Tx A -> Tx B -> Tx C for persistent ask (stores UNESCAPED subject per board #61).
+        let ask_adm = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_ask_1",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"{\"to\":\"db\",\"body\":\"secret-ask-body\"}",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "[pat&mat raw] \\subj",
+                    subject_source: SubjectSource::Explicit,
+                    body: "secret-ask-body",
+                    id_prefix: "web",
+                    now_ms: 2_000,
+                },
+                || Ok([0x11; 16]),
+            )
+            .unwrap();
+        let ask_id = match ask_adm {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(ask_id, "web-11111111111111111111111111111111");
+        assert!(store.claim_delivery_sending(&ask_id, 2_100).unwrap());
+        store
+            .record_ask_delivery_outcome(
+                &ask_id,
+                "op_ask_1",
+                DeliveryState::Delivered,
+                ExecutionState::Started,
+                None,
+                "{\"receipt\":true}",
+                "completed",
+                Some("{\"ok\":true}"),
+                2_200,
+            )
+            .unwrap();
+
+        let snap = store.get_ask_record(&ask_id).unwrap().unwrap();
+        assert_eq!(snap.subject, "[pat&mat raw] \\subj");
+        assert_eq!(snap.delivery, "delivered");
+        assert_eq!(snap.execution, "started");
+        assert_eq!(snap.acceptance, "unverified");
+        assert!(snap.reply.is_none());
+
+        // 2. Unlinked legacy ID & unknown ID rejected with exit 5.
+        let roster = vec![
+            RosterCandidate {
+                pane_id: "w1:p1".into(),
+                full_name: Some("web".into()),
+                short_label: None,
+                kind: "claude".into(),
+                status: "working".into(),
+                cwd: None,
+                delivery_eligible: true,
+                identity_verified: true,
+                instance_id: Some(a.instance_id.clone()),
+            },
+            RosterCandidate {
+                pane_id: "w1:p2".into(),
+                full_name: Some("db".into()),
+                short_label: None,
+                kind: "codex".into(),
+                status: "idle".into(),
+                cwd: None,
+                delivery_eligible: true,
+                identity_verified: true,
+                instance_id: Some(b.instance_id.clone()),
+            },
+        ];
+        let legacy_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_legacy",
+                ask_id: "web-00a1b2",
+                canonical_args: b"1",
+                caller_inst: &b,
+                caller_by_address: "db@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "nope",
+                now_ms: 2_300,
+            })
+            .unwrap_err();
+        assert_eq!(legacy_err.code, ErrorCode::LegacyUnlinked);
+        assert_eq!(legacy_err.exit_code, 5);
+
+        let unknown_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_unknown",
+                ask_id: "web-ffffffffffffffffffffffffffffffff",
+                canonical_args: b"2",
+                caller_inst: &b,
+                caller_by_address: "db@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "nope",
+                now_ms: 2_300,
+            })
+            .unwrap_err();
+        assert_eq!(unknown_err.code, ErrorCode::UnknownId);
+        assert_eq!(unknown_err.exit_code, 5);
+
+        // 3. Impersonator `c` -> not_recipient (exit 9), leaking ZERO ask body/subject/sender.
+        let imp_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_imp",
+                ask_id: &ask_id,
+                canonical_args: b"3",
+                caller_inst: &c,
+                caller_by_address: "other@w1:p3",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "stolen",
+                now_ms: 2_400,
+            })
+            .unwrap_err();
+        assert_eq!(imp_err.code, ErrorCode::NotRecipient);
+        assert_eq!(imp_err.exit_code, 9);
+        assert!(!imp_err.message.contains("secret-ask-body"));
+        assert!(!imp_err.message.contains("web@w1:p1"));
+
+        // 4. Wrong explicit target -> target_mismatch (exit 9).
+        let mismatch_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_mis",
+                ask_id: &ask_id,
+                canonical_args: b"4",
+                caller_inst: &b,
+                caller_by_address: "db@w1:p2",
+                explicit_target: Some("other"),
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "wrong target",
+                now_ms: 2_500,
+            })
+            .unwrap_err();
+        assert_eq!(mismatch_err.code, ErrorCode::TargetMismatch);
+        assert_eq!(mismatch_err.exit_code, 9);
+
+        // 5. Recipient renames (same incarnation -> same instance_id) and commits a refusal!
+        let b_renamed = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db-v2"),
+                2_600,
+                || [9u8; 16],
+            )
+            .unwrap();
+        assert_eq!(b_renamed.instance_id, b.instance_id);
+        let committed = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_win",
+                ask_id: &ask_id,
+                canonical_args: b"5",
+                caller_inst: &b_renamed,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: Some("web@w1:p1"),
+                live_roster: &roster,
+                kind: ReplyKind::Refusal,
+                body: "refused: out of scope",
+                now_ms: 2_700,
+            })
+            .unwrap();
+        match committed {
+            ReplyCommitOutcome::Committed(rec) => {
+                assert_eq!(rec.reply.as_ref().unwrap().kind, ReplyKind::Refusal);
+                assert_eq!(rec.notification_state.as_deref(), Some("pending"));
+                assert_eq!(rec.acceptance, "unverified");
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+
+        // 6. Second reply -> already_answered (exit 11), leaves winner intact.
+        let dup_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_dup",
+                ask_id: &ask_id,
+                canonical_args: b"6",
+                caller_inst: &b_renamed,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "second answer",
+                now_ms: 2_800,
+            })
+            .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::AlreadyAnswered);
+        assert_eq!(dup_err.exit_code, 11);
+
+        // Notification claim succeeds strictly once.
+        assert!(store.claim_notification(&ask_id, 2_850).unwrap());
+        assert!(!store.claim_notification(&ask_id, 2_860).unwrap());
+        store
+            .finish_notification(&ask_id, NotificationState::Failed, Some("blocked"), 2_900)
+            .unwrap();
+        let after_fail = store.get_ask_record(&ask_id).unwrap().unwrap();
+        assert_eq!(after_fail.notification_state.as_deref(), Some("failed"));
+        assert_eq!(after_fail.reply.unwrap().body, "refused: out of scope");
+
+        // 7. Second ask: replace recipient incarnation -> stale_instance (exit 9); expire -> tombstone -> request_expired (exit 5).
+        let ask2 = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_ask_2",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"{\"to\":\"db-v2\",\"n\":2}",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b_renamed.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db-v2@w1:p2",
+                    subject: "second ask",
+                    subject_source: SubjectSource::Summary,
+                    body: "second ask",
+                    id_prefix: "web",
+                    now_ms: 3_000,
+                },
+                || Ok([0x22; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+
+        let inc_b2 = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-b-NEW".into(),
+            source: "herdr:agent_session".into(),
+        };
+        let b_replaced = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b2,
+                Some("db-v2"),
+                3_100,
+                || [0x77; 16],
+            )
+            .unwrap();
+        assert_ne!(b_replaced.instance_id, b_renamed.instance_id);
+        let stale_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_stale",
+                ask_id: &ask2,
+                canonical_args: b"7",
+                caller_inst: &b_replaced,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "impostor replacement",
+                now_ms: 3_200,
+            })
+            .unwrap_err();
+        assert_eq!(stale_err.code, ErrorCode::StaleInstance);
+        assert_eq!(stale_err.exit_code, 9);
+
+        // Expire ask2 via cleanup (> 90 days) -> tombstone created -> commit_reply returns request_expired (exit 5).
+        let report = store.run_cleanup(3_000 + 91 * DAY_MS).unwrap();
+        assert!(report.expired_asks >= 1);
+        let exp_err = store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_rep_exp",
+                ask_id: &ask2,
+                canonical_args: b"8",
+                caller_inst: &b_replaced,
+                caller_by_address: "db-v2@w1:p2",
+                explicit_target: None,
+                live_roster: &roster,
+                kind: ReplyKind::Answer,
+                body: "too late",
+                now_ms: 3_000 + 92 * DAY_MS,
+            })
+            .unwrap_err();
+        assert_eq!(exp_err.code, ErrorCode::RequestExpired);
+        assert_eq!(exp_err.exit_code, 5);
+    }
+
+    #[test]
+    fn operation_lookup_and_startup_recovery_transition_interrupted_rows() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/h.sock",
+                "gen-1",
+                1_000,
+                || [0x11; 16],
+            )
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "s-a".into(),
+            source: "herdr".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "s-b".into(),
+            source: "herdr".into(),
+        };
+        let a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                1_000,
+                || [0x22; 16],
+            )
+            .unwrap();
+        let b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                1_000,
+                || [0x33; 16],
+            )
+            .unwrap();
+
+        let AskAdmission::Admitted { ask_id: q_id } = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_11111111111111111111111111111111",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"q",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "Queued",
+                    subject_source: SubjectSource::Explicit,
+                    body: "queued",
+                    id_prefix: "web",
+                    now_ms: 1_000,
+                },
+                || Ok([0x44; 16]),
+            )
+            .unwrap()
+        else {
+            panic!("expected admitted");
+        };
+
+        let AskAdmission::Admitted { ask_id: s_id } = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_22222222222222222222222222222222",
+                    principal_id: &a.instance_id,
+                    canonical_args: b"s",
+                    from_type: "agent",
+                    from_id: &a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "Sending",
+                    subject_source: SubjectSource::Explicit,
+                    body: "sending",
+                    id_prefix: "web",
+                    now_ms: 1_000,
+                },
+                || Ok([0x55; 16]),
+            )
+            .unwrap()
+        else {
+            panic!("expected admitted");
+        };
+        assert!(store.claim_delivery_sending(&s_id, 1_100).unwrap());
+
+        let by_op = store
+            .get_ask_by_operation("op_22222222222222222222222222222222")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_op.id, s_id);
+        assert_eq!(by_op.delivery, "sending");
+        drop(store);
+
+        // Reopen store (simulating daemon restart) -> queued->failed, sending->unknown, operations updated.
+        let reopened = Store::open(dir.path(), 2_000).unwrap();
+        let q_rec = reopened.get_ask_record(&q_id).unwrap().unwrap();
+        assert_eq!(q_rec.delivery, "failed");
+        assert_eq!(
+            q_rec.delivery_host_code.as_deref(),
+            Some("interrupted_before_send")
+        );
+        assert_eq!(
+            reopened
+                .get_operation("op_11111111111111111111111111111111")
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+
+        let s_rec = reopened.get_ask_record(&s_id).unwrap().unwrap();
+        assert_eq!(s_rec.delivery, "unknown");
+        assert_eq!(
+            s_rec.delivery_host_code.as_deref(),
+            Some("interrupted_during_send")
+        );
+        assert_eq!(
+            reopened
+                .get_operation("op_22222222222222222222222222222222")
+                .unwrap()
+                .unwrap()
+                .state,
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn management_client_pairing_revocation_and_retention_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let hash1 = sha256_bytes(b"token-gen-1");
+        let (c1, disc0) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":1,"app_path":"/Applications/Claude.app"}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(disc0, 0);
+        assert_eq!(c1.revoked_at, None);
+
+        store
+            .open_management_connection(
+                "c_11111111111111111111111111111111",
+                "claude-desktop",
+                Some("v_11111111111111111111111111111111"),
+                &hash1,
+                1_000,
+                2_000,
+            )
+            .unwrap();
+        let listed = store.list_management_clients_with_active_counts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, 1);
+
+        // Re-pairing invalidates active connections and rotates credential hash.
+        let hash2 = sha256_bytes(b"token-gen-2");
+        let (c2, disc1) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":1,"app_path":"/Applications/Claude.app"}"#,
+                &hash2,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(disc1, 1);
+        assert_eq!(c2.credential_hash, hash2);
+
+        store
+            .open_management_connection(
+                "c_22222222222222222222222222222222",
+                "claude-desktop",
+                Some("v_22222222222222222222222222222222"),
+                &hash2,
+                3_000,
+                4_000,
+            )
+            .unwrap();
+        let (rev_at, rev_disc) = store
+            .revoke_management_client("claude-desktop", 5_000)
+            .unwrap();
+        assert_eq!(rev_at, 5_000);
+        assert_eq!(rev_disc, 1);
+
+        // Before conn 1's 30-day retention cutoff (disconnected at 3_000) -> 0 rows expire.
+        let r_early = store
+            .run_cleanup(3_000 + RETENTION_ENDED_INSTANCE_MS - 1)
+            .unwrap();
+        assert_eq!(r_early.expired_management_connections, 0);
+        assert_eq!(r_early.expired_management_clients, 0);
+
+        // Between conn 1 (3_000) and conn 2/client (5_000) -> only conn 1 expires; client stays.
+        let r_mid = store
+            .run_cleanup(5_000 + RETENTION_ENDED_INSTANCE_MS - 1)
+            .unwrap();
+        assert_eq!(r_mid.expired_management_connections, 1);
+        assert_eq!(r_mid.expired_management_clients, 0);
+
+        // After conn 2 & client 30-day cutoff -> remaining connection and revoked client expire.
+        let r_late = store
+            .run_cleanup(5_000 + RETENTION_ENDED_INSTANCE_MS + 1)
+            .unwrap();
+        assert_eq!(r_late.expired_management_connections, 1);
+        assert_eq!(r_late.expired_management_clients, 1);
+        assert!(
+            store
+                .get_management_client("claude-desktop")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn f7_coordinated_pair_and_revoke_rollback_on_file_or_commit_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let tok1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let tok2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let hash1 = sha256_bytes(tok1.as_bytes());
+        let hash2 = sha256_bytes(tok2.as_bytes());
+
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        store
+            .open_management_connection(
+                "c_11111111111111111111111111111111",
+                "claude-desktop",
+                Some("v_11111111111111111111111111111111"),
+                &hash1,
+                1_000,
+                1_500,
+            )
+            .unwrap();
+
+        // 1. If file publish fails, DB transaction MUST roll back (old hash + active conn intact).
+        let restored_on_publish_err = AtomicBool::new(false);
+        let err = store
+            .upsert_management_client_coordinated(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                2_000,
+                || {
+                    Err(PatmatError::new(
+                        ErrorCode::StoreFailure,
+                        "injected rename failure",
+                    ))
+                },
+                || restored_on_publish_err.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        assert!(!restored_on_publish_err.load(Ordering::SeqCst));
+        let rec_after_pub_err = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_after_pub_err.credential_hash, hash1);
+        assert_eq!(rec_after_pub_err.paired_at, 1_000);
+        let conn_after_pub_err = store
+            .get_management_connection("c_11111111111111111111111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn_after_pub_err.disconnected_at, None);
+
+        // 2. If file publish succeeds and SQLite commit fails, DB rolls back AND restore callback runs!
+        let published = AtomicBool::new(false);
+        let restored = AtomicBool::new(false);
+        let commit_err = store
+            .upsert_management_client_coordinated_with_commit_fault(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                3_000,
+                || {
+                    published.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                || restored.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(commit_err.code, ErrorCode::StoreFailure);
+        assert!(published.load(Ordering::SeqCst));
+        assert!(restored.load(Ordering::SeqCst));
+        assert!(
+            store.connection().is_autocommit(),
+            "failed commit must leave SQLite cleanly rolled back in autocommit mode"
+        );
+        let rec_after_commit_err = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_after_commit_err.credential_hash, hash1);
+        assert_eq!(rec_after_commit_err.paired_at, 1_000);
+        let conn_after_commit_err = store
+            .get_management_connection("c_11111111111111111111111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn_after_commit_err.disconnected_at, None);
+
+        // 3. Coordinated revoke commit failure MUST also roll back DB and invoke restore callback.
+        let revoke_restored = AtomicBool::new(false);
+        let rev_err = store
+            .revoke_management_client_coordinated_with_commit_fault(
+                "claude-desktop",
+                4_000,
+                || Ok(true),
+                || revoke_restored.store(true, Ordering::SeqCst),
+            )
+            .unwrap_err();
+        assert_eq!(rev_err.code, ErrorCode::StoreFailure);
+        assert!(revoke_restored.load(Ordering::SeqCst));
+        let rec_still_active = store
+            .get_management_client("claude-desktop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_still_active.revoked_at, None);
+        assert_eq!(rec_still_active.credential_hash, hash1);
+    }
+
+    #[test]
+    fn f7_crash_recovery_reconciles_credentials_to_single_active_db_generation() {
+        let dir = TempDir::new().unwrap();
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tok_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tok_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_old = sha256_bytes(tok_old.as_bytes());
+        let hash_new = sha256_bytes(tok_new.as_bytes());
+
+        // Case 1: Crash after file replace BEFORE DB commit (DB still has `hash_old`, `.token` has
+        // `tok_new`, `.prev` has `tok_old`, plus a stray `.tmp` file).
+        {
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_old,
+                    1_000,
+                )
+                .unwrap();
+        }
+        let token_path = cred_dir.join("claude-desktop.token");
+        let prev_path = cred_dir.join(".claude-desktop.prev");
+        let tmp_path = cred_dir.join(".claude-desktop.deadbeef.tmp");
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&tmp_path, format!("{tok_new}\n")).unwrap();
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 2_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_old);
+        assert!(!prev_path.exists(), ".prev backup must be removed");
+        assert!(!tmp_path.exists(), "stray .tmp file must be removed");
+        assert_eq!(
+            fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Case 2: Crash after DB commit BEFORE `.prev` cleanup (DB has `hash_new`, `.token` has
+        // `tok_new`, `.prev` still has `tok_old`).
+        {
+            let mut store = Store::open(dir.path(), 3_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_new,
+                    3_000,
+                )
+                .unwrap();
+        }
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        {
+            let _store = Store::open(dir.path(), 4_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_new);
+        assert!(!prev_path.exists(), "stale .prev must be cleaned up");
+
+        // Case 3: Crash during revoke after DB commit before file delete (DB revoked, `.token` &
+        // `.prev` still on disk) -> both files deleted.
+        {
+            let mut store = Store::open(dir.path(), 5_000).unwrap();
+            store
+                .revoke_management_client("claude-desktop", 5_000)
+                .unwrap();
+        }
+        fs::write(&token_path, format!("{tok_new}\n")).unwrap();
+        fs::write(&prev_path, format!("{tok_old}\n")).unwrap();
+        {
+            let _store = Store::open(dir.path(), 6_000).unwrap();
+        }
+        assert!(!token_path.exists(), "revoked .token must be removed");
+        assert!(!prev_path.exists(), "revoked .prev must be removed");
+
+        // Case 4: Unpaired client's uncommitted `.token` file left by crash -> deleted.
+        let orphan_path = cred_dir.join("codex-desktop.token");
+        fs::write(&orphan_path, format!("{tok_new}\n")).unwrap();
+        {
+            let _store = Store::open(dir.path(), 7_000).unwrap();
+        }
+        assert!(!orphan_path.exists(), "unpaired .token must be removed");
+    }
+
+    #[test]
+    fn f7_admit_management_ask_rechecks_pairing_generation_and_connection_atomically() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "alpha", "/tmp/a.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let target = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "s-target".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("db"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+
+        let hash1 = sha256_bytes(b"gen1");
+        let hash2 = sha256_bytes(b"gen2");
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        let conn1 = "c_11111111111111111111111111111111";
+        let conv1 = "v_11111111111111111111111111111111";
+        store
+            .open_management_connection(conn1, "claude-desktop", Some(conv1), &hash1, 1_000, 1_100)
+            .unwrap();
+
+        let mk_ask = |op_id: &'static str| NewAskParams {
+            operation_id: op_id,
+            principal_id: "mgr:claude-desktop",
+            canonical_args: b"{}",
+            from_type: "management",
+            from_id: "mgr:claude-desktop",
+            from_connection_id: Some(conn1),
+            from_conversation_id: Some(conv1),
+            from_address: "mgr:claude-desktop#c_11111111111111111111111111111111",
+            from_session_id: None,
+            from_pane_id: None,
+            to_instance_id: &target.instance_id,
+            to_session_id: &sess.session_id,
+            to_pane_id: "w1:p2",
+            to_address: "herdr/alpha/db@w1:p2",
+            subject: "check",
+            subject_source: SubjectSource::Explicit,
+            body: "hello",
+            id_prefix: "mgr",
+            now_ms: 1_200,
+        };
+
+        // 1. Active pairing + active connection admits cleanly.
+        let check_gen1 = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &hash1,
+            expected_paired_at: 1_000,
+            connection_id: conn1,
+        };
+        let admitted = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000001"),
+                Some(&check_gen1),
+                || Ok([9u8; 16]),
+            )
+            .unwrap();
+        let AskAdmission::Admitted {
+            ask_id: hist_ask_id,
+        } = admitted
+        else {
+            panic!("expected admitted ask");
+        };
+
+        // 2. After re-pair (credential rotation), old generation check MUST fail without persisting.
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                2_000,
+            )
+            .unwrap();
+        let err_rot = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000002"),
+                Some(&check_gen1),
+                || Ok([10u8; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err_rot.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_operation("op_00000000000000000000000000000002")
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. New connection disconnected before admission -> rejected without persisting.
+        let conn2 = "c_22222222222222222222222222222222";
+        store
+            .open_management_connection(conn2, "claude-desktop", Some(conv1), &hash2, 2_000, 2_100)
+            .unwrap();
+        store.close_management_connection(conn2, 2_200).unwrap();
+        let check_disc = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &hash2,
+            expected_paired_at: 2_000,
+            connection_id: conn2,
+        };
+        let err_disc = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000003"),
+                Some(&check_disc),
+                || Ok([11u8; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err_disc.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_operation("op_00000000000000000000000000000003")
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. After revoke, active connection is rejected without persisting, while historical ask stays!
+        let conn3 = "c_33333333333333333333333333333333";
+        store
+            .open_management_connection(conn3, "claude-desktop", Some(conv1), &hash2, 2_000, 2_300)
+            .unwrap();
+        store
+            .revoke_management_client("claude-desktop", 2_400)
+            .unwrap();
+        let check_rev = DesktopAdmissionCheck {
+            client_id: "claude-desktop",
+            expected_credential_hash: &hash2,
+            expected_paired_at: 2_000,
+            connection_id: conn3,
+        };
+        let err_rev = store
+            .admit_management_ask(
+                &mk_ask("op_00000000000000000000000000000004"),
+                Some(&check_rev),
+                || Ok([12u8; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(err_rev.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_operation("op_00000000000000000000000000000004")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store.get_ask_record(&hist_ask_id).unwrap().is_some(),
+            "historical ask record must be preserved across rotation and revocation"
+        );
+    }
+
+    #[test]
+    fn mf08_cleanup_retains_detached_ops_for_7_days_and_deletes_closed_spawn_relations() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/s.sock",
+                "gen1",
+                t0,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sa".into(),
+            source: "herdr:claude".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sb".into(),
+            source: "herdr:claude".into(),
+        };
+        let inc_child = Incarnation {
+            kind: "host_session".into(),
+            value: "sc".into(),
+            source: "herdr:claude".into(),
+        };
+        let inst_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("a"),
+                t0,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let inst_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &inc_b,
+                Some("b"),
+                t0,
+                || [3u8; 16],
+            )
+            .unwrap();
+
+        // 1. Admit an open ask at T0 (expires at T0 + 90d).
+        let ask_op = "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: ask_op,
+                    principal_id: &inst_a.instance_id,
+                    canonical_args: b"{\"to\":\"b\"}",
+                    from_type: "agent",
+                    from_id: &inst_a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "a@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &inst_b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "b@w1:p2",
+                    subject: "subj",
+                    subject_source: SubjectSource::Explicit,
+                    body: "hello",
+                    id_prefix: "a",
+                    now_ms: t0,
+                },
+                || Ok([4u8; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted"),
+        };
+
+        // 2. Spawn and dismiss a child at T0 so spawn_relation + child instance end at T0.
+        let spawn_op = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let dismiss_op = "op_cccccccccccccccccccccccccccccccc";
+        store
+            .reserve_operation(spawn_op, &inst_a.instance_id, "spawn", b"{}", t0)
+            .unwrap();
+        let (child_inst, _) = store
+            .commit_spawn_child(
+                &inst_a.instance_id,
+                &sess.session_id,
+                "w1:p99",
+                "claude",
+                &inc_child,
+                Some("child"),
+                spawn_op,
+                Some("tab-99"),
+                t0,
+                || [5u8; 16],
+                |_| "{}".into(),
+            )
+            .unwrap();
+        store
+            .reserve_operation(dismiss_op, &inst_a.instance_id, "dismiss", b"{}", t0)
+            .unwrap();
+        store
+            .end_spawn_relation(&child_inst.instance_id, dismiss_op, "{}", t0)
+            .unwrap();
+
+        // At T0 + 30d: closed spawn_relation AND ended child instance are deleted, while spawn_op
+        // survives 7 additional days post-detachment!
+        let r30 = store.run_cleanup(t0 + RETENTION_ENDED_INSTANCE_MS).unwrap();
+        assert_eq!(r30.expired_spawn_relations, 1);
+        assert_eq!(r30.expired_instances, 1);
+        assert!(
+            store
+                .get_instance(&child_inst.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_operation(spawn_op).unwrap().is_some());
+
+        // At T0 + 30d + 7d: detached spawn_op is deleted.
+        let r37 = store
+            .run_cleanup(t0 + RETENTION_ENDED_INSTANCE_MS + RETENTION_NOTICE_MS)
+            .unwrap();
+        assert!(r37.expired_operations >= 1);
+        assert!(store.get_operation(spawn_op).unwrap().is_none());
+
+        // At T0 + 90d: open ask expires and gets tombstoned, AND ask_op survives 7 more days!
+        let r90 = store.run_cleanup(t0 + RETENTION_OPEN_MS).unwrap();
+        assert_eq!(r90.expired_asks, 1);
+        assert!(store.has_expired_tombstone(&ask_id).unwrap());
+        let op_after_90 = store.get_operation(ask_op).unwrap();
+        assert!(
+            op_after_90.is_some(),
+            "detached ask operation must survive for 7 days after ask expiry"
+        );
+        assert_eq!(
+            op_after_90.unwrap().request_id.as_deref(),
+            Some(ask_id.as_str())
+        );
+
+        // At T0 + 90d + 6d: both tombstone and ask_op still exist.
+        let _ = store
+            .run_cleanup(t0 + RETENTION_OPEN_MS + 6 * DAY_MS)
+            .unwrap();
+        assert!(store.has_expired_tombstone(&ask_id).unwrap());
+        assert!(store.get_operation(ask_op).unwrap().is_some());
+
+        // At T0 + 90d + 7d: both tombstone and detached ask_op expire.
+        let r97 = store
+            .run_cleanup(t0 + RETENTION_OPEN_MS + RETENTION_TOMBSTONE_MS)
+            .unwrap();
+        assert_eq!(r97.expired_tombstones, 1);
+        assert!(r97.expired_operations >= 1);
+        assert!(!store.has_expired_tombstone(&ask_id).unwrap());
+        assert!(store.get_operation(ask_op).unwrap().is_none());
+    }
+
+    #[test]
+    fn mf11_commit_reply_verifies_session_pane_and_kind_inside_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/s.sock",
+                "gen1",
+                t0,
+                || [1u8; 16],
+            )
+            .unwrap();
+        let inc_a = Incarnation {
+            kind: "host_session".into(),
+            value: "sa".into(),
+            source: "herdr:claude".into(),
+        };
+        let inc_b = Incarnation {
+            kind: "host_session".into(),
+            value: "sb".into(),
+            source: "herdr:codex".into(),
+        };
+        let inst_a = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &inc_a,
+                Some("web"),
+                t0,
+                || [2u8; 16],
+            )
+            .unwrap();
+        let inst_b = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &inc_b,
+                Some("db"),
+                t0,
+                || [3u8; 16],
+            )
+            .unwrap();
+
+        let ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_11111111111111111111111111111111",
+                    principal_id: &inst_a.instance_id,
+                    canonical_args: b"{}",
+                    from_type: "agent",
+                    from_id: &inst_a.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "web@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &inst_b.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "db@w1:p2",
+                    subject: "s",
+                    subject_source: SubjectSource::Explicit,
+                    body: "q",
+                    id_prefix: "web",
+                    now_ms: t0,
+                },
+                || Ok([4u8; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted"),
+        };
+
+        // Mutated session_id / pane_id / kind on caller_inst must all fail with StaleInstance!
+        for mut spoofed in [
+            {
+                let mut c = inst_b.clone();
+                c.session_id = "s_wrong".into();
+                c
+            },
+            {
+                let mut c = inst_b.clone();
+                c.pane_id = "w1:p99".into();
+                c
+            },
+            {
+                let mut c = inst_b.clone();
+                c.kind = "claude".into();
+                c
+            },
+        ] {
+            spoofed.ended_at = None;
+            let err = store
+                .commit_reply(&CommitReplyParams {
+                    operation_id: "op_22222222222222222222222222222222",
+                    ask_id: &ask_id,
+                    canonical_args: b"{}",
+                    caller_inst: &spoofed,
+                    caller_by_address: "db@w1:p2",
+                    explicit_target: None,
+                    live_roster: &[],
+                    kind: ReplyKind::Answer,
+                    body: "ans",
+                    now_ms: t0 + 1,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleInstance);
+        }
+    }
+
+    #[test]
+    fn mf12_schema_too_new_does_not_mutate_db_and_wal_backup_survives_upgrade_and_failure() {
+        // 1. SchemaTooNew must NOT flip journal_mode to WAL or create -wal/-shm sidecars.
+        let dir_new = tempfile::tempdir().unwrap();
+        let db_new = dir_new.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&db_new).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 99;")
+                .unwrap();
+        }
+        let bytes_before = fs::read(&db_new).unwrap();
+        let err = Store::open(dir_new.path(), 1_700_000_000_000)
+            .err()
+            .expect("must refuse SchemaTooNew");
+        assert_eq!(err.code, ErrorCode::SchemaTooNew);
+        assert_eq!(
+            fs::read(&db_new).unwrap(),
+            bytes_before,
+            "SchemaTooNew must not mutate DB bytes"
+        );
+        assert!(!dir_new.path().join("state.sqlite3-wal").exists());
+        assert!(!dir_new.path().join("state.sqlite3-shm").exists());
+
+        // 2. WAL contents survive online backup during v1 -> v2 upgrade, and migration failure
+        //    reports backup_path and preserves the original v1 DB.
+        let dir_up = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        {
+            let mut st = Store::open(dir_up.path(), t0).unwrap();
+            // Keep WAL uncheckpointed while writing a row.
+            st.connection()
+                .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            st.upsert_workspace_session(
+                HostKind::Herdr,
+                "wal-sess",
+                "/tmp/wal.sock",
+                "gen-wal",
+                t0,
+                || [9u8; 16],
+            )
+            .unwrap();
+            // Drop cleanly; WAL file holds the session row.
+        }
+
+        // Failing v2 migration must report backup_path and leave v1 DB intact.
+        let bad_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, "THIS IS INVALID SQL;"),
+        ];
+        let mig_err = Store::open_with_migrations(dir_up.path(), t0 + 10, 2, bad_migrations)
+            .err()
+            .expect("bad migration must fail");
+        assert_eq!(mig_err.code, ErrorCode::SchemaMigrationFailed);
+        assert!(
+            mig_err.message.contains("state-v1-"),
+            "error must report backup path: {}",
+            mig_err.message
+        );
+        assert!(mig_err.message.contains("v2"));
+
+        // Verify the backup file has mode 0600 and contains the WAL-committed session row!
+        let backup_file = dir_up
+            .path()
+            .join("backups")
+            .join(format!("state-v1-{}.sqlite3", t0 + 10));
+        assert!(backup_file.exists());
+        assert_eq!(
+            fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bconn = Connection::open(&backup_file).unwrap();
+        let count: i64 = bconn
+            .query_row(
+                "SELECT COUNT(*) FROM workspace_sessions WHERE session_name = 'wal-sess'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "WAL contents must survive online backup");
+
+        // Verify a valid v1 -> v2 upgrade succeeds and leaves no stray `.tmp` backup files.
+        let ok_migrations: &[(i64, &str)] = &[
+            (1, include_str!("migrations/0001_initial.sql")),
+            (2, "CREATE TABLE extra_v2 (id INTEGER PRIMARY KEY);"),
+        ];
+        let upgraded =
+            Store::open_with_migrations(dir_up.path(), t0 + 20, 2, ok_migrations).unwrap();
+        assert_eq!(upgraded.schema_version(), 2);
+        let entries: Vec<_> = fs::read_dir(dir_up.path().join("backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|n| !n.ends_with(".tmp")),
+            "no temp backup files should remain: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn startup_recovery_fails_pending_and_marks_claimed_notifications_unknown_without_resend() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        {
+            let mut store = Store::open(dir.path(), t0).unwrap();
+            let sess = store
+                .upsert_workspace_session(HostKind::Herdr, "s", "/tmp/h.sock", "gen1", t0, || {
+                    [1u8; 16]
+                })
+                .unwrap();
+            let inc_a = Incarnation {
+                kind: "dsh_acp".into(),
+                value: "a1".into(),
+                source: "dsh".into(),
+            };
+            let inc_r = Incarnation {
+                kind: "dsh_acp".into(),
+                value: "r1".into(),
+                source: "dsh".into(),
+            };
+            let inst_a = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "dsh",
+                    &inc_a,
+                    Some("a"),
+                    t0,
+                    || [2u8; 16],
+                )
+                .unwrap();
+            let inst_r = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p3",
+                    "dsh",
+                    &inc_r,
+                    Some("r"),
+                    t0,
+                    || [3u8; 16],
+                )
+                .unwrap();
+            let mut ask_ids = Vec::new();
+            for (idx, claim_it) in [(1u8, false), (2u8, true)] {
+                let op_ask = format!("op_{:032x}", (idx as usize) * 10 + 1);
+                let op_rep = format!("op_{:032x}", (idx as usize) * 10 + 2);
+                let adm = store
+                    .admit_ask(
+                        &NewAskParams {
+                            operation_id: &op_ask,
+                            principal_id: &inst_a.instance_id,
+                            canonical_args: b"{}",
+                            from_type: "agent",
+                            from_id: &inst_a.instance_id,
+                            from_connection_id: None,
+                            from_conversation_id: None,
+                            from_address: "a@w1:p1",
+                            from_session_id: Some(&sess.session_id),
+                            from_pane_id: Some("w1:p1"),
+                            to_instance_id: &inst_r.instance_id,
+                            to_session_id: &sess.session_id,
+                            to_pane_id: "w1:p3",
+                            to_address: "r@w1:p3",
+                            subject: "sub",
+                            subject_source: SubjectSource::Explicit,
+                            body: "body",
+                            id_prefix: "a",
+                            now_ms: t0 + 10,
+                        },
+                        || Ok([idx; 16]),
+                    )
+                    .unwrap();
+                let ask_id = match adm {
+                    AskAdmission::Admitted { ask_id } => ask_id,
+                    other => panic!("expected Admitted, got {other:?}"),
+                };
+                store
+                    .commit_reply(&CommitReplyParams {
+                        operation_id: &op_rep,
+                        ask_id: &ask_id,
+                        canonical_args: b"{}",
+                        caller_inst: &inst_r,
+                        caller_by_address: "r@w1:p3",
+                        explicit_target: None,
+                        live_roster: &[],
+                        kind: ReplyKind::Answer,
+                        body: "answer",
+                        now_ms: t0 + 20,
+                    })
+                    .unwrap();
+                if claim_it {
+                    assert!(store.claim_notification(&ask_id, t0 + 25).unwrap());
+                }
+                ask_ids.push(ask_id);
+            }
+            assert_eq!(ask_ids.len(), 2);
+        }
+
+        // Reopen store (simulating daemon restart): pending -> failed (`interrupted_before_notify`),
+        // claimed -> unknown (`interrupted_during_notify`), and neither can be claimed again!
+        let mut reopened = Store::open(dir.path(), t0 + 100).unwrap();
+        let rec_pending = reopened
+            .get_ask_record("a-01010101010101010101010101010101")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_pending.notification_state.as_deref(), Some("failed"));
+        assert_eq!(
+            rec_pending.notification_error.as_deref(),
+            Some("interrupted_before_notify")
+        );
+        assert!(
+            !reopened
+                .claim_notification("a-01010101010101010101010101010101", t0 + 110)
+                .unwrap()
+        );
+
+        let rec_claimed = reopened
+            .get_ask_record("a-02020202020202020202020202020202")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_claimed.notification_state.as_deref(), Some("unknown"));
+        assert_eq!(
+            rec_claimed.notification_error.as_deref(),
+            Some("interrupted_during_notify")
+        );
+        assert!(
+            !reopened
+                .claim_notification("a-02020202020202020202020202020202", t0 + 110)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn f7_open_management_connection_rejects_revoked_or_repaired_client_atomically() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let hash1 = sha256_bytes(b"tok-gen-1");
+        let hash2 = sha256_bytes(b"tok-gen-2");
+
+        // Unpaired client rejects with CredentialRevoked and inserts 0 rows.
+        let err_missing = store
+            .open_management_connection(
+                "c_00000000000000000000000000000000",
+                "claude-desktop",
+                Some("v_00000000000000000000000000000000"),
+                &hash1,
+                1_000,
+                1_100,
+            )
+            .unwrap_err();
+        assert_eq!(err_missing.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_management_connection("c_00000000000000000000000000000000")
+                .unwrap()
+                .is_none()
+        );
+
+        // Pair gen 1 and open a valid connection.
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash1,
+                1_000,
+            )
+            .unwrap();
+        store
+            .open_management_connection(
+                "c_11111111111111111111111111111111",
+                "claude-desktop",
+                Some("v_11111111111111111111111111111111"),
+                &hash1,
+                1_000,
+                1_200,
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_management_clients_with_active_counts().unwrap()[0].1,
+            1
+        );
+
+        // Re-pair to gen 2: disconnects gen 1 conn and rotates hash + paired_at.
+        let (_, disc) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "desktop",
+                "Claude Desktop",
+                r#"{"version":2}"#,
+                &hash2,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(disc, 1);
+
+        // Racing handshake from gen 1 (old hash/paired_at), or mismatched paired_at/hash, MUST fail
+        // with CredentialRevoked and leak 0 active rows.
+        for (conn_id, exp_hash, exp_paired) in [
+            ("c_aaaa0000000000000000000000000001", &hash1[..], 1_000),
+            ("c_aaaa0000000000000000000000000002", &hash2[..], 1_000),
+            ("c_aaaa0000000000000000000000000003", &hash1[..], 2_000),
+        ] {
+            let err = store
+                .open_management_connection(
+                    conn_id,
+                    "claude-desktop",
+                    Some("v_aaaa0000000000000000000000000001"),
+                    exp_hash,
+                    exp_paired,
+                    2_100,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::CredentialRevoked);
+            assert!(store.get_management_connection(conn_id).unwrap().is_none());
+        }
+        assert_eq!(
+            store.list_management_clients_with_active_counts().unwrap()[0].1,
+            0
+        );
+
+        // Revoke client: racing handshake with gen 2's snapshot MUST fail and leak 0 active rows.
+        store
+            .revoke_management_client("claude-desktop", 3_000)
+            .unwrap();
+        let err_rev = store
+            .open_management_connection(
+                "c_bbbb0000000000000000000000000001",
+                "claude-desktop",
+                Some("v_bbbb0000000000000000000000000001"),
+                &hash2,
+                2_000,
+                3_100,
+            )
+            .unwrap_err();
+        assert_eq!(err_rev.code, ErrorCode::CredentialRevoked);
+        assert!(
+            store
+                .get_management_connection("c_bbbb0000000000000000000000000001")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.list_management_clients_with_active_counts().unwrap()[0].1,
+            0
+        );
+    }
+
+    #[test]
+    fn herdr_codex_spawn_terminal_upgrades_in_place_once_and_preserves_new_isolation() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(HostKind::Herdr, "default", "/s/h.sock", "g1", 1_000, || {
+                [1u8; 16]
+            })
+            .unwrap();
+        let parent_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_p:uuid-parent".into(),
+            source: "herdr:codex".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "codex",
+                &parent_inc,
+                Some("parent"),
+                1_000,
+                || [2u8; 16],
+            )
+            .unwrap();
+
+        // 1. Commit pre-turn-1 spawned child with `herdr:spawn_terminal` placeholder (`term_X`).
+        store
+            .reserve_operation("op_sp_codex", &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+        let spawn_inc = Incarnation {
+            kind: "host_terminal".into(),
+            value: "term_X".into(),
+            source: "herdr:spawn_terminal".into(),
+        };
+        let (child, rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &spawn_inc,
+                Some("b4child"),
+                "op_sp_codex",
+                Some("w1:t2"),
+                1_200,
+                || [3u8; 16],
+                |cid| format!("{{\"child_instance_id\":\"{cid}\"}}"),
+            )
+            .unwrap();
+        assert_eq!(child.incarnation_kind, "host_terminal");
+        assert_eq!(child.incarnation_value, "term_X");
+        assert_eq!(
+            store
+                .get_live_instance_on_pane(&sess.session_id, "w1:p2")
+                .unwrap(),
+            Some(child.clone())
+        );
+
+        // 2. Turn 1 arrives with matching `herdr:codex` `v1:term_X:uuid-1` -> upgrades IN PLACE!
+        let turn1_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_X:uuid-1".into(),
+            source: "herdr:codex".into(),
+        };
+        let upgraded = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &turn1_inc,
+                Some("b4child"),
+                2_000,
+                || [4u8; 16],
+            )
+            .unwrap();
+        assert_eq!(
+            upgraded.instance_id, child.instance_id,
+            "turn-1 herdr:codex session MUST upgrade spawn_terminal row in place"
+        );
+        assert_eq!(upgraded.first_seen_at, child.first_seen_at);
+        assert_eq!(upgraded.incarnation_kind, "host_session");
+        assert_eq!(upgraded.incarnation_value, "v1:term_X:uuid-1");
+        assert!(upgraded.ended_at.is_none());
+        assert_eq!(
+            store
+                .get_active_spawn_relation(&upgraded.instance_id)
+                .unwrap(),
+            Some(rel)
+        );
+
+        // 3. Subsequent `/new` (`v1:term_X:uuid-2`) MUST NOT upgrade again -> creates new instance_id!
+        let new_conv_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_X:uuid-2".into(),
+            source: "herdr:codex".into(),
+        };
+        let after_new = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &new_conv_inc,
+                Some("b4child"),
+                3_000,
+                || [5u8; 16],
+            )
+            .unwrap();
+        assert_ne!(
+            after_new.instance_id, child.instance_id,
+            "post-upgrade /new MUST allocate a separate instance_id (Ruling #82 §②)"
+        );
+        assert!(
+            store
+                .get_instance(&child.instance_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        assert!(
+            store
+                .get_active_spawn_relation(&after_new.instance_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .has_replaced_child_on_pane(
+                    &sess.session_id,
+                    "w1:p2",
+                    &parent.instance_id,
+                    &after_new.instance_id,
+                )
+                .unwrap()
+        );
+
+        // 4. Negative upgrade checks: mismatched terminal, prefix trick (`term_1` vs `term_10`),
+        //    empty uuid (`v1:term_1:`), wrong source (`herdr:agent_session`), kind change, or `hc`
+        //    session MUST NEVER upgrade in place!
+        let neg_cases = [
+            (
+                "w1:p10",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_2:uuid-a",
+                "herdr:codex",
+            ),
+            (
+                "w1:p11",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_10:uuid-a",
+                "herdr:codex",
+            ),
+            (
+                "w1:p12",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_1:",
+                "herdr:codex",
+            ),
+            (
+                "w1:p13",
+                "codex",
+                "term_1",
+                "codex",
+                "host_session",
+                "v1:term_1:uuid-a",
+                "herdr:agent_session",
+            ),
+            (
+                "w1:p14",
+                "codex",
+                "term_1",
+                "claude",
+                "host_session",
+                "v1:term_1:uuid-a",
+                "herdr:codex",
+            ),
+            (
+                "w1:p15",
+                "claude",
+                "term_1",
+                "claude",
+                "host_session",
+                "v1:term_1:uuid-a",
+                "herdr:claude",
+            ),
+        ];
+        for (idx, (pane, old_k, tid, new_k, new_ik, new_iv, new_src)) in
+            neg_cases.into_iter().enumerate()
+        {
+            let b1 = (20 + idx * 2) as u8;
+            let b2 = (21 + idx * 2) as u8;
+            let orig = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    pane,
+                    old_k,
+                    &Incarnation {
+                        kind: "host_terminal".into(),
+                        value: tid.into(),
+                        source: "herdr:spawn_terminal".into(),
+                    },
+                    Some("n"),
+                    4_000,
+                    || [b1; 16],
+                )
+                .unwrap();
+            let next = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    pane,
+                    new_k,
+                    &Incarnation {
+                        kind: new_ik.into(),
+                        value: new_iv.into(),
+                        source: new_src.into(),
+                    },
+                    Some("n"),
+                    5_000,
+                    || [b2; 16],
+                )
+                .unwrap();
+            assert_ne!(
+                orig.instance_id, next.instance_id,
+                "negative upgrade case {pane} ({old_k}/{tid} -> {new_k}/{new_iv}/{new_src}) must NOT upgrade in place"
+            );
+        }
+
+        // `hc` session MUST NEVER use the `herdr` spawn upgrade path.
+        let hc_sess = store
+            .upsert_workspace_session(HostKind::Hc, "app", "/s/hc.sock", "g1", 1_000, || {
+                [90u8; 16]
+            })
+            .unwrap();
+        let hc_orig = store
+            .reconcile_instance(
+                &hc_sess.session_id,
+                "t1",
+                "codex",
+                &Incarnation {
+                    kind: "host_terminal".into(),
+                    value: "term_hc".into(),
+                    source: "herdr:spawn_terminal".into(),
+                },
+                Some("cx"),
+                4_000,
+                || [91u8; 16],
+            )
+            .unwrap();
+        let hc_next = store
+            .reconcile_instance(
+                &hc_sess.session_id,
+                "t1",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "v1:term_hc:uuid-hc".into(),
+                    source: "herdr:codex".into(),
+                },
+                Some("cx"),
+                5_000,
+                || [92u8; 16],
+            )
+            .unwrap();
+        assert_ne!(hc_orig.instance_id, hc_next.instance_id);
+    }
+
+    #[test]
+    fn s1_read_safe_credential_hash_classifies_all_six_observations_without_blocking() {
+        use std::time::Instant;
+
+        let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        let verified = open_verified_credentials_dir(dir.path(), uid)
+            .unwrap()
+            .expect("verified credentials dir");
+        let dir_fd = &verified.file;
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected_hash = sha256_bytes(tok.as_bytes());
+
+        // 1. Missing
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "missing.token", uid),
+            CredentialObservation::Missing
+        ));
+
+        // 2. Valid (0600 and 0400 both satisfy `(mode & 0o077) == 0`)
+        let valid_path = dir.path().join("valid.token");
+        fs::write(&valid_path, format!("{tok}\n")).unwrap();
+        fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "valid.token", uid),
+            CredentialObservation::Valid(h) if h == expected_hash
+        ));
+        fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "valid.token", uid),
+            CredentialObservation::Valid(h) if h == expected_hash
+        ));
+
+        // 3. UnsafePermissions (0644, 0640, 0044)
+        for bad_mode in [0o644, 0o640, 0o044] {
+            fs::set_permissions(&valid_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                matches!(
+                    read_safe_credential_hash_at(dir_fd, "valid.token", uid),
+                    CredentialObservation::UnsafePermissions(m) if m == bad_mode
+                ),
+                "expected UnsafePermissions({bad_mode:04o})"
+            );
+        }
+        fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 4. UnsafeFile: wrong owner, symlink, directory, and FIFO (must never block!)
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "valid.token", uid.wrapping_add(1)),
+            CredentialObservation::UnsafeFile
+        ));
+
+        let sym_path = dir.path().join("sym.token");
+        symlink(&valid_path, &sym_path).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "sym.token", uid),
+            CredentialObservation::UnsafeFile
+        ));
+
+        let subdir = dir.path().join("dir.token");
+        fs::create_dir(&subdir).unwrap();
+        fs::set_permissions(&subdir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "dir.token", uid),
+            CredentialObservation::UnsafeFile
+        ));
+
+        let fifo_path = dir.path().join("fifo.token");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        let mkfifo_rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(mkfifo_rc, 0, "mkfifo failed");
+        let started = Instant::now();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "fifo.token", uid),
+            CredentialObservation::UnsafeFile
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO observation must never block"
+        );
+
+        // 5. Malformed: bad hex, non-UTF-8 bytes, and oversized file (> MAX_CREDENTIAL_FILE_BYTES)
+        let bad_hex = dir.path().join("bad_hex.token");
+        fs::write(&bad_hex, "not-a-valid-hex-token\n").unwrap();
+        fs::set_permissions(&bad_hex, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "bad_hex.token", uid),
+            CredentialObservation::Malformed
+        ));
+
+        let bad_utf8 = dir.path().join("bad_utf8.token");
+        fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd, 0xfc]).unwrap();
+        fs::set_permissions(&bad_utf8, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "bad_utf8.token", uid),
+            CredentialObservation::Malformed
+        ));
+
+        let oversized = dir.path().join("oversized.token");
+        fs::write(&oversized, format!("{tok}{}", "\n".repeat(100))).unwrap();
+        fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "oversized.token", uid),
+            CredentialObservation::Malformed
+        ));
+
+        // 6. IoError: owner-unreadable 0000 file passes group/world mode check and fails openat(EACCES)
+        let unreadable = dir.path().join("unreadable.token");
+        fs::write(&unreadable, format!("{tok}\n")).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            read_safe_credential_hash_at(dir_fd, "unreadable.token", uid),
+            CredentialObservation::IoError(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 7. Invalid single-component filenames (slash, NUL, empty, `.`, `..`) fail closed.
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../valid.token",
+            "sub/valid.token",
+            "/etc/passwd",
+            "bad\0name.token",
+        ] {
+            assert!(
+                matches!(
+                    read_safe_credential_hash_at(dir_fd, bad_name, uid),
+                    CredentialObservation::IoError(e) if e.kind() == std::io::ErrorKind::InvalidInput
+                ),
+                "expected InvalidInput for bad filename {bad_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s1_dir_fd_at_operations_are_immune_to_parent_dir_swap_and_reject_bad_names() {
+        let root = TempDir::new().unwrap();
+        let cred_dir = root.path().join("credentials");
+        let victim_dir = root.path().join("victim");
+        fs::create_dir(&cred_dir).unwrap();
+        fs::create_dir(&victim_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let uid = fs::metadata(&cred_dir).unwrap().uid();
+        let tok_active = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let expected_hash = sha256_bytes(tok_active.as_bytes());
+
+        // Populate original credentials_dir with 0644 .token, 0600 .prev, and .stale.tmp.
+        let orig_token = cred_dir.join("claude-desktop.token");
+        let orig_prev = cred_dir.join(".claude-desktop.prev");
+        let orig_tmp = cred_dir.join(".stale.tmp");
+        fs::write(&orig_token, format!("{tok_active}\n")).unwrap();
+        fs::set_permissions(&orig_token, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&orig_prev, format!("{tok_active}\n")).unwrap();
+        fs::set_permissions(&orig_prev, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&orig_tmp, "stale").unwrap();
+        fs::set_permissions(&orig_tmp, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Populate victim_dir with identically named files that MUST NEVER be read, deleted, or overwritten.
+        let victim_token = victim_dir.join("claude-desktop.token");
+        let victim_prev = victim_dir.join(".claude-desktop.prev");
+        let victim_tmp = victim_dir.join(".stale.tmp");
+        fs::write(&victim_token, "VICTIM_TOKEN").unwrap();
+        fs::set_permissions(&victim_token, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&victim_prev, "VICTIM_PREV").unwrap();
+        fs::set_permissions(&victim_prev, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&victim_tmp, "VICTIM_TMP").unwrap();
+        fs::set_permissions(&victim_tmp, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let verified = open_verified_credentials_dir(&cred_dir, uid)
+            .unwrap()
+            .expect("verified credentials dir");
+
+        // Swap the parent directory path AFTER opening the verified directory FD!
+        let moved_real_dir = root.path().join("moved-real-credentials");
+        fs::rename(&cred_dir, &moved_real_dir).unwrap();
+        symlink(&victim_dir, &cred_dir).unwrap();
+
+        // All *at helpers operate strictly on the pinned directory FD, never touching victim_dir.
+        let mut names = read_dir_entry_names_at(&verified.file).unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                ".claude-desktop.prev".to_string(),
+                ".stale.tmp".to_string(),
+                "claude-desktop.token".to_string(),
+            ]
+        );
+        assert!(matches!(
+            read_safe_credential_hash_at(&verified.file, ".claude-desktop.prev", uid),
+            CredentialObservation::Valid(h) if h == expected_hash
+        ));
+        assert!(
+            remove_safe_regular_file_at(
+                &verified.file,
+                verified.identity,
+                ".stale.tmp",
+                uid,
+                "credential temp file",
+            )
+            .unwrap()
+        );
+        restore_private_prev_to_token_at(
+            &verified.file,
+            verified.identity,
+            ".claude-desktop.prev",
+            "claude-desktop.token",
+            uid,
+            "claude-desktop",
+        )
+        .unwrap();
+
+        // Original (moved) directory was repaired cleanly; victim_dir was completely untouched.
+        assert!(!moved_real_dir.join(".stale.tmp").exists());
+        assert!(!moved_real_dir.join(".claude-desktop.prev").exists());
+        let restored_token = moved_real_dir.join("claude-desktop.token");
+        assert_eq!(
+            fs::read_to_string(&restored_token).unwrap().trim(),
+            tok_active
+        );
+        assert_eq!(
+            fs::symlink_metadata(&restored_token)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&victim_token).unwrap(), "VICTIM_TOKEN");
+        assert_eq!(fs::read_to_string(&victim_prev).unwrap(), "VICTIM_PREV");
+        assert_eq!(fs::read_to_string(&victim_tmp).unwrap(), "VICTIM_TMP");
+
+        // Reject multi-component / NUL names on remove and restore helpers.
+        for bad_name in ["../victim/claude-desktop.token", "a/b", "a\0b", ".", ".."] {
+            assert_eq!(
+                remove_safe_regular_file_at(
+                    &verified.file,
+                    verified.identity,
+                    bad_name,
+                    uid,
+                    "bad",
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::StoreFailure
+            );
+            assert_eq!(
+                restore_private_prev_to_token_at(
+                    &verified.file,
+                    verified.identity,
+                    bad_name,
+                    "claude-desktop.token",
+                    uid,
+                    "claude-desktop",
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::StoreFailure
+            );
+        }
+
+        // Loosening permissions on the pinned directory FD itself fails closed.
+        fs::write(moved_real_dir.join(".extra.tmp"), "extra").unwrap();
+        fs::set_permissions(&moved_real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            remove_safe_regular_file_at(
+                &verified.file,
+                verified.identity,
+                ".extra.tmp",
+                uid,
+                "credential temp file",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::StoreFailure
+        );
+        assert!(moved_real_dir.join(".extra.tmp").exists());
+        fs::set_permissions(&moved_real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn s1_reconcile_rejects_unsafe_credentials_dir_and_preserves_missing_cold_start() {
+        let dir = TempDir::new().unwrap();
+        let tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hash = sha256_bytes(tok.as_bytes());
+        {
+            // Cold start with missing credentials dir succeeds with zero actions.
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            assert!(store.credential_recovery_anomalies().is_empty());
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash,
+                    1_000,
+                )
+                .unwrap();
+        }
+
+        let cred_dir = dir.path().join("credentials");
+
+        // 1. Symlinked credentials_dir -> explicit StoreFailure, target untouched.
+        let victim_dir = dir.path().join("victim-creds");
+        fs::create_dir(&victim_dir).unwrap();
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let victim_file = victim_dir.join("claude-desktop.token");
+        fs::write(&victim_file, "VICTIM_DO_NOT_TOUCH").unwrap();
+        symlink(&victim_dir, &cred_dir).unwrap();
+
+        let err = Store::open(dir.path(), 2_000)
+            .err()
+            .expect("symlinked credentials_dir must fail recovery");
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        assert_eq!(
+            fs::read_to_string(&victim_file).unwrap(),
+            "VICTIM_DO_NOT_TOUCH"
+        );
+        fs::remove_file(&cred_dir).unwrap();
+
+        // 2. Non-directory credentials path -> explicit StoreFailure.
+        fs::write(&cred_dir, "not a dir").unwrap();
+        let err = Store::open(dir.path(), 3_000)
+            .err()
+            .expect("non-directory credentials path must fail recovery");
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+        fs::remove_file(&cred_dir).unwrap();
+
+        // 3. Unsafe permissions (0755) -> explicit StoreFailure.
+        fs::create_dir(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = Store::open(dir.path(), 4_000)
+            .err()
+            .expect("0755 credentials_dir must fail recovery");
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+
+        // 4. Wrong owner (simulated via expected_uid mismatch on private 0700 dir) -> explicit StoreFailure.
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = Store::open(dir.path(), 5_000).unwrap();
+        let uid = fs::metadata(&cred_dir).unwrap().uid();
+        let err = store
+            .reconcile_management_credentials_for_uid(&cred_dir, uid.wrapping_add(1))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+    }
+
+    #[test]
+    fn s1_reconcile_handles_0644_with_and_without_private_prev_and_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tok_active = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let tok_wrong = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let hash_active = sha256_bytes(tok_active.as_bytes());
+        {
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_active,
+                    1_000,
+                )
+                .unwrap();
+        }
+
+        let token_path = cred_dir.join("claude-desktop.token");
+        let prev_path = cred_dir.join(".claude-desktop.prev");
+
+        // Case A: 0644 .token WITH valid matching 0600 .prev -> atomic restore + sanitized anomaly
+        // explicitly noting permissions & consistency restored without rotation.
+        fs::write(&token_path, format!("{tok_active}\n")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&prev_path, format!("{tok_active}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut store = Store::open(dir.path(), 2_000).unwrap();
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_active);
+        assert_eq!(
+            fs::symlink_metadata(&token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            !prev_path.exists(),
+            "restored .prev must be moved atomically"
+        );
+        assert_eq!(store.credential_recovery_anomalies().len(), 1);
+        let restored_anomaly = &store.credential_recovery_anomalies()[0];
+        assert_eq!(restored_anomaly.client_id, "claude-desktop");
+        assert_eq!(restored_anomaly.observed_mode, 0o644);
+        assert!(restored_anomaly.restored_from_backup);
+        assert!(!restored_anomaly.credential_rotated);
+        assert!(restored_anomaly.message.contains("NOT rotated"));
+        assert!(!restored_anomaly.message.contains(tok_active));
+        assert!(
+            !restored_anomaly
+                .message
+                .contains(&dir.path().display().to_string()),
+            "anomaly diagnostic must not leak filesystem path"
+        );
+
+        // Restart / second recovery idempotence after restore: zero actions, zero anomalies.
+        let actions_second = store.reconcile_management_credentials(&cred_dir).unwrap();
+        assert_eq!(actions_second, 0);
+        assert!(store.credential_recovery_anomalies().is_empty());
+        drop(store);
+
+        // Case B: 0644 .token WITHOUT valid matching .prev -> keep original .token (do NOT delete),
+        // emit sanitized anomaly diagnostic (without false doctor claim).
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let store_b = Store::open(dir.path(), 3_000).unwrap();
+        assert!(
+            token_path.exists(),
+            "0644 .token without matching .prev MUST be retained, not deleted"
+        );
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_active);
+        assert_eq!(
+            fs::symlink_metadata(&token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(store_b.credential_recovery_anomalies().len(), 1);
+        let retained_anomaly = &store_b.credential_recovery_anomalies()[0];
+        assert_eq!(retained_anomaly.client_id, "claude-desktop");
+        assert_eq!(retained_anomaly.observed_mode, 0o644);
+        assert!(!retained_anomaly.restored_from_backup);
+        assert!(!retained_anomaly.credential_rotated);
+        assert!(!retained_anomaly.message.contains(tok_active));
+        assert!(!retained_anomaly.message.contains("doctor"));
+        drop(store_b);
+
+        // Second recovery on retained 0644 .token is also idempotent (still retained, zero actions).
+        let mut store_b2 = Store::open(dir.path(), 4_000).unwrap();
+        assert!(token_path.exists());
+        assert_eq!(store_b2.credential_recovery_anomalies().len(), 1);
+        assert_eq!(
+            store_b2
+                .reconcile_management_credentials(&cred_dir)
+                .unwrap(),
+            0
+        );
+        assert!(token_path.exists());
+        drop(store_b2);
+
+        // Case C: 0644 .token with 0644 matching .prev -> MUST NOT restore non-private .prev;
+        // retain original .token.
+        fs::write(&prev_path, format!("{tok_active}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let store_c = Store::open(dir.path(), 5_000).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(store_c.credential_recovery_anomalies().len(), 1);
+        assert!(!store_c.credential_recovery_anomalies()[0].restored_from_backup);
+        fs::remove_file(&prev_path).unwrap();
+        drop(store_c);
+
+        // Case D: 0644 .token with 0600 mismatched .prev -> clean stale .prev, retain .token.
+        fs::write(&prev_path, format!("{tok_wrong}\n")).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store_d = Store::open(dir.path(), 6_000).unwrap();
+        assert!(token_path.exists());
+        assert!(
+            !prev_path.exists(),
+            "stale mismatched .prev should be cleaned"
+        );
+        assert_eq!(store_d.credential_recovery_anomalies().len(), 1);
+        assert!(!store_d.credential_recovery_anomalies()[0].restored_from_backup);
+    }
+
+    #[test]
+    fn s1_reconcile_transient_io_error_and_unsafe_files_never_delete_follow_or_block() {
+        use std::time::Instant;
+
+        let dir = TempDir::new().unwrap();
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tok_active = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let hash_active = sha256_bytes(tok_active.as_bytes());
+        {
+            let mut store = Store::open(dir.path(), 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash_active,
+                    1_000,
+                )
+                .unwrap();
+        }
+
+        let token_path = cred_dir.join("claude-desktop.token");
+        let prev_path = cred_dir.join(".claude-desktop.prev");
+
+        // 1. Transient IoError (mode 0000 -> EACCES on open): MUST fail explicitly and NEVER delete
+        //    the valid credential file.
+        fs::write(&token_path, format!("{tok_active}\n")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let io_err = Store::open(dir.path(), 2_000)
+            .err()
+            .expect("unreadable 0000 .token must return explicit IoError/StoreFailure");
+        assert_eq!(io_err.code, ErrorCode::StoreFailure);
+        assert!(
+            token_path.exists(),
+            "transient IoError must NEVER delete valid credential file"
+        );
+        // Once readable again (0600), recovery succeeds cleanly.
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let store = Store::open(dir.path(), 3_000).unwrap();
+            assert!(store.credential_recovery_anomalies().is_empty());
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_active);
+
+        // 2. Transient IoError on .prev when .token is missing: MUST fail explicitly and keep .prev.
+        fs::rename(&token_path, &prev_path).unwrap();
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let prev_io_err = Store::open(dir.path(), 4_000)
+            .err()
+            .expect("unreadable 0000 .prev must fail explicitly");
+        assert_eq!(prev_io_err.code, ErrorCode::StoreFailure);
+        assert!(
+            prev_path.exists(),
+            "transient IoError on .prev must NEVER delete backup credential"
+        );
+        fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let _store = Store::open(dir.path(), 5_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_active);
+        assert!(!prev_path.exists());
+
+        // 3. Symlink .token (even with a valid 0600 .prev present!): MUST refuse to follow or
+        //    overwrite and return explicit StoreFailure.
+        let outside_secret = dir.path().join("outside-secret.txt");
+        fs::write(&outside_secret, "DO_NOT_FOLLOW_OR_OVERWRITE").unwrap();
+        fs::rename(&token_path, &prev_path).unwrap();
+        symlink(&outside_secret, &token_path).unwrap();
+        let sym_err = Store::open(dir.path(), 6_000)
+            .err()
+            .expect("symlinked .token must return explicit StoreFailure");
+        assert_eq!(sym_err.code, ErrorCode::StoreFailure);
+        assert!(
+            fs::symlink_metadata(&token_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked .token must not be overwritten"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "DO_NOT_FOLLOW_OR_OVERWRITE"
+        );
+        assert!(
+            prev_path.exists(),
+            "valid .prev must remain untouched on error"
+        );
+        fs::remove_file(&token_path).unwrap();
+
+        // 4. FIFO .token: MUST never block and MUST return explicit StoreFailure.
+        let fifo_c = CString::new(token_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        let fifo_err = Store::open(dir.path(), 7_000)
+            .err()
+            .expect("FIFO .token must fail explicitly");
+        assert_eq!(fifo_err.code, ErrorCode::StoreFailure);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO .token recovery must never block"
+        );
+        fs::remove_file(&token_path).unwrap();
+
+        // 5. Restore valid .token, then test symlinked orphan/revoked file and symlinked .tmp:
+        //    neither may be followed or unlinked, both must fail explicitly.
+        {
+            let _store = Store::open(dir.path(), 8_000).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&token_path).unwrap().trim(), tok_active);
+
+        let orphan_link = cred_dir.join("codex-desktop.token");
+        symlink(&outside_secret, &orphan_link).unwrap();
+        let orphan_err = Store::open(dir.path(), 9_000)
+            .err()
+            .expect("symlinked orphan .token must return explicit error");
+        assert_eq!(orphan_err.code, ErrorCode::StoreFailure);
+        assert!(fs::symlink_metadata(&orphan_link).is_ok());
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "DO_NOT_FOLLOW_OR_OVERWRITE"
+        );
+        fs::remove_file(&orphan_link).unwrap();
+
+        let tmp_link = cred_dir.join(".claude-desktop.bad.tmp");
+        symlink(&outside_secret, &tmp_link).unwrap();
+        let tmp_err = Store::open(dir.path(), 10_000)
+            .err()
+            .expect("symlinked .tmp must return explicit error");
+        assert_eq!(tmp_err.code, ErrorCode::StoreFailure);
+        assert!(fs::symlink_metadata(&tmp_link).is_ok());
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "DO_NOT_FOLLOW_OR_OVERWRITE"
+        );
+        fs::remove_file(&tmp_link).unwrap();
+    }
+
+    #[test]
+    fn s3_has_ended_spawn_relation_distinguishes_found_not_found_and_db_error() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "main",
+                "/tmp/herdr.sock",
+                "gen1",
+                1_000,
+                || [0x11; 16],
+            )
+            .unwrap();
+        let other_sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "other",
+                "/tmp/herdr2.sock",
+                "gen2",
+                1_000,
+                || [0x12; 16],
+            )
+            .unwrap();
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-parent".into(),
+                    source: "herdr".into(),
+                },
+                Some("parent"),
+                1_000,
+                || [0x21; 16],
+            )
+            .unwrap();
+        let other_parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-other".into(),
+                    source: "herdr".into(),
+                },
+                Some("other"),
+                1_000,
+                || [0x22; 16],
+            )
+            .unwrap();
+
+        let spawn_op = "op_11111111111111111111111111111111";
+        store
+            .reserve_operation(spawn_op, &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+        let (child, _rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p91",
+                "codex",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-child".into(),
+                    source: "herdr".into(),
+                },
+                Some("child"),
+                spawn_op,
+                Some("tab-1"),
+                1_200,
+                || [0x31; 16],
+                |_| "{}".into(),
+            )
+            .unwrap();
+
+        // 1. Not-found paths: active relation (`ended_at IS NULL`), nonexistent child, wrong parent, wrong session.
+        assert!(
+            !store
+                .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_ended_spawn_relation("i_nonexistent", &parent.instance_id, &sess.session_id)
+                .unwrap()
+        );
+
+        // 2. End the spawn relation -> found (`Ok(true)`) ONLY for exact `(child, parent, session)`.
+        let dismiss_op = "op_22222222222222222222222222222222";
+        store
+            .reserve_operation(dismiss_op, &parent.instance_id, "dismiss", b"{}", 1_300)
+            .unwrap();
+        store
+            .end_spawn_relation(&child.instance_id, dismiss_op, "{}", 1_400)
+            .unwrap();
+
+        assert!(
+            store
+                .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_ended_spawn_relation(
+                    &child.instance_id,
+                    &other_parent.instance_id,
+                    &sess.session_id,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_ended_spawn_relation(
+                    &child.instance_id,
+                    &parent.instance_id,
+                    &other_sess.session_id,
+                )
+                .unwrap()
+        );
+
+        // 3. DB error path -> MUST return `Err(StoreFailure)`, NOT `Ok(false)`.
+        store
+            .connection()
+            .execute_batch("DROP TABLE spawn_relations;")
+            .unwrap();
+        let err = store
+            .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::StoreFailure);
+    }
+}

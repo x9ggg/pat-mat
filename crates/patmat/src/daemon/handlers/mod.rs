@@ -1,0 +1,109 @@
+//! Per-command IPC handlers.
+//!
+//! Each command lives in its own module so downstream tickets (#7 `card`/`tell`, #8 `ask`/`reply`,
+//! #9 `get_result`, #10 `spawn`/`dismiss`, #11 management, #12 `doctor`) can add handlers in
+//! parallel with minimal edits to the dispatch table below.
+
+pub mod ask;
+pub mod card;
+pub mod control;
+pub mod dismiss;
+pub mod doctor;
+pub mod get_result;
+pub mod manage;
+pub mod reply;
+pub mod spawn;
+pub mod tell;
+pub mod who;
+
+use std::os::unix::io::RawFd;
+use std::sync::Arc;
+
+use patmat_proto::{ClientKind, Method, RpcError, RpcRequest, RpcResponse, rpc_code};
+
+use crate::daemon::state::DaemonState;
+use crate::sys::PeerCreds;
+
+/// Dispatch a post-`hello` RPC request to the owning handler module.
+pub fn dispatch(
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    peer_fd: RawFd,
+    req: RpcRequest,
+) -> RpcResponse {
+    let Some(method) = Method::parse(&req.method) else {
+        return RpcResponse::err(
+            req.id,
+            RpcError::new(
+                rpc_code::UNKNOWN_METHOD,
+                format!("unknown method: {}", req.method),
+            ),
+        );
+    };
+
+    let result = match method {
+        Method::Hello => Err(RpcError::new(
+            rpc_code::INVALID_REQUEST,
+            "hello already completed on this connection",
+        )),
+        Method::Ping => control::handle_ping(),
+        Method::DaemonStatus => control::handle_status(state),
+        Method::DaemonStop => control::handle_stop(state),
+        Method::Who => who::handle_who(state, client_kind, peer, req.params),
+        Method::Card => card::handle_card(state, client_kind, peer, req.params),
+        Method::Ask => ask::handle_ask(state, client_kind, peer, req.params),
+        Method::Reply => reply::handle_reply(state, client_kind, peer, req.params),
+        Method::GetResult => {
+            if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
+                || req.params.get("auth").is_some()
+            {
+                manage::handle_manage_get_result(
+                    state,
+                    client_kind,
+                    ipc_conn_id,
+                    peer,
+                    peer_fd,
+                    req.params,
+                )
+            } else {
+                get_result::handle_get_result(state, client_kind, peer, peer_fd, req.params)
+            }
+        }
+        Method::Tell => tell::handle_tell(state, client_kind, peer, req.params),
+        Method::Spawn => spawn::handle_spawn(state, peer, req.params),
+        Method::Dismiss => dismiss::handle_dismiss(state, peer, req.params),
+        Method::Doctor => doctor::handle_doctor(state, client_kind, peer, req.params),
+        Method::ManageAuthorize => {
+            manage::handle_manage_authorize(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManagePair => {
+            manage::handle_manage_pair(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManageConnections => {
+            manage::handle_manage_connections(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManageRevoke => {
+            manage::handle_manage_revoke(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ListAgents => {
+            manage::handle_list_agents(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::AskAgent => {
+            manage::handle_ask_agent(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::Selftest => crate::daemon::dsh::handle_selftest_dsh_rpc(
+            state,
+            client_kind,
+            peer,
+            peer_fd,
+            req.params,
+        ),
+    };
+
+    match result {
+        Ok(val) => RpcResponse::ok(req.id, val),
+        Err(err) => RpcResponse::err(req.id, err),
+    }
+}

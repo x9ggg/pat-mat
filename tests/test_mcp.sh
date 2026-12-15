@@ -10,9 +10,9 @@ seed_mcp_herdr() {
 {
   "result": {
     "agents": [
-      {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"tokens":{"name":"web","short":"前端"}},
-      {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":2,"tokens":{"name":"db","short":"数据"}},
-      {"pane_id":"w1:p3","name":"worker","agent":"codex","agent_status":"working","cwd":"/tmp/worker","tab_id":"t3","state_change_seq":1,"tokens":{"name":"worker","sid":"thread-999"}}
+      {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"working","cwd":"/tmp/web","tab_id":"t1","state_change_seq":1,"agent_session":{"value":"sess-mcp-1"},"tokens":{"name":"web","short":"前端"}},
+      {"pane_id":"w1:p2","name":"db","agent":"codex","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","state_change_seq":2,"agent_session":{"value":"sess-mcp-2"},"tokens":{"name":"db","short":"数据"}},
+      {"pane_id":"w1:p3","name":"worker","agent":"codex","agent_status":"working","cwd":"/tmp/worker","tab_id":"t3","state_change_seq":1,"agent_session":{"value":"sess-mcp-3"},"tokens":{"name":"worker","sid":"thread-999"}}
     ]
   }
 }
@@ -57,11 +57,26 @@ test_mcp_tools_list_env_gating() {
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" mcp)
   assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "missing HERDR_PANE_ID must expose 0 tools"
 
-  # Inside herdr with HERDR_PANE_ID: 7 tools, who has json property
+  # HERDR_ENV=1 without HERDR_PANE_ID must expose 0 tools even when HC_TERMINAL_ID is set (nested host, Q13)
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID="" HC_TERMINAL_ID="t1" "$PATMAT" mcp)
+  assert_eq 0 "$(jq '.result.tools | length' <<<"$out")" "nested incomplete herdr must NOT fall back to hc"
+
+  # Direct tool call outside host returns Q20 structured not_in_host error (board #25 Q2)
+  out=$(printf '%s\n' '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"who","arguments":{}}}' \
+    | PATH="$(mock_path)" HERDR_ENV=0 HERDR_PANE_ID="" HC_TERMINAL_ID="" "$PATMAT" mcp)
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$out")"
+  assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
+  assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
+
+  # Inside herdr with HERDR_PANE_ID: 9 tools (baseline 7 + doctor + get_result), who has json, doctor has no_start, get_result has id/operation_id/wait_seconds
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 7 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 9 "$(jq '.result.tools | length' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="doctor") | .inputSchema.properties.no_start.type' <<<"$out")"
+  assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="ask") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
+  assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="get_result") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
 }
 
 test_mcp_who_json_and_sigpipe_safety() {
@@ -74,8 +89,12 @@ test_mcp_who_json_and_sigpipe_safety() {
   )
   out=$(printf '%s\n' "$out" | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
 
-  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')" "large body on who must not trigger SIGPIPE isError"
+  # Q28: additionalProperties:false rejects unknown `body` with controlled validation error (no crash/SIGPIPE),
+  # and the following valid `who {json:true}` succeeds on the same MCP process.
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')" "unknown who.body must be rejected cleanly"
+  assert_eq "invalid_argument" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.structuredContent.error.code')"
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')"
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.structuredContent.ok')"
   assert_contains "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.content[0].text')" '"pane_id": "w1:p2"'
 }
 
@@ -106,9 +125,11 @@ EOF
   # id 3: unknown tool -> JSON-RPC -32602
   assert_eq "-32602" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.error.code')"
 
-  # id 4 & 5: empty optional strings treated as omitted
+  # id 4 & 5: empty optional strings treated as omitted; card returns Q20 structuredContent
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '4p' | jq -r '.result.isError')"
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.isError')"
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.structuredContent.ok')"
+  assert_eq "安全" "$(printf '%s\n' "$out" | sed -n '5p' | jq -r '.result.structuredContent.data.short')"
 
   # id 6: shell metacharacters delivered literally, never executed
   assert_eq "false" "$(printf '%s\n' "$out" | sed -n '6p' | jq -r '.result.isError')"
@@ -124,6 +145,8 @@ test_mcp_codex_thread_id_and_hc_spawn_block() {
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tell","arguments":{"to":"db","body":"from codex"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-999"}}}}' \
     | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
   assert_eq "false" "$(jq -r '.result.isError' <<<"$out")"
+  assert_eq "true" "$(jq -r '.result.structuredContent.ok' <<<"$out")"
+  assert_eq "delivered" "$(jq -r '.result.structuredContent.data.delivery' <<<"$out")"
   assert_contains "$(cat "$MOCK_STATE/last_prompt")" "from=worker"
 
   # In hc mode, MCP spawn with kind=sh must be rejected
@@ -140,22 +163,55 @@ EOF
 
 test_mcp_log_file_and_version() {
   seed_mcp_herdr
-  local logfile="$TEST_SANDBOX/mcp.log" out
+  local logfile="$TEST_SANDBOX/mcp.log" out sentinel="SECRET_BODY_SENTINEL_98765"
   out=$(
-    printf '%s\n%s\n' \
+    printf '%s\n%s\n%s\n' \
       '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
       '{"jsonrpc":"2.0","id":2,"method":"ping"}' \
+      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tell\",\"arguments\":{\"to\":\"db\",\"body\":\"$sentinel\"}}}" \
       | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 PATMAT_MCP_LOG="$logfile" "$PATMAT" mcp
   )
   # stdout must remain valid JSON-RPC only, with real serverInfo.version
   assert_eq "0.1.0" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.serverInfo.version')"
   assert_eq "2" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.id')"
-  # log file must record both inbound (<-) and outbound (->) traffic
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.isError')"
+  # Q10 & board #25 Q2: log file must record redacted direction/method metadata and NEVER leak raw frames or bodies
   local log_content
   log_content=$(cat "$logfile")
-  assert_contains "$log_content" '<- {"jsonrpc":"2.0","id":1,"method":"initialize"'
-  assert_contains "$log_content" '-> {"jsonrpc":"2.0","id":1,"result":'
-  assert_contains "$log_content" '-> {"jsonrpc":"2.0","id":2,"result":{}}'
+  assert_contains "$log_content" '"direction":"in"'
+  assert_contains "$log_content" '"direction":"out"'
+  assert_contains "$log_content" '"method":"initialize"'
+  assert_contains "$log_content" '"method":"ping"'
+  assert_not_contains "$log_content" "$sentinel" "redacted MCP log must never leak message body"
+  assert_not_contains "$log_content" '"jsonrpc":"2.0"' "redacted MCP log must not dump raw JSON-RPC frames"
+}
+
+test_mcp_and_cli_result_query_and_wait() {
+  seed_mcp_herdr
+  local ask_out ask_id rep_out res_mcp res_cli
+  ask_out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask","arguments":{"to":"db","subject":"Check idx","body":"Verify index"}}}' \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$ask_out")"
+  ask_id=$(jq -r '.result.structuredContent.data.id' <<<"$ask_out")
+  [ -n "$ask_id" ] && [ "$ask_id" != "null" ] || fail "expected ask id from MCP ask"
+
+  rep_out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p2 \
+    "$PATMAT" reply "$ask_id" <<<'Index verified.')
+  assert_contains "$rep_out" "Delivered reply $ask_id"
+
+  res_mcp=$(printf '%s\n' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_result\",\"arguments\":{\"id\":\"$ask_id\",\"wait_seconds\":5}}}" \
+    | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp)
+  assert_eq "false" "$(jq -r '.result.isError' <<<"$res_mcp")"
+  assert_eq "answered" "$(jq -r '.result.structuredContent.data.answer' <<<"$res_mcp")"
+  assert_eq "unverified" "$(jq -r '.result.structuredContent.data.acceptance' <<<"$res_mcp")"
+  assert_eq "Index verified." "$(jq -r '.result.structuredContent.data.reply.body' <<<"$res_mcp")"
+
+  res_cli=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" result "$ask_id" --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$res_cli")"
+  assert_eq "Index verified." "$(jq -r '.data.reply.body' <<<"$res_cli")"
 }
 
 echo "Running MCP server tests..."
@@ -165,6 +221,7 @@ run_test "mcp_who_json_and_sigpipe_safety" test_mcp_who_json_and_sigpipe_safety
 run_test "mcp_argument_validation_and_injection_safety" test_mcp_argument_validation_and_injection_safety
 run_test "mcp_codex_thread_id_and_hc_spawn_block" test_mcp_codex_thread_id_and_hc_spawn_block
 run_test "mcp_log_file_and_version" test_mcp_log_file_and_version
+run_test "mcp_and_cli_result_query_and_wait" test_mcp_and_cli_result_query_and_wait
 
 printf 'MCP tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

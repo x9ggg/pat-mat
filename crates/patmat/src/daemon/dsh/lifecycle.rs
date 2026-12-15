@@ -1,0 +1,7801 @@
+//! Terminal-hosted `dsh-bridge` launcher and Daemon-side `DshManager` lifecycle controller
+//! (Issue #15; Codex rulings #83 Part 3 & #99).
+//!
+//! Architecture:
+//! 1. `patmat-rs dsh-bridge` runs INSIDE the real `herdr` pane or `hc` terminal. It owns ZERO
+//!    collaboration state, ZERO request records, and ZERO routing logic — it only couples the
+//!    real terminal's foreground process lifetime to `dsh --profile acp` and hands exclusive ACP
+//!    stdio control to the Daemon over a private `0600` Unix socket authenticated by kernel
+//!    `getpeereid` + `LOCAL_PEERPID` + a single-use random token.
+//! 2. `DshManager` (owned by `DaemonState`) verifies the real host terminal, wrapper PID + start
+//!    time, child `dsh` PID + start time, executable/profile, and ACP `sessionId`, mounts ONLY
+//!    ordinary `patmat-rs mcp` via ACP `session/new`, re-verifies bindings before every operation
+//!    and delivery, and tears down cleanly on close/exit/shutdown.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::{
+    DeliveryClassification, DeliveryState, ExecutionState, NotificationState,
+};
+use patmat_core::identity::{HostKind, Incarnation, is_shell_name};
+use patmat_core::ids::hex;
+use patmat_host::process::{
+    DELIVERY_TIMEOUT, INSPECT_TIMEOUT, MAX_HOST_SUBPROCESSES, SubprocessLimiter,
+    endpoint_generation, process_start_time_and_ppid, run_host_command,
+};
+use patmat_host::{DeliveryEvidence, Envelope, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_store::{InstanceRecord, SessionRecord};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::daemon::dsh::acp::{
+    AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot, AcpTurnOutcome,
+    select_deepseek_account_model_value, verify_selected_model_current_value,
+};
+use crate::daemon::dsh::auth;
+pub use crate::daemon::dsh::auth::{
+    BoundInstanceGrant, DshDeliveryAudit, KnownDshInstanceReservation, LaunchResourceState,
+    ObservedInstanceAudit, SelftestOp, SelftestRunBeginRequest, SelftestRunBeginResult,
+    SelftestRunRegistry, SelftestRunResourcesResult, VerifiedSelftestPeer,
+};
+use crate::daemon::dsh::binding::{
+    BindingKey, DshHostBinding, LiveHostProbe, build_ordinary_mcp_server_spec, normalize_endpoint,
+    parse_herdr_process_info, validate_dsh_launch_argv, verify_host_terminal_probe,
+    verify_process_binding,
+};
+use crate::daemon::state::DaemonState;
+use crate::sys::{now_utc_ms, random_16, verify_peer_credentials};
+
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, Default, Deserialize)]
+struct TestDshFaultConfig {
+    #[serde(default)]
+    attach_timeout_ms: Option<u64>,
+    #[serde(default)]
+    fail_stage: Option<String>,
+    #[serde(default)]
+    force_pane_input_attempt: bool,
+    #[serde(default)]
+    close_returns_false: bool,
+}
+
+#[cfg(feature = "test-support")]
+fn read_test_dsh_fault(state_dir: &Path) -> Option<TestDshFaultConfig> {
+    let p = state_dir.join("test_dsh_fault.json");
+    let raw = fs::read_to_string(p).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn test_fault_force_pane_input_attempt(state_dir: &Path) -> bool {
+    read_test_dsh_fault(state_dir).is_some_and(|c| c.force_pane_input_attempt)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn consume_test_fault_drop_ipc_after_publish(state_dir: &Path) -> bool {
+    let p = state_dir.join("test_dsh_fault.json");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return false;
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if val.get("drop_ipc_after_publish").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("drop_ipc_after_publish".into(), Value::Bool(false));
+    }
+    let _ = fs::write(&p, serde_json::to_string(&val).unwrap_or_default());
+    true
+}
+
+#[cfg(feature = "test-support")]
+fn effective_attach_accept_timeout(state: &DaemonState) -> Duration {
+    if state.paths.test_mode {
+        if let Some(ms) =
+            read_test_dsh_fault(&state.paths.state_dir).and_then(|c| c.attach_timeout_ms)
+        {
+            return Duration::from_millis(ms.clamp(25, 20_000));
+        }
+    }
+    ATTACH_ACCEPT_TIMEOUT
+}
+
+#[cfg(not(feature = "test-support"))]
+fn effective_attach_accept_timeout(_state: &DaemonState) -> Duration {
+    ATTACH_ACCEPT_TIMEOUT
+}
+
+#[cfg(feature = "test-support")]
+fn test_fault_fail_stage(state: &DaemonState, stage: &str) -> bool {
+    state.paths.test_mode
+        && read_test_dsh_fault(&state.paths.state_dir)
+            .and_then(|c| c.fail_stage)
+            .as_deref()
+            == Some(stage)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_fault_fail_stage(_state: &DaemonState, _stage: &str) -> bool {
+    false
+}
+
+#[cfg(feature = "test-support")]
+fn test_fault_close_returns_false(state: &DaemonState) -> bool {
+    state.paths.test_mode
+        && read_test_dsh_fault(&state.paths.state_dir).is_some_and(|c| c.close_returns_false)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_fault_close_returns_false(_state: &DaemonState) -> bool {
+    false
+}
+
+const ATTACH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
+const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
+const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
+const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HC_CORE_STATUS_BUDGET: Duration = Duration::from_secs(3);
+pub(crate) const HC_CORE_STATUS_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
+pub(crate) const HC_CORE_STATUS_MAX_ATTEMPTS: usize = 3;
+pub(crate) const HC_CORE_STATUS_RETRY_DELAY: Duration = Duration::from_millis(80);
+pub(crate) const HC_TERMINAL_PID_BACKFILL_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const HC_TERMINAL_PID_BACKFILL_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
+pub(crate) const HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS: usize = 4;
+pub(crate) const HC_TERMINAL_PID_BACKFILL_RETRY_DELAY: Duration = Duration::from_millis(50);
+const DEFAULT_REPLY_NOTIFY_QUEUE_CAP: usize = 32;
+const DEFAULT_REPLY_NOTIFY_TTL: Duration = Duration::from_secs(300);
+const WORKER_IDLE_GRACE: Duration = Duration::from_secs(2);
+const OFFICIAL_DEEPSEEK_ISSUER: &str = "https://platform.deepseek.com";
+const MAX_CREDENTIALS_FILE_BYTES: u64 = 256 * 1024;
+const MAX_CRED_PIPE_BYTES: usize = 4096;
+const CREDENTIAL_PIPE_CHILD_FD: i32 = 3;
+
+/// In-memory secret string that overwrites its buffer with zeros on drop and never prints its
+/// contents in `Debug` output (Codex ruling #184 §1.1).
+pub struct ZeroizingSecret(Vec<u8>);
+
+impl ZeroizingSecret {
+    pub fn from_string(s: String) -> Self {
+        ZeroizingSecret(s.into_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for ZeroizingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingSecret(<redacted>)")
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable pointer to a byte within the slice.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: Writing all 0x00 bytes keeps the buffer valid UTF-8 (NUL is valid UTF-8).
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes(bytes);
+    s.clear();
+}
+
+type PublishBoundSessionResult =
+    Result<(DshHostBinding, Option<Arc<ManagedDshSession>>), Box<(AcpClient, PatmatError)>>;
+
+/// Request to launch/attach a real host-bound `dsh --profile acp` instance under Daemon control.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DshLaunchRequest {
+    /// Authenticated selftest run ID (F3: required for `Method::Selftest` IPC calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Short-lived selftest run authorization token (F3: redacted in Debug, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    pub host: HostKind,
+    pub session_name: String,
+    pub endpoint: String,
+    pub host_generation: String,
+    /// Required for `herdr` (existing pane) and optional for `hc` (if absent, Daemon creates a
+    /// dedicated terminal via `hc run --bg` in this isolated core).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    pub full_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_label: Option<String>,
+    pub cwd: String,
+    /// Isolated `DSH_HOME` directory (MUST be temporary/isolated; NEVER `~/.dsh`).
+    pub dsh_home: String,
+    /// Optional isolated `HOME` directory passed to `dsh --profile acp` when running in
+    /// `"temporary_home"` isolation (MF-21; NEVER the user's real `$HOME`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_home: Option<String>,
+    /// Optional `patmat-rs` wrapper/executable path for mounting ordinary `mcp`
+    /// (accepted ONLY when `test_mode` is enabled; MF-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patmat_bin: Option<String>,
+    /// Optional authorized `DEEPSEEK_API_KEY` passed ONLY to this authorized `dsh` subprocess
+    /// in memory over the private authenticated Unix socket (ruling #99; never logged/persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_api_key: Option<String>,
+    /// Explicitly opt into read-only in-memory reuse of the local DeepSeek account grant
+    /// (`deepseek-account-platform/default` + optional `device`) via a dedicated Cordis
+    /// `CredentialProvider` inside the ephemeral ACP profile (Codex ruling #184 §1.1).
+    /// Ignored when `deepseek_api_key` is provided (API key always takes priority).
+    #[serde(default)]
+    pub use_existing_auth: bool,
+    /// Require explicit ACP `session/set_config_option` model selection to `deepseek-account`
+    /// (`deepseek-flash`, falling back only to `deepseek-v4-flash`; never Pro) before binding
+    /// (Codex ruling #184 §1.3). Automatically enforced when `use_existing_auth` is active.
+    #[serde(default)]
+    pub require_account_model: bool,
+    /// Optional local `.credentials.yaml` source override (accepted ONLY when `test_mode` is
+    /// enabled, for synthetic credential tests without ever touching `~/.dsh`!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_auth_source_override: Option<String>,
+    /// Optional `dsh` executable override (accepted ONLY when `test_mode` is enabled!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_bin_override: Option<String>,
+    /// Optional isolated XDG directories for isolated `hc` cores (selftest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_core_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_xdg_runtime_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_xdg_state_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_xdg_config_home: Option<String>,
+}
+
+impl fmt::Debug for DshLaunchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DshLaunchRequest")
+            .field("run_id", &self.run_id)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("host", &self.host)
+            .field("session_name", &self.session_name)
+            .field("endpoint", &self.endpoint)
+            .field("host_generation", &self.host_generation)
+            .field("pane_id", &self.pane_id)
+            .field("full_name", &self.full_name)
+            .field("short_label", &self.short_label)
+            .field("cwd", &self.cwd)
+            .field("dsh_home", &self.dsh_home)
+            .field("isolated_home", &self.isolated_home)
+            .field("patmat_bin", &self.patmat_bin)
+            .field(
+                "deepseek_api_key",
+                &self.deepseek_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("use_existing_auth", &self.use_existing_auth)
+            .field("require_account_model", &self.require_account_model)
+            .field(
+                "existing_auth_source_override",
+                &self.existing_auth_source_override,
+            )
+            .field("dsh_bin_override", &self.dsh_bin_override)
+            .field("hc_session", &self.hc_session)
+            .field("hc_core_id", &self.hc_core_id)
+            .finish()
+    }
+}
+
+/// Summary returned after attaching and binding a live `dsh --profile acp` instance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DshSessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub host: HostKind,
+    pub session_name: String,
+    pub endpoint: String,
+    pub host_generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
+    pub workspace_session_id: String,
+    pub pane_id: String,
+    pub full_name: String,
+    pub instance_id: String,
+    pub acp_session_id: String,
+    pub wrapper_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_start_us: Option<u64>,
+    pub dsh_pid: u32,
+    pub status: String,
+    pub executable: String,
+    pub mcp_mounted: bool,
+    pub mcp_child_verified: bool,
+    pub model_options_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    #[serde(default)]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub pane_input_writes: u64,
+    #[serde(default)]
+    pub forbidden_pane_input_attempts: u64,
+    pub agent_name: Option<String>,
+    pub agent_version: Option<String>,
+}
+
+/// One pending async reply notification queued for a busy bound `dsh` ACP session (#205 B1).
+#[derive(Clone, Debug)]
+struct QueuedDshReplyNotification {
+    ask_id: String,
+    expected_instance_id: String,
+    expected_incarnation: Incarnation,
+    expected_acp_session_id: String,
+    envelope: Envelope,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+struct ReplyQueueInner {
+    queue: VecDeque<QueuedDshReplyNotification>,
+    in_progress: bool,
+    worker_running: bool,
+    closed: bool,
+}
+
+/// Bounded per-session FIFO reply notification queue (#205 B1).
+pub struct DshReplyQueue {
+    inner: Mutex<ReplyQueueInner>,
+    cv: Condvar,
+}
+
+impl DshReplyQueue {
+    fn new() -> Self {
+        DshReplyQueue {
+            inner: Mutex::new(ReplyQueueInner {
+                queue: VecDeque::new(),
+                in_progress: false,
+                worker_running: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn notify_all(&self) {
+        let _g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    pub fn pending_count(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.len() + usize::from(g.in_progress)
+    }
+
+    fn is_empty_and_idle(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue.is_empty() && !g.in_progress
+    }
+
+    fn close_and_drain(&self) -> Vec<QueuedDshReplyNotification> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        let drained: Vec<QueuedDshReplyNotification> = g.queue.drain(..).collect();
+        self.cv.notify_all();
+        drained
+    }
+}
+
+/// Outcome of delivering or queueing a `dsh` reply notification (#205 B1).
+pub enum DshReplyNotifyResult {
+    Delivered {
+        brief: String,
+    },
+    Pending {
+        brief: String,
+    },
+    NotDelivered {
+        state: NotificationState,
+        detail: Option<String>,
+    },
+    AlreadyClaimed,
+}
+
+fn effective_reply_queue_limits(state: &DaemonState) -> (usize, Duration) {
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let cfg_path = state.paths.state_dir.join("test_dsh_notify_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let cap = v
+                    .get("queue_cap")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, 64))
+                    .unwrap_or(DEFAULT_REPLY_NOTIFY_QUEUE_CAP);
+                let ttl = v
+                    .get("ttl_ms")
+                    .and_then(Value::as_u64)
+                    .map(|ms| Duration::from_millis(ms.clamp(50, 300_000)))
+                    .unwrap_or(DEFAULT_REPLY_NOTIFY_TTL);
+                return (cap, ttl);
+            }
+        }
+    }
+    let _ = state;
+    (DEFAULT_REPLY_NOTIFY_QUEUE_CAP, DEFAULT_REPLY_NOTIFY_TTL)
+}
+
+/// One live Daemon-held `dsh --profile acp` session bound to a verified host terminal.
+pub struct ManagedDshSession {
+    pub binding: Mutex<DshHostBinding>,
+    pub acp: AcpClient,
+    pub closed_flag: AtomicBool,
+    pub reply_queue: Arc<DshReplyQueue>,
+    /// Optional isolated `hc` XDG overrides remembered so re-verification probes hit the same core.
+    pub hc_env: Vec<(String, String)>,
+    /// Authenticated selftest `run_id` that launched & owns this binding (F3 + F10a).
+    pub owner_run_id: Option<String>,
+    /// Verified `hc` core generation ID (for replacement-safe close checks, F10b).
+    pub core_id: Option<String>,
+}
+
+impl ManagedDshSession {
+    pub fn snapshot_binding(&self) -> DshHostBinding {
+        self.binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn snapshot_with_queue(&self) -> AcpTranscriptSnapshot {
+        let mut snap = self.acp.snapshot();
+        snap.pending_notifications = self.reply_queue.pending_count();
+        snap
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.closed_flag.load(Ordering::SeqCst) && self.acp.is_alive()
+    }
+
+    pub fn close_and_mark(&self) {
+        if self.closed_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.reply_queue.close_and_drain();
+        let b = self.snapshot_binding();
+        self.acp.close(&b.acp_session_id, ACP_CLOSE_TIMEOUT);
+    }
+
+    pub fn close_and_drain_notifications(&self, state: &DaemonState, reason: &str) {
+        let drained = self.reply_queue.close_and_drain();
+        if !drained.is_empty() {
+            let now = now_utc_ms();
+            let mut store = state.store();
+            for item in drained {
+                let _ = store.skip_notification(&item.ask_id, reason, now);
+            }
+        }
+        self.close_and_mark();
+    }
+}
+
+/// Outcome of verified `close_binding_checked` (F10b).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DshCloseOutcome {
+    pub closed: bool,
+    /// `"closed"` or `"already_gone"`.
+    pub status: String,
+    /// Explicitly true ONLY when the exact owned target was closed or verified gone.
+    pub target_gone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+}
+
+/// Daemon-wide registry of live host-bound `dsh --profile acp` instances, authenticated selftest
+/// run contexts (F3), per-run resource ownership (F10b), and real delivery audit (F10a).
+pub struct DshManager {
+    sessions: Mutex<HashMap<BindingKey, Arc<ManagedDshSession>>>,
+    next_transport_gen: AtomicU64,
+    /// Shared host subprocess concurrency limiter (Q1 cap 16; MF-17).
+    subprocess_limiter: Arc<SubprocessLimiter>,
+    /// In-memory authenticated selftest run contexts, per-run resources, and delivery audit.
+    runs: Mutex<SelftestRunRegistry>,
+}
+
+impl Default for DshManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DshManager {
+    pub fn new() -> Self {
+        Self::with_limiter(Arc::new(SubprocessLimiter::new(MAX_HOST_SUBPROCESSES)))
+    }
+
+    pub fn with_limiter(subprocess_limiter: Arc<SubprocessLimiter>) -> Self {
+        DshManager {
+            sessions: Mutex::new(HashMap::new()),
+            next_transport_gen: AtomicU64::new(1),
+            subprocess_limiter,
+            runs: Mutex::new(SelftestRunRegistry::default()),
+        }
+    }
+
+    pub fn delivery_audit_for_run(&self, run_id: &str) -> Option<DshDeliveryAudit> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audit_for_run(run_id)
+    }
+
+    pub fn is_known_dsh_instance(&self, instance_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_known_dsh_instance(instance_id)
+    }
+
+    pub fn record_forbidden_pane_input_attempt(
+        &self,
+        instance_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) {
+        let mut reg = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = reg.owner_run_for_target(instance_id, host, endpoint, pane_id);
+        reg.record_forbidden_pane_input_attempt(
+            owner.as_deref(),
+            host,
+            endpoint,
+            pane_id,
+            instance_id,
+        );
+    }
+
+    #[allow(dead_code)]
+    pub fn record_dsh_pane_input_write(
+        &self,
+        run_id: Option<&str>,
+        instance_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) {
+        let mut reg = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = run_id
+            .map(str::to_string)
+            .or_else(|| reg.owner_run_for_target(instance_id, host, endpoint, pane_id));
+        reg.record_dsh_pane_input_write(resolved.as_deref(), host, endpoint, pane_id, instance_id);
+    }
+
+    pub fn observed_audit_for(&self, run_id: Option<&str>) -> ObservedInstanceAudit {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observed_audit_for(run_id)
+    }
+
+    #[cfg(test)]
+    pub fn record_bound_instance_for_test(&self, run_id: &str, binding: &DshHostBinding) {
+        let reservation = KnownDshInstanceReservation::acquire(&self.runs, binding.host)
+            .expect("test known_dsh_instances capacity exhausted");
+        reservation.commit_bound_instance(Some(run_id), binding, None);
+    }
+
+    #[cfg(test)]
+    pub fn set_known_dsh_instances_cap_for_test(&self, cap: usize) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_known_dsh_instances_cap_for_test(cap);
+    }
+
+    #[cfg(test)]
+    pub fn known_dsh_instance_count(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known_dsh_instance_count()
+    }
+
+    #[cfg(test)]
+    pub fn pending_dsh_reservations(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_dsh_reservations()
+    }
+
+    #[cfg(test)]
+    pub fn known_dsh_instances_cap(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known_dsh_instances_cap()
+    }
+
+    #[cfg(test)]
+    pub fn tracked_run_count_for_test(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_run_count()
+    }
+
+    #[cfg(test)]
+    pub fn prune_inactive_runs_at_for_test(&self, state: &DaemonState, now_ms: i64) -> usize {
+        let grants = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .collect_inactive_run_bindings(now_ms);
+        self.evict_matching_grants(state, grants)
+    }
+
+    pub fn begin_selftest_run(
+        &self,
+        state: &DaemonState,
+        peer: VerifiedSelftestPeer,
+        req: SelftestRunBeginRequest,
+    ) -> Result<SelftestRunBeginResult, PatmatError> {
+        self.prune_inactive_runs(state);
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_run(state, peer, req)
+    }
+
+    pub fn authorize_selftest_op(
+        &self,
+        state: &DaemonState,
+        run_id: Option<&str>,
+        auth_token: Option<&str>,
+        peer: &VerifiedSelftestPeer,
+        op: SelftestOp,
+    ) -> Result<String, PatmatError> {
+        self.prune_inactive_runs(state);
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .authorize_op(run_id, auth_token, peer, op, now_utc_ms())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_selftest_resource(
+        &self,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        host_generation: &str,
+        core_id: Option<String>,
+        pane_id: &str,
+        kind: &str,
+    ) -> Result<(), PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_resource(
+                run_id,
+                host,
+                endpoint,
+                host_generation,
+                core_id,
+                pane_id,
+                kind,
+                now_utc_ms(),
+            )
+    }
+
+    pub fn run_resources(&self, run_id: &str) -> Option<SelftestRunResourcesResult> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resources_for_run(run_id)
+    }
+
+    pub fn require_owned_binding(
+        &self,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) -> Result<BoundInstanceGrant, PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .require_owned_binding(run_id, host, endpoint, pane_id)
+    }
+
+    pub fn require_owned_ordinary_pane(
+        &self,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) -> Result<(), PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .require_owned_ordinary_pane(run_id, host, endpoint, pane_id)
+    }
+
+    pub fn owned_binding_grants(&self, run_id: &str) -> Vec<BoundInstanceGrant> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owned_binding_grants(run_id)
+    }
+
+    pub fn verify_launch_scope_for_run(
+        &self,
+        run_id: &str,
+        req: &DshLaunchRequest,
+    ) -> Result<auth::VerifiedLaunchPaths, PatmatError> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verify_launch_scope(
+                run_id,
+                req.host,
+                &req.endpoint,
+                req.pane_id.as_deref(),
+                &req.cwd,
+                &req.dsh_home,
+                req.isolated_home.as_deref(),
+                req.use_existing_auth,
+                now_utc_ms(),
+            )
+    }
+
+    /// Revoke `run_id` and safely close any live `dsh` bindings still owned by that exact run.
+    pub fn revoke_selftest_run(&self, state: &DaemonState, run_id: &str) -> usize {
+        let grants = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_run(run_id);
+        self.evict_matching_grants(state, grants)
+    }
+
+    /// Prune expired selftest runs or runs whose coordinator process exited / changed identity,
+    /// closing any live `dsh` ACP bindings they still owned (never touching replacement sessions).
+    pub fn prune_inactive_runs(&self, state: &DaemonState) {
+        let grants = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .collect_inactive_run_bindings(now_utc_ms());
+        let _ = self.evict_matching_grants(state, grants);
+    }
+
+    fn evict_matching_grants(&self, state: &DaemonState, grants: Vec<BoundInstanceGrant>) -> usize {
+        let mut closed = 0usize;
+        for grant in grants {
+            if let Some(sess) = self.get_session(grant.host, &grant.endpoint, &grant.pane_id) {
+                let live = sess.snapshot_binding();
+                if grant.matches_binding(&live) {
+                    self.evict_session(state, &sess);
+                    closed += 1;
+                }
+            }
+        }
+        closed
+    }
+
+    #[allow(dead_code)]
+    pub fn subprocess_limiter(&self) -> &Arc<SubprocessLimiter> {
+        &self.subprocess_limiter
+    }
+
+    #[allow(dead_code)]
+    pub fn active_count(&self) -> usize {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().filter(|s| s.is_open()).count()
+    }
+
+    pub fn has_binding_for(&self, session: &WorkspaceSession, pane_id: &str) -> bool {
+        let key = BindingKey::new(session.host, &session.endpoint, pane_id);
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(&key)
+    }
+
+    pub fn get_session(
+        &self,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) -> Option<Arc<ManagedDshSession>> {
+        let key = BindingKey::new(host, endpoint, pane_id);
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned()
+    }
+
+    /// Snapshot all currently registered sessions (caller re-verifies live state without holding
+    /// the registry lock across host subprocesses).
+    pub fn list_for_session(&self, session: &WorkspaceSession) -> Vec<Arc<ManagedDshSession>> {
+        let norm_ep = normalize_endpoint(&session.endpoint);
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(k, _)| k.host == session.host && k.endpoint == norm_ep)
+            .map(|(_, v)| Arc::clone(v))
+            .collect()
+    }
+
+    pub fn list_all(&self) -> Vec<Arc<ManagedDshSession>> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().cloned().collect()
+    }
+
+    /// Evict a dead/stale session from the live registry and mark its SQLite instance ended.
+    pub fn evict_session(&self, state: &DaemonState, session: &Arc<ManagedDshSession>) {
+        let b = session.snapshot_binding();
+        session.close_and_drain_notifications(state, "acp_closed");
+        {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = map.get(&b.key()) {
+                if Arc::ptr_eq(cur, session) {
+                    map.remove(&b.key());
+                }
+            }
+        }
+        let store = state.store();
+        let _ = store.connection().execute(
+            "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2 AND ended_at IS NULL",
+            (now_utc_ms(), b.instance_id.as_str()),
+        );
+    }
+
+    /// Gracefully close all daemon-held ACP sessions on daemon shutdown (ruling #83 §8.6, #205 B1).
+    pub fn shutdown_all(&self, state: &DaemonState) {
+        let all: Vec<Arc<ManagedDshSession>> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for sess in all {
+            sess.close_and_drain_notifications(state, "daemon_stopping");
+        }
+    }
+
+    /// Re-verify a bound session against live kernel process identity, ACP stream liveness, AND
+    /// live host terminal state (ruling #83 §8.3: revalidate before every operation & delivery).
+    pub fn verify_live(
+        &self,
+        state: &DaemonState,
+        session: &Arc<ManagedDshSession>,
+    ) -> Result<DshHostBinding, PatmatError> {
+        if !session.is_open() {
+            self.evict_session(state, session);
+            return Err(
+                PatmatError::new(ErrorCode::StaleInstance, "dsh ACP session is closed")
+                    .with_stage("identity"),
+            );
+        }
+
+        let binding = session.snapshot_binding();
+        if let Err(err) = verify_process_binding(&binding) {
+            self.evict_session(state, session);
+            return Err(err);
+        }
+
+        let probe = match probe_host_terminal(
+            state,
+            binding.host,
+            &binding.endpoint,
+            &binding.host_generation,
+            &binding.pane_id,
+            &session.hc_env,
+            &self.subprocess_limiter,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.evict_session(state, session);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = verify_host_terminal_probe(&binding, &probe) {
+            self.evict_session(state, session);
+            return Err(err);
+        }
+
+        // Re-check ACP stream is still open after host probe.
+        if !session.is_open() {
+            self.evict_session(state, session);
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                "dsh ACP transport closed during verification",
+            )
+            .with_stage("identity")
+            .with_host(binding.host.as_str()));
+        }
+
+        Ok(binding)
+    }
+
+    /// Launch `dsh-bridge` inside a real `herdr` pane or `hc` terminal, accept and authenticate
+    /// the private Unix socket attach, verify process & host terminal bindings, run ACP
+    /// `initialize` + `session/new` mounting ONLY ordinary `patmat-rs mcp`, and register the live
+    /// instance in SQLite + `DshManager`.
+    pub fn launch_and_bind(
+        &self,
+        state: &DaemonState,
+        req: DshLaunchRequest,
+    ) -> Result<DshSessionSummary, PatmatError> {
+        // 1. Validate isolated DSH_HOME & cwd (NEVER touch user's `~/.dsh`, ruling #99).
+        let cwd_path = Path::new(&req.cwd);
+        if !cwd_path.is_absolute() || !cwd_path.is_dir() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "dsh cwd must be an existing absolute directory: {}",
+                    req.cwd
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        let dsh_home_path = Path::new(&req.dsh_home);
+        if !dsh_home_path.is_absolute() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "dsh_home must be an absolute isolated path: {}",
+                    req.dsh_home
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        if let Some(home) = state.exec_env.home.as_deref() {
+            let user_dsh = Path::new(home).join(".dsh");
+            let norm_req = normalize_endpoint(&req.dsh_home);
+            let norm_user = normalize_endpoint(&user_dsh.to_string_lossy());
+            if norm_req == norm_user || norm_req.starts_with(&format!("{norm_user}/")) {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "refused to use user ~/.dsh as DSH_HOME; isolated temporary DSH_HOME is required",
+                )
+                .with_stage("dsh")
+                .with_host(req.host.as_str()));
+            }
+        }
+        ensure_private_non_symlink_dir(dsh_home_path, "dsh_home", req.host, state.paths.uid)?;
+
+        // Validate optional isolated `HOME` (MF-21: must be absolute and never the user's real `$HOME`).
+        // Always ensure a dedicated isolated HOME exists so `dsh` never inherits the user's real HOME.
+        let isolated_home = if let Some(ref raw_home) = req.isolated_home {
+            let hp = Path::new(raw_home);
+            if !hp.is_absolute() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("isolated_home must be an absolute path: {raw_home}"),
+                )
+                .with_stage("dsh")
+                .with_host(req.host.as_str()));
+            }
+            if let Some(real_home) = state.exec_env.home.as_deref() {
+                if normalize_endpoint(raw_home) == normalize_endpoint(real_home) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "isolated_home must not equal the user's real HOME directory",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+            }
+            ensure_private_non_symlink_dir(hp, "isolated_home", req.host, state.paths.uid)?;
+            raw_home.clone()
+        } else {
+            let fallback_home = dsh_home_path.join("isolated_home");
+            ensure_private_non_symlink_dir(
+                &fallback_home,
+                "isolated_home",
+                req.host,
+                state.paths.uid,
+            )?;
+            fallback_home.to_string_lossy().into_owned()
+        };
+
+        // Reject `existing_auth_source_override` outside `test_mode` (MF-01 / ruling #184 §1.1).
+        let existing_auth_source_override = match req
+            .existing_auth_source_override
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => {
+                if !state.paths.test_mode {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "existing_auth_source_override IPC override is forbidden outside test_mode",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+                Some(p.to_string())
+            }
+            None => None,
+        };
+
+        // MF-01 / Q4: NEVER accept arbitrary `patmat_bin` from IPC in production (`!test_mode`).
+        let patmat_bin = match req.patmat_bin.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => {
+                if !state.paths.test_mode {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "patmat_bin IPC override is forbidden outside test_mode",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+                PathBuf::from(p)
+            }
+            None => std::env::current_exe().map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::BinaryMissing,
+                    format!("cannot resolve patmat-rs executable: {e}"),
+                )
+                .with_stage("dsh")
+            })?,
+        };
+        if !patmat_bin.is_absolute() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("patmat_bin must be absolute: {}", patmat_bin.display()),
+            )
+            .with_stage("dsh"));
+        }
+
+        // Resolve `dsh` executable (reject override outside `test_mode`; Q4 / MF-01).
+        let dsh_override = match req.dsh_bin_override.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => {
+                if !state.paths.test_mode {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "dsh_bin_override IPC override is forbidden outside test_mode",
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+                Some(p.to_string())
+            }
+            None => None,
+        };
+        let resolved_dsh = match dsh_override.as_deref() {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                validate_dsh_launch_argv(&pb, "acp")?;
+                pb
+            }
+            None => resolve_dsh_binary(&state.exec_env.path)?,
+        };
+        validate_dsh_launch_argv(&resolved_dsh, "acp")?;
+
+        let current_exe = std::env::current_exe().map_err(|e| {
+            PatmatError::new(
+                ErrorCode::BinaryMissing,
+                format!("cannot resolve current patmat-rs binary: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+
+        let herdr_pane = if req.host == HostKind::Herdr {
+            Some(req.pane_id.clone().ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "herdr dsh launch requires an existing real pane_id",
+                )
+                .with_stage("dsh")
+                .with_host("herdr")
+            })?)
+        } else {
+            None
+        };
+        let validated_explicit_hc_core_id = if req.host == HostKind::Hc {
+            match req.hc_core_id.as_deref() {
+                Some(raw) => Some(
+                    valid_hc_core_id(Some(raw))
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            PatmatError::new(
+                                ErrorCode::IdentityUnverified,
+                                format!(
+                                    "refused hc dsh launch: invalid or unknown expected hc_core_id ({raw:?})"
+                                ),
+                            )
+                            .with_stage("dsh")
+                            .with_host("hc")
+                        })?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // S4: Atomically reserve a slot in `SelftestRunRegistry::known_dsh_instances` AFTER
+        // parameter & authorization validation and BEFORE credential provisioning, attach-socket
+        // creation, or ANY daemon-initiated host command/launch. The registry mutex is released
+        // immediately on return from `acquire` and NEVER held across host commands, attach, ACP
+        // handshake, or SQLite access; any mid-launch error automatically drops this RAII guard
+        // and restores capacity.
+        let capacity_reservation = KnownDshInstanceReservation::acquire(&self.runs, req.host)?;
+
+        // Resolve authentication mode (Codex ruling #184 §1.1 & §1.2):
+        // - `DEEPSEEK_API_KEY` ALWAYS takes priority (never silently fall back to existing auth!).
+        // - `use_existing_auth` extracts ONLY `deepseek-account-platform/default` (+ optional
+        //   `device`) into memory and provisions the zero-secret read-only Cordis
+        //   `CredentialProvider` inside `$DSH_HOME/profiles/acp/`.
+        // - Otherwise runs with zero credentials.
+        let api_key_opt = req
+            .deepseek_api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let (auth_mode, mut account_credentials_secret, enforce_account_model) =
+            if api_key_opt.is_some() {
+                ("api_key".to_string(), None, req.require_account_model)
+            } else if req.use_existing_auth {
+                let secret = extract_readonly_account_credentials(
+                    state.exec_env.home.as_deref(),
+                    existing_auth_source_override.as_deref(),
+                    state.paths.uid,
+                )
+                .map_err(|e| e.with_host(req.host.as_str()))?;
+                provision_readonly_credential_profile(dsh_home_path)
+                    .map_err(|e| e.with_host(req.host.as_str()))?;
+                ("existing_account_readonly".to_string(), Some(secret), true)
+            } else {
+                (
+                    "zero_credential".to_string(),
+                    None,
+                    req.require_account_model,
+                )
+            };
+
+        let mut hc_env: Vec<(String, String)> = Vec::new();
+        if let Some(ref s) = req.hc_session {
+            hc_env.push(("HC_SESSION".into(), s.clone()));
+        }
+        if let Some(ref s) = req.hc_xdg_runtime_dir {
+            hc_env.push(("XDG_RUNTIME_DIR".into(), s.clone()));
+        }
+        if let Some(ref s) = req.hc_xdg_state_home {
+            hc_env.push(("XDG_STATE_HOME".into(), s.clone()));
+        }
+        if let Some(ref s) = req.hc_xdg_config_home {
+            hc_env.push(("XDG_CONFIG_HOME".into(), s.clone()));
+        }
+
+        // 2. Create private `0600` attach Unix listener socket + one-shot `0600` token file.
+        let tag = hex(&random_16()[..4]);
+        let attach_sock = state.paths.runtime_dir.join(format!("da-{tag}.sock"));
+        let token_file = state.paths.runtime_dir.join(format!("dt-{tag}.tok"));
+        let attach_token = hex(&random_16());
+
+        let _ = fs::remove_file(&attach_sock);
+        let listener = UnixListener::bind(&attach_sock).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!(
+                    "failed to bind attach socket {}: {e}",
+                    attach_sock.display()
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str())
+        })?;
+        let _ = fs::set_permissions(&attach_sock, fs::Permissions::from_mode(0o600));
+        let _ = listener.set_nonblocking(true);
+
+        // Guard ensures ephemeral attach socket & token file are ALWAYS removed on return.
+        struct EphemeralCleanup(PathBuf, PathBuf);
+        impl Drop for EphemeralCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+                let _ = fs::remove_file(&self.1);
+            }
+        }
+        let _cleanup = EphemeralCleanup(attach_sock.clone(), token_file.clone());
+
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&token_file)
+                .map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::IpcError,
+                        format!("failed to create token file {}: {e}", token_file.display()),
+                    )
+                    .with_stage("dsh")
+                })?;
+            f.write_all(attach_token.as_bytes()).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed writing token file: {e}"),
+                )
+                .with_stage("dsh")
+            })?;
+        }
+
+        // 3. Launch `patmat-rs dsh-bridge` inside the real host terminal!
+
+        /// Ephemeral resource guard created IMMEDIATELY when `hc run --bg` succeeds (F10b).
+        /// Verifies core generation + terminal + process instance before closing on any mid-launch
+        /// failure, and hands off ownership explicitly ONLY after binding publish succeeds.
+        struct HcTerminalLaunchGuard<'a> {
+            state: &'a DaemonState,
+            manager: &'a DshManager,
+            run_id: Option<String>,
+            endpoint: String,
+            host_generation: String,
+            expected_core_id: Option<String>,
+            pane_id: String,
+            hc_env: Vec<(String, String)>,
+            expected_processes: Vec<(u32, Option<u64>)>,
+            disarmed: bool,
+        }
+
+        impl HcTerminalLaunchGuard<'_> {
+            fn record_process(&mut self, pid: u32, start_us: Option<u64>) {
+                if pid == 0 {
+                    return;
+                }
+                if let Some(existing) = self.expected_processes.iter_mut().find(|(p, _)| *p == pid)
+                {
+                    if existing.1.is_none() && start_us.is_some() {
+                        existing.1 = start_us;
+                    }
+                } else {
+                    self.expected_processes.push((pid, start_us));
+                }
+            }
+
+            fn handoff_to_binding(&mut self) {
+                self.disarmed = true;
+            }
+        }
+
+        impl Drop for HcTerminalLaunchGuard<'_> {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                let res = cleanup_unhanded_hc_terminal(
+                    self.state,
+                    &self.endpoint,
+                    &self.host_generation,
+                    self.expected_core_id.as_deref(),
+                    &self.pane_id,
+                    &self.hc_env,
+                    &self.expected_processes,
+                    &self.manager.subprocess_limiter,
+                );
+                if let Some(ref rid) = self.run_id {
+                    let mut reg = self.manager.runs.lock().unwrap_or_else(|e| e.into_inner());
+                    match res {
+                        Ok(()) => reg.mark_launch_terminal_cleanup(
+                            rid,
+                            HostKind::Hc,
+                            &self.endpoint,
+                            &self.pane_id,
+                            true,
+                            None,
+                        ),
+                        Err(err) => reg.mark_launch_terminal_cleanup(
+                            rid,
+                            HostKind::Hc,
+                            &self.endpoint,
+                            &self.pane_id,
+                            false,
+                            Some(err),
+                        ),
+                    }
+                }
+            }
+        }
+
+        let owner_run_id = req.run_id.clone();
+        let mut resolved_core_id: Option<String> = None;
+        let mut hc_guard: Option<HcTerminalLaunchGuard<'_>> = None;
+
+        let pane_id = match req.host {
+            HostKind::Herdr => {
+                let pane = herdr_pane.expect("validated herdr pane_id before reservation");
+                launch_bridge_in_herdr_pane(
+                    state,
+                    &req.endpoint,
+                    &pane,
+                    &current_exe,
+                    &attach_sock,
+                    &token_file,
+                    &req.cwd,
+                    dsh_override.as_deref(),
+                    &self.subprocess_limiter,
+                )?;
+                if let Some(ref rid) = owner_run_id {
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_launching_terminal(
+                            rid,
+                            HostKind::Herdr,
+                            &req.endpoint,
+                            &req.host_generation,
+                            None,
+                            &pane,
+                            "herdr_pane",
+                            None,
+                            None,
+                        );
+                }
+                pane
+            }
+            HostKind::Hc => {
+                // S2 + P5: Obtain a trustworthy expected core ID AND verify socket incarnation
+                // BEFORE creating an `hc` terminal (reject missing or `"unknown"` sentinel).
+                if let Some(sock_fail) =
+                    verify_socket_incarnation(&req.endpoint, Some(&req.host_generation))
+                {
+                    return Err(PatmatError::new(
+                        if sock_fail.observation == HcCoreObservation::Replaced {
+                            ErrorCode::StaleInstance
+                        } else {
+                            ErrorCode::IdentityUnverified
+                        },
+                        format!(
+                            "refused hc dsh launch before terminal creation: {}",
+                            sock_fail
+                                .detail
+                                .unwrap_or_else(|| "unable to verify hc socket incarnation".into())
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host("hc"));
+                }
+                let verified_expected_core = match validated_explicit_hc_core_id {
+                    Some(core_id) => core_id,
+                    None => probe_hc_core_id_fresh(
+                        state,
+                        &req.endpoint,
+                        Some(&req.host_generation),
+                        &hc_env,
+                        &self.subprocess_limiter,
+                    )?,
+                };
+                resolved_core_id = Some(verified_expected_core.clone());
+
+                let launched = launch_bridge_in_hc_terminal(
+                    state,
+                    &req.endpoint,
+                    &req.host_generation,
+                    &verified_expected_core,
+                    req.pane_id.as_deref(),
+                    &req.full_name,
+                    &req.cwd,
+                    &current_exe,
+                    &attach_sock,
+                    &token_file,
+                    dsh_override.as_deref(),
+                    &hc_env,
+                    &self.subprocess_limiter,
+                )?;
+                let terminal_start_us = launched.terminal_start_us;
+                // F10b: Immediately register terminal ownership under `run_id` AND arm the
+                // ephemeral `HcTerminalLaunchGuard` before attach/handshake can fail or drop!
+                if let Some(ref rid) = owner_run_id {
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .register_launching_terminal(
+                            rid,
+                            HostKind::Hc,
+                            &req.endpoint,
+                            &req.host_generation,
+                            resolved_core_id.clone(),
+                            &launched.pane_id,
+                            "hc_terminal",
+                            launched.terminal_pid,
+                            terminal_start_us,
+                        );
+                }
+                let mut guard = HcTerminalLaunchGuard {
+                    state,
+                    manager: self,
+                    run_id: owner_run_id.clone(),
+                    endpoint: req.endpoint.clone(),
+                    host_generation: req.host_generation.clone(),
+                    expected_core_id: resolved_core_id.clone(),
+                    pane_id: launched.pane_id.clone(),
+                    hc_env: hc_env.clone(),
+                    expected_processes: Vec::new(),
+                    disarmed: false,
+                };
+                if let Some(tpid) = launched.terminal_pid {
+                    guard.record_process(tpid, terminal_start_us);
+                }
+                hc_guard = Some(guard);
+                launched.pane_id
+            }
+        };
+
+        // 4. Accept connection from terminal-hosted `dsh-bridge` and authenticate via kernel creds + token.
+        let attach_timeout = effective_attach_accept_timeout(state);
+        let accept_deadline = Instant::now() + attach_timeout;
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= accept_deadline {
+                        return Err(PatmatError::new(
+                            ErrorCode::WaitTimeout,
+                            format!(
+                                "dsh-bridge in {} ({}) did not connect within {}ms",
+                                req.host.as_str(),
+                                pane_id,
+                                attach_timeout.as_millis()
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(req.host.as_str()));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::IpcError,
+                        format!("attach socket accept failed: {e}"),
+                    )
+                    .with_stage("dsh")
+                    .with_host(req.host.as_str()));
+                }
+            }
+        };
+        drop(listener);
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+        let peer = verify_peer_credentials(&stream, state.paths.uid)?;
+        let Some(wrapper_pid) = peer.pid else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "cannot verify kernel peer PID of dsh-bridge",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        };
+        let Some((wrapper_start_us, _)) = process_start_time_and_ppid(wrapper_pid as i32) else {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("cannot inspect dsh-bridge process {wrapper_pid}"),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        };
+        if let Some(ref mut guard) = hc_guard {
+            guard.record_process(wrapper_pid, Some(wrapper_start_us));
+        }
+        if let Some(ref rid) = owner_run_id {
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_launching_terminal_pids(
+                    rid,
+                    req.host,
+                    &req.endpoint,
+                    &pane_id,
+                    Some(wrapper_pid),
+                    Some(wrapper_start_us),
+                    None,
+                    None,
+                );
+        }
+        if test_fault_fail_stage(state, "handshake") {
+            return Err(PatmatError::new(
+                ErrorCode::IpcError,
+                "injected test fault: dsh-bridge handshake failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| {
+            PatmatError::new(ErrorCode::IpcError, format!("stream clone failed: {e}"))
+                .with_stage("dsh")
+        })?);
+        let mut writer = BufWriter::new(stream.try_clone().map_err(|e| {
+            PatmatError::new(ErrorCode::IpcError, format!("stream clone failed: {e}"))
+                .with_stage("dsh")
+        })?);
+
+        // Step 4a: Read bridge hello `{ token, wrapper_pid }`.
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge hello read failed: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+        let hello_val: Value = serde_json::from_str(hello_line.trim()).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("dsh-bridge sent malformed hello: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+        let got_token = hello_val.get("token").and_then(Value::as_str).unwrap_or("");
+        if got_token != attach_token {
+            let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"invalid_token\"}}");
+            let _ = writer.flush();
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "dsh-bridge attach token mismatch",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        let claimed_wpid = hello_val.get("wrapper_pid").and_then(Value::as_u64);
+        if claimed_wpid != Some(wrapper_pid as u64) {
+            let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"pid_mismatch\"}}");
+            let _ = writer.flush();
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "dsh-bridge claimed pid {claimed_wpid:?} does not match kernel peer pid {wrapper_pid}"
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+
+        // Step 4b: Send launch parameters over the authenticated in-memory socket (never written to disk!).
+        let test_env_map: serde_json::Map<String, Value> = if state.paths.test_mode {
+            let mut m = serde_json::Map::new();
+            for key in [
+                "FAKE_ACP_LOG",
+                "FAKE_ACP_MODE",
+                "FAKE_ACP_HOLD_MS",
+                "FAKE_FORGED_TOKEN",
+                "FAKE_ACP_CONFIG_OPTIONS",
+                "FAKE_ACP_SET_CONFIG_MODE",
+                "MOCK_STATE",
+                "PATMAT_TEST_MODE",
+                "PATMAT_STATE_DIR",
+                "PATMAT_SOCKET",
+            ] {
+                if let Ok(v) = std::env::var(key) {
+                    if !v.is_empty() {
+                        m.insert(key.to_string(), Value::String(v));
+                    }
+                }
+            }
+            m
+        } else {
+            serde_json::Map::new()
+        };
+        let launch_ack = json!({
+            "ok": true,
+            "dsh_bin": resolved_dsh.to_string_lossy(),
+            "dsh_home": req.dsh_home,
+            "isolated_home": isolated_home,
+            "path": state.exec_env.path,
+            "deepseek_api_key": api_key_opt,
+            "account_credentials_json": account_credentials_secret.as_ref().map(ZeroizingSecret::as_str),
+            "test_env": test_env_map,
+        });
+        let mut ack_bytes = serde_json::to_vec(&launch_ack).unwrap_or_default();
+        // Drop daemon-side secret immediately after serializing to the private socket buffer.
+        drop(account_credentials_secret.take());
+        let write_res = writer
+            .write_all(&ack_bytes)
+            .and_then(|_| writer.write_all(b"\n"))
+            .and_then(|_| writer.flush());
+        zeroize_bytes(&mut ack_bytes);
+        write_res.map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge ack write failed: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+
+        // Step 4c: Read spawned `dsh` child info `{ dsh_pid, executable, profile }`.
+        let mut child_line = String::new();
+        reader.read_line(&mut child_line).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge child info read failed: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+        let child_val: Value = serde_json::from_str(child_line.trim()).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("dsh-bridge sent malformed child info: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+        if let Some(err_msg) = child_val.get("error").and_then(Value::as_str) {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("dsh-bridge failed to spawn dsh: {err_msg}"),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        let dsh_pid = child_val
+            .get("dsh_pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0 && p <= u32::MAX as u64)
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    "dsh-bridge response missing valid dsh_pid",
+                )
+                .with_stage("dsh")
+            })? as u32;
+        let child_profile = child_val
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if child_profile != "acp" {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("dsh-bridge reported non-acp profile {child_profile:?}"),
+            )
+            .with_stage("dsh"));
+        }
+
+        // Verify kernel parent-child relationship (`dsh_ppid == wrapper_pid`).
+        let Some((dsh_start_us, dsh_ppid)) = process_start_time_and_ppid(dsh_pid as i32) else {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!("spawned dsh pid {dsh_pid} exited before binding"),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        };
+        if dsh_ppid != wrapper_pid as i32 {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("dsh pid {dsh_pid} (ppid {dsh_ppid}) is not a direct child of wrapper {wrapper_pid}"),
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        if let Some(ref mut guard) = hc_guard {
+            guard.record_process(dsh_pid, Some(dsh_start_us));
+        }
+        if let Some(ref rid) = owner_run_id {
+            self.runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_launching_terminal_pids(
+                    rid,
+                    req.host,
+                    &req.endpoint,
+                    &pane_id,
+                    Some(wrapper_pid),
+                    Some(wrapper_start_us),
+                    Some(dsh_pid),
+                    Some(dsh_start_us),
+                );
+        }
+
+        // Step 4d: Independently verify the real host terminal owns `wrapper_pid` / `dsh_pid`!
+        let probe = probe_host_terminal_with_retry(
+            state,
+            req.host,
+            &req.endpoint,
+            &req.host_generation,
+            &pane_id,
+            &hc_env,
+            wrapper_pid,
+            dsh_pid,
+            &self.subprocess_limiter,
+        )?;
+
+        let transport_gen = self.next_transport_gen.fetch_add(1, Ordering::SeqCst);
+        let preliminary_binding = DshHostBinding {
+            host: req.host,
+            endpoint: normalize_endpoint(&req.endpoint),
+            host_generation: req.host_generation.clone(),
+            session_name: req.session_name.clone(),
+            workspace_session_id: String::new(),
+            pane_id: pane_id.clone(),
+            full_name: req.full_name.clone(),
+            short_label: req.short_label.clone(),
+            role: None,
+            doing: None,
+            cwd: req.cwd.clone(),
+            wrapper_pid,
+            wrapper_start_us,
+            dsh_pid,
+            dsh_start_us,
+            executable: resolved_dsh.to_string_lossy().into_owned(),
+            profile: "acp".to_string(),
+            transport_gen,
+            acp_session_id: String::new(),
+            instance_id: String::new(),
+            incarnation: DshHostBinding::make_incarnation(transport_gen, "", dsh_pid, dsh_start_us),
+        };
+        verify_host_terminal_probe(&preliminary_binding, &probe)?;
+
+        // Signal bridge to enter raw ACP NDJSON stdio relay mode.
+        writer
+            .write_all(b"{\"bound\":true}\n")
+            .and_then(|_| writer.flush())
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed sending bound ack to dsh-bridge: {e}"),
+                )
+                .with_stage("dsh")
+            })?;
+
+        // Clear timeouts before handing the reader (preserving any buffered bytes!) and stream
+        // to the long-lived ACP client! Wrap the writer side so dropping it on `AcpClient::close`
+        // issues `shutdown(Shutdown::Both)` to deliver immediate EOF to `dsh-bridge` even while
+        // the reader thread still holds a cloned FD of the same Unix socket.
+        struct ShutdownOnDropUnixStream(UnixStream);
+        impl Write for ShutdownOnDropUnixStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        impl Drop for ShutdownOnDropUnixStream {
+            fn drop(&mut self) {
+                let _ = self.0.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        let _ = reader.get_ref().set_read_timeout(None);
+        drop(writer);
+        let acp = AcpClient::start(Box::new(reader), Box::new(ShutdownOnDropUnixStream(stream)));
+
+        // 5. Complete ACP `initialize` and `session/new` mounting ONLY ordinary `patmat-rs mcp`.
+        if test_fault_fail_stage(state, "acp_initialize") {
+            acp.close("", ACP_CLOSE_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "injected test fault: ACP initialize failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        let init_res = match acp.initialize(ACP_INIT_TIMEOUT) {
+            Ok(r) => r,
+            Err(e) => {
+                acp.close("", ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(req.host.as_str()));
+            }
+        };
+
+        let mut extra_test_env: Vec<(String, String)> = Vec::new();
+        if state.paths.test_mode {
+            extra_test_env.push(("PATMAT_TEST_MODE".into(), "1".into()));
+            extra_test_env.push((
+                "PATMAT_STATE_DIR".into(),
+                state.paths.state_dir.to_string_lossy().into_owned(),
+            ));
+            extra_test_env.push((
+                "PATMAT_SOCKET".into(),
+                state.paths.socket_path.to_string_lossy().into_owned(),
+            ));
+            if let Some(ref ms) = state.exec_env.mock_state {
+                extra_test_env.push(("MOCK_STATE".into(), ms.clone()));
+            }
+            extra_test_env.push(("PATH".into(), state.exec_env.path.clone()));
+        }
+
+        let mcp_spec = build_ordinary_mcp_server_spec(
+            &patmat_bin,
+            req.host,
+            &preliminary_binding.endpoint,
+            &pane_id,
+            &extra_test_env,
+        )?;
+        if test_fault_fail_stage(state, "acp_session_new") {
+            acp.close("", ACP_CLOSE_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "injected test fault: ACP session/new failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        let session_res = match acp.new_session(&req.cwd, vec![mcp_spec], ACP_SESSION_NEW_TIMEOUT) {
+            Ok(r) => r,
+            Err(e) => {
+                acp.close("", ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(req.host.as_str()));
+            }
+        };
+
+        // Step 5b (Codex ruling #184 §1.3): On the account path (or whenever explicitly requested),
+        // parse grouped `configOptions` (`id="model"`, `group="deepseek-account"`), select
+        // `deepseek-flash` (fallback `deepseek-v4-flash`; NEVER Pro), call `set_config_option()`,
+        // and strictly verify returned `currentValue` BEFORE publishing the binding!
+        let selected_model = if enforce_account_model {
+            let chosen = match select_deepseek_account_model_value(&session_res.config_options) {
+                Ok(v) => v,
+                Err(e) => {
+                    acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                    return Err(e.with_host(req.host.as_str()));
+                }
+            };
+            let set_resp = match acp.set_config_option(
+                &session_res.session_id,
+                "model",
+                &chosen,
+                ACP_SESSION_NEW_TIMEOUT,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                    return Err(e.with_host(req.host.as_str()));
+                }
+            };
+            if let Err(e) = verify_selected_model_current_value(&set_resp, &chosen) {
+                acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(req.host.as_str()));
+            }
+            Some(chosen)
+        } else {
+            None
+        };
+
+        // Check whether a real `patmat-rs mcp` child process is running under `dsh_pid`.
+        let mcp_child_verified = has_live_child_process(dsh_pid);
+
+        // 6. Reconcile workspace session & instance in SQLite AND publish into `self.sessions`
+        //    atomically under `session_reconcile_lock` (MF-10 / rulings Q11; lock hierarchy:
+        //    `session_reconcile_lock -> state.store() / self.sessions`, NO ACP call held).
+        if test_fault_fail_stage(state, "publish_binding") {
+            acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+            return Err(PatmatError::new(
+                ErrorCode::InternalError,
+                "injected test fault: binding publish failure",
+            )
+            .with_stage("dsh")
+            .with_host(req.host.as_str()));
+        }
+        let incarnation = DshHostBinding::make_incarnation(
+            transport_gen,
+            &session_res.session_id,
+            dsh_pid,
+            dsh_start_us,
+        );
+        let status_str = acp.status().roster_status().to_string();
+        let (final_binding, old) = match self.publish_bound_session_locked(
+            state,
+            preliminary_binding,
+            session_res.session_id.clone(),
+            incarnation,
+            acp,
+            hc_env,
+            owner_run_id.clone(),
+            resolved_core_id.clone(),
+            capacity_reservation,
+        ) {
+            Ok(v) => v,
+            Err(boxed) => {
+                let (acp, err) = *boxed;
+                acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                return Err(err);
+            }
+        };
+        // F10b: Binding publish succeeded (and `capacity_reservation` was atomically converted
+        // into a permanent historical `dsh` ID + run ownership record inside
+        // `publish_bound_session_locked`) — explicitly hand off terminal cleanup responsibility
+        // from the ephemeral launch guard to the published run/binding registry!
+        if let Some(ref mut guard) = hc_guard {
+            guard.handoff_to_binding();
+        }
+        if let Some(prev) = old {
+            prev.close_and_drain_notifications(state, "instance_replaced");
+        }
+
+        let obs = self.observed_audit_for(owner_run_id.as_deref());
+        let summary = DshSessionSummary {
+            run_id: owner_run_id,
+            host: final_binding.host,
+            session_name: final_binding.session_name.clone(),
+            endpoint: final_binding.endpoint.clone(),
+            host_generation: final_binding.host_generation.clone(),
+            core_id: resolved_core_id,
+            workspace_session_id: final_binding.workspace_session_id.clone(),
+            pane_id: final_binding.pane_id.clone(),
+            full_name: final_binding.full_name.clone(),
+            instance_id: final_binding.instance_id.clone(),
+            acp_session_id: final_binding.acp_session_id.clone(),
+            wrapper_pid,
+            wrapper_start_us: Some(wrapper_start_us),
+            dsh_pid,
+            status: status_str,
+            executable: final_binding.executable.clone(),
+            mcp_mounted: true,
+            mcp_child_verified,
+            model_options_count: session_res.config_options.len(),
+            selected_model,
+            auth_mode,
+            pane_input_writes: obs.pane_input_writes,
+            forbidden_pane_input_attempts: obs.forbidden_pane_input_attempts,
+            agent_name: init_res.agent_name,
+            agent_version: init_res.agent_version,
+        };
+
+        Ok(summary)
+    }
+
+    /// Atomically reconcile the newly bound `dsh` instance in SQLite, insert it into
+    /// `self.sessions`, and convert `capacity_reservation` into a permanent historical `dsh` ID
+    /// (plus run ownership record) while holding `state.session_reconcile_lock(&ws)`
+    /// (MF-10 / rulings Q11 / S4). Lock hierarchy: `session_reconcile_lock` -> (`state.store()`,
+    /// released) -> (`self.sessions`, released) -> (`self.runs`, released). Returns any replaced
+    /// previous session so the caller closes it AFTER releasing the lock.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_bound_session_locked(
+        &self,
+        state: &DaemonState,
+        mut binding: DshHostBinding,
+        acp_session_id: String,
+        incarnation: Incarnation,
+        acp: AcpClient,
+        hc_env: Vec<(String, String)>,
+        owner_run_id: Option<String>,
+        core_id: Option<String>,
+        capacity_reservation: KnownDshInstanceReservation<'_>,
+    ) -> PublishBoundSessionResult {
+        let ws = WorkspaceSession {
+            host: binding.host,
+            session_name: binding.session_name.clone(),
+            endpoint: binding.endpoint.clone(),
+            host_generation: binding.host_generation.clone(),
+        };
+        let sess_lock = state.session_reconcile_lock(&ws);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let now = now_utc_ms();
+        // Keep `state.store()` strictly scoped so it is ALWAYS released BEFORE any error return
+        // (and therefore BEFORE `capacity_reservation`'s Drop acquires `self.runs`).
+        let db_res: Result<(String, String), PatmatError> = {
+            let mut store = state.store();
+            match store.upsert_workspace_session(
+                binding.host,
+                &binding.session_name,
+                &binding.endpoint,
+                &binding.host_generation,
+                now,
+                random_16,
+            ) {
+                Ok(sess_rec) => store
+                    .reconcile_instance(
+                        &sess_rec.session_id,
+                        &binding.pane_id,
+                        "dsh",
+                        &incarnation,
+                        Some(&binding.full_name),
+                        now,
+                        random_16,
+                    )
+                    .map(|inst_rec| (sess_rec.session_id, inst_rec.instance_id)),
+                Err(e) => Err(e),
+            }
+        };
+        let (workspace_session_id, instance_id) = match db_res {
+            Ok(ids) => ids,
+            Err(e) => return Err(Box::new((acp, e))),
+        };
+
+        binding.workspace_session_id = workspace_session_id;
+        binding.acp_session_id = acp_session_id;
+        binding.instance_id = instance_id;
+        binding.incarnation = incarnation;
+
+        let reply_queue = Arc::new(DshReplyQueue::new());
+        {
+            let q_wake = Arc::clone(&reply_queue);
+            acp.add_state_listener(Arc::new(move || {
+                q_wake.notify_all();
+            }));
+        }
+        let published = binding.clone();
+        let key = binding.key();
+        let managed = Arc::new(ManagedDshSession {
+            binding: Mutex::new(binding),
+            acp,
+            closed_flag: AtomicBool::new(false),
+            reply_queue,
+            hc_env,
+            owner_run_id: owner_run_id.clone(),
+            core_id: core_id.clone(),
+        });
+        let old = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(key, managed)
+        };
+        // S4: Atomically convert the reserved slot into a permanent historical `dsh` instance ID
+        // (and attach run ownership) with neither `state.store()` nor `self.sessions` held.
+        capacity_reservation.commit_bound_instance(owner_run_id.as_deref(), &published, core_id);
+        Ok((published, old))
+    }
+
+    /// Deliver a collaboration envelope EXCLUSIVELY over the Daemon-held ACP stdio channel
+    /// (ruling #83 §8.6: pane-input delivery is PERMANENTLY FORBIDDEN for `dsh`).
+    pub fn deliver_acp(
+        &self,
+        state: &DaemonState,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+    ) -> Result<DeliveryEvidence, PatmatError> {
+        let Some(sess) = self.get_session(
+            target.session.host,
+            &target.session.endpoint,
+            &target.pane_id,
+        ) else {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "no live daemon-held dsh ACP session is bound to {} ({}); pane-input delivery is forbidden for dsh",
+                    target.pane_id,
+                    target.session.host.as_str()
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(target.session.host.as_str())
+            .with_target(&envelope.target_label));
+        };
+
+        // Re-verify live process, ACP transport, and host terminal binding BEFORE writing!
+        let binding = self.verify_live(state, &sess)?;
+        let same_inc = binding.incarnation.kind == target.incarnation.kind
+            && binding.incarnation.value == target.incarnation.value;
+        if !same_inc || binding.instance_id != target.instance_id {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "dsh instance on {} changed before ACP delivery; message was not delivered",
+                    target.pane_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(target.session.host.as_str())
+            .with_target(&envelope.target_label));
+        }
+
+        // Send via ACP `session/prompt` (NO SQLite lock held; single-inflight enforced atomically;
+        // never retries on delivery_unknown; reply notifications use the bounded async queue path).
+        let outcome =
+            sess.acp
+                .deliver_prompt(&binding.acp_session_id, &envelope.text, DELIVERY_TIMEOUT);
+        let (outcome_label, dispatched) = match &outcome {
+            AcpPromptDelivery::Delivered { .. } => ("delivered", true),
+            AcpPromptDelivery::RejectedBeforeDelivery { .. } => ("rejected_before_delivery", false),
+            AcpPromptDelivery::DeliveryUnknown { .. } => ("delivery_unknown", true),
+        };
+        {
+            let mut reg = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let run_id = sess.owner_run_id.as_deref();
+            reg.record_acp_delivery(
+                run_id,
+                target.session.host,
+                &binding.endpoint,
+                &binding.pane_id,
+                &binding.instance_id,
+                outcome_label,
+                dispatched,
+            );
+        }
+        // F10a: Derive `pane_input_used` from actual observed delivery-boundary audit state
+        // bound to this run/instance (never hardcoded `false`).
+        let obs = self.observed_audit_for(sess.owner_run_id.as_deref());
+        let pane_input_used = obs.pane_input_writes > 0;
+        let classification = match outcome {
+            AcpPromptDelivery::Delivered {
+                prompt_id,
+                execution,
+                stop_reason,
+                blocked_tool_call_id,
+            } => DeliveryClassification {
+                delivery: DeliveryState::Delivered,
+                execution,
+                error_code: None,
+                host_code: None,
+                message: format!(
+                    "Delivered via dsh ACP session {} (pane {})",
+                    binding.acp_session_id, binding.pane_id
+                ),
+                next_step: None,
+                evidence: json!({
+                    "channel": "dsh_acp",
+                    "transport_channel": "dsh_acp",
+                    "run_id": sess.owner_run_id,
+                    "host": target.session.host.as_str(),
+                    "pane_id": binding.pane_id,
+                    "instance_id": binding.instance_id,
+                    "acp_session_id": binding.acp_session_id,
+                    "acp_prompt_id": prompt_id,
+                    "dsh_pid": binding.dsh_pid,
+                    "stop_reason": stop_reason,
+                    "blocked_tool_call_id": blocked_tool_call_id,
+                    "pane_input_used": pane_input_used,
+                    "pane_input_writes": obs.pane_input_writes,
+                    "forbidden_pane_input_attempts": obs.forbidden_pane_input_attempts,
+                    "acp_deliveries": obs.acp_deliveries,
+                }),
+            },
+            AcpPromptDelivery::RejectedBeforeDelivery {
+                code,
+                host_code,
+                message,
+            } => DeliveryClassification {
+                delivery: DeliveryState::Failed,
+                execution: if code == ErrorCode::Blocked {
+                    ExecutionState::Blocked
+                } else {
+                    ExecutionState::Unknown
+                },
+                error_code: Some(code),
+                host_code: Some(host_code),
+                message,
+                next_step: Some(
+                    "Inspect the dsh ACP session with patmat who before retrying.".into(),
+                ),
+                evidence: json!({
+                    "channel": "dsh_acp",
+                    "transport_channel": "dsh_acp",
+                    "run_id": sess.owner_run_id,
+                    "host": target.session.host.as_str(),
+                    "pane_id": binding.pane_id,
+                    "instance_id": binding.instance_id,
+                    "acp_session_id": binding.acp_session_id,
+                    "pane_input_used": pane_input_used,
+                    "pane_input_writes": obs.pane_input_writes,
+                    "forbidden_pane_input_attempts": obs.forbidden_pane_input_attempts,
+                    "acp_deliveries": obs.acp_deliveries,
+                }),
+            },
+            AcpPromptDelivery::DeliveryUnknown { host_code, message } => DeliveryClassification {
+                delivery: DeliveryState::Unknown,
+                execution: ExecutionState::Unknown,
+                error_code: Some(ErrorCode::DeliveryUnknown),
+                host_code: Some(host_code),
+                message,
+                next_step: Some(
+                    "Check the original dsh target and request ID before deciding whether to resend."
+                        .into(),
+                ),
+                evidence: json!({
+                    "channel": "dsh_acp",
+                    "transport_channel": "dsh_acp",
+                    "run_id": sess.owner_run_id,
+                    "host": target.session.host.as_str(),
+                    "pane_id": binding.pane_id,
+                    "instance_id": binding.instance_id,
+                    "acp_session_id": binding.acp_session_id,
+                    "pane_input_used": pane_input_used,
+                    "pane_input_writes": obs.pane_input_writes,
+                    "forbidden_pane_input_attempts": obs.forbidden_pane_input_attempts,
+                    "acp_deliveries": obs.acp_deliveries,
+                }),
+            },
+        };
+
+        Ok(DeliveryEvidence { classification })
+    }
+
+    /// Deliver a reply notification to a bound `dsh` ACP requester if immediately idle and FIFO
+    /// queue is empty, OR enqueue it into the session's bounded FIFO async notification queue so
+    /// nested MCP `reply` calls return immediately with `notification=pending` (#205 B1).
+    ///
+    /// Guarantees:
+    /// - Holds ZERO SQLite transactions, store guards, or cross-instance delivery locks during
+    ///   idle waits or ACP I/O.
+    /// - Re-verifies `instance_id`, incarnation, ACP `sessionId`, and live process identity before
+    ///   claiming and writing.
+    /// - Atomically reserves the ACP prompt slot + claims SQLite `notifications` row, writes ONCE,
+    ///   and records `delivered` + Event 1 only on confirmed ACP admission.
+    /// - Never auto-retries on `unknown`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_or_enqueue_reply(
+        &self,
+        state: &Arc<DaemonState>,
+        ask_id: &str,
+        orig_session: &SessionRecord,
+        orig_inst: &InstanceRecord,
+        req_pane: &str,
+        envelope: Envelope,
+    ) -> DshReplyNotifyResult {
+        let Some(sess) = self.get_session(orig_session.host, &orig_session.endpoint, req_pane)
+        else {
+            let mut store = state.store();
+            let _ = store.skip_notification(ask_id, "requester_gone", now_utc_ms());
+            return DshReplyNotifyResult::NotDelivered {
+                state: NotificationState::Skipped,
+                detail: Some(format!(
+                    "Original dsh requester on {req_pane} is no longer live; notification skipped."
+                )),
+            };
+        };
+
+        let binding = match self.verify_live(state, &sess) {
+            Ok(b) => b,
+            Err(e) => {
+                let reason = if e.code == ErrorCode::TargetNotFound {
+                    "requester_gone"
+                } else {
+                    e.code.as_str()
+                };
+                let mut store = state.store();
+                let _ = store.skip_notification(ask_id, reason, now_utc_ms());
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Skipped,
+                    detail: Some(e.message),
+                };
+            }
+        };
+
+        let same_inc = binding.incarnation.kind == orig_inst.incarnation_kind
+            && binding.incarnation.value == orig_inst.incarnation_value;
+        if binding.instance_id != orig_inst.instance_id || !same_inc {
+            let mut store = state.store();
+            let _ = store.skip_notification(ask_id, "stale_instance", now_utc_ms());
+            return DshReplyNotifyResult::NotDelivered {
+                state: NotificationState::Skipped,
+                detail: Some(
+                    "Original dsh requester is no longer the same live instance; notification skipped."
+                        .into(),
+                ),
+            };
+        }
+
+        let display_name = if binding.full_name.is_empty() {
+            binding.pane_id.as_str()
+        } else {
+            binding.full_name.as_str()
+        };
+        let brief = format!(
+            "{display_name} (dsh, {})",
+            sess.acp.status().roster_status()
+        );
+
+        // Fast path: when FIFO queue is completely empty and idle, atomically reserve the ACP slot.
+        if sess.reply_queue.is_empty_and_idle() {
+            match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
+                Ok(slot) => {
+                    let claimed = {
+                        let mut store = state.store();
+                        match store.claim_notification(ask_id, now_utc_ms()) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                drop(slot);
+                                return DshReplyNotifyResult::NotDelivered {
+                                    state: NotificationState::Unknown,
+                                    detail: Some(e.message),
+                                };
+                            }
+                        }
+                    };
+                    if !claimed {
+                        drop(slot);
+                        return DshReplyNotifyResult::AlreadyClaimed;
+                    }
+
+                    let outcome = sess.acp.deliver_reserved_prompt(
+                        slot,
+                        &binding.acp_session_id,
+                        &envelope.text,
+                        DELIVERY_TIMEOUT,
+                    );
+                    let (outcome_label, dispatched) = match &outcome {
+                        AcpPromptDelivery::Delivered { .. } => ("delivered", true),
+                        AcpPromptDelivery::RejectedBeforeDelivery { .. } => {
+                            ("rejected_before_delivery", false)
+                        }
+                        AcpPromptDelivery::DeliveryUnknown { .. } => ("delivery_unknown", true),
+                    };
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_acp_delivery(
+                            sess.owner_run_id.as_deref(),
+                            binding.host,
+                            &binding.endpoint,
+                            &binding.pane_id,
+                            &binding.instance_id,
+                            outcome_label,
+                            dispatched,
+                        );
+                    let (nstate, err_code, detail) = classify_acp_notification_outcome(outcome);
+                    {
+                        let mut store = state.store();
+                        let _ = store.finish_notification(
+                            ask_id,
+                            nstate,
+                            err_code.as_deref(),
+                            now_utc_ms(),
+                        );
+                    }
+                    return if nstate == NotificationState::Delivered {
+                        DshReplyNotifyResult::Delivered { brief }
+                    } else {
+                        DshReplyNotifyResult::NotDelivered {
+                            state: nstate,
+                            detail,
+                        }
+                    };
+                }
+                Err(rej) if rej.code == ErrorCode::Blocked => {
+                    let mut store = state.store();
+                    let claimed = store
+                        .claim_notification(ask_id, now_utc_ms())
+                        .unwrap_or(false);
+                    if claimed {
+                        let _ = store.finish_notification(
+                            ask_id,
+                            NotificationState::Failed,
+                            Some("blocked"),
+                            now_utc_ms(),
+                        );
+                    }
+                    return DshReplyNotifyResult::NotDelivered {
+                        state: NotificationState::Failed,
+                        detail: Some(rej.message),
+                    };
+                }
+                Err(rej) if rej.code == ErrorCode::StaleInstance => {
+                    let mut store = state.store();
+                    let _ = store.skip_notification(ask_id, &rej.host_code, now_utc_ms());
+                    return DshReplyNotifyResult::NotDelivered {
+                        state: NotificationState::Skipped,
+                        detail: Some(rej.message),
+                    };
+                }
+                Err(_) => {
+                    // Busy -> enqueue below!
+                }
+            }
+        }
+
+        // Enqueue into bounded per-session FIFO async queue and return immediately (`pending`).
+        let (queue_cap, ttl) = effective_reply_queue_limits(state);
+        let expected_inc = Incarnation {
+            kind: orig_inst.incarnation_kind.clone(),
+            value: orig_inst.incarnation_value.clone(),
+            source: binding.incarnation.source.clone(),
+        };
+        let item = QueuedDshReplyNotification {
+            ask_id: ask_id.to_string(),
+            expected_instance_id: orig_inst.instance_id.clone(),
+            expected_incarnation: expected_inc,
+            expected_acp_session_id: binding.acp_session_id.clone(),
+            envelope,
+            expires_at: Instant::now() + ttl,
+        };
+
+        let need_spawn = {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.closed || state.is_stopping() {
+                drop(q);
+                let mut store = state.store();
+                let _ = store.skip_notification(ask_id, "acp_closed", now_utc_ms());
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Skipped,
+                    detail: Some("dsh ACP session is closing; notification skipped.".into()),
+                };
+            }
+            if q.queue.iter().any(|existing| existing.ask_id == ask_id) {
+                return DshReplyNotifyResult::Pending { brief };
+            }
+            if q.queue.len() >= queue_cap {
+                drop(q);
+                let mut store = state.store();
+                let _ = store.fail_pending_notification(
+                    ask_id,
+                    "notification_queue_full",
+                    now_utc_ms(),
+                );
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Failed,
+                    detail: Some(format!(
+                        "dsh ACP reply notification queue is full (cap={queue_cap}); requester can retrieve via patmat result {ask_id}."
+                    )),
+                };
+            }
+            q.queue.push_back(item);
+            let spawn = !q.worker_running;
+            if spawn {
+                q.worker_running = true;
+            }
+            sess.reply_queue.cv.notify_all();
+            spawn
+        };
+
+        if need_spawn {
+            let st = Arc::clone(state);
+            let s_arc = Arc::clone(&sess);
+            if thread::Builder::new()
+                .name("dsh-reply-notify".into())
+                .spawn(move || run_reply_notification_worker(st, s_arc))
+                .is_err()
+            {
+                let drained = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.worker_running = false;
+                    let drained: Vec<_> = q.queue.drain(..).collect();
+                    sess.reply_queue.cv.notify_all();
+                    drained
+                };
+                let mut store = state.store();
+                for dropped in drained {
+                    let _ = store.fail_pending_notification(
+                        &dropped.ask_id,
+                        "notify_worker_spawn_failed",
+                        now_utc_ms(),
+                    );
+                }
+                return DshReplyNotifyResult::NotDelivered {
+                    state: NotificationState::Failed,
+                    detail: Some("failed to start dsh async notification worker".into()),
+                };
+            }
+        }
+
+        DshReplyNotifyResult::Pending { brief }
+    }
+
+    /// Send an initial user prompt to a bound `dsh` session (selftest only).
+    /// Checks actual `prompt_id`-keyed turn completion when `wait_complete=true` (#205 B2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_selftest_prompt(
+        &self,
+        state: &DaemonState,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+        prompt: &str,
+        wait_complete: bool,
+        timeout: Duration,
+    ) -> Result<AcpTranscriptSnapshot, PatmatError> {
+        let Some(sess) = self.get_session(host, endpoint, pane_id) else {
+            return Err(PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("no bound dsh session on {} ({pane_id})", host.as_str()),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        };
+        let binding = self.verify_live(state, &sess)?;
+        match sess.acp.deliver_prompt(
+            &binding.acp_session_id,
+            prompt,
+            timeout.min(DELIVERY_TIMEOUT),
+        ) {
+            AcpPromptDelivery::Delivered {
+                prompt_id,
+                execution,
+                blocked_tool_call_id,
+                ..
+            } => {
+                if wait_complete {
+                    if execution == ExecutionState::Blocked {
+                        return Err(PatmatError::new(
+                            ErrorCode::Blocked,
+                            format!(
+                                "dsh ACP prompt {prompt_id} blocked awaiting manual approval (toolCallId={})",
+                                blocked_tool_call_id.as_deref().unwrap_or("unknown")
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str()));
+                    }
+                    match sess.acp.wait_for_prompt_completion(prompt_id, timeout) {
+                        AcpTurnOutcome::Completed { .. } => Ok(sess.snapshot_with_queue()),
+                        AcpTurnOutcome::RpcError { code, message } => Err(PatmatError::new(
+                            ErrorCode::HostUnsupported,
+                            format!("dsh ACP prompt {prompt_id} failed (code {code}): {message}"),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                        AcpTurnOutcome::Blocked { tool_call_id } => Err(PatmatError::new(
+                            ErrorCode::Blocked,
+                            format!(
+                                "dsh ACP prompt {prompt_id} blocked awaiting manual approval (toolCallId={tool_call_id})"
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                        AcpTurnOutcome::Closed { reason } => Err(PatmatError::new(
+                            ErrorCode::StaleInstance,
+                            format!(
+                                "dsh ACP session closed before prompt {prompt_id} completed: {reason}"
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                        AcpTurnOutcome::TimedOut => Err(PatmatError::new(
+                            ErrorCode::WaitTimeout,
+                            format!(
+                                "dsh ACP prompt {prompt_id} did not finish within {}ms",
+                                timeout.as_millis()
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str())),
+                    }
+                } else {
+                    Ok(sess.snapshot_with_queue())
+                }
+            }
+            AcpPromptDelivery::RejectedBeforeDelivery { code, message, .. } => {
+                Err(PatmatError::new(code, message)
+                    .with_stage("dsh")
+                    .with_host(host.as_str()))
+            }
+            AcpPromptDelivery::DeliveryUnknown { message, .. } => {
+                Err(PatmatError::new(ErrorCode::DeliveryUnknown, message)
+                    .with_stage("dsh")
+                    .with_host(host.as_str()))
+            }
+        }
+    }
+
+    /// Close and unregister one bound `dsh` session after verifying run ownership, core/host
+    /// generation, terminal, and process instance (F3 + F10b: NEVER kill replacement resources).
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_binding_checked(
+        &self,
+        state: &DaemonState,
+        run_id: &str,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+        expected_instance_id: Option<&str>,
+        expected_host_generation: Option<&str>,
+    ) -> Result<DshCloseOutcome, PatmatError> {
+        let grant = self.require_owned_binding(run_id, host, endpoint, pane_id)?;
+        if let Some(exp_inst) = expected_instance_id.filter(|s| !s.is_empty()) {
+            if grant.instance_id != exp_inst {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): expected instance {exp_inst}, owned instance is {}",
+                        host.as_str(),
+                        grant.instance_id
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+        if let Some(exp_gen) = expected_host_generation.filter(|s| !s.is_empty()) {
+            if grant.host_generation != exp_gen {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): expected host_generation {exp_gen}, owned is {}",
+                        host.as_str(),
+                        grant.host_generation
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+
+        if test_fault_close_returns_false(state) {
+            return Ok(DshCloseOutcome {
+                closed: false,
+                status: "not_closed".to_string(),
+                target_gone: false,
+                instance_id: Some(grant.instance_id),
+            });
+        }
+
+        let Some(sess) = self.get_session(host, endpoint, pane_id) else {
+            // Session was already evicted from `self.sessions`; verify via kernel evidence
+            // (NEVER treating `process_start_time_and_ppid() == None` alone as exited!) before
+            // confirming `already_gone` (F10b + S2/P5).
+            match observe_process_identity(grant.dsh_pid, grant.dsh_start_us) {
+                ProcessIdentityObservation::SameProcessAlive => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InternalError,
+                        format!(
+                            "dsh binding on {} ({pane_id}) missing from registry while owned pid {} is still alive",
+                            host.as_str(),
+                            grant.dsh_pid
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                ProcessIdentityObservation::Unverified => {
+                    return Err(PatmatError::new(
+                        ErrorCode::IdentityUnverified,
+                        format!(
+                            "dsh binding on {} ({pane_id}) missing from registry and kernel could not confirm owned pid {} exited",
+                            host.as_str(),
+                            grant.dsh_pid
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                ProcessIdentityObservation::ConfirmedExited
+                | ProcessIdentityObservation::ReplacedOrReused => {
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_binding_closed(run_id, host, endpoint, pane_id);
+                    return Ok(DshCloseOutcome {
+                        closed: false,
+                        status: "already_gone".to_string(),
+                        target_gone: true,
+                        instance_id: Some(grant.instance_id),
+                    });
+                }
+            }
+        };
+
+        let live = sess.snapshot_binding();
+        if !grant.matches_binding(&live) {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "refused close on {} ({pane_id}): binding was replaced (owned {}, live {})",
+                    host.as_str(),
+                    grant.instance_id,
+                    live.instance_id
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        }
+
+        // Verify live host/core generation before closing so replacement or unverified host
+        // instances are never treated as verified targets (S2 + P5).
+        if host == HostKind::Hc {
+            let core_probe = probe_hc_core_observation(
+                state,
+                &live.endpoint,
+                Some(&live.host_generation),
+                sess.core_id.as_deref(),
+                &sess.hc_env,
+                &self.subprocess_limiter,
+            );
+            match core_probe.observation {
+                HcCoreObservation::Verified(_) => {}
+                HcCoreObservation::Replaced => {
+                    return Err(PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "refused close on hc ({pane_id}): {}",
+                            core_probe
+                                .detail
+                                .unwrap_or_else(|| "core generation changed".to_string())
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host("hc"));
+                }
+                HcCoreObservation::Unverified => {
+                    return Err(PatmatError::new(
+                        ErrorCode::IdentityUnverified,
+                        format!(
+                            "refused close on hc ({pane_id}): {}",
+                            core_probe.detail.unwrap_or_else(|| {
+                                "unable to verify hc core generation".to_string()
+                            })
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host("hc"));
+                }
+                HcCoreObservation::ConfirmedGone => {
+                    // Original core is explicitly confirmed gone: release only the exact local ACP
+                    // handle owned by this daemon without claiming host terminal disappearance.
+                    self.evict_session(state, &sess);
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_binding_closed(run_id, host, endpoint, pane_id);
+                    return Ok(DshCloseOutcome {
+                        closed: true,
+                        status: "closed".to_string(),
+                        target_gone: false,
+                        instance_id: Some(live.instance_id),
+                    });
+                }
+            }
+        } else if let Some(sock_fail) =
+            verify_socket_incarnation(&live.endpoint, Some(&live.host_generation))
+        {
+            let code = if sock_fail.observation == HcCoreObservation::Replaced {
+                ErrorCode::StaleInstance
+            } else {
+                ErrorCode::IdentityUnverified
+            };
+            return Err(PatmatError::new(
+                code,
+                format!(
+                    "refused close on {} ({pane_id}): {}",
+                    host.as_str(),
+                    sock_fail
+                        .detail
+                        .unwrap_or_else(|| "host socket generation unverified".to_string())
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        }
+
+        // Verify kernel process identity: refuse if PID was reused by a different process or if
+        // kernel identity could not be verified (NEVER treat `proc_pidinfo == None` alone as gone).
+        match observe_process_identity(live.dsh_pid, live.dsh_start_us) {
+            ProcessIdentityObservation::SameProcessAlive
+            | ProcessIdentityObservation::ConfirmedExited => {}
+            ProcessIdentityObservation::ReplacedOrReused => {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "refused close on {} ({pane_id}): dsh pid {} was replaced (start time changed)",
+                        host.as_str(),
+                        live.dsh_pid
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+            ProcessIdentityObservation::Unverified => {
+                return Err(PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    format!(
+                        "refused close on {} ({pane_id}): cannot verify kernel identity of dsh pid {}",
+                        host.as_str(),
+                        live.dsh_pid
+                    ),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+
+        self.evict_session(state, &sess);
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_binding_closed(run_id, host, endpoint, pane_id);
+        Ok(DshCloseOutcome {
+            closed: true,
+            status: "closed".to_string(),
+            target_gone: true,
+            instance_id: Some(live.instance_id),
+        })
+    }
+
+    /// Close and unregister one bound `dsh` session cleanly (internal/unscoped helper).
+    #[allow(dead_code)]
+    pub fn close_binding(
+        &self,
+        state: &DaemonState,
+        host: HostKind,
+        endpoint: &str,
+        pane_id: &str,
+    ) -> Result<bool, PatmatError> {
+        let Some(sess) = self.get_session(host, endpoint, pane_id) else {
+            return Ok(false);
+        };
+        self.evict_session(state, &sess);
+        Ok(true)
+    }
+
+    /// Update card metadata on a bound `dsh` session (never fakes host `reported=true`).
+    pub fn update_card(
+        &self,
+        state: &DaemonState,
+        target: &VerifiedInstance,
+        full_name: Option<&str>,
+        short: Option<Option<String>>,
+        role: Option<Option<String>>,
+        doing: Option<Option<String>>,
+    ) -> Result<HostAgent, PatmatError> {
+        let Some(sess) = self.get_session(
+            target.session.host,
+            &target.session.endpoint,
+            &target.pane_id,
+        ) else {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!("dsh instance on {} is no longer bound", target.pane_id),
+            )
+            .with_stage("card")
+            .with_host(target.session.host.as_str()));
+        };
+        let verified = self.verify_live(state, &sess)?;
+        if verified.incarnation != target.incarnation {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "dsh instance on {} changed before card update",
+                    target.pane_id
+                ),
+            )
+            .with_stage("card")
+            .with_host(target.session.host.as_str()));
+        }
+
+        let updated_binding = {
+            let mut b = sess.binding.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = full_name {
+                b.full_name = n.to_string();
+            }
+            if let Some(s) = short {
+                b.short_label = s;
+            }
+            if let Some(r) = role {
+                b.role = r;
+            }
+            if let Some(d) = doing {
+                b.doing = d;
+            }
+            b.clone()
+        };
+        Ok(updated_binding.to_host_agent(
+            sess.acp.status().roster_status(),
+            sess.acp.state_change_seq(),
+        ))
+    }
+}
+
+fn classify_acp_notification_outcome(
+    outcome: AcpPromptDelivery,
+) -> (NotificationState, Option<String>, Option<String>) {
+    match outcome {
+        AcpPromptDelivery::Delivered { .. } => (NotificationState::Delivered, None, None),
+        AcpPromptDelivery::RejectedBeforeDelivery {
+            code,
+            host_code,
+            message,
+        } => (
+            NotificationState::Failed,
+            Some(if code == ErrorCode::DeliveryFailed {
+                host_code
+            } else {
+                code.as_str().to_string()
+            }),
+            Some(message),
+        ),
+        AcpPromptDelivery::DeliveryUnknown { host_code, message } => {
+            (NotificationState::Unknown, Some(host_code), Some(message))
+        }
+    }
+}
+
+/// Per-session background drain worker for queued `dsh` ACP reply notifications (#205 B1).
+/// Holds ZERO SQLite locks or cross-instance delivery locks during idle waits or ACP I/O.
+fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSession>) {
+    let mut empty_since: Option<Instant> = None;
+
+    loop {
+        // 1. Inspect queue head under short queue lock (NO SQLite lock, NO host subprocesses).
+        let front = {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if q.closed || state.is_stopping() {
+                    let drained: Vec<QueuedDshReplyNotification> = q.queue.drain(..).collect();
+                    q.worker_running = false;
+                    drop(q);
+                    if !drained.is_empty() {
+                        let reason = if state.is_stopping() {
+                            "daemon_stopping"
+                        } else {
+                            "acp_closed"
+                        };
+                        let now = now_utc_ms();
+                        let mut store = state.store();
+                        for item in drained {
+                            let _ = store.skip_notification(&item.ask_id, reason, now);
+                        }
+                    }
+                    return;
+                }
+
+                if let Some(head) = q.queue.front() {
+                    empty_since = None;
+                    let now_inst = Instant::now();
+                    if now_inst >= head.expires_at {
+                        let expired = q.queue.pop_front().expect("front checked");
+                        drop(q);
+                        let mut store = state.store();
+                        let _ = store.fail_pending_notification(
+                            &expired.ask_id,
+                            "notification_timeout",
+                            now_utc_ms(),
+                        );
+                        break None;
+                    }
+
+                    // If ACP is currently Working, sleep on the queue condvar (woken immediately
+                    // by ACP state listener on Idle/Blocked/Closed, or on TTL expiry).
+                    if matches!(sess.acp.status(), AcpSessionState::Working) {
+                        let wait_dur = head
+                            .expires_at
+                            .saturating_duration_since(now_inst)
+                            .min(Duration::from_millis(250));
+                        let (next_q, _) = sess
+                            .reply_queue
+                            .cv
+                            .wait_timeout(q, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        q = next_q;
+                        continue;
+                    }
+
+                    break Some(head.clone());
+                }
+
+                // Queue is empty: wait briefly for burst notifications before exiting worker cleanly.
+                let start = *empty_since.get_or_insert_with(Instant::now);
+                let rem = WORKER_IDLE_GRACE.saturating_sub(start.elapsed());
+                if rem.is_zero() || !sess.is_open() {
+                    q.worker_running = false;
+                    return;
+                }
+                let (next_q, _) = sess
+                    .reply_queue
+                    .cv
+                    .wait_timeout(q, rem.min(Duration::from_millis(250)))
+                    .unwrap_or_else(|e| e.into_inner());
+                q = next_q;
+            }
+        };
+
+        let Some(front) = front else {
+            continue;
+        };
+
+        // 2. Verify session has not been replaced in DshManager registry.
+        let cur_binding = sess.snapshot_binding();
+        let still_registered = state
+            .dsh
+            .get_session(
+                cur_binding.host,
+                &cur_binding.endpoint,
+                &cur_binding.pane_id,
+            )
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &sess));
+        if !still_registered {
+            let drained = sess.reply_queue.close_and_drain();
+            let now = now_utc_ms();
+            let mut store = state.store();
+            for item in drained {
+                let _ = store.skip_notification(&item.ask_id, "instance_replaced", now);
+            }
+            continue;
+        }
+
+        // 3. Handle terminal ACP states (`BlockedApproval`, `Closed`) without unnecessary probes.
+        match sess.acp.status() {
+            AcpSessionState::BlockedApproval { .. } => {
+                let popped = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                        q.queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(item) = popped {
+                    let mut store = state.store();
+                    let _ = store.fail_pending_notification(&item.ask_id, "blocked", now_utc_ms());
+                }
+                continue;
+            }
+            AcpSessionState::Closed { .. } => {
+                let drained = sess.reply_queue.close_and_drain();
+                let now = now_utc_ms();
+                let mut store = state.store();
+                for item in drained {
+                    let _ = store.skip_notification(&item.ask_id, "acp_closed", now);
+                }
+                continue;
+            }
+            AcpSessionState::Working => continue,
+            AcpSessionState::Idle => {}
+        }
+
+        // 4. Re-verify live process identity, ACP stream, and host terminal binding.
+        let binding = match state.dsh.verify_live(&state, &sess) {
+            Ok(b) => b,
+            Err(_) => {
+                let drained = sess.reply_queue.close_and_drain();
+                let now = now_utc_ms();
+                let mut store = state.store();
+                for item in drained {
+                    let _ = store.skip_notification(&item.ask_id, "requester_gone", now);
+                }
+                continue;
+            }
+        };
+
+        let same_inc = binding.incarnation.kind == front.expected_incarnation.kind
+            && binding.incarnation.value == front.expected_incarnation.value;
+        if binding.instance_id != front.expected_instance_id
+            || !same_inc
+            || binding.acp_session_id != front.expected_acp_session_id
+        {
+            let popped = {
+                let mut q = sess
+                    .reply_queue
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                    q.queue.pop_front()
+                } else {
+                    None
+                }
+            };
+            if let Some(item) = popped {
+                let mut store = state.store();
+                let _ = store.skip_notification(&item.ask_id, "stale_instance", now_utc_ms());
+            }
+            continue;
+        }
+
+        // 5. Atomically reserve the ACP prompt slot (shared with selftest prompts — zero race!).
+        let slot = match sess.acp.try_reserve_prompt_slot(&binding.acp_session_id) {
+            Ok(s) => s,
+            Err(rej) if rej.code == ErrorCode::Busy => {
+                // Another prompt atomically claimed the slot first; wait for Idle again.
+                continue;
+            }
+            Err(rej) if rej.code == ErrorCode::Blocked => {
+                let popped = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                        q.queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(item) = popped {
+                    let mut store = state.store();
+                    let _ = store.fail_pending_notification(&item.ask_id, "blocked", now_utc_ms());
+                }
+                continue;
+            }
+            Err(rej) => {
+                let popped = {
+                    let mut q = sess
+                        .reply_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                        q.queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(item) = popped {
+                    let mut store = state.store();
+                    let _ = store.skip_notification(&item.ask_id, &rej.host_code, now_utc_ms());
+                }
+                continue;
+            }
+        };
+
+        // Pop item and mark `in_progress = true` before claiming in SQLite.
+        let popped = {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.closed || state.is_stopping() {
+                None
+            } else if q.queue.front().is_some_and(|h| h.ask_id == front.ask_id) {
+                let item = q.queue.pop_front();
+                q.in_progress = item.is_some();
+                item
+            } else {
+                None
+            }
+        };
+        let Some(item) = popped else {
+            drop(slot);
+            continue;
+        };
+
+        // 6. Atomically claim the SQLite notification row (short tx; released BEFORE ACP write!).
+        let claimed = {
+            let mut store = state.store();
+            store
+                .claim_notification(&item.ask_id, now_utc_ms())
+                .unwrap_or(false)
+        };
+        if !claimed {
+            drop(slot);
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.in_progress = false;
+            sess.reply_queue.cv.notify_all();
+            continue;
+        }
+
+        // 7. Write ONCE to ACP with ZERO SQLite locks held; NEVER auto-retry on `unknown`!
+        let outcome = sess.acp.deliver_reserved_prompt(
+            slot,
+            &binding.acp_session_id,
+            &item.envelope.text,
+            DELIVERY_TIMEOUT,
+        );
+        let (outcome_label, dispatched) = match &outcome {
+            AcpPromptDelivery::Delivered { .. } => ("delivered", true),
+            AcpPromptDelivery::RejectedBeforeDelivery { .. } => ("rejected_before_delivery", false),
+            AcpPromptDelivery::DeliveryUnknown { .. } => ("delivery_unknown", true),
+        };
+        state
+            .dsh
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_acp_delivery(
+                sess.owner_run_id.as_deref(),
+                binding.host,
+                &binding.endpoint,
+                &binding.pane_id,
+                &binding.instance_id,
+                outcome_label,
+                dispatched,
+            );
+        let (nstate, err_code, _detail) = classify_acp_notification_outcome(outcome);
+        {
+            let mut store = state.store();
+            let _ =
+                store.finish_notification(&item.ask_id, nstate, err_code.as_deref(), now_utc_ms());
+        }
+
+        {
+            let mut q = sess
+                .reply_queue
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.in_progress = false;
+            sess.reply_queue.cv.notify_all();
+        }
+    }
+}
+
+// =============================================================================
+// Host terminal launch & live probe helpers (ZERO pane-input delivery!)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn launch_bridge_in_herdr_pane(
+    state: &DaemonState,
+    endpoint: &str,
+    pane_id: &str,
+    patmat_exe: &Path,
+    attach_sock: &Path,
+    token_file: &Path,
+    cwd: &str,
+    dsh_override: Option<&str>,
+    limiter: &SubprocessLimiter,
+) -> Result<(), PatmatError> {
+    let bin = state.exec_env.herdr_bin.as_ref().ok_or_else(|| {
+        PatmatError::new(ErrorCode::HostUnavailable, "herdr binary not found")
+            .with_stage("dsh")
+            .with_host("herdr")
+    })?;
+
+    let mut cmd_parts = vec![
+        sh_quote(&patmat_exe.to_string_lossy()),
+        "dsh-bridge".to_string(),
+        "--attach-socket".to_string(),
+        sh_quote(&attach_sock.to_string_lossy()),
+        "--token-file".to_string(),
+        sh_quote(&token_file.to_string_lossy()),
+        "--cwd".to_string(),
+        sh_quote(cwd),
+    ];
+    if let Some(ov) = dsh_override {
+        cmd_parts.push("--dsh-bin".to_string());
+        cmd_parts.push(sh_quote(ov));
+    }
+    let command_str = cmd_parts.join(" ");
+
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HERDR_SOCKET_PATH", endpoint));
+    }
+
+    let out = run_host_command(
+        bin,
+        &["pane", "run", pane_id, &command_str],
+        &state.exec_env,
+        &extra,
+        None,
+        INSPECT_TIMEOUT,
+        limiter,
+    )?;
+    if out.status != Some(0) {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnavailable,
+            format!(
+                "herdr pane run {pane_id} failed (exit {:?}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host("herdr"));
+    }
+    Ok(())
+}
+
+struct HcLaunchedTerminal {
+    pane_id: String,
+    terminal_pid: Option<u32>,
+    terminal_start_us: Option<u64>,
+}
+
+/// Explicit internal observation for an `hc` core incarnation (S2 + P5).
+/// Replaces ambiguous `Option<String>` in both daemon and selftest coordinator security decisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HcCoreObservation {
+    Verified(String),
+    Replaced,
+    /// Reserved for explicit, unambiguous host-level proof that the original core has exited;
+    /// current `hc server status` offers no such proof, so failures stay `Unverified`.
+    #[allow(dead_code)]
+    ConfirmedGone,
+    Unverified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HcCoreProbeResult {
+    pub(crate) observation: HcCoreObservation,
+    pub(crate) detail: Option<String>,
+}
+
+/// Kernel process observation distinguishing confirmed `ESRCH` exit from query failures (S2 + P5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessIdentityObservation {
+    SameProcessAlive,
+    ReplacedOrReused,
+    ConfirmedExited,
+    Unverified,
+}
+
+/// Outcome of verifying `hc get` observed PIDs against expected `(pid, start_us)` tuples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HcTerminalProcessMatch {
+    MatchedAlive,
+    MatchedFinishedExited,
+    LiveProcessExitedRace,
+    Refused(String),
+}
+
+/// Reject missing, empty, or `"unknown"` sentinel `hc` core IDs uniformly (S2 + P5).
+pub(crate) fn valid_hc_core_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+}
+
+/// Verify a recorded `"sock:<dev>:<ino>"` endpoint generation against live filesystem metadata.
+/// Returns `Some(HcCoreProbeResult)` when a concrete socket endpoint has a non-`"sock:"`
+/// generation or when the socket is missing, replaced, symlinked, or uninspectable; returns
+/// `None` when verified (or when `endpoint` is empty/`"default"` or `expected_socket_gen` is
+/// `None`).
+pub(crate) fn verify_socket_incarnation(
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+) -> Option<HcCoreProbeResult> {
+    if endpoint.is_empty() || endpoint == "default" {
+        return None;
+    }
+    let expected_sock = expected_socket_gen?;
+    if !expected_sock.starts_with("sock:") {
+        return Some(HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some(format!(
+                "unverified host socket generation for {endpoint} (expected sock:<dev>:<ino>, got {expected_sock:?})"
+            )),
+        });
+    }
+    match fs::symlink_metadata(endpoint) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Some(HcCoreProbeResult {
+                    observation: HcCoreObservation::Replaced,
+                    detail: Some(format!("host socket path replaced by symlink ({endpoint})")),
+                });
+            }
+            let live_sock_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+            if live_sock_gen != expected_sock {
+                return Some(HcCoreProbeResult {
+                    observation: HcCoreObservation::Replaced,
+                    detail: Some(format!(
+                        "socket generation changed ({expected_sock} -> {live_sock_gen})"
+                    )),
+                });
+            }
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some(format!(
+                "expected host socket disappeared ({endpoint}, expected {expected_sock})"
+            )),
+        }),
+        Err(e) => Some(HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some(format!("cannot inspect host socket {endpoint}: {e}")),
+        }),
+    }
+}
+
+/// Parse `/core/id` from `hc server status --json`, rejecting invalid JSON, empty strings, and `"unknown"`.
+pub(crate) fn parse_hc_core_status_json(stdout: &str) -> Result<String, String> {
+    let val: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("hc server status returned malformed JSON: {e}"))?;
+    valid_hc_core_id(val.pointer("/core/id").and_then(Value::as_str))
+        .map(str::to_string)
+        .ok_or_else(|| "hc server status missing valid /core/id (empty or unknown)".to_string())
+}
+
+/// Returns `true` ONLY when `hc` returned a structured JSON `not_found` error (NEVER matches broad
+/// free-text substrings like `"socket not found"` or `"hc not found"`!).
+pub(crate) fn is_structured_hc_not_found(stdout: &str, stderr: &str) -> bool {
+    for raw in [stderr, stdout] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(err) = v.get("error") {
+                if err.as_str() == Some("not_found")
+                    || err.get("kind").and_then(Value::as_str) == Some("not_found")
+                    || err.get("code").and_then(Value::as_str) == Some("not_found")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY when `hc kill` returned a structured JSON `not_found` / `finished` error.
+pub(crate) fn is_structured_hc_already_finished(stdout: &str, stderr: &str) -> bool {
+    for raw in [stderr, stdout] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(err) = v.get("error") {
+                let kind = err
+                    .as_str()
+                    .or_else(|| err.get("kind").and_then(Value::as_str))
+                    .or_else(|| err.get("code").and_then(Value::as_str));
+                if matches!(kind, Some("not_found" | "finished" | "already_finished")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inspect kernel identity of `pid` against `expected_start_us` without treating
+/// `process_start_time_and_ppid() == None` alone as confirmed process exit.
+pub(crate) fn observe_process_identity(
+    pid: u32,
+    expected_start_us: u64,
+) -> ProcessIdentityObservation {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return ProcessIdentityObservation::Unverified;
+    }
+    if let Some((cur_start, _)) = process_start_time_and_ppid(pid as i32) {
+        return if cur_start == expected_start_us {
+            ProcessIdentityObservation::SameProcessAlive
+        } else {
+            ProcessIdentityObservation::ReplacedOrReused
+        };
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        ProcessIdentityObservation::ConfirmedExited
+    } else {
+        ProcessIdentityObservation::Unverified
+    }
+}
+
+/// Verify observed PIDs from `hc get --json` against expected `(pid, start_us)` identities,
+/// failing closed on missing PIDs, replaced processes, PID reuse, or unverified kernel identity.
+pub(crate) fn verify_hc_terminal_process_identity(
+    pane_id: &str,
+    observed_pids: &[u32],
+    expected_processes: &[(u32, Option<u64>)],
+    is_live: bool,
+) -> HcTerminalProcessMatch {
+    if expected_processes.is_empty() {
+        return HcTerminalProcessMatch::Refused(format!(
+            "expected process pid missing for hc terminal {pane_id}"
+        ));
+    }
+    let exp_pids: Vec<u32> = expected_processes.iter().map(|(p, _)| *p).collect();
+    if observed_pids.is_empty() {
+        return HcTerminalProcessMatch::Refused(format!(
+            "hc get response missing process pid (expected {exp_pids:?})"
+        ));
+    }
+
+    let mut found_finished_exited = false;
+    let mut found_live_exited_race = false;
+    let mut reused_err: Option<String> = None;
+    let mut unverified_err: Option<String> = None;
+
+    for &(exp_pid, exp_start_opt) in expected_processes {
+        for &obs in observed_pids {
+            if obs == exp_pid {
+                if let Some(exp_start) = exp_start_opt {
+                    match observe_process_identity(obs, exp_start) {
+                        ProcessIdentityObservation::SameProcessAlive => {
+                            return HcTerminalProcessMatch::MatchedAlive;
+                        }
+                        ProcessIdentityObservation::ConfirmedExited => {
+                            if !is_live {
+                                found_finished_exited = true;
+                            } else {
+                                found_live_exited_race = true;
+                            }
+                        }
+                        ProcessIdentityObservation::ReplacedOrReused => {
+                            reused_err = Some(format!(
+                                "terminal process pid {obs} was reused (start time changed)"
+                            ));
+                        }
+                        ProcessIdentityObservation::Unverified => {
+                            unverified_err = Some(format!(
+                                "cannot verify kernel identity of terminal pid {obs}"
+                            ));
+                        }
+                    }
+                } else {
+                    unverified_err = Some(format!(
+                        "expected process start time missing for terminal pid {obs}"
+                    ));
+                }
+            } else if patmat_host::process::is_process_descendant(obs as i32, exp_pid as i32)
+                || patmat_host::process::is_process_descendant(exp_pid as i32, obs as i32)
+            {
+                if let Some(exp_start) = exp_start_opt {
+                    match observe_process_identity(exp_pid, exp_start) {
+                        ProcessIdentityObservation::SameProcessAlive => {
+                            return HcTerminalProcessMatch::MatchedAlive;
+                        }
+                        ProcessIdentityObservation::ReplacedOrReused => {
+                            reused_err = Some(format!(
+                                "terminal ancestor/descendant pid {exp_pid} was reused (start time changed)"
+                            ));
+                        }
+                        ProcessIdentityObservation::ConfirmedExited
+                        | ProcessIdentityObservation::Unverified => {
+                            unverified_err = Some(format!(
+                                "cannot verify kernel identity of related pid {exp_pid}"
+                            ));
+                        }
+                    }
+                } else {
+                    unverified_err = Some(format!(
+                        "expected process start time missing for related pid {exp_pid}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if found_finished_exited {
+        return HcTerminalProcessMatch::MatchedFinishedExited;
+    }
+    if found_live_exited_race {
+        return HcTerminalProcessMatch::LiveProcessExitedRace;
+    }
+    if let Some(err) = reused_err {
+        return HcTerminalProcessMatch::Refused(err);
+    }
+    if let Some(err) = unverified_err {
+        return HcTerminalProcessMatch::Refused(err);
+    }
+    HcTerminalProcessMatch::Refused(format!(
+        "terminal process replaced (expected {exp_pids:?}, observed {observed_pids:?})"
+    ))
+}
+
+/// Probe `hc` core incarnation against `expected_core_id` and optional socket generation within a
+/// single bounded retry budget, returning an explicit [`HcCoreObservation`] (S2 + P5).
+pub(crate) fn probe_hc_core_observation_with_runner<F>(
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    mut run_status: F,
+) -> HcCoreProbeResult
+where
+    F: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+{
+    let Some(expected_id) = valid_hc_core_id(expected_core_id) else {
+        return HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some("expected hc core_id is missing or unknown".to_string()),
+        };
+    };
+
+    if let Some(sock_fail) = verify_socket_incarnation(endpoint, expected_socket_gen) {
+        return sock_fail;
+    }
+
+    let deadline = Instant::now() + HC_CORE_STATUS_BUDGET;
+    let mut last_err = "hc server status did not return a verified core id".to_string();
+
+    for attempt in 0..HC_CORE_STATUS_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(HC_CORE_STATUS_RETRY_DELAY.min(rem));
+            if let Some(sock_fail) = verify_socket_incarnation(endpoint, expected_socket_gen) {
+                return sock_fail;
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let attempt_timeout = rem.min(HC_CORE_STATUS_ATTEMPT_TIMEOUT);
+        match run_status(attempt_timeout) {
+            Ok((Some(0), stdout, _stderr)) => match parse_hc_core_status_json(&stdout) {
+                Ok(live_id) => {
+                    if live_id == expected_id {
+                        if let Some(sock_fail) =
+                            verify_socket_incarnation(endpoint, expected_socket_gen)
+                        {
+                            return sock_fail;
+                        }
+                        return HcCoreProbeResult {
+                            observation: HcCoreObservation::Verified(live_id),
+                            detail: None,
+                        };
+                    }
+                    return HcCoreProbeResult {
+                        observation: HcCoreObservation::Replaced,
+                        detail: Some(format!(
+                            "core generation changed ({expected_id} -> {live_id})"
+                        )),
+                    };
+                }
+                Err(parse_err) => {
+                    last_err = parse_err;
+                }
+            },
+            Ok((status, _stdout, stderr)) => {
+                let trimmed = stderr.trim();
+                last_err = if trimmed.is_empty() {
+                    format!("hc server status exited with status {status:?}")
+                } else {
+                    format!("hc server status failed (exit {status:?}): {trimmed}")
+                };
+            }
+            Err(err) => {
+                last_err = format!("hc server status invocation failed: {err}");
+            }
+        }
+    }
+
+    HcCoreProbeResult {
+        observation: HcCoreObservation::Unverified,
+        detail: Some(last_err),
+    }
+}
+
+fn probe_hc_core_observation(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> HcCoreProbeResult {
+    let Some(bin) = state.exec_env.hc_bin.as_ref() else {
+        return HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some("hc binary not found".to_string()),
+        };
+    };
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+    probe_hc_core_observation_with_runner(
+        endpoint,
+        expected_socket_gen,
+        expected_core_id,
+        |timeout| {
+            run_host_command(
+                bin,
+                &["server", "status", "--json"],
+                &state.exec_env,
+                &extra,
+                None,
+                timeout,
+                limiter,
+            )
+            .map(|o| (o.status, o.stdout, o.stderr))
+            .map_err(|e| e.message)
+        },
+    )
+}
+
+/// Extract a valid positive process PID from an `hc run --bg --json` or `hc get --json` payload.
+/// Prefers top-level `/pid` (emitted by `hc 0.1.23` `hc get --json`), falling back to
+/// `/process/pid`, `/foreground/pid`, and `/program/pid`.
+pub(crate) fn extract_hc_terminal_pid(val: &Value) -> Option<u32> {
+    ["/pid", "/process/pid", "/foreground/pid", "/program/pid"]
+        .iter()
+        .find_map(|ptr| {
+            val.pointer(ptr)
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= i32::MAX as u64)
+                .map(|p| p as u32)
+        })
+}
+
+/// Outcome of inspecting a single `hc get --json <addr>` payload for live PID backfill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HcGetBackfillPayload {
+    /// Strict `address == expected_addr`, `state == "live"`, and a valid positive PID was extracted.
+    LivePid(u32),
+    /// Strict `address == expected_addr` and `state == "live"`, but no valid PID is present yet.
+    LiveMissingPid,
+    /// Payload rejected (missing/non-string/mismatched `address` or `state != "live"`).
+    Rejected,
+}
+
+/// Strictly validate an `hc get --json <addr>` payload for PID backfill:
+/// - Fails closed unless `"address"` is a JSON string equal to `expected_addr`.
+/// - Fails closed unless `"state"` is `"live"` strictly BEFORE extracting any PID (preventing
+///   PID-reuse races where `process_start_time_and_ppid` would inspect a recycled OS PID after
+///   `hc` reaped a `"finished"` terminal).
+/// - Extracts a valid positive PID via [`extract_hc_terminal_pid`].
+pub(crate) fn inspect_hc_get_payload_for_pid_backfill(
+    val: &Value,
+    expected_addr: &str,
+) -> HcGetBackfillPayload {
+    if val.get("address").and_then(Value::as_str) != Some(expected_addr) {
+        return HcGetBackfillPayload::Rejected;
+    }
+    if val.get("state").and_then(Value::as_str) != Some("live") {
+        return HcGetBackfillPayload::Rejected;
+    }
+    match extract_hc_terminal_pid(val) {
+        Some(pid) => HcGetBackfillPayload::LivePid(pid),
+        None => HcGetBackfillPayload::LiveMissingPid,
+    }
+}
+
+/// Outcome of verifying a single `hc get --json <addr>` response for PID backfill,
+/// bracketed by pre-`hc get` socket incarnation verification and post-`hc get` core verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HcBackfillSingleResponse {
+    /// Socket and core incarnation verified around `hc get`; `(pid, start_us)` is safe to persist.
+    Verified { pid: u32, start_us: Option<u64> },
+    /// Payload has strict matching `address` and `state == "live"` but no PID yet.
+    PendingPid,
+    /// Payload itself was rejected (missing/non-string/mismatched `address` or `state != "live"`).
+    PayloadRejected,
+    /// Pre-`hc get` socket check or post-`hc get` core identity check failed.
+    CoreOrSocketRejected,
+}
+
+/// Verify a single `hc get --json <addr>` payload for PID backfill:
+/// 1. Requires `pre_get_socket_ok` (socket incarnation verified immediately BEFORE `hc get`),
+/// 2. Requires valid `expected_core_id`,
+/// 3. Strictly validates `address == expected_addr`, `state == "live"`, and positive PID via
+///    [`inspect_hc_get_payload_for_pid_backfill`] BEFORE calling `process_start_time_and_ppid`,
+/// 4. Immediately captures kernel `process_start_time_and_ppid(pid)`,
+/// 5. Post-verifies socket incarnation and core ID via [`probe_hc_core_observation_with_runner`].
+pub(crate) fn verify_hc_get_backfill_response_with_runner<FStatus>(
+    pre_get_socket_ok: bool,
+    val: &Value,
+    expected_addr: &str,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    run_status: FStatus,
+) -> HcBackfillSingleResponse
+where
+    FStatus: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+{
+    if !pre_get_socket_ok {
+        return HcBackfillSingleResponse::CoreOrSocketRejected;
+    }
+    let Some(expected_id) = valid_hc_core_id(expected_core_id) else {
+        return HcBackfillSingleResponse::CoreOrSocketRejected;
+    };
+    let pid = match inspect_hc_get_payload_for_pid_backfill(val, expected_addr) {
+        HcGetBackfillPayload::LivePid(pid) => pid,
+        HcGetBackfillPayload::LiveMissingPid => return HcBackfillSingleResponse::PendingPid,
+        HcGetBackfillPayload::Rejected => return HcBackfillSingleResponse::PayloadRejected,
+    };
+    let start_us = process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
+    let core_probe = probe_hc_core_observation_with_runner(
+        endpoint,
+        expected_socket_gen,
+        Some(expected_id),
+        run_status,
+    );
+    match core_probe.observation {
+        HcCoreObservation::Verified(live_id) if live_id == expected_id => {
+            HcBackfillSingleResponse::Verified { pid, start_us }
+        }
+        _ => HcBackfillSingleResponse::CoreOrSocketRejected,
+    }
+}
+
+/// Backfill `(process_pid, process_start_us)` from `hc get --json <pane_id>` when
+/// `hc run --bg --json` omits `"pid"` (real `hc 0.1.23` contract).
+///
+/// Fails closed (returns `(None, None)`) unless:
+/// 1. `expected_core_id` is valid (non-empty, not `"unknown"`),
+/// 2. socket incarnation stays unchanged before & after probing,
+/// 3. `hc get --json <pane_id>` exits 0 with valid JSON, strict string `address == pane_id`,
+///    `state == "live"`, and a valid positive PID (retrying briefly while `state == "live"` if
+///    `pid` is momentarily absent),
+/// 4. core identity is verified via `probe_hc_core_observation_with_runner` as
+///    `HcCoreObservation::Verified(live_id)` matching `expected_core_id`.
+///
+/// Immediately captures kernel `process_start_time_and_ppid(pid)` so later fail-closed cleanup
+/// verifies both PID and start time without weakening `verify_hc_terminal_process_identity`.
+pub(crate) fn backfill_hc_terminal_process_identity_with_runner<FGet, FStatus>(
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    pane_id: &str,
+    mut run_get: FGet,
+    run_status: FStatus,
+) -> (Option<u32>, Option<u64>)
+where
+    FGet: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+    FStatus: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+{
+    let Some(expected_id) = valid_hc_core_id(expected_core_id) else {
+        return (None, None);
+    };
+    if verify_socket_incarnation(endpoint, expected_socket_gen).is_some() {
+        return (None, None);
+    }
+
+    let deadline = Instant::now() + HC_TERMINAL_PID_BACKFILL_BUDGET;
+    let mut observed_val: Option<Value> = None;
+
+    for attempt in 0..HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(HC_TERMINAL_PID_BACKFILL_RETRY_DELAY.min(rem));
+            if verify_socket_incarnation(endpoint, expected_socket_gen).is_some() {
+                return (None, None);
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let attempt_timeout = rem.min(HC_TERMINAL_PID_BACKFILL_ATTEMPT_TIMEOUT);
+        match run_get(attempt_timeout) {
+            Ok((Some(0), stdout, _stderr)) => {
+                let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+                    return (None, None);
+                };
+                match inspect_hc_get_payload_for_pid_backfill(&val, pane_id) {
+                    HcGetBackfillPayload::LivePid(_) => {
+                        observed_val = Some(val);
+                        break;
+                    }
+                    HcGetBackfillPayload::LiveMissingPid => {
+                        // Terminal is live with matching address; retry briefly for PID.
+                    }
+                    HcGetBackfillPayload::Rejected => {
+                        return (None, None);
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {
+                return (None, None);
+            }
+        }
+    }
+
+    let Some(val) = observed_val else {
+        return (None, None);
+    };
+
+    match verify_hc_get_backfill_response_with_runner(
+        true,
+        &val,
+        pane_id,
+        endpoint,
+        expected_socket_gen,
+        Some(expected_id),
+        run_status,
+    ) {
+        HcBackfillSingleResponse::Verified { pid, start_us } => (Some(pid), start_us),
+        _ => (None, None),
+    }
+}
+
+fn backfill_hc_terminal_process_identity(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    pane_id: &str,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> (Option<u32>, Option<u64>) {
+    let Some(bin) = state.exec_env.hc_bin.as_ref() else {
+        return (None, None);
+    };
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+    backfill_hc_terminal_process_identity_with_runner(
+        endpoint,
+        expected_socket_gen,
+        expected_core_id,
+        pane_id,
+        |timeout| {
+            run_host_command(
+                bin,
+                &["get", "--json", pane_id],
+                &state.exec_env,
+                &extra,
+                None,
+                timeout,
+                limiter,
+            )
+            .map(|o| (o.status, o.stdout, o.stderr))
+            .map_err(|e| e.message)
+        },
+        |timeout| {
+            run_host_command(
+                bin,
+                &["server", "status", "--json"],
+                &state.exec_env,
+                &extra,
+                None,
+                timeout,
+                limiter,
+            )
+            .map(|o| (o.status, o.stdout, o.stderr))
+            .map_err(|e| e.message)
+        },
+    )
+}
+
+/// Obtain a trustworthy initial `hc` core ID BEFORE creating a new `hc` terminal when caller did
+/// not supply `hc_core_id`. Fails closed on missing binary, status failure, invalid JSON, empty ID,
+/// or `"unknown"` sentinel (S2 + P5).
+fn probe_hc_core_id_fresh(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> Result<String, PatmatError> {
+    let bin = state.exec_env.hc_bin.as_ref().ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::HostUnavailable,
+            "refused hc dsh launch: hc binary not found",
+        )
+        .with_stage("dsh")
+        .with_host("hc")
+    })?;
+    if let Some(sock_fail) = verify_socket_incarnation(endpoint, expected_socket_gen) {
+        return Err(PatmatError::new(
+            if sock_fail.observation == HcCoreObservation::Replaced {
+                ErrorCode::StaleInstance
+            } else {
+                ErrorCode::IdentityUnverified
+            },
+            format!(
+                "refused hc dsh launch before terminal creation: {}",
+                sock_fail
+                    .detail
+                    .unwrap_or_else(|| "unable to verify hc socket incarnation".into())
+            ),
+        )
+        .with_stage("dsh")
+        .with_host("hc"));
+    }
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+
+    let deadline = Instant::now() + HC_CORE_STATUS_BUDGET;
+    let mut last_err = "hc server status did not return a valid /core/id".to_string();
+    for attempt in 0..HC_CORE_STATUS_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(HC_CORE_STATUS_RETRY_DELAY.min(rem));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let timeout = rem.min(HC_CORE_STATUS_ATTEMPT_TIMEOUT);
+        match run_host_command(
+            bin,
+            &["server", "status", "--json"],
+            &state.exec_env,
+            &extra,
+            None,
+            timeout,
+            limiter,
+        ) {
+            Ok(out) if out.status == Some(0) => match parse_hc_core_status_json(&out.stdout) {
+                Ok(id) => return Ok(id),
+                Err(e) => last_err = e,
+            },
+            Ok(out) => {
+                let trimmed = out.stderr.trim();
+                last_err = if trimmed.is_empty() {
+                    format!("hc server status exited with status {:?}", out.status)
+                } else {
+                    format!("hc server status failed (exit {:?}): {trimmed}", out.status)
+                };
+            }
+            Err(e) => last_err = e.message,
+        }
+    }
+
+    Err(PatmatError::new(
+        ErrorCode::IdentityUnverified,
+        format!("refused hc dsh launch: unable to obtain trustworthy hc core_id ({last_err})"),
+    )
+    .with_stage("dsh")
+    .with_host("hc"))
+}
+
+fn validate_private_non_symlink_dir_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    label: &str,
+    host: HostKind,
+    expected_uid: u32,
+) -> Result<(), PatmatError> {
+    if meta.file_type().is_symlink() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not be or traverse a symlink: {}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{label} path is not a directory: {}", path.display()),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    if meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} directory {} is owned by uid {}, expected {expected_uid}",
+                path.display(),
+                meta.uid()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    Ok(())
+}
+
+fn verify_no_ancestor_symlink(
+    existing: &Path,
+    requested: &Path,
+    label: &str,
+    host: HostKind,
+) -> Result<(), PatmatError> {
+    let expected = auth::normalize_system_prefix_path(existing).ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not contain '..' path traversal: {}",
+                requested.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+    let canon = fs::canonicalize(existing).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot canonicalize {label} ({}): {e}", existing.display()),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+    if canon != expected {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not be or traverse a symlink: {}",
+                requested.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    Ok(())
+}
+
+/// Create or verify a private (`0700`) non-symlink directory owned by `expected_uid`, rejecting
+/// any live or dangling symlink at the target or along any ancestor (including existing
+/// intermediate symlink ancestors), rejecting insecure permissions or wrong ownership without
+/// auto-`chmod`, and propagating all `DirBuilder::create` errors (F3 + S2).
+pub(crate) fn ensure_private_non_symlink_dir(
+    path: &Path,
+    label: &str,
+    host: HostKind,
+    expected_uid: u32,
+) -> Result<(), PatmatError> {
+    if !path.is_absolute() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{label} must be an absolute path: {}", path.display()),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    if auth::normalize_system_prefix_path(path).is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not contain '..' path traversal: {}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+
+    let mut cur = path;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if cur == path {
+                    if meta.file_type().is_symlink() {
+                        return Err(PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!(
+                                "{label} must not be or traverse a symlink: {}",
+                                path.display()
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str()));
+                    }
+                    verify_no_ancestor_symlink(cur, path, label, host)?;
+                    return validate_private_non_symlink_dir_metadata(
+                        path,
+                        &meta,
+                        label,
+                        host,
+                        expected_uid,
+                    );
+                }
+                if meta.file_type().is_symlink() {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "{label} must not be or traverse a symlink: {}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                verify_no_ancestor_symlink(cur, path, label, host)?;
+                if !meta.file_type().is_dir() {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{label} path is not a directory: {}", cur.display()),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(parent) = cur.parent() else {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "{label} has no verifiable parent directory: {}",
+                            path.display()
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                };
+                cur = parent;
+            }
+            Err(e) => {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("cannot inspect {label} ({}): {e}", cur.display()),
+                )
+                .with_stage("dsh")
+                .with_host(host.as_str()));
+            }
+        }
+    }
+
+    let mut db = DirBuilder::new();
+    db.recursive(true).mode(0o700);
+    db.create(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::IpcError,
+            format!(
+                "failed to create isolated {label} directory {}: {e}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+
+    let post_meta = fs::symlink_metadata(path).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "cannot verify created {label} directory {}: {e}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+    verify_no_ancestor_symlink(path, path, label, host)?;
+    validate_private_non_symlink_dir_metadata(path, &post_meta, label, host, expected_uid)
+}
+
+/// Cleanup helper invoked by `HcTerminalLaunchGuard::drop` on any mid-launch failure after
+/// `hc run --bg` succeeded (F10b + S2/P5). Verifies core incarnation (`HcCoreObservation`),
+/// socket generation, terminal record, and process `(pid, start_us)` BEFORE issuing `hc kill` /
+/// `hc rm`, so replacement or unverified resources are NEVER killed.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_unhanded_hc_terminal(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_host_gen: &str,
+    expected_core_id: Option<&str>,
+    pane_id: &str,
+    hc_env: &[(String, String)],
+    expected_processes: &[(u32, Option<u64>)],
+    limiter: &SubprocessLimiter,
+) -> Result<(), String> {
+    let Some(bin) = state.exec_env.hc_bin.as_ref() else {
+        return Err(format!(
+            "cannot clean up hc terminal {pane_id}: hc binary not found"
+        ));
+    };
+
+    // 1. Fail-closed verification of hc core incarnation + socket generation via HcCoreObservation.
+    let core_probe = probe_hc_core_observation(
+        state,
+        endpoint,
+        Some(expected_host_gen),
+        expected_core_id,
+        hc_env,
+        limiter,
+    );
+    match core_probe.observation {
+        HcCoreObservation::Verified(_) => {}
+        HcCoreObservation::Replaced => {
+            return Err(format!(
+                "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+                core_probe
+                    .detail
+                    .unwrap_or_else(|| "hc core generation replaced".to_string())
+            ));
+        }
+        HcCoreObservation::ConfirmedGone => {
+            return Err(format!(
+                "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+                core_probe
+                    .detail
+                    .unwrap_or_else(|| "hc core is gone; terminal removal unconfirmed".to_string())
+            ));
+        }
+        HcCoreObservation::Unverified => {
+            return Err(format!(
+                "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+                core_probe
+                    .detail
+                    .unwrap_or_else(|| "unable to verify hc core generation".to_string())
+            ));
+        }
+    }
+
+    if expected_processes.is_empty() {
+        return Err(format!(
+            "refused mid-launch cleanup of hc terminal {pane_id}: expected process pid missing"
+        ));
+    }
+
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+
+    // 2. Inspect target terminal BEFORE killing/removing to confirm it still belongs to our launch.
+    let mut needs_kill = false;
+    for attempt in 0..2 {
+        let get_out = run_host_command(
+            bin,
+            &["get", "--json", pane_id],
+            &state.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            limiter,
+        )
+        .map_err(|e| {
+            format!(
+                "hc get {pane_id} during launch cleanup failed: {}",
+                e.message
+            )
+        })?;
+
+        if get_out.status != Some(0) {
+            if is_structured_hc_not_found(&get_out.stdout, &get_out.stderr) {
+                // Explicit structured `not_found` from our verified core.
+                return Ok(());
+            }
+            return Err(format!(
+                "hc get {pane_id} failed during launch cleanup (exit {:?}): {}",
+                get_out.status,
+                get_out.stderr.trim()
+            ));
+        }
+
+        let val: Value = serde_json::from_str(get_out.stdout.trim()).map_err(|e| {
+            format!("hc get {pane_id} returned malformed JSON during launch cleanup: {e}")
+        })?;
+        let is_live = val.get("state").and_then(Value::as_str) == Some("live");
+        let mut observed_pids = Vec::new();
+        for ptr in ["/pid", "/process/pid", "/foreground/pid", "/program/pid"] {
+            if let Some(p) = val
+                .pointer(ptr)
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= u32::MAX as u64)
+            {
+                observed_pids.push(p as u32);
+            }
+        }
+        match verify_hc_terminal_process_identity(
+            pane_id,
+            &observed_pids,
+            expected_processes,
+            is_live,
+        ) {
+            HcTerminalProcessMatch::MatchedAlive => {
+                needs_kill = is_live;
+                break;
+            }
+            HcTerminalProcessMatch::MatchedFinishedExited => {
+                needs_kill = false;
+                break;
+            }
+            HcTerminalProcessMatch::LiveProcessExitedRace => {
+                if attempt == 0 {
+                    thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
+                return Err(format!(
+                    "refused mid-launch cleanup of hc terminal {pane_id}: hc get reported live terminal while kernel reported process exited"
+                ));
+            }
+            HcTerminalProcessMatch::Refused(reason) => {
+                return Err(format!(
+                    "refused mid-launch cleanup of hc terminal {pane_id}: {reason}"
+                ));
+            }
+        }
+    }
+
+    // Re-check socket incarnation immediately before issuing destructive host commands.
+    if let Some(sock_fail) = verify_socket_incarnation(endpoint, Some(expected_host_gen)) {
+        return Err(format!(
+            "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+            sock_fail
+                .detail
+                .unwrap_or_else(|| "socket generation changed before kill/rm".to_string())
+        ));
+    }
+
+    // 3. Kill (if live) and remove the verified ephemeral hc terminal.
+    if needs_kill {
+        let kill_out = run_host_command(
+            bin,
+            &["kill", pane_id],
+            &state.exec_env,
+            &extra,
+            None,
+            Duration::from_secs(10),
+            limiter,
+        )
+        .map_err(|e| format!("hc kill {pane_id} failed: {}", e.message))?;
+        if kill_out.status != Some(0)
+            && !is_structured_hc_already_finished(&kill_out.stdout, &kill_out.stderr)
+        {
+            return Err(format!(
+                "hc kill {pane_id} failed (exit {:?}): {}",
+                kill_out.status,
+                kill_out.stderr.trim()
+            ));
+        }
+    }
+
+    let rm_out = run_host_command(
+        bin,
+        &["rm", pane_id],
+        &state.exec_env,
+        &extra,
+        None,
+        Duration::from_secs(10),
+        limiter,
+    )
+    .map_err(|e| format!("hc rm {pane_id} failed: {}", e.message))?;
+    if rm_out.status != Some(0) && !is_structured_hc_not_found(&rm_out.stdout, &rm_out.stderr) {
+        return Err(format!(
+            "hc rm {pane_id} failed (exit {:?}): {}",
+            rm_out.status,
+            rm_out.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_bridge_in_hc_terminal(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_host_gen: &str,
+    expected_core_id: &str,
+    existing_pane: Option<&str>,
+    full_name: &str,
+    cwd: &str,
+    patmat_exe: &Path,
+    attach_sock: &Path,
+    token_file: &Path,
+    dsh_override: Option<&str>,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> Result<HcLaunchedTerminal, PatmatError> {
+    if existing_pane.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "hc dsh launch starts a dedicated hc terminal directly via `hc run --bg` (never types into an existing shell via hc send)",
+        )
+        .with_stage("dsh")
+        .with_host("hc"));
+    }
+
+    let bin = state.exec_env.hc_bin.as_ref().ok_or_else(|| {
+        PatmatError::new(ErrorCode::HostUnavailable, "hc binary not found")
+            .with_stage("dsh")
+            .with_host("hc")
+    })?;
+
+    let exe_str = patmat_exe.to_string_lossy().into_owned();
+    let sock_str = attach_sock.to_string_lossy().into_owned();
+    let tok_str = token_file.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec![
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--no-notify",
+        "--name",
+        full_name,
+        "--cwd",
+        cwd,
+        "--",
+        &exe_str,
+        "dsh-bridge",
+        "--attach-socket",
+        &sock_str,
+        "--token-file",
+        &tok_str,
+        "--cwd",
+        cwd,
+    ];
+    if let Some(ov) = dsh_override {
+        args.push("--dsh-bin");
+        args.push(ov);
+    }
+
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+
+    let out = run_host_command(
+        bin,
+        &args,
+        &state.exec_env,
+        &extra,
+        None,
+        Duration::from_secs(15),
+        limiter,
+    )?;
+    if out.status != Some(0) {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnavailable,
+            format!(
+                "hc run dsh-bridge failed (exit {:?}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host("hc"));
+    }
+    let val: Value = serde_json::from_str(out.stdout.trim()).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::HostUnsupported,
+            format!("hc run returned malformed JSON: {e}"),
+        )
+        .with_stage("dsh")
+        .with_host("hc")
+    })?;
+    let pane_id = val
+        .get("address")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "hc run response missing terminal address",
+            )
+            .with_stage("dsh")
+            .with_host("hc")
+        })?;
+    let run_pid = extract_hc_terminal_pid(&val);
+    let (terminal_pid, terminal_start_us) = if let Some(pid) = run_pid {
+        let start_us = process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
+        (Some(pid), start_us)
+    } else {
+        backfill_hc_terminal_process_identity(
+            state,
+            endpoint,
+            Some(expected_host_gen),
+            Some(expected_core_id),
+            &pane_id,
+            hc_env,
+            limiter,
+        )
+    };
+    Ok(HcLaunchedTerminal {
+        pane_id,
+        terminal_pid,
+        terminal_start_us,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_host_terminal_with_retry(
+    state: &DaemonState,
+    host: HostKind,
+    endpoint: &str,
+    host_generation: &str,
+    pane_id: &str,
+    hc_env: &[(String, String)],
+    wrapper_pid: u32,
+    dsh_pid: u32,
+    limiter: &SubprocessLimiter,
+) -> Result<LiveHostProbe, PatmatError> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last_probe: Option<LiveHostProbe> = None;
+    let mut last_err: Option<PatmatError> = None;
+
+    while Instant::now() < deadline {
+        match probe_host_terminal(
+            state,
+            host,
+            endpoint,
+            host_generation,
+            pane_id,
+            hc_env,
+            limiter,
+        ) {
+            Ok(p) => {
+                let has_pid = p
+                    .foreground_pids
+                    .iter()
+                    .any(|&pid| pid == wrapper_pid || pid == dsh_pid)
+                    || p.terminal_pid
+                        .is_some_and(|t| t == wrapper_pid || t == dsh_pid);
+                let not_shell = !p.foreground_name.as_deref().is_some_and(is_shell_name);
+                if p.is_live && has_pid && not_shell {
+                    return Ok(p);
+                }
+                last_probe = Some(p);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    if let Some(p) = last_probe {
+        return Ok(p);
+    }
+    Err(last_err.unwrap_or_else(|| {
+        PatmatError::new(
+            ErrorCode::HostUnavailable,
+            format!("unable to probe host terminal {pane_id}"),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    }))
+}
+
+pub fn probe_host_terminal(
+    state: &DaemonState,
+    host: HostKind,
+    endpoint: &str,
+    expected_generation: &str,
+    pane_id: &str,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> Result<LiveHostProbe, PatmatError> {
+    match host {
+        HostKind::Herdr => {
+            let bin = state.exec_env.herdr_bin.as_ref().ok_or_else(|| {
+                PatmatError::new(ErrorCode::HostUnavailable, "herdr binary not found")
+                    .with_stage("identity")
+                    .with_host("herdr")
+            })?;
+            let mut extra: Vec<(&str, &str)> = Vec::new();
+            if !endpoint.is_empty() && endpoint != "default" {
+                extra.push(("HERDR_SOCKET_PATH", endpoint));
+            }
+            let out = run_host_command(
+                bin,
+                &["pane", "process-info", "--pane", pane_id],
+                &state.exec_env,
+                &extra,
+                None,
+                INSPECT_TIMEOUT,
+                limiter,
+            )?;
+            if out.status != Some(0) {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "herdr pane process-info --pane {pane_id} failed (exit {:?}): {}",
+                        out.status,
+                        out.stderr.trim()
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("herdr"));
+            }
+            let val: Value = serde_json::from_str(out.stdout.trim()).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    format!("herdr pane process-info returned malformed JSON: {e}"),
+                )
+                .with_stage("identity")
+                .with_host("herdr")
+            })?;
+            let (fg_name, fg_pids, term_pid) = parse_herdr_process_info(&val);
+            let live_gen = if !endpoint.is_empty() && Path::new(endpoint).exists() {
+                endpoint_generation(endpoint)
+            } else {
+                expected_generation.to_string()
+            };
+            Ok(LiveHostProbe {
+                host: HostKind::Herdr,
+                endpoint: normalize_endpoint(endpoint),
+                host_generation: live_gen,
+                pane_id: pane_id.to_string(),
+                is_live: true,
+                foreground_name: fg_name,
+                foreground_pids: fg_pids,
+                terminal_pid: term_pid,
+            })
+        }
+        HostKind::Hc => {
+            let bin = state.exec_env.hc_bin.as_ref().ok_or_else(|| {
+                PatmatError::new(ErrorCode::HostUnavailable, "hc binary not found")
+                    .with_stage("identity")
+                    .with_host("hc")
+            })?;
+            let mut extra: Vec<(&str, &str)> = Vec::new();
+            if !endpoint.is_empty() && endpoint != "default" {
+                extra.push(("HC_TERMINAL_SOCKET", endpoint));
+                extra.push(("HC_SOCKET", endpoint));
+            }
+            for (k, v) in hc_env {
+                extra.push((k.as_str(), v.as_str()));
+            }
+            let out = run_host_command(
+                bin,
+                &["get", "--json", pane_id],
+                &state.exec_env,
+                &extra,
+                None,
+                INSPECT_TIMEOUT,
+                limiter,
+            )?;
+            if out.status != Some(0) {
+                return Err(PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "hc get {pane_id} failed (exit {:?}): {}",
+                        out.status,
+                        out.stderr.trim()
+                    ),
+                )
+                .with_stage("identity")
+                .with_host("hc"));
+            }
+            let val: Value = serde_json::from_str(out.stdout.trim()).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    format!("hc get {pane_id} returned malformed JSON: {e}"),
+                )
+                .with_stage("identity")
+                .with_host("hc")
+            })?;
+            let is_live = val.get("state").and_then(Value::as_str) == Some("live");
+            let fg_name = val
+                .pointer("/foreground/name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    val.pointer("/program/name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_string);
+            let mut fg_pids = Vec::new();
+            for ptr in ["/foreground/pid", "/program/pid"] {
+                if let Some(p) = val
+                    .pointer(ptr)
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0 && p <= u32::MAX as u64)
+                {
+                    fg_pids.push(p as u32);
+                }
+            }
+            let term_pid = val
+                .get("pid")
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= u32::MAX as u64)
+                .map(|p| p as u32);
+            let live_gen =
+                if !endpoint.is_empty() && endpoint != "default" && Path::new(endpoint).exists() {
+                    endpoint_generation(endpoint)
+                } else {
+                    expected_generation.to_string()
+                };
+            Ok(LiveHostProbe {
+                host: HostKind::Hc,
+                endpoint: normalize_endpoint(endpoint),
+                host_generation: live_gen,
+                pane_id: pane_id.to_string(),
+                is_live,
+                foreground_name: fg_name,
+                foreground_pids: fg_pids,
+                terminal_pid: term_pid,
+            })
+        }
+    }
+}
+
+fn resolve_dsh_binary(path_env: &str) -> Result<PathBuf, PatmatError> {
+    for dir in path_env.split(':').filter(|s| !s.is_empty()) {
+        let cand = Path::new(dir).join("dsh");
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(PatmatError::new(
+        ErrorCode::HostUnavailable,
+        "dsh executable not found on daemon PATH",
+    )
+    .with_stage("dsh"))
+}
+
+fn has_live_child_process(parent_pid: u32) -> bool {
+    let out = Command::new("/usr/bin/pgrep")
+        .args(["-P", &parent_pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+// =============================================================================
+// Minimal terminal-hosted launcher: `patmat-rs dsh-bridge`
+// =============================================================================
+
+/// Entrypoint for `patmat-rs dsh-bridge`: runs inside the real host terminal, spawns
+/// `dsh --profile acp`, hands exclusive ACP stdio to the Daemon over the authenticated private
+/// Unix socket, and exits IMMEDIATELY when `dsh` exits or the socket closes (zero linger!).
+pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let mut attach_socket: Option<String> = None;
+    let mut token_file: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut dsh_bin_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--attach-socket" => {
+                attach_socket = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--token-file" => {
+                token_file = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--cwd" => {
+                cwd = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--dsh-bin" => {
+                dsh_bin_arg = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other => {
+                eprintln!("patmat dsh-bridge: unknown argument {other}");
+                return 2;
+            }
+        }
+    }
+
+    let (Some(sock_path), Some(tok_path), Some(cwd_str)) = (attach_socket, token_file, cwd) else {
+        eprintln!(
+            "patmat dsh-bridge: requires --attach-socket <path> --token-file <path> --cwd <dir>"
+        );
+        return 2;
+    };
+
+    // Read & immediately unlink one-shot token file before spawning `dsh`.
+    let token = match fs::read_to_string(&tok_path) {
+        Ok(t) => {
+            let _ = fs::remove_file(&tok_path);
+            t.trim().to_string()
+        }
+        Err(e) => {
+            eprintln!("patmat dsh-bridge: failed to read token file: {e}");
+            return 1;
+        }
+    };
+
+    let stream = match UnixStream::connect(&sock_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("patmat dsh-bridge: failed to connect to daemon attach socket: {e}");
+            return 4;
+        }
+    };
+    let Ok(read_stream) = stream.try_clone() else {
+        return 1;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut writer = BufWriter::new(stream);
+
+    // 1. Send authenticated hello with our PID.
+    let hello = json!({
+        "token": token,
+        "wrapper_pid": std::process::id(),
+    });
+    if writeln!(writer, "{hello}").is_err() || writer.flush().is_err() {
+        return 1;
+    }
+
+    // 2. Receive launch parameters from daemon.
+    let mut ack_line = String::new();
+    if reader.read_line(&mut ack_line).is_err() {
+        zeroize_string(&mut ack_line);
+        return 1;
+    }
+    let parsed_ack = serde_json::from_str::<Value>(ack_line.trim());
+    zeroize_string(&mut ack_line);
+    let Ok(ack) = parsed_ack else {
+        return 1;
+    };
+    if ack.get("ok").and_then(Value::as_bool) != Some(true) {
+        return 1;
+    }
+    let dsh_bin = ack
+        .get("dsh_bin")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or(dsh_bin_arg)
+        .unwrap_or_default();
+    let dsh_home = ack
+        .get("dsh_home")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let isolated_home = ack
+        .get("isolated_home")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            Path::new(&dsh_home)
+                .join("isolated_home")
+                .to_string_lossy()
+                .into_owned()
+        });
+    let allowed_path = ack
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATH").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string());
+    let mut deepseek_api_key = ack
+        .get("deepseek_api_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| ZeroizingSecret::from_string(s.to_string()));
+    let mut account_credentials = ack
+        .get("account_credentials_json")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| ZeroizingSecret::from_string(s.to_string()));
+    let test_env: Vec<(String, String)> = ack
+        .get("test_env")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|vs| (k.clone(), vs.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    drop(ack);
+
+    if dsh_bin.is_empty() || dsh_home.is_empty() {
+        let _ = writeln!(writer, "{{\"error\":\"missing_launch_params\"}}");
+        let _ = writer.flush();
+        return 1;
+    }
+
+    // Ensure isolated HOME and isolated TMPDIR exist with strict `0700` permissions.
+    let isolated_tmp = Path::new(&dsh_home).join("tmp");
+    {
+        let mut db = DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        let _ = db.create(&isolated_home);
+        let _ = db.create(&isolated_tmp);
+    }
+
+    // 3. Spawn `dsh --profile acp` with strictly allowlisted argv, `env_clear()` + explicit
+    //    environment allowlist (Codex ruling #184 §1.1), isolated `DSH_HOME`/`HOME`/`TMPDIR`,
+    //    and optional private inherited pipe FD for in-memory read-only account credentials.
+    let mut cmd = Command::new(&dsh_bin);
+    cmd.args(["--profile", "acp"]);
+    cmd.current_dir(&cwd_str);
+    cmd.env_clear();
+    cmd.env("PATH", &allowed_path);
+    cmd.env("HOME", &isolated_home);
+    cmd.env("DSH_HOME", &dsh_home);
+    cmd.env("TMPDIR", &isolated_tmp);
+    cmd.env("DSH_TELEMETRY_DISABLED", "1");
+    for safe_var in [
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "TZ",
+    ] {
+        if let Ok(val) = std::env::var(safe_var) {
+            if !val.is_empty() {
+                cmd.env(safe_var, val);
+            }
+        }
+    }
+    for (k, v) in &test_env {
+        cmd.env(k, v);
+    }
+
+    let mut cred_pipe_read_fd: Option<i32> = None;
+    if let Some(ref key) = deepseek_api_key {
+        cmd.env("DEEPSEEK_API_KEY", key.as_str());
+    } else if let Some(ref creds) = account_credentials {
+        match create_credential_pipe(creds.as_bytes()) {
+            Ok(read_fd) => {
+                cred_pipe_read_fd = Some(read_fd);
+                cmd.env("PATMAT_DSH_CRED_FD", CREDENTIAL_PIPE_CHILD_FD.to_string());
+                // SAFETY: `pre_exec` runs between `fork` and `exec` and only invokes
+                // async-signal-safe POSIX `dup2`/`fcntl` syscalls to place `read_fd` on
+                // child FD 3 with `FD_CLOEXEC` cleared.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if read_fd == CREDENTIAL_PIPE_CHILD_FD {
+                            let flags = libc::fcntl(CREDENTIAL_PIPE_CHILD_FD, libc::F_GETFD);
+                            if flags < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            if libc::fcntl(
+                                CREDENTIAL_PIPE_CHILD_FD,
+                                libc::F_SETFD,
+                                flags & !libc::FD_CLOEXEC,
+                            ) < 0
+                            {
+                                return Err(io::Error::last_os_error());
+                            }
+                        } else if libc::dup2(read_fd, CREDENTIAL_PIPE_CHILD_FD) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({ "error": format!("credential pipe setup failed: {e}") })
+                );
+                let _ = writer.flush();
+                return 1;
+            }
+        }
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let spawn_res = cmd.spawn();
+    // Always close parent's copy of the credential pipe read FD and zeroize secrets immediately!
+    if let Some(rfd) = cred_pipe_read_fd {
+        unsafe {
+            libc::close(rfd);
+        }
+    }
+    drop(account_credentials.take());
+    drop(deepseek_api_key.take());
+
+    let mut child: Child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(
+                writer,
+                "{}",
+                json!({ "error": format!("spawn failed: {e}") })
+            );
+            let _ = writer.flush();
+            return 1;
+        }
+    };
+
+    let dsh_pid = child.id();
+    let child_info = json!({
+        "dsh_pid": dsh_pid,
+        "executable": dsh_bin,
+        "profile": "acp",
+    });
+    if writeln!(writer, "{child_info}").is_err() || writer.flush().is_err() {
+        kill_and_reap(&mut child);
+        return 1;
+    }
+
+    // 4. Wait for daemon's `{"bound":true}` confirmation after host terminal verification.
+    let mut bound_line = String::new();
+    if reader.read_line(&mut bound_line).is_err() {
+        kill_and_reap(&mut child);
+        return 1;
+    }
+    let Ok(bound) = serde_json::from_str::<Value>(bound_line.trim()) else {
+        kill_and_reap(&mut child);
+        return 1;
+    };
+    if bound.get("bound").and_then(Value::as_bool) != Some(true) {
+        kill_and_reap(&mut child);
+        return 1;
+    }
+
+    // 5. Enter raw bidirectional ACP stdio byte relay + immediate teardown on either EOF!
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    // Keep `reader` (BufReader) intact so any bytes already buffered right after `{"bound":true}\n`
+    // (such as the daemon's immediate `initialize` frame) are NEVER discarded!
+    let mut sock_in = reader;
+    let sock_write = match writer.into_inner() {
+        Ok(s) => s,
+        Err(_) => {
+            kill_and_reap(&mut child);
+            return 1;
+        }
+    };
+
+    // Forward dsh stderr to our own stderr (never polluting ACP stdout!).
+    let _stderr_thread = thread::spawn(move || {
+        if let Some(mut r) = child_stderr {
+            let mut err_out = io::stderr();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = err_out.write_all(&buf[..n]);
+            }
+        }
+    });
+
+    // Daemon -> dsh.stdin pump.
+    let in_pump = thread::spawn(move || {
+        if let Some(mut w) = child_stdin {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = sock_in.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if w.write_all(&buf[..n]).is_err() || w.flush().is_err() {
+                    break;
+                }
+            }
+            // Drop `w` immediately to deliver stdin EOF to `dsh`.
+            drop(w);
+        }
+    });
+
+    // dsh.stdout -> Daemon pump (runs on current thread so child exit immediately unblocks!).
+    let mut sock_out = sock_write;
+    if let Some(mut r) = child_stdout {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if sock_out.write_all(&buf[..n]).is_err() || sock_out.flush().is_err() {
+                break;
+            }
+        }
+    }
+
+    // Shut down socket BOTH directions immediately so Daemon observes EOF without delay AND
+    // `in_pump` unblocks and closes `dsh.stdin`.
+    let _ = sock_out.shutdown(std::net::Shutdown::Both);
+    let _ = in_pump.join();
+
+    // Wait briefly for clean `dsh` exit, then SIGKILL so wrapper NEVER lingers after `dsh` dies!
+    let wait_deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(1),
+            Ok(None) => {
+                if Instant::now() >= wait_deadline {
+                    kill_and_reap(&mut child);
+                    break 1;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                kill_and_reap(&mut child);
+                break 1;
+            }
+        }
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// =============================================================================
+// Read-Only In-Memory Account Credential Adapter & Ephemeral Cordis Plugin
+// (Codex ruling #184 §1.1: NEVER redirect `dsh-credentials-local` to `~/.dsh`,
+//  NEVER write plaintext credential copies to disk!)
+// =============================================================================
+
+/// Create an anonymous POSIX pipe (`FD_CLOEXEC` on both ends), write `payload` into it, close the
+/// write end immediately so the child observes EOF after draining, and return `read_fd`.
+fn create_credential_pipe(payload: &[u8]) -> Result<i32, String> {
+    if payload.is_empty() || payload.len() > MAX_CRED_PIPE_BYTES {
+        return Err(format!(
+            "in-memory credential payload size {} out of bounds (1..={MAX_CRED_PIPE_BYTES})",
+            payload.len()
+        ));
+    }
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe() failed: {}", io::Error::last_os_error()));
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    for fd in [read_fd, write_fd] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(format!("fcntl(FD_CLOEXEC) failed: {err}"));
+        }
+    }
+
+    let mut written = 0usize;
+    while written < payload.len() {
+        let n = unsafe {
+            libc::write(
+                write_fd,
+                payload[written..].as_ptr().cast::<libc::c_void>(),
+                payload.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe {
+                libc::close(write_fd);
+                libc::close(read_fd);
+            }
+            return Err(format!("pipe write failed: {err}"));
+        }
+        written += n as usize;
+    }
+    unsafe {
+        libc::close(write_fd);
+    }
+    Ok(read_fd)
+}
+
+/// Read-only in-memory Cordis `CredentialProvider` plugin written (with ZERO secrets!) into the
+/// ephemeral `$DSH_HOME/profiles/acp/` profile directory (Codex ruling #184 §1.1).
+const READONLY_CREDENTIAL_PLUGIN_MJS: &str = r#"import { readFileSync, closeSync } from "node:fs";
+import { Service } from "@deepseek-ai/cordis";
+import { CredentialProvider, parseCredentialKey } from "@deepseek-ai/dsh-credentials";
+
+const ALLOWED_KEYS = new Set([
+  "deepseek-account-platform/default",
+  "deepseek-account-platform/device",
+]);
+const OFFICIAL_ISSUER = "https://platform.deepseek.com";
+
+export default class PatmatReadonlyCredentialProvider extends CredentialProvider {
+  constructor(ctx, config) {
+    super(ctx);
+    this.config = config;
+    const records = new Map();
+    let closed = false;
+
+    const clearMemory = () => {
+      records.clear();
+    };
+
+    this[Service.init] = async function* () {
+      const fdRaw = process.env.PATMAT_DSH_CRED_FD;
+      delete process.env.PATMAT_DSH_CRED_FD;
+      if (fdRaw !== undefined && fdRaw !== "") {
+        const fd = Number.parseInt(fdRaw, 10);
+        if (!Number.isInteger(fd) || fd < 3) {
+          throw new Error("patmat-readonly-credentials: invalid credential fd");
+        }
+        let raw;
+        try {
+          raw = readFileSync(fd, "utf8");
+        } finally {
+          try {
+            closeSync(fd);
+          } catch {}
+        }
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && parsed.records && typeof parsed.records === "object") {
+          for (const [key, rec] of Object.entries(parsed.records)) {
+            if (!ALLOWED_KEYS.has(key)) continue;
+            parseCredentialKey(key);
+            if (key === "deepseek-account-platform/default") {
+              if (!rec || rec.kind !== "grant" || !rec.payload || rec.payload.issuer !== OFFICIAL_ISSUER) {
+                continue;
+              }
+            }
+            records.set(key, structuredClone(rec));
+          }
+        }
+      }
+      yield () => {
+        closed = true;
+        clearMemory();
+      };
+    };
+
+    this.resolve = (_ref) => Promise.resolve(undefined);
+    this.describe = (_ref) => Promise.resolve({ configured: false, writable: false });
+    this.set = async (ref, _value) => {
+      throw new Error(`patmat-readonly-credentials: read-only provider refused set("${ref}")`);
+    };
+    this.unset = async (ref) => {
+      throw new Error(`patmat-readonly-credentials: read-only provider refused unset("${ref}")`);
+    };
+    this.readRecord = (key) => {
+      if (closed) return Promise.resolve(undefined);
+      const rec = records.get(key);
+      return Promise.resolve(rec === undefined ? undefined : structuredClone(rec));
+    };
+    this.describeRecord = (key) => {
+      if (closed) return Promise.resolve({ configured: false, writable: false });
+      const rec = records.get(key);
+      if (rec === undefined) return Promise.resolve({ configured: false, writable: false });
+      return Promise.resolve({ configured: true, kind: rec.kind, writable: false });
+    };
+    this.listRecords = () => {
+      if (closed) return Promise.resolve([]);
+      return Promise.resolve(
+        [...records].map(([key, rec]) => ({ key: parseCredentialKey(key), kind: rec.kind }))
+      );
+    };
+    this.modifyRecord = async (key, _mutate) => {
+      throw new Error(`patmat-readonly-credentials: read-only provider refused modifyRecord("${key}")`);
+    };
+    this.deleteRecord = async (key) => {
+      const had = records.delete(key);
+      clearMemory();
+      process.stderr.write(`[patmat-readonly-credentials] auth_invalidated key=${key} cleared_in_memory=${had}\n`);
+      if (had) this.notifyRecordUpdated(key);
+    };
+  }
+}
+"#;
+
+const READONLY_PROFILE_PATCH_YML: &str = r#"- id: credentials
+  disabled: true
+
+- id: deepseek-account
+  config:
+    platformOrigin: https://platform.deepseek.com
+    harnessOrigin: https://harness.deepseek.com
+    inferenceOrigin: https://api.deepseek.com
+    allowLoopbackHttp: false
+
+- id: llm-deepseek-account
+  config:
+    baseURL: https://api.deepseek.com/anthropic
+
+- insert:
+    - id: patmat-readonly-credentials
+      name: ./patmat-readonly-credentials.mjs
+"#;
+
+/// Provision the ephemeral `$DSH_HOME/profiles/acp/` overlay (`0700` dirs, `0600` files, ZERO
+/// secrets written to disk) so `dsh --profile acp` mounts `PatmatReadonlyCredentialProvider`
+/// instead of `dsh-credentials-local` and enforces official DeepSeek origins.
+pub fn provision_readonly_credential_profile(dsh_home: &Path) -> Result<(), PatmatError> {
+    let profiles_dir = dsh_home.join("profiles");
+    let acp_dir = profiles_dir.join("acp");
+    let mut db = DirBuilder::new();
+    db.recursive(true).mode(0o700);
+    db.create(&acp_dir).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed creating isolated ACP profile dir: {e}"),
+        )
+        .with_stage("dsh")
+    })?;
+    let _ = fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&acp_dir, fs::Permissions::from_mode(0o700));
+
+    write_private_no_follow(
+        &acp_dir.join("patmat-readonly-credentials.mjs"),
+        READONLY_CREDENTIAL_PLUGIN_MJS.as_bytes(),
+    )?;
+    write_private_no_follow(
+        &acp_dir.join("cordis.patch.yml"),
+        READONLY_PROFILE_PATCH_YML.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn write_private_no_follow(path: &Path, content: &[u8]) -> Result<(), PatmatError> {
+    let _ = fs::remove_file(path);
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed creating private file {}: {e}", path.display()),
+            )
+            .with_stage("dsh")
+        })?;
+    f.write_all(content).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::InternalError,
+            format!("failed writing private file {}: {e}", path.display()),
+        )
+        .with_stage("dsh")
+    })?;
+    Ok(())
+}
+
+/// Trusted local read-only credential adapter (Codex ruling #184 §1.1):
+/// Opens the user's `~/.dsh/.credentials.yaml` (or `source_override` in `test_mode`), verifies
+/// UID, owner-only permissions (`0600`), regular file, and zero symlinks, and extracts ONLY
+/// `deepseek-account-platform/default` (official issuer `https://platform.deepseek.com`) plus
+/// optional `deepseek-account-platform/device` into a [`ZeroizingSecret`] JSON payload.
+///
+/// NEVER writes, migrates, copies, or exposes `refs` / API keys / other records.
+pub fn extract_readonly_account_credentials(
+    real_home: Option<&str>,
+    source_override: Option<&str>,
+    expected_uid: u32,
+) -> Result<ZeroizingSecret, PatmatError> {
+    let cred_path = if let Some(ov) = source_override.filter(|s| !s.is_empty()) {
+        PathBuf::from(ov)
+    } else {
+        let Some(home) = real_home.filter(|s| !s.is_empty()) else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "cannot resolve user HOME for read-only dsh existing-auth check",
+            )
+            .with_stage("dsh"));
+        };
+        Path::new(home).join(".dsh").join(".credentials.yaml")
+    };
+
+    if !cred_path.is_absolute() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "dsh credentials source path must be absolute",
+        )
+        .with_stage("dsh"));
+    }
+
+    // Verify parent directory is a real directory owned by expected_uid (NO symlink!).
+    let Some(parent) = cred_path.parent() else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "dsh credentials source path has no parent directory",
+        )
+        .with_stage("dsh"));
+    };
+    let parent_meta = fs::symlink_metadata(parent).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials directory is missing or inaccessible",
+        )
+        .with_stage("dsh")
+    })?;
+    if !parent_meta.file_type().is_dir() || parent_meta.file_type().is_symlink() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials parent path must be a real directory (symlinks rejected)",
+        )
+        .with_stage("dsh"));
+    }
+    if parent_meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials directory is not owned by the current user",
+        )
+        .with_stage("dsh"));
+    }
+
+    // Open target file with `O_NOFOLLOW` so symlinks are atomically rejected.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&cred_path)
+        .map_err(|e| {
+            let reason = if e.raw_os_error() == Some(libc::ELOOP) {
+                "existing dsh credentials file must not be a symlink"
+            } else {
+                "existing dsh credentials file is missing or unreadable"
+            };
+            PatmatError::new(ErrorCode::AuthDenied, reason).with_stage("dsh")
+        })?;
+
+    let meta = file.metadata().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "failed to inspect existing dsh credentials file metadata",
+        )
+        .with_stage("dsh")
+    })?;
+    if !meta.is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials source must be a regular file",
+        )
+        .with_stage("dsh"));
+    }
+    if meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file is not owned by the current user",
+        )
+        .with_stage("dsh"));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "existing dsh credentials file has insecure permissions (mode {mode:04o}); owner-only 0600 required"
+            ),
+        )
+        .with_stage("dsh"));
+    }
+    if meta.len() > MAX_CREDENTIALS_FILE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file exceeds bounded size limit",
+        )
+        .with_stage("dsh"));
+    }
+
+    let mut raw_bytes =
+        Vec::with_capacity((meta.len() as usize).min(MAX_CREDENTIALS_FILE_BYTES as usize));
+    file.take(MAX_CREDENTIALS_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|_| {
+            zeroize_bytes(&mut raw_bytes);
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                "failed reading existing dsh credentials file",
+            )
+            .with_stage("dsh")
+        })?;
+    if raw_bytes.len() as u64 > MAX_CREDENTIALS_FILE_BYTES {
+        zeroize_bytes(&mut raw_bytes);
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file exceeds bounded size limit",
+        )
+        .with_stage("dsh"));
+    }
+
+    let parsed = parse_dsh_credentials_yaml_readonly(&raw_bytes);
+    zeroize_bytes(&mut raw_bytes);
+    parsed
+}
+
+/// Parse ONLY `version: 1` `records` entries (`deepseek-account-platform/default` and optional
+/// `deepseek-account-platform/device`) from raw `.credentials.yaml` bytes.
+/// Completely ignores `refs` and all other records; NEVER logs or quotes secret values on error.
+fn parse_dsh_credentials_yaml_readonly(raw: &[u8]) -> Result<ZeroizingSecret, PatmatError> {
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            "existing dsh credentials file is not valid UTF-8",
+        )
+        .with_stage("dsh")
+    })?;
+
+    let mut doc_version: Option<i64> = None;
+    let mut in_records = false;
+    let mut records_indent: Option<usize> = None;
+    let mut current_record_key: Option<String> = None;
+    let mut record_field_indent: Option<usize> = None;
+    let mut in_payload = false;
+    let mut payload_indent: Option<usize> = None;
+
+    let mut default_kind: Option<String> = None;
+    let mut default_version: Option<i64> = None;
+    let mut default_token: Option<String> = None;
+    let mut default_issuer: Option<String> = None;
+
+    let mut device_kind: Option<String> = None;
+    let mut device_id: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let stripped_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = stripped_cr.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = stripped_cr.len() - stripped_cr.trim_start_matches(' ').len();
+
+        // Top-level mapping entries (indent == 0).
+        if indent == 0 {
+            in_records = false;
+            records_indent = None;
+            current_record_key = None;
+            record_field_indent = None;
+            in_payload = false;
+            payload_indent = None;
+
+            if let Some((k, v)) = split_yaml_kv(trimmed) {
+                let key = unquote_yaml_scalar(k);
+                let val = unquote_yaml_scalar(strip_yaml_comment(v));
+                if key == "version" {
+                    doc_version = val.parse::<i64>().ok();
+                } else if key == "records" {
+                    in_records = true;
+                }
+            }
+            continue;
+        }
+
+        if !in_records {
+            continue;
+        }
+
+        // First indented line inside `records:` defines the record-key indentation level.
+        let rec_indent = *records_indent.get_or_insert(indent);
+        if indent < rec_indent {
+            in_records = false;
+            continue;
+        }
+        if indent == rec_indent {
+            current_record_key = None;
+            record_field_indent = None;
+            in_payload = false;
+            payload_indent = None;
+            if let Some((k, v)) = split_yaml_kv(trimmed) {
+                let key = unquote_yaml_scalar(k);
+                let rest = strip_yaml_comment(v).trim();
+                if key == "deepseek-account-platform/default"
+                    || key == "deepseek-account-platform/device"
+                {
+                    if rest.starts_with('{') && rest.ends_with('}') {
+                        // Optional flow/JSON inline record support.
+                        if let Ok(obj) = serde_json::from_str::<Value>(rest) {
+                            apply_inline_record_value(
+                                &key,
+                                &obj,
+                                &mut default_kind,
+                                &mut default_version,
+                                &mut default_token,
+                                &mut default_issuer,
+                                &mut device_kind,
+                                &mut device_id,
+                            );
+                        }
+                    } else {
+                        current_record_key = Some(key);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(ref active_key) = current_record_key else {
+            continue;
+        };
+
+        let fld_indent = *record_field_indent.get_or_insert(indent);
+        if indent == fld_indent {
+            in_payload = false;
+            payload_indent = None;
+            if let Some((k, v)) = split_yaml_kv(trimmed) {
+                let field = unquote_yaml_scalar(k);
+                let rest = strip_yaml_comment(v).trim();
+                if field == "kind" {
+                    let kind_val = unquote_yaml_scalar(rest);
+                    if active_key == "deepseek-account-platform/default" {
+                        default_kind = Some(kind_val);
+                    } else if active_key == "deepseek-account-platform/device" {
+                        device_kind = Some(kind_val);
+                    }
+                } else if field == "payload" {
+                    if rest.starts_with('{') && rest.ends_with('}') {
+                        if let Ok(obj) = serde_json::from_str::<Value>(rest) {
+                            apply_inline_payload_value(
+                                active_key,
+                                &obj,
+                                &mut default_version,
+                                &mut default_token,
+                                &mut default_issuer,
+                                &mut device_id,
+                            );
+                        }
+                    } else {
+                        in_payload = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if in_payload && indent > fld_indent {
+            let p_indent = *payload_indent.get_or_insert(indent);
+            if indent == p_indent {
+                if let Some((k, v)) = split_yaml_kv(trimmed) {
+                    let pfield = unquote_yaml_scalar(k);
+                    let pval = unquote_yaml_scalar(strip_yaml_comment(v));
+                    if active_key == "deepseek-account-platform/default" {
+                        match pfield.as_str() {
+                            "version" => default_version = pval.parse::<i64>().ok(),
+                            "token" => default_token = Some(pval),
+                            "issuer" => default_issuer = Some(pval),
+                            _ => {}
+                        }
+                    } else if active_key == "deepseek-account-platform/device" && pfield == "id" {
+                        device_id = Some(pval);
+                    }
+                }
+            }
+        }
+    }
+
+    // Zeroize temporary token on any failure path.
+    let validate_and_build = || -> Result<ZeroizingSecret, PatmatError> {
+        if doc_version != Some(1) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "existing dsh credentials document must use version: 1 (refusing migration or unknown version)",
+            )
+            .with_stage("dsh"));
+        }
+        if default_kind.as_deref() != Some("grant") {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "existing dsh credentials do not contain a valid deepseek-account-platform/default grant",
+            )
+            .with_stage("dsh"));
+        }
+        if default_version != Some(1) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant payload version must equal 1",
+            )
+            .with_stage("dsh"));
+        }
+        let Some(ref issuer) = default_issuer else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant missing issuer",
+            )
+            .with_stage("dsh"));
+        };
+        if issuer != OFFICIAL_DEEPSEEK_ISSUER {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "deepseek-account-platform/default grant issuer is not the official DeepSeek platform issuer ({OFFICIAL_DEEPSEEK_ISSUER})"
+                ),
+            )
+            .with_stage("dsh"));
+        }
+        let Some(ref token) = default_token else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant missing token",
+            )
+            .with_stage("dsh"));
+        };
+        if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "deepseek-account-platform/default grant token is empty or malformed",
+            )
+            .with_stage("dsh"));
+        }
+
+        let mut records_map = serde_json::Map::new();
+        records_map.insert(
+            "deepseek-account-platform/default".to_string(),
+            json!({
+                "kind": "grant",
+                "payload": {
+                    "version": 1,
+                    "token": token,
+                    "issuer": issuer,
+                }
+            }),
+        );
+        if device_kind.as_deref() == Some("grant") {
+            if let Some(ref did) = device_id {
+                if !did.is_empty() && did.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                    records_map.insert(
+                        "deepseek-account-platform/device".to_string(),
+                        json!({
+                            "kind": "grant",
+                            "payload": { "id": did }
+                        }),
+                    );
+                }
+            }
+        }
+
+        let json_str = serde_json::to_string(&json!({ "records": records_map })).map_err(|_| {
+            PatmatError::new(
+                ErrorCode::InternalError,
+                "failed serializing in-memory account credentials",
+            )
+            .with_stage("dsh")
+        })?;
+        if json_str.len() > MAX_CRED_PIPE_BYTES {
+            let mut s = json_str;
+            zeroize_string(&mut s);
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "extracted account credentials exceed bounded in-memory transfer limit",
+            )
+            .with_stage("dsh"));
+        }
+        Ok(ZeroizingSecret::from_string(json_str))
+    };
+
+    let res = validate_and_build();
+    if let Some(ref mut tok) = default_token {
+        zeroize_string(tok);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inline_record_value(
+    key: &str,
+    obj: &Value,
+    default_kind: &mut Option<String>,
+    default_version: &mut Option<i64>,
+    default_token: &mut Option<String>,
+    default_issuer: &mut Option<String>,
+    device_kind: &mut Option<String>,
+    device_id: &mut Option<String>,
+) {
+    if let Some(k) = obj.get("kind").and_then(Value::as_str) {
+        if key == "deepseek-account-platform/default" {
+            *default_kind = Some(k.to_string());
+        } else if key == "deepseek-account-platform/device" {
+            *device_kind = Some(k.to_string());
+        }
+    }
+    if let Some(p) = obj.get("payload") {
+        apply_inline_payload_value(
+            key,
+            p,
+            default_version,
+            default_token,
+            default_issuer,
+            device_id,
+        );
+    }
+}
+
+fn apply_inline_payload_value(
+    key: &str,
+    p: &Value,
+    default_version: &mut Option<i64>,
+    default_token: &mut Option<String>,
+    default_issuer: &mut Option<String>,
+    device_id: &mut Option<String>,
+) {
+    if key == "deepseek-account-platform/default" {
+        if let Some(v) = p.get("version").and_then(Value::as_i64) {
+            *default_version = Some(v);
+        }
+        if let Some(t) = p.get("token").and_then(Value::as_str) {
+            *default_token = Some(t.to_string());
+        }
+        if let Some(iss) = p.get("issuer").and_then(Value::as_str) {
+            *default_issuer = Some(iss.to_string());
+        }
+    } else if key == "deepseek-account-platform/device" {
+        if let Some(id) = p.get("id").and_then(Value::as_str) {
+            *device_id = Some(id.to_string());
+        }
+    }
+}
+
+fn split_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b':' => {
+                let next = bytes.get(idx + 1).copied();
+                if next.is_none() || next == Some(b' ') || next == Some(b'\t') {
+                    return Some((trimmed[..idx].trim(), trimmed[idx + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_yaml_comment(val: &str) -> &str {
+    let trimmed = val.trim();
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        // Scan until matching quote; drop trailing comment after quote.
+        let quote = trimmed.as_bytes()[0];
+        let bytes = trimmed.as_bytes();
+        let mut i = 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if quote == b'"' {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    return &trimmed[..=i];
+                }
+            } else if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                return &trimmed[..=i];
+            }
+            i += 1;
+        }
+        return trimmed;
+    }
+    // Unquoted scalar: strip `#` preceded by whitespace.
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return trimmed[..i].trim_end();
+        }
+    }
+    trimmed
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(trimmed) {
+            return decoded;
+        }
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::daemon::dsh::auth::MAX_KNOWN_DSH_INSTANCES;
+    use crate::paths::RuntimePaths;
+    use patmat_host::process::HostExecEnv;
+    use patmat_store::Store;
+
+    fn test_state_with_mode(tmp: &Path, test_mode: bool) -> DaemonState {
+        let state_dir = tmp.join("state");
+        let runtime_dir = tmp.join("run");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode,
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some(tmp.join("real_home").to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        DaemonState::new("d_test".into(), now, paths, store, exec_env)
+    }
+
+    #[test]
+    fn prod_launch_rejects_ipc_patmat_bin_dsh_override_and_real_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let dsh_home = tmp.path().join("dsh_home");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&dsh_home).unwrap();
+        fs::set_permissions(&dsh_home, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = test_state_with_mode(tmp.path(), false);
+
+        let base_req = DshLaunchRequest {
+            run_id: None,
+            auth_token: Some("secret-run-token-do-not-log".into()),
+            host: HostKind::Herdr,
+            session_name: "s".into(),
+            endpoint: "/tmp/s.sock".into(),
+            host_generation: "g1".into(),
+            pane_id: Some("w1:p1".into()),
+            full_name: "dsh-a".into(),
+            short_label: None,
+            cwd: work.to_string_lossy().into_owned(),
+            dsh_home: dsh_home.to_string_lossy().into_owned(),
+            isolated_home: None,
+            patmat_bin: Some("/tmp/evil-patmat".into()),
+            deepseek_api_key: Some("sk-secret-do-not-log".into()),
+            use_existing_auth: false,
+            require_account_model: false,
+            existing_auth_source_override: None,
+            dsh_bin_override: None,
+            hc_session: None,
+            hc_core_id: None,
+            hc_xdg_runtime_dir: None,
+            hc_xdg_state_home: None,
+            hc_xdg_config_home: None,
+        };
+
+        // Debug redacts deepseek_api_key AND auth_token.
+        let dbg = format!("{base_req:?}");
+        assert!(!dbg.contains("sk-secret-do-not-log"));
+        assert!(!dbg.contains("secret-run-token-do-not-log"));
+        assert!(dbg.contains("<redacted>"));
+
+        // MF-01: `patmat_bin` IPC override MUST be rejected when `!test_mode`.
+        let err = state
+            .dsh
+            .launch_and_bind(&state, base_req.clone())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("patmat_bin"));
+
+        // MF-01: `dsh_bin_override` MUST be rejected when `!test_mode`.
+        let mut req_dsh_ov = base_req.clone();
+        req_dsh_ov.patmat_bin = None;
+        req_dsh_ov.dsh_bin_override = Some("/tmp/evil-dsh".into());
+        let err2 = state.dsh.launch_and_bind(&state, req_dsh_ov).unwrap_err();
+        assert_eq!(err2.code, ErrorCode::InvalidArgument);
+        assert!(err2.message.contains("dsh_bin_override"));
+
+        // MF-21: `isolated_home` equal to user's real HOME MUST be rejected.
+        let mut req_bad_home = base_req;
+        req_bad_home.patmat_bin = None;
+        req_bad_home.isolated_home = state.exec_env.home.clone();
+        let err3 = state.dsh.launch_and_bind(&state, req_bad_home).unwrap_err();
+        assert_eq!(err3.code, ErrorCode::InvalidArgument);
+        assert!(err3.message.contains("isolated_home"));
+    }
+
+    #[test]
+    fn dsh_manager_shares_supplied_subprocess_limiter() {
+        let shared = Arc::new(SubprocessLimiter::new(MAX_HOST_SUBPROCESSES));
+        let mgr = DshManager::with_limiter(Arc::clone(&shared));
+        assert!(Arc::ptr_eq(&shared, mgr.subprocess_limiter()));
+    }
+
+    #[test]
+    fn mf10_dsh_publish_serializes_with_session_reconcile_lock() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_mode(tmp.path(), true));
+        let ws = WorkspaceSession {
+            host: HostKind::Herdr,
+            session_name: "dev".into(),
+            endpoint: "/tmp/dsh-mf10.sock".into(),
+            host_generation: "gen-1".into(),
+        };
+        let incarnation = DshHostBinding::make_incarnation(1, "acp_sess_1", 4242, 999);
+        let preliminary = DshHostBinding {
+            host: ws.host,
+            endpoint: ws.endpoint.clone(),
+            host_generation: ws.host_generation.clone(),
+            session_name: ws.session_name.clone(),
+            workspace_session_id: String::new(),
+            pane_id: "w1:p2".into(),
+            full_name: "selftest-r".into(),
+            short_label: None,
+            role: None,
+            doing: None,
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            wrapper_pid: 4241,
+            wrapper_start_us: 998,
+            dsh_pid: 4242,
+            dsh_start_us: 999,
+            executable: "/usr/local/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            acp_session_id: String::new(),
+            instance_id: String::new(),
+            incarnation: incarnation.clone(),
+        };
+        let acp = AcpClient::start(Box::new(Cursor::new(Vec::new())), Box::new(Vec::new()));
+
+        // Hold `session_reconcile_lock(&ws)` (simulating a concurrent `who`/`ask`/`reply`).
+        let sess_lock = state.session_reconcile_lock(&ws);
+        let guard = sess_lock.lock().unwrap();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let state_bg = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            started_bg.store(true, Ordering::SeqCst);
+            let reservation =
+                KnownDshInstanceReservation::acquire(&state_bg.dsh.runs, HostKind::Herdr).unwrap();
+            state_bg.dsh.publish_bound_session_locked(
+                &state_bg,
+                preliminary,
+                "acp_sess_1".into(),
+                incarnation,
+                acp,
+                Vec::new(),
+                None,
+                None,
+                reservation,
+            )
+        });
+
+        while !started.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // While `session_reconcile_lock` is held, neither SQLite nor `state.dsh.sessions` may
+        // expose a half-published `dsh` instance!
+        thread::sleep(Duration::from_millis(80));
+        {
+            let store = state.store();
+            let count: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM instances WHERE pane_id = 'w1:p2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "MF-10: dsh SQLite reconcile MUST wait for session_reconcile_lock"
+            );
+        }
+        assert!(
+            !state.dsh.has_binding_for(&ws, "w1:p2"),
+            "MF-10: dsh registry insert MUST wait for session_reconcile_lock"
+        );
+
+        drop(guard);
+
+        let (published, old) = handle
+            .join()
+            .unwrap()
+            .unwrap_or_else(|boxed| panic!("publish failed: {}", boxed.1));
+        assert!(old.is_none());
+        assert_eq!(published.pane_id, "w1:p2");
+        assert!(
+            state.dsh.has_binding_for(&ws, "w1:p2"),
+            "dsh binding must be present in sessions registry immediately upon lock release"
+        );
+        let ended_at: Option<i64> = state
+            .store()
+            .connection()
+            .query_row(
+                "SELECT ended_at FROM instances WHERE instance_id = ?1",
+                [published.instance_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            ended_at.is_none(),
+            "published dsh instance must be live (ended_at IS NULL) in SQLite"
+        );
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert!(state.dsh.is_known_dsh_instance(&published.instance_id));
+    }
+
+    #[test]
+    fn readonly_credential_extractor_validates_permissions_symlinks_issuer_and_strips_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dsh_dir = tmp.path().join(".dsh");
+        fs::create_dir_all(&dsh_dir).unwrap();
+        fs::set_permissions(&dsh_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let creds_file = dsh_dir.join(".credentials.yaml");
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Valid version-1 document with refs (MUST be stripped!) + other records (MUST be stripped!)
+        //    + official deepseek-account-platform/default + device.
+        let yaml = r#"version: 1
+refs:
+  DEEPSEEK_API_KEY: sk-should-never-leak
+  OPENAI_API_KEY: sk-openai-never-leak
+records:
+  other-plugin/secret:
+    kind: grant
+    payload:
+      token: other-secret
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      version: 1
+      token: "dsh_mock_synthetic_token_123"
+      issuer: https://platform.deepseek.com
+  deepseek-account-platform/device:
+    kind: grant
+    payload:
+      id: 11111111-2222-4333-8444-555555555555
+"#;
+        fs::write(&creds_file, yaml).unwrap();
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let extracted =
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap();
+        let dbg = format!("{extracted:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("dsh_mock_synthetic_token_123"));
+
+        let val: Value = serde_json::from_str(extracted.as_str()).unwrap();
+        assert!(!extracted.as_str().contains("sk-should-never-leak"));
+        assert!(!extracted.as_str().contains("sk-openai-never-leak"));
+        assert!(!extracted.as_str().contains("other-secret"));
+        assert_eq!(
+            val.pointer("/records/deepseek-account-platform~1default/payload/token")
+                .and_then(Value::as_str),
+            Some("dsh_mock_synthetic_token_123")
+        );
+        assert_eq!(
+            val.pointer("/records/deepseek-account-platform~1device/payload/id")
+                .and_then(Value::as_str),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+
+        // 2. Rejects insecure permissions (0644).
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        fs::set_permissions(&creds_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 3. Rejects non-official issuer without touching the file!
+        let bad_issuer = r#"version: 1
+records:
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      version: 1
+      token: dsh_mock_evil_issuer_tok
+      issuer: https://evil.example.com
+"#;
+        fs::write(&creds_file, bad_issuer).unwrap();
+        let err =
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert!(!err.message.contains("dsh_mock_evil_issuer_tok"));
+        assert_eq!(fs::read_to_string(&creds_file).unwrap(), bad_issuer);
+
+        // 4. Rejects unversioned flat layout (never migrates!).
+        let flat = "DEEPSEEK_API_KEY: sk-flat\n";
+        fs::write(&creds_file, flat).unwrap();
+        assert_eq!(
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        assert_eq!(fs::read_to_string(&creds_file).unwrap(), flat);
+
+        // 5. Rejects symlinked credentials file!
+        let real_target = tmp.path().join("target.yaml");
+        fs::write(&real_target, yaml).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&creds_file).unwrap();
+        std::os::unix::fs::symlink(&real_target, &creds_file).unwrap();
+        assert_eq!(
+            extract_readonly_account_credentials(Some(&tmp.path().to_string_lossy()), None, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+    }
+
+    #[test]
+    fn prod_launch_rejects_existing_auth_source_override_outside_test_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let dsh_home = tmp.path().join("dsh_home");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&dsh_home).unwrap();
+        fs::set_permissions(&dsh_home, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = test_state_with_mode(tmp.path(), false);
+
+        let req = DshLaunchRequest {
+            run_id: None,
+            auth_token: None,
+            host: HostKind::Herdr,
+            session_name: "s".into(),
+            endpoint: "/tmp/s.sock".into(),
+            host_generation: "g1".into(),
+            pane_id: Some("w1:p1".into()),
+            full_name: "dsh-a".into(),
+            short_label: None,
+            cwd: work.to_string_lossy().into_owned(),
+            dsh_home: dsh_home.to_string_lossy().into_owned(),
+            isolated_home: None,
+            patmat_bin: None,
+            deepseek_api_key: None,
+            use_existing_auth: true,
+            require_account_model: true,
+            existing_auth_source_override: Some("/tmp/fake.yaml".into()),
+            dsh_bin_override: None,
+            hc_session: None,
+            hc_core_id: None,
+            hc_xdg_runtime_dir: None,
+            hc_xdg_state_home: None,
+            hc_xdg_config_home: None,
+        };
+        let err = state.dsh.launch_and_bind(&state, req).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("existing_auth_source_override"));
+    }
+
+    #[test]
+    fn s2_ensure_private_non_symlink_dir_enforces_uid_mode_type_without_auto_chmod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Existing 0700 real directory owned by expected_uid succeeds.
+        let ok_dir = tmp.path().join("ok_0700");
+        fs::create_dir(&ok_dir).unwrap();
+        fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_non_symlink_dir(&ok_dir, "dsh_home", HostKind::Hc, uid).unwrap();
+
+        // 2. Existing 0755 and 0777 directories are rejected WITHOUT auto-chmod.
+        for (name, bad_mode) in [("bad_0755", 0o755u32), ("bad_0777", 0o777u32)] {
+            let p = tmp.path().join(name);
+            fs::create_dir(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err =
+                ensure_private_non_symlink_dir(&p, "isolated_home", HostKind::Hc, uid).unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert!(
+                err.message.contains("insecure permissions"),
+                "unexpected err: {err:?}"
+            );
+            let mode_after = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode_after, bad_mode,
+                "ensure_private_non_symlink_dir must NEVER auto-chmod existing dir {name}"
+            );
+        }
+
+        // 3. Wrong owner UID is rejected for BOTH existing and newly created directories.
+        let wrong_uid = uid.wrapping_add(1);
+        let err_uid_existing =
+            ensure_private_non_symlink_dir(&ok_dir, "dsh_home", HostKind::Hc, wrong_uid)
+                .unwrap_err();
+        assert_eq!(err_uid_existing.code, ErrorCode::AuthDenied);
+        assert!(err_uid_existing.message.contains("owned by uid"));
+
+        let new_wrong_uid = tmp.path().join("new_wrong_uid");
+        let err_uid_new =
+            ensure_private_non_symlink_dir(&new_wrong_uid, "dsh_home", HostKind::Hc, wrong_uid)
+                .unwrap_err();
+        assert_eq!(err_uid_new.code, ErrorCode::AuthDenied);
+        assert!(err_uid_new.message.contains("owned by uid"));
+
+        // 4. Non-directory (regular file), valid symlink, and dangling symlink are all rejected.
+        let reg_file = tmp.path().join("not_a_dir");
+        fs::write(&reg_file, b"file").unwrap();
+        assert_eq!(
+            ensure_private_non_symlink_dir(&reg_file, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        let valid_link = tmp.path().join("valid_link");
+        std::os::unix::fs::symlink(&ok_dir, &valid_link).unwrap();
+        assert_eq!(
+            ensure_private_non_symlink_dir(&valid_link, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        let dangling_link = tmp.path().join("dangling_link");
+        std::os::unix::fs::symlink(tmp.path().join("does_not_exist"), &dangling_link).unwrap();
+        assert_eq!(
+            ensure_private_non_symlink_dir(&dangling_link, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        // 4b. Intermediate ancestor symlinks (`<dir>/sym/existing_0700_sub` and
+        //     `<dir>/sym/existing_0700_sub/new_dir`) MUST be rejected with `AuthDenied` and
+        //     must NEVER create directories through `sym`!
+        let real_parent = tmp.path().join("real_parent");
+        let existing_0700_sub = real_parent.join("existing_0700_sub");
+        fs::create_dir_all(&existing_0700_sub).unwrap();
+        fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&existing_0700_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_parent = tmp.path().join("sym_parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+
+        let via_sym_existing = sym_parent.join("existing_0700_sub");
+        assert_eq!(
+            ensure_private_non_symlink_dir(&via_sym_existing, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied,
+            "existing 0700 dir behind intermediate symlink must be rejected"
+        );
+        let via_sym_new = sym_parent.join("existing_0700_sub").join("new_dir");
+        assert_eq!(
+            ensure_private_non_symlink_dir(&via_sym_new, "isolated_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied,
+            "new dir beneath existing dir behind intermediate symlink must be rejected"
+        );
+        assert!(
+            !existing_0700_sub.join("new_dir").exists(),
+            "ensure_private_non_symlink_dir must NEVER create directories through an intermediate symlink"
+        );
+
+        // 5. Newly created directory succeeds with 0700 mode.
+        let created_dir = tmp.path().join("created").join("nested");
+        ensure_private_non_symlink_dir(&created_dir, "dsh_home", HostKind::Hc, uid).unwrap();
+        let meta = fs::symlink_metadata(&created_dir).unwrap();
+        assert!(meta.file_type().is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn s2_p5_hc_core_observation_retries_transient_failure_and_fails_closed_on_faults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("core.sock");
+        fs::write(&sock, b"sock").unwrap();
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        let sock_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        // 1. Transient failure once -> recovers on attempt 2 -> Verified.
+        let mut calls = 0usize;
+        let recovered = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Ok((Some(1), String::new(), "temporary busy".to_string()))
+                } else {
+                    Ok((
+                        Some(0),
+                        r#"{"core":{"id":"core-1"}}"#.to_string(),
+                        String::new(),
+                    ))
+                }
+            },
+        );
+        assert_eq!(
+            recovered.observation,
+            HcCoreObservation::Verified("core-1".into())
+        );
+        assert_eq!(calls, 2);
+
+        // 2. Persistent failure, timeout/invocation error, invalid JSON, empty ID, and `"unknown"`
+        //    all return `Unverified` (NEVER `Verified` or `ConfirmedGone`).
+        for (label, resp) in [
+            (
+                "nonzero_exit",
+                Ok((Some(1), String::new(), "core unreachable".to_string())),
+            ),
+            ("timeout_err", Err("timed out".to_string())),
+            (
+                "invalid_json",
+                Ok((Some(0), "not-json{".to_string(), String::new())),
+            ),
+            (
+                "missing_id",
+                Ok((Some(0), r#"{"core":{}}"#.to_string(), String::new())),
+            ),
+            (
+                "empty_id",
+                Ok((Some(0), r#"{"core":{"id":""}}"#.to_string(), String::new())),
+            ),
+            (
+                "unknown_sentinel",
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"unknown"}}"#.to_string(),
+                    String::new(),
+                )),
+            ),
+        ] {
+            let mut attempts = 0usize;
+            let obs = probe_hc_core_observation_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                Some("core-1"),
+                |_| {
+                    attempts += 1;
+                    resp.clone()
+                },
+            );
+            assert_eq!(
+                obs.observation,
+                HcCoreObservation::Unverified,
+                "case {label} must fail closed as Unverified: {obs:?}"
+            );
+            assert_eq!(attempts, HC_CORE_STATUS_MAX_ATTEMPTS);
+        }
+
+        // 3. Missing or `"unknown"` expected_core_id fails closed immediately with 0 calls.
+        for bad_expected in [None, Some(""), Some("unknown"), Some("UNKNOWN")] {
+            let mut invoked = 0usize;
+            let obs = probe_hc_core_observation_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                bad_expected,
+                |_| {
+                    invoked += 1;
+                    Ok((
+                        Some(0),
+                        r#"{"core":{"id":"unknown"}}"#.to_string(),
+                        String::new(),
+                    ))
+                },
+            );
+            assert_eq!(obs.observation, HcCoreObservation::Unverified);
+            assert_eq!(invoked, 0);
+        }
+
+        // 4. Replaced core ID fails closed immediately as `Replaced` without retrying.
+        let mut repl_calls = 0usize;
+        let repl = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                repl_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-2"}}"#.to_string(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(repl.observation, HcCoreObservation::Replaced);
+        assert_eq!(repl_calls, 1);
+
+        // 5. Socket replaced (different inode) -> `Replaced` without invoking status!
+        let sock_replaced = tmp.path().join("core_repl.sock");
+        fs::write(&sock_replaced, b"new").unwrap();
+        fs::rename(&sock_replaced, &sock).unwrap();
+        let mut sock_repl_calls = 0usize;
+        let obs_sock_repl = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                sock_repl_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-1"}}"#.to_string(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(obs_sock_repl.observation, HcCoreObservation::Replaced);
+        assert_eq!(sock_repl_calls, 0);
+
+        // 6. Socket disappears -> `Unverified` (NEVER `ConfirmedGone` and NEVER downgraded!).
+        fs::remove_file(&sock).unwrap();
+        let mut sock_gone_calls = 0usize;
+        let obs_sock_gone = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                sock_gone_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-1"}}"#.to_string(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(obs_sock_gone.observation, HcCoreObservation::Unverified);
+        assert_eq!(sock_gone_calls, 0);
+    }
+
+    #[test]
+    fn s2_p5_structured_not_found_and_pid_reuse_verification_fail_closed() {
+        // Structured JSON `not_found` accepted; broad free-text substrings rejected.
+        assert!(is_structured_hc_not_found("", r#"{"error":"not_found"}"#));
+        assert!(is_structured_hc_not_found(
+            "",
+            r#"{"error":{"kind":"not_found","message":"no terminal t1"}}"#
+        ));
+        assert!(is_structured_hc_not_found(
+            "",
+            r#"{"error":{"code":"not_found","message":"missing"}}"#
+        ));
+        assert!(!is_structured_hc_not_found("", "socket not found"));
+        assert!(!is_structured_hc_not_found("", "hc: command not found"));
+        assert!(!is_structured_hc_not_found(
+            "",
+            r#"{"error":{"kind":"internal","message":"core not found"}}"#
+        ));
+
+        // Process verification rejects missing, replaced, and reused PIDs.
+        let my_pid = std::process::id();
+        let (my_start_us, _) =
+            process_start_time_and_ppid(my_pid as i32).expect("current pid metadata");
+        assert_eq!(
+            verify_hc_terminal_process_identity("t1", &[my_pid], &[], true),
+            HcTerminalProcessMatch::Refused(
+                "expected process pid missing for hc terminal t1".into()
+            )
+        );
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[], &[(my_pid, Some(my_start_us))], true),
+            HcTerminalProcessMatch::Refused(_)
+        ));
+        assert!(matches!(
+            verify_hc_terminal_process_identity(
+                "t1",
+                &[my_pid],
+                &[(my_pid, Some(my_start_us.wrapping_add(1)))],
+                true
+            ),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("reused")
+        ));
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[999_999], &[(my_pid, Some(my_start_us))], true),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("replaced")
+        ));
+        assert_eq!(
+            verify_hc_terminal_process_identity(
+                "t1",
+                &[my_pid],
+                &[(my_pid, Some(my_start_us))],
+                true
+            ),
+            HcTerminalProcessMatch::MatchedAlive
+        );
+
+        // Missing expected start_us MUST fail closed (Refused) for live, finished, and descendant matches.
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[my_pid], &[(my_pid, None)], true),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("start time missing")
+        ));
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[my_pid], &[(my_pid, None)], false),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("start time missing")
+        ));
+        struct ChildReaper(std::process::Child);
+        impl Drop for ChildReaper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = ChildReaper(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep child"),
+        );
+        let child_pid = child.0.id();
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[child_pid], &[(my_pid, None)], true),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("start time missing")
+        ));
+        assert_eq!(
+            verify_hc_terminal_process_identity(
+                "t1",
+                &[child_pid],
+                &[(child_pid, None), (my_pid, Some(my_start_us))],
+                true
+            ),
+            HcTerminalProcessMatch::MatchedAlive
+        );
+        drop(child);
+
+        // Concrete socket endpoints MUST fail closed when `expected_socket_gen` is non-`"sock:"`.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("concrete.sock");
+        fs::write(&sock, b"s").unwrap();
+        let sock_meta = fs::symlink_metadata(&sock).unwrap();
+        let valid_gen = format!("sock:{}:{}", sock_meta.dev(), sock_meta.ino());
+        let sock_str = sock.to_string_lossy().into_owned();
+        assert!(verify_socket_incarnation(&sock_str, Some(&valid_gen)).is_none());
+        for bad_gen in ["logical:/tmp/concrete.sock", "", "unknown", "gen-1"] {
+            let res = verify_socket_incarnation(&sock_str, Some(bad_gen))
+                .expect("non-sock generation on concrete endpoint MUST fail closed");
+            assert_eq!(
+                res.observation,
+                HcCoreObservation::Unverified,
+                "bad_gen={bad_gen:?}: {res:?}"
+            );
+        }
+        // Non-concrete endpoints (`""` or `"default"`) skip socket-file verification.
+        assert!(verify_socket_incarnation("", Some("logical:none")).is_none());
+        assert!(verify_socket_incarnation("default", Some("logical:default")).is_none());
+    }
+
+    #[test]
+    fn r2_extract_hc_terminal_pid_boundary_cases() {
+        // Out-of-range / non-positive / non-integer values MUST return None.
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": 0})), None);
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": -1})), None);
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": (i32::MAX as u64) + 1})),
+            None
+        );
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": "4242"})), None);
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": null})), None);
+
+        // Inclusive valid boundaries [1, i32::MAX].
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": 1})), Some(1));
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": i32::MAX as u64})),
+            Some(i32::MAX as u32)
+        );
+
+        // Null or out-of-range top-level `/pid` falls back to `/process/pid`, `/foreground/pid`,
+        // and `/program/pid` in precedence order.
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": null, "foreground": {"pid": 4242}})),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": 0, "foreground": {"pid": 4242}})),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": -1, "process": {"pid": 4243}})),
+            Some(4243)
+        );
+        assert_eq!(
+            extract_hc_terminal_pid(
+                &json!({"pid": (i32::MAX as u64) + 1, "program": {"pid": 4244}})
+            ),
+            Some(4244)
+        );
+    }
+
+    #[test]
+    fn r2_hc_terminal_pid_backfill_retries_live_and_fails_closed_on_core_or_socket_mismatch() {
+        let my_pid = std::process::id();
+        let (my_start_us, _) =
+            process_start_time_and_ppid(my_pid as i32).expect("current pid metadata");
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("hc.sock");
+        fs::write(&sock, b"s1").unwrap();
+        let sock_meta = fs::symlink_metadata(&sock).unwrap();
+        let sock_gen = format!("sock:{}:{}", sock_meta.dev(), sock_meta.ino());
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        // 1. Momentary missing `pid` while `state == "live"` recovers on retry and captures
+        //    verified `(Some(pid), Some(start_us))` once core status matches.
+        let mut get_calls = 0usize;
+        let mut status_calls = 0usize;
+        let res = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| {
+                get_calls += 1;
+                if get_calls == 1 {
+                    Ok((
+                        Some(0),
+                        r#"{"address":"t1","state":"live"}"#.into(),
+                        String::new(),
+                    ))
+                } else {
+                    Ok((
+                        Some(0),
+                        format!(r#"{{"address":"t1","state":"live","pid":{my_pid}}}"#),
+                        String::new(),
+                    ))
+                }
+            },
+            |_| {
+                status_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-r2-1"}}"#.into(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(res, (Some(my_pid), Some(my_start_us)));
+        assert_eq!(get_calls, 2);
+        assert_eq!(status_calls, 1);
+
+        // 2. Falls back to `/foreground/pid` when top-level `/pid` is absent.
+        let res_fg = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| {
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t1","state":"live","foreground":{{"pid":{my_pid}}}}}"#),
+                    String::new(),
+                ))
+            },
+            |_| {
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-r2-1"}}"#.into(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(res_fg, (Some(my_pid), Some(my_start_us)));
+
+        // 3. Permanent missing `pid` while live exhausts bounded retries and returns `(None, None)`.
+        let mut missing_calls = 0usize;
+        let res_missing = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| {
+                missing_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"address":"t1","state":"live"}"#.into(),
+                    String::new(),
+                ))
+            },
+            |_| panic!("status probe should not run when no pid was observed"),
+        );
+        assert_eq!(res_missing, (None, None));
+        assert_eq!(missing_calls, HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS);
+
+        // 4. Non-live terminal (with or without `pid` — prevents PID-reuse TOCTOU), non-zero exit,
+        //    malformed JSON, and missing/non-string/mismatched `address` all fail closed
+        //    immediately on attempt 1 with ZERO `hc server status` probes.
+        for (label, resp) in [
+            (
+                "finished_no_pid",
+                Ok((
+                    Some(0),
+                    r#"{"address":"t1","state":"finished"}"#.into(),
+                    String::new(),
+                )),
+            ),
+            (
+                "finished_with_pid",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t1","state":"finished","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "missing_state_with_pid",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t1","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "nonzero_exit",
+                Ok((Some(1), String::new(), r#"{"error":"backend_busy"}"#.into())),
+            ),
+            (
+                "malformed_json",
+                Ok((Some(0), "not-json".into(), String::new())),
+            ),
+            (
+                "addr_mismatch",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t99","state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "missing_addr",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "null_addr",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":null,"state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "int_addr",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":123,"state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+        ] {
+            let mut calls = 0usize;
+            let got = backfill_hc_terminal_process_identity_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                Some("core-r2-1"),
+                "t1",
+                |_| {
+                    calls += 1;
+                    resp.clone()
+                },
+                |_| panic!("case={label}: status probe must not run on rejected hc get"),
+            );
+            assert_eq!(got, (None, None), "case={label}");
+            assert_eq!(calls, 1, "case={label} must fail closed immediately");
+        }
+
+        // 4b. Single-response verification helper MUST reject when pre-`hc get` socket check
+        //     failed (`pre_get_socket_ok == false`) without probing core status or returning PID.
+        let valid_live_payload = json!({"address": "t1", "state": "live", "pid": my_pid});
+        let pre_sock_rej = verify_hc_get_backfill_response_with_runner(
+            false,
+            &valid_live_payload,
+            "t1",
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            |_| panic!("status probe must not run when pre-hc-get socket check failed"),
+        );
+        assert_eq!(pre_sock_rej, HcBackfillSingleResponse::CoreOrSocketRejected);
+
+        // 5. Replaced/unknown/failing core status MUST reject the observed PID (fail closed!).
+        for (label, status_resp) in [
+            (
+                "core_replaced",
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-REPLACED"}}"#.into(),
+                    String::new(),
+                )),
+            ),
+            (
+                "core_unknown",
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"unknown"}}"#.into(),
+                    String::new(),
+                )),
+            ),
+            ("status_error", Ok((Some(1), String::new(), "err".into()))),
+        ] {
+            let got = backfill_hc_terminal_process_identity_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                Some("core-r2-1"),
+                "t1",
+                |_| {
+                    Ok((
+                        Some(0),
+                        format!(r#"{{"address":"t1","state":"live","pid":{my_pid}}}"#),
+                        String::new(),
+                    ))
+                },
+                |_| status_resp.clone(),
+            );
+            assert_eq!(
+                got,
+                (None, None),
+                "case={label} must refuse unverified/replaced core PID"
+            );
+        }
+
+        // 6. Socket inode replaced or missing MUST fail closed without even trusting `hc get`!
+        let sock_new = tmp.path().join("hc_new.sock");
+        fs::write(&sock_new, b"s2").unwrap();
+        fs::rename(&sock_new, &sock).unwrap();
+        let got_repl_sock = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| panic!("hc get must not run after socket inode changed"),
+            |_| panic!("hc status must not run after socket inode changed"),
+        );
+        assert_eq!(got_repl_sock, (None, None));
+    }
+
+    pub(crate) struct MockHerdrDshHarness {
+        pub tmp: tempfile::TempDir,
+        pub state_dir: PathBuf,
+        pub runtime_dir: PathBuf,
+        pub ws_root: PathBuf,
+        pub work_dir: PathBuf,
+        pub mock_state: PathBuf,
+        pub herdr_bin: PathBuf,
+        pub hc_bin: PathBuf,
+        pub dsh_bin: PathBuf,
+        pub sock_path: PathBuf,
+        pub sock_gen: String,
+    }
+
+    impl MockHerdrDshHarness {
+        pub(crate) fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let runtime_dir = tmp.path().join("run");
+            let ws_root = tmp.path().join("iso_ws");
+            let work_dir = ws_root.join("work");
+            let bin_dir = tmp.path().join("bin");
+            let mock_state = tmp.path().join("mock_state");
+            let panes_dir = mock_state.join("panes");
+            for d in [
+                &state_dir,
+                &runtime_dir,
+                &ws_root,
+                &work_dir,
+                &bin_dir,
+                &mock_state,
+                &panes_dir,
+            ] {
+                fs::create_dir_all(d).unwrap();
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+
+            let sock_file = tmp.path().join("herdr.sock");
+            fs::write(&sock_file, b"").unwrap();
+            let sock_path = fs::canonicalize(&sock_file).unwrap();
+            let sock_gen = endpoint_generation(&sock_path.to_string_lossy());
+
+            let dsh_bin = bin_dir.join("dsh");
+            fs::write(&dsh_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&dsh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let hc_bin = bin_dir.join("hc");
+            let hc_script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                mock_state.join("hc_invocations.log").display()
+            );
+            fs::write(&hc_bin, hc_script).unwrap();
+            fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let agents_json = json!({
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p10",
+                            "name": "alice",
+                            "agent": "claude",
+                            "agent_status": "idle",
+                            "terminal_id": "term_10",
+                            "agent_session": {
+                                "agent": "claude",
+                                "source": "herdr:claude",
+                                "kind": "id",
+                                "value": "sess-alice-1"
+                            },
+                            "tokens": { "name": "alice" }
+                        },
+                        {
+                            "pane_id": "w1:p11",
+                            "name": "bob",
+                            "agent": "codex",
+                            "agent_status": "idle",
+                            "terminal_id": "term_11",
+                            "agent_session": {
+                                "agent": "codex",
+                                "source": "herdr:codex",
+                                "kind": "id",
+                                "value": "sess-bob-1"
+                            },
+                            "tokens": { "name": "bob" }
+                        }
+                    ]
+                }
+            });
+            fs::write(mock_state.join("agents.json"), agents_json.to_string()).unwrap();
+            fs::write(mock_state.join("mode.txt"), "ok").unwrap();
+
+            let herdr_bin = bin_dir.join("herdr");
+            let herdr_script = format!(
+                r#"#!/usr/bin/env python3
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path({mock_state:?})
+SOCK = {sock_str:?}
+DSH_BIN = {dsh_str:?}
+
+def safe_pane(p):
+    return p.replace(":", "_").replace("/", "_")
+
+def run_bridge(pane_id, attach_sock, token_file, mode):
+    child = None
+    sock = None
+    try:
+        if mode == "delay_handshake":
+            time.sleep(0.15)
+        tok = Path(token_file).read_text().strip()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(15.0)
+        sock.connect(attach_sock)
+        if mode == "fail_attach":
+            sock.sendall((json.dumps({{"token": "bad-token", "wrapper_pid": os.getpid()}}) + "\n").encode())
+            return
+        child = subprocess.Popen(
+            ["/bin/sleep", "30"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        pane_file = STATE / "panes" / (safe_pane(pane_id) + ".json")
+        tmp_file = STATE / "panes" / (safe_pane(pane_id) + f".{{os.getpid()}}.tmp")
+        tmp_file.write_text(json.dumps({{"wrapper_pid": os.getpid(), "dsh_pid": child.pid}}))
+        os.replace(tmp_file, pane_file)
+
+        rf = sock.makefile("r", encoding="utf-8", newline="\n")
+        wf = sock.makefile("w", encoding="utf-8", newline="\n")
+        wf.write(json.dumps({{"token": tok, "wrapper_pid": os.getpid()}}) + "\n")
+        wf.flush()
+        ack_line = rf.readline()
+        if not ack_line:
+            return
+        wf.write(json.dumps({{"dsh_pid": child.pid, "executable": DSH_BIN, "profile": "acp"}}) + "\n")
+        wf.flush()
+        bound_line = rf.readline()
+        if not bound_line:
+            return
+        sock.settimeout(30.0)
+        for line in rf:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            req_id = msg.get("id")
+            method = msg.get("method", "")
+            if method == "initialize":
+                if mode == "fail_initialize":
+                    wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "mock initialize failure"}}}}) + "\n")
+                    wf.flush()
+                    return
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock-dsh", "version": "0.1"}}}}}}) + "\n")
+                wf.flush()
+            elif method == "session/new":
+                if mode == "fail_session_new":
+                    wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "mock session/new failure"}}}}) + "\n")
+                    wf.flush()
+                    return
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-mock-" + pane_id}}}}) + "\n")
+                wf.flush()
+            elif method == "session/prompt":
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}) + "\n")
+                wf.flush()
+            elif method == "session/close":
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}) + "\n")
+                wf.flush()
+                return
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if child is not None:
+            try:
+                child.terminate()
+                child.wait(timeout=2.0)
+            except Exception:
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        sys.exit(1)
+    if args[0] == "__bridge__":
+        run_bridge(args[1], args[2], args[3], args[4])
+        return
+    if args[0] == "session" and len(args) >= 2 and args[1] == "list":
+        print(json.dumps({{"sessions": [{{"name": "dev", "socket_path": SOCK, "running": True, "pid": 4242}}]}}))
+        return
+    if args[0] == "agent" and len(args) >= 2 and args[1] == "list":
+        print((STATE / "agents.json").read_text())
+        return
+    if args[0] == "agent" and len(args) >= 3 and args[1] == "get":
+        pane_id = args[2]
+        agents = json.loads((STATE / "agents.json").read_text()).get("result", {{}}).get("agents", [])
+        for a in agents:
+            if a.get("pane_id") == pane_id:
+                print(json.dumps({{"result": {{"agent": a}}}}))
+                return
+        print(json.dumps({{"result": {{}}}}))
+        return
+    if args[0] == "agent" and len(args) >= 2 and args[1] == "prompt":
+        with (STATE / "agent_prompt.log").open("a") as f:
+            f.write(json.dumps(args[2:]) + "\n")
+        print(json.dumps({{"result": {{"agent_status": "working"}}}}))
+        return
+    if args[0] == "pane" and len(args) >= 4 and args[1] == "run":
+        pane_id = args[2]
+        cmd_str = args[3]
+        with (STATE / "pane_run.log").open("a") as f:
+            f.write(pane_id + "\n")
+        parts = shlex.split(cmd_str)
+        attach_sock = ""
+        token_file = ""
+        i = 0
+        while i < len(parts):
+            if parts[i] == "--attach-socket" and i + 1 < len(parts):
+                attach_sock = parts[i + 1]
+                i += 2
+            elif parts[i] == "--token-file" and i + 1 < len(parts):
+                token_file = parts[i + 1]
+                i += 2
+            else:
+                i += 1
+        mode = (STATE / "mode.txt").read_text().strip()
+        if mode == "attach_timeout":
+            return
+        subprocess.Popen(
+            [sys.executable, __file__, "__bridge__", pane_id, attach_sock, token_file, mode],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    if args[0] == "pane" and len(args) >= 4 and args[1] == "process-info" and args[2] == "--pane":
+        pane_id = args[3]
+        pane_file = STATE / "panes" / (safe_pane(pane_id) + ".json")
+        if not pane_file.exists():
+            sys.exit(1)
+        info = json.loads(pane_file.read_text())
+        print(json.dumps({{"foreground_processes": [{{"name": "patmat-rs", "pid": info["wrapper_pid"]}}, {{"name": "dsh", "pid": info["dsh_pid"]}}]}}))
+        return
+    print(json.dumps({{"result": {{"ok": True}}}}))
+
+if __name__ == "__main__":
+    main()
+"#,
+                mock_state = mock_state.to_string_lossy(),
+                sock_str = sock_path.to_string_lossy(),
+                dsh_str = dsh_bin.to_string_lossy(),
+            );
+            fs::write(&herdr_bin, herdr_script).unwrap();
+            fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            MockHerdrDshHarness {
+                tmp,
+                state_dir,
+                runtime_dir,
+                ws_root,
+                work_dir,
+                mock_state,
+                herdr_bin,
+                hc_bin,
+                dsh_bin,
+                sock_path,
+                sock_gen,
+            }
+        }
+
+        pub(crate) fn set_mode(&self, mode: &str) {
+            fs::write(self.mock_state.join("mode.txt"), mode).unwrap();
+        }
+
+        pub(crate) fn pane_run_count(&self) -> usize {
+            fs::read_to_string(self.mock_state.join("pane_run.log"))
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        pub(crate) fn hc_invocation_count(&self) -> usize {
+            fs::read_to_string(self.mock_state.join("hc_invocations.log"))
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        pub(crate) fn build_daemon_state(&self, daemon_id: &str) -> DaemonState {
+            let now = now_utc_ms();
+            let store = Store::open(&self.state_dir, now).unwrap();
+            let paths = RuntimePaths {
+                daemon_lock: self.state_dir.join("daemon.lock"),
+                spawn_lock: self.state_dir.join("spawn.lock"),
+                log_dir: self.state_dir.join("logs"),
+                backups_dir: self.state_dir.join("backups"),
+                credentials_dir: self.state_dir.join("credentials"),
+                socket_path: self.runtime_dir.join("d.sock"),
+                state_dir: self.state_dir.clone(),
+                runtime_dir: self.runtime_dir.clone(),
+                test_mode: true,
+                uid: unsafe { libc::geteuid() },
+            };
+            let exec_env = HostExecEnv {
+                path: "/usr/bin:/bin".into(),
+                home: Some(
+                    self.tmp
+                        .path()
+                        .join("real_home")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                mock_state: Some(self.mock_state.to_string_lossy().into_owned()),
+                herdr_bin: Some(self.herdr_bin.clone()),
+                hc_bin: Some(self.hc_bin.clone()),
+            };
+            DaemonState::new(daemon_id.into(), now, paths, store, exec_env)
+        }
+
+        pub(crate) fn herdr_launch_request(
+            &self,
+            run_id: Option<String>,
+            auth_token: Option<String>,
+            pane_id: &str,
+            full_name: &str,
+        ) -> DshLaunchRequest {
+            let dsh_home = self.ws_root.join(format!("dsh_home_{full_name}"));
+            let iso_home = self.ws_root.join(format!("iso_home_{full_name}"));
+            for d in [&dsh_home, &iso_home] {
+                fs::create_dir_all(d).unwrap();
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            DshLaunchRequest {
+                run_id,
+                auth_token,
+                host: HostKind::Herdr,
+                session_name: "dev".into(),
+                endpoint: self.sock_path.to_string_lossy().into_owned(),
+                host_generation: self.sock_gen.clone(),
+                pane_id: Some(pane_id.into()),
+                full_name: full_name.into(),
+                short_label: Some(full_name.into()),
+                cwd: self.work_dir.to_string_lossy().into_owned(),
+                dsh_home: dsh_home.to_string_lossy().into_owned(),
+                isolated_home: Some(iso_home.to_string_lossy().into_owned()),
+                patmat_bin: Some(self.dsh_bin.to_string_lossy().into_owned()),
+                deepseek_api_key: None,
+                use_existing_auth: false,
+                require_account_model: false,
+                existing_auth_source_override: None,
+                dsh_bin_override: Some(self.dsh_bin.to_string_lossy().into_owned()),
+                hc_session: None,
+                hc_core_id: None,
+                hc_xdg_runtime_dir: None,
+                hc_xdg_state_home: None,
+                hc_xdg_config_home: None,
+            }
+        }
+    }
+
+    #[test]
+    fn s4_known_dsh_capacity_default_concurrent_launch_and_invariant() {
+        use std::sync::Barrier;
+
+        // 1. Default cap is 4096 and fresh registry starts at 0 known + 0 pending.
+        let default_reg = SelftestRunRegistry::default();
+        assert_eq!(MAX_KNOWN_DSH_INSTANCES, 4096);
+        assert_eq!(
+            default_reg.known_dsh_instances_cap(),
+            MAX_KNOWN_DSH_INSTANCES
+        );
+        assert_eq!(default_reg.known_dsh_instance_count(), 0);
+        assert_eq!(default_reg.pending_dsh_reservations(), 0);
+
+        // 2. Registry-level concurrent race with cap = 1 across 8 threads -> exact 1 winner.
+        let reg_mutex = Arc::new(Mutex::new(
+            SelftestRunRegistry::with_known_dsh_instances_cap(1),
+        ));
+        let race_barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let rm = Arc::clone(&reg_mutex);
+            let bar = Arc::clone(&race_barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                match KnownDshInstanceReservation::acquire(&rm, HostKind::Herdr) {
+                    Ok(res) => {
+                        {
+                            let g = rm.lock().unwrap();
+                            assert!(
+                                g.known_dsh_instance_count() + g.pending_dsh_reservations()
+                                    <= g.known_dsh_instances_cap(),
+                                "invariant breached while holding reservation"
+                            );
+                            assert_eq!(g.pending_dsh_reservations(), 1);
+                        }
+                        let inc = DshHostBinding::make_incarnation(1, "acp-race", 100, 100);
+                        let binding = DshHostBinding {
+                            host: HostKind::Herdr,
+                            session_name: "dev".into(),
+                            workspace_session_id: "ws_1".into(),
+                            endpoint: "/tmp/race.sock".into(),
+                            host_generation: "sock:1:1".into(),
+                            pane_id: format!("w1:p{idx}"),
+                            instance_id: format!("i_race_{idx}"),
+                            acp_session_id: "acp-race".into(),
+                            wrapper_pid: 100,
+                            wrapper_start_us: 100,
+                            dsh_pid: 101,
+                            dsh_start_us: 101,
+                            full_name: format!("dsh-{idx}"),
+                            short_label: None,
+                            role: None,
+                            doing: None,
+                            cwd: "/tmp".into(),
+                            executable: "/usr/local/bin/dsh".into(),
+                            profile: "acp".into(),
+                            transport_gen: 1,
+                            incarnation: inc,
+                        };
+                        res.commit_bound_instance(None, &binding, None);
+                        Ok(binding.instance_id)
+                    }
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        let mut wins = Vec::new();
+        let mut rejects = Vec::new();
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(id) => wins.push(id),
+                Err(e) => rejects.push(e),
+            }
+        }
+        assert_eq!(wins.len(), 1, "cap=1 race must produce exact 1 winner");
+        assert_eq!(rejects.len(), 7);
+        for err in &rejects {
+            assert_eq!(err.code, ErrorCode::Busy);
+            assert!(err.message.to_ascii_lowercase().contains("restart"));
+            assert!(
+                err.next_step
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("restart")
+            );
+        }
+        {
+            let g = reg_mutex.lock().unwrap();
+            assert_eq!(g.known_dsh_instance_count(), 1);
+            assert_eq!(g.pending_dsh_reservations(), 0);
+            assert!(g.is_known_dsh_instance(&wins[0]));
+        }
+
+        // 2b. Cap=0 rejects immediately without underflow; already-known IDs are never double-counted.
+        let zero_reg = Mutex::new(SelftestRunRegistry::with_known_dsh_instances_cap(0));
+        assert_eq!(
+            KnownDshInstanceReservation::acquire(&zero_reg, HostKind::Hc)
+                .err()
+                .expect("cap=0 must reject")
+                .code,
+            ErrorCode::Busy
+        );
+        let dedup_reg = Mutex::new(SelftestRunRegistry::with_known_dsh_instances_cap(2));
+        let make_simple_binding = |id: &str| DshHostBinding {
+            host: HostKind::Herdr,
+            session_name: "dev".into(),
+            workspace_session_id: "ws_1".into(),
+            endpoint: "/tmp/dedup.sock".into(),
+            host_generation: "sock:1:1".into(),
+            pane_id: "w1:p1".into(),
+            instance_id: id.into(),
+            acp_session_id: "acp-dedup".into(),
+            wrapper_pid: 100,
+            wrapper_start_us: 100,
+            dsh_pid: 101,
+            dsh_start_us: 101,
+            full_name: "dsh-dedup".into(),
+            short_label: None,
+            role: None,
+            doing: None,
+            cwd: "/tmp".into(),
+            executable: "/usr/local/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            incarnation: DshHostBinding::make_incarnation(1, "acp-dedup", 101, 101),
+        };
+        KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+            .unwrap()
+            .commit_bound_instance(None, &make_simple_binding("i_dedup_1"), None);
+        KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+            .unwrap()
+            .commit_bound_instance(None, &make_simple_binding("i_dedup_1"), None);
+        {
+            let g = dedup_reg.lock().unwrap();
+            assert_eq!(
+                g.known_dsh_instance_count(),
+                1,
+                "existing known dsh ID must not be double-counted"
+            );
+            assert_eq!(g.pending_dsh_reservations(), 0);
+        }
+        // Remaining 1 slot is still available because `i_dedup_1` was only counted once.
+        KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+            .unwrap()
+            .commit_bound_instance(None, &make_simple_binding("i_dedup_2"), None);
+        assert_eq!(
+            KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+                .err()
+                .expect("cap=2 must now be full")
+                .code,
+            ErrorCode::Busy
+        );
+
+        // 3. Real concurrent `DshManager::launch_and_bind` with cap = 1 -> exact 1 success,
+        //    1 clean rejection, and exact 1 host `pane run` (zero bridge/terminal started for loser).
+        let harness = MockHerdrDshHarness::new();
+        harness.set_mode("delay_handshake");
+        let state = Arc::new(harness.build_daemon_state("d_s4_concurrent"));
+        state.dsh.set_known_dsh_instances_cap_for_test(1);
+
+        let req_a = harness.herdr_launch_request(None, None, "w1:p1", "dsh-a");
+        let req_b = harness.herdr_launch_request(None, None, "w1:p2", "dsh-b");
+
+        let bar = Arc::new(Barrier::new(2));
+        let st_a = Arc::clone(&state);
+        let bar_a = Arc::clone(&bar);
+        let ta = thread::spawn(move || {
+            bar_a.wait();
+            st_a.dsh.launch_and_bind(&st_a, req_a)
+        });
+        let st_b = Arc::clone(&state);
+        let bar_b = Arc::clone(&bar);
+        let tb = thread::spawn(move || {
+            bar_b.wait();
+            st_b.dsh.launch_and_bind(&st_b, req_b)
+        });
+
+        let res_a = ta.join().unwrap();
+        let res_b = tb.join().unwrap();
+
+        let (winner, loser) = match (res_a, res_b) {
+            (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+            (Ok(a), Ok(b)) => panic!("cap=1 MUST NOT allow two launches to succeed: {a:?}, {b:?}"),
+            (Err(a), Err(b)) => {
+                panic!("cap=1 MUST allow exactly one launch to succeed: {a:?}, {b:?}")
+            }
+        };
+
+        assert_eq!(loser.code, ErrorCode::Busy);
+        assert!(
+            loser.message.to_ascii_lowercase().contains("restart")
+                && loser.message.to_ascii_lowercase().contains("blocklist"),
+            "rejection error must advise restarting daemon to release historical dsh blocklist: {loser:?}"
+        );
+        assert!(
+            loser
+                .next_step
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("patmat daemon restart"),
+            "next_step must provide actionable restart guidance: {loser:?}"
+        );
+        assert_eq!(
+            harness.pane_run_count(),
+            1,
+            "rejected concurrent launch MUST start zero new bridge/terminal/ACP bindings"
+        );
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert!(state.dsh.is_known_dsh_instance(&winner.instance_id));
+
+        // 4. Subsequent sequential launch while full also fails cleanly with ZERO host calls.
+        let req_c = harness.herdr_launch_request(None, None, "w1:p3", "dsh-c");
+        let err_c = state.dsh.launch_and_bind(&state, req_c).unwrap_err();
+        assert_eq!(err_c.code, ErrorCode::Busy);
+        assert_eq!(harness.pane_run_count(), 1);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        state.dsh.shutdown_all(&state);
+    }
+
+    #[test]
+    fn s4_mid_launch_failures_attach_initialize_publish_release_reservation_completely() {
+        let harness = MockHerdrDshHarness::new();
+        let state = harness.build_daemon_state("d_s4_mid_fail");
+        state.dsh.set_known_dsh_instances_cap_for_test(1);
+
+        // 1. Mid-launch failure during attach/handshake releases reservation completely.
+        harness.set_mode("fail_attach");
+        let err_attach = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-attach"),
+            )
+            .unwrap_err();
+        assert_eq!(err_attach.code, ErrorCode::AuthDenied);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        // 2. Mid-launch failure during ACP `initialize` and `session/new` release reservation completely.
+        harness.set_mode("fail_initialize");
+        let err_init = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-init"),
+            )
+            .unwrap_err();
+        assert_ne!(err_init.code, ErrorCode::Busy);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        harness.set_mode("fail_session_new");
+        let err_snew = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-snew"),
+            )
+            .unwrap_err();
+        assert_ne!(err_snew.code, ErrorCode::Busy);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        // 3. Mid-launch failure during SQLite publish inside `publish_bound_session_locked`
+        //    releases reservation completely (and MUST NOT deadlock with `state.store()`).
+        harness.set_mode("ok");
+        {
+            let store = state.store();
+            store
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER s4_fail_dsh_publish \
+                     BEFORE INSERT ON instances \
+                     BEGIN SELECT RAISE(ABORT, 's4_injected_publish_fail'); END;",
+                )
+                .unwrap();
+        }
+        let err_pub = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-pub"),
+            )
+            .unwrap_err();
+        assert_eq!(err_pub.code, ErrorCode::StoreFailure);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        {
+            let store = state.store();
+            store
+                .connection()
+                .execute_batch("DROP TRIGGER s4_fail_dsh_publish;")
+                .unwrap();
+        }
+
+        // 4. Under `test-support`, also verify injected `attach_timeout_ms` & `publish_binding` faults.
+        #[cfg(feature = "test-support")]
+        {
+            let fault_path = state.paths.state_dir.join("test_dsh_fault.json");
+            harness.set_mode("attach_timeout");
+            fs::write(&fault_path, r#"{"attach_timeout_ms": 80}"#).unwrap();
+            let err_to = state
+                .dsh
+                .launch_and_bind(
+                    &state,
+                    harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-timeout"),
+                )
+                .unwrap_err();
+            assert_eq!(err_to.code, ErrorCode::WaitTimeout);
+            assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+            assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+            harness.set_mode("ok");
+            fs::write(&fault_path, r#"{"fail_stage": "publish_binding"}"#).unwrap();
+            let err_pf = state
+                .dsh
+                .launch_and_bind(
+                    &state,
+                    harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-stage"),
+                )
+                .unwrap_err();
+            assert_eq!(err_pf.code, ErrorCode::InternalError);
+            assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+            assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+            let _ = fs::remove_file(&fault_path);
+        }
+
+        // 5. Subsequent normal launch on the exact same `cap = 1` manager SUCCEEDS cleanly!
+        harness.set_mode("ok");
+        let summary = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-recovered"),
+            )
+            .unwrap();
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert!(state.dsh.is_known_dsh_instance(&summary.instance_id));
+
+        state.dsh.shutdown_all(&state);
+    }
+}

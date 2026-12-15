@@ -1,0 +1,22 @@
+[package]
+name = "patmat-store"
+description = "pat-mat SQLite WAL storage, forward-only migrations, backups, operation admission and retention cleanup."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+libc.workspace = true
+patmat-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "patmat"
+description = "pat-mat resident daemon and thin client executable (patmat-rs)."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "patmat-rs"
+path = "src/main.rs"
+
+[features]
+default = []
+test-support = ["patmat-store/test-support"]
+
+[dependencies]
+getrandom.workspace = true
+libc.workspace = true
+patmat-core.workspace = true
+patmat-host.workspace = true
+patmat-proto.workspace = true
+patmat-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

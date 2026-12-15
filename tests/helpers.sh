@@ -3,27 +3,64 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+# Used by test scripts sourcing this file.
+# shellcheck disable=SC2034
 PATMAT="$REPO_ROOT/scripts/patmat"
+if [ -z "${PATMAT_BIN:-}" ] && [ -x "$REPO_ROOT/target/debug/patmat-rs" ]; then
+  export PATMAT_BIN="$REPO_ROOT/target/debug/patmat-rs"
+fi
 
 TESTS_RUN=0
 TESTS_FAILED=0
 CURRENT_TEST=""
 TEST_SANDBOX=""
+TEST_SOCK_DIR=""
+
+stop_sandbox_daemon() {
+  if [ -n "${PATMAT_SOCKET:-}" ] && [ -S "$PATMAT_SOCKET" ] && [ -n "${PATMAT_BIN:-}" ] && [ -x "$PATMAT_BIN" ]; then
+    # Verify this daemon runs in our isolated test namespace before stopping it (rulings Q28).
+    local st=""
+    st=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+      "$PATMAT_BIN" daemon status --json 2>/dev/null || true)
+    if [ -n "$st" ] && jq -e --arg sock "$PATMAT_SOCKET" '.ok == true and .data.test_mode == true and .data.socket == $sock' <<<"$st" >/dev/null 2>&1; then
+      PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+        "$PATMAT_BIN" daemon stop >/dev/null 2>&1 || true
+    fi
+  fi
+}
 
 cleanup_sandbox() {
+  stop_sandbox_daemon
+  if [ -n "${TEST_SOCK_DIR:-}" ] && [ -d "$TEST_SOCK_DIR" ]; then
+    rm -rf "$TEST_SOCK_DIR"
+    TEST_SOCK_DIR=""
+  fi
   if [ -n "${TEST_SANDBOX:-}" ] && [ -d "$TEST_SANDBOX" ]; then
     rm -rf "$TEST_SANDBOX"
+    TEST_SANDBOX=""
   fi
 }
 trap cleanup_sandbox EXIT
 
 new_sandbox() {
   cleanup_sandbox
+  # Scrub inherited host/thread/MCP env so no test leaks the host shell's identity (rulings Q28).
+  unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_BIN_PATH
+  unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HC_SESSION
+  unset CODEX_THREAD_ID PATMAT_MCP_LOG
+
   TEST_SANDBOX=$(mktemp -d -t patmat-test.XXXXXX)
   MOCK_BIN="$TEST_SANDBOX/bin"
   MOCK_HOME="$TEST_SANDBOX/home"
   MOCK_STATE="$TEST_SANDBOX/state"
-  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE"
+  PATMAT_STATE_DIR="$TEST_SANDBOX/daemon-state"
+  TEST_SOCK_DIR=$(mktemp -d /private/tmp/pmtest-XXXXXX)
+  chmod 700 "$TEST_SOCK_DIR"
+  PATMAT_SOCKET="$TEST_SOCK_DIR/d.sock"
+  PATMAT_TEST_MODE=1
+  export PATMAT_TEST_MODE PATMAT_STATE_DIR PATMAT_SOCKET
+  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE" "$PATMAT_STATE_DIR"
+  chmod 700 "$PATMAT_STATE_DIR"
 }
 
 fail() {
@@ -99,6 +136,7 @@ EOF
 #   start_mode       - ok | not_ready | name_taken_once
 #   integration_status - output of `herdr integration status`
 #   tab_pane_count   - integer for `herdr tab get` (default 1)
+#   deliveries       - one JSON line {pane, text} per prompt herdr wrote into an agent (written by the mock)
 install_mock_herdr() {
   cat >"$MOCK_BIN/herdr" <<'EOF'
 #!/usr/bin/env bash
@@ -109,6 +147,15 @@ printf '%s\n' "$*" >>"$state/log"
 case "${1:-}" in
   --version)
     printf 'herdr 0.9.5-mock\n'
+    ;;
+  session)
+    case "${2:-}" in
+      list)
+        if [ -f "$state/sessions.json" ]; then
+          cat "$state/sessions.json"
+        fi
+        ;;
+    esac
     ;;
   integration)
     case "${2:-}" in
@@ -130,11 +177,19 @@ case "${1:-}" in
     shift 2
     case "$sub" in
       list)
-        cat "$state/agents.json"
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          jq -c --arg sock "$HERDR_SOCKET_PATH" '.[$sock] // {"result":{"agents":[]}}' "$state/session_agents.json"
+        else
+          cat "$state/agents.json"
+        fi
         ;;
       get)
         target=$1
-        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          out=$(jq -c --arg sock "$HERDR_SOCKET_PATH" --arg t "$target" '((.[$sock] // {"result":{"agents":[]}}).result.agents | map(select(.pane_id == $t or .name == $t)))[0] // empty | {result:{agent:.}}' "$state/session_agents.json")
+        else
+          out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        fi
         if [ -z "$out" ]; then
           printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
           exit 1
@@ -143,19 +198,38 @@ case "${1:-}" in
         ;;
       rename)
         pane=$1 newname=$2
-        if jq -e --arg n "$newname" --arg p "$pane" 'any(.result.agents[]; .pane_id != $p and .name == $n)' "$state/agents.json" >/dev/null; then
-          printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$newname" >&2
-          exit 1
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          if jq -e --arg sock "$HERDR_SOCKET_PATH" --arg n "$newname" --arg p "$pane" 'any((.[$sock].result.agents // [])[]; .pane_id != $p and .name == $n)' "$state/session_agents.json" >/dev/null; then
+            printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$newname" >&2
+            exit 1
+          fi
+          tmp=$(mktemp)
+          jq --arg sock "$HERDR_SOCKET_PATH" --arg p "$pane" --arg n "$newname" '.[$sock].result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/session_agents.json" >"$tmp"
+          mv "$tmp" "$state/session_agents.json"
+        else
+          if jq -e --arg n "$newname" --arg p "$pane" 'any(.result.agents[]; .pane_id != $p and .name == $n)' "$state/agents.json" >/dev/null; then
+            printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$newname" >&2
+            exit 1
+          fi
+          tmp=$(mktemp)
+          jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
         fi
-        tmp=$(mktemp)
-        jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
-        mv "$tmp" "$state/agents.json"
         printf '{"result":{"ok":true}}\n'
         ;;
       prompt)
         target=$1 text=$2
         printf '%s\n' "$text" >"$state/last_prompt"
         mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
+        # herdr writes the text unless the agent is blocked; record which pane it went into.
+        if [ "$mode" != blocked ]; then
+          if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+            pane=$(jq -r --arg sock "$HERDR_SOCKET_PATH" --arg t "$target" '[((.[$sock] // {"result":{"agents":[]}}).result.agents[]) | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/session_agents.json")
+          else
+            pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/agents.json")
+          fi
+          jq -cn --arg pane "$pane" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
+        fi
         case "$mode" in
           ok)
             printf '{"result":{"ok":true}}\n'
@@ -199,10 +273,22 @@ case "${1:-}" in
           printf '{"error":{"code":"agent_name_taken","message":"taken"}}\n' >&2
           exit 1
         fi
+        if jq -e --arg n "$name" 'any(.result.agents[]; .name == $n)' "$state/agents.json" >/dev/null 2>&1; then
+          printf '{"error":{"code":"agent_name_taken","message":"name taken: %s"}}\n' "$name" >&2
+          exit 1
+        fi
+        tab_for_pane=$(cat "$state/tab_for_${pane}" 2>/dev/null || echo "tab-new")
+        sess_val="sess-${pane}-${name}"
         tmp=$(mktemp)
-        jq --arg n "$name" --arg k "$kind" --arg p "$pane" \
-          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:"tab-new", state_change_seq:1, tokens:{}}]' \
-          "$state/agents.json" >"$tmp"
+        if [ -f "$state/omit_spawn_incarnation" ]; then
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        else
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" --arg sv "$sess_val" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, state_change_seq:1, agent_session:{value:$sv, source:"herdr:agent_session"}, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        fi
         mv "$tmp" "$state/agents.json"
         if [ "$mode" = not_ready ]; then
           printf '{"error":{"code":"agent_not_ready","message":"trust prompt"}}\n' >&2
@@ -223,35 +309,70 @@ case "${1:-}" in
         pane=$1
         shift
         tmp=$(mktemp)
-        cp "$state/agents.json" "$tmp"
-        while [ $# -gt 0 ]; do
-          case "$1" in
-            --token)
-              kv=$2
-              k=${kv%%=*}
-              v=${kv#*=}
-              jq --arg p "$pane" --arg k "$k" --arg v "$v" \
-                '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
-              mv "$tmp.2" "$tmp"
-              shift 2
-              ;;
-            --clear-token)
-              k=$2
-              jq --arg p "$pane" --arg k "$k" \
-                '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
-              mv "$tmp.2" "$tmp"
-              shift 2
-              ;;
-            --source | --ttl-ms)
-              shift 2
-              ;;
-            *) shift ;;
-          esac
-        done
-        mv "$tmp" "$state/agents.json"
+        if [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -f "$state/session_agents.json" ]; then
+          cp "$state/session_agents.json" "$tmp"
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --token)
+                kv=$2
+                k=${kv%%=*}
+                v=${kv#*=}
+                jq --arg sock "$HERDR_SOCKET_PATH" --arg p "$pane" --arg k "$k" --arg v "$v" \
+                  '.[$sock].result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --clear-token)
+                k=$2
+                jq --arg sock "$HERDR_SOCKET_PATH" --arg p "$pane" --arg k "$k" \
+                  '.[$sock].result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --source | --ttl-ms)
+                shift 2
+                ;;
+              *) shift ;;
+            esac
+          done
+          mv "$tmp" "$state/session_agents.json"
+        else
+          cp "$state/agents.json" "$tmp"
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --token)
+                kv=$2
+                k=${kv%%=*}
+                v=${kv#*=}
+                jq --arg p "$pane" --arg k "$k" --arg v "$v" \
+                  '.result.agents |= map(if .pane_id == $p then .tokens[$k] = $v else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --clear-token)
+                k=$2
+                jq --arg p "$pane" --arg k "$k" \
+                  '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+                mv "$tmp.2" "$tmp"
+                shift 2
+                ;;
+              --source | --ttl-ms)
+                shift 2
+                ;;
+              *) shift ;;
+            esac
+          done
+          mv "$tmp" "$state/agents.json"
+        fi
         printf '{"result":{"ok":true}}\n'
         ;;
       close)
+        pane=$1
+        if [ -f "$state/agents.json" ]; then
+          tmp=$(mktemp)
+          jq --arg p "$pane" '.result.agents |= map(select(.pane_id != $p))' "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
+        fi
         printf '{"result":{"ok":true}}\n'
         ;;
     esac
@@ -261,13 +382,33 @@ case "${1:-}" in
     shift 2
     case "$sub" in
       create)
-        printf '{"result":{"tab":{"tab_id":"tab-new"},"root_pane":{"pane_id":"w1:p99"}}}\n'
+        seq=$(cat "$state/tab_seq" 2>/dev/null || echo 0)
+        seq=$((seq + 1))
+        printf '%s\n' "$seq" >"$state/tab_seq"
+        if [ "$seq" -eq 1 ]; then
+          tab_id="tab-new"
+          pane_id="w1:p99"
+        else
+          tab_id="tab-new-${seq}"
+          pane_id="w1:p$((98 + seq))"
+        fi
+        printf '%s\n' "$tab_id" >"$state/tab_for_${pane_id}"
+        printf '{"result":{"tab":{"tab_id":"%s"},"root_pane":{"pane_id":"%s"}}}\n' "$tab_id" "$pane_id"
         ;;
       get)
         cnt=$(cat "$state/tab_pane_count" 2>/dev/null || echo 1)
         printf '{"result":{"tab":{"tab_id":"%s","pane_count":%s}}}\n' "$1" "$cnt"
         ;;
-      close | rename)
+      close)
+        tab=$1
+        if [ -f "$state/agents.json" ]; then
+          tmp=$(mktemp)
+          jq --arg t "$tab" '.result.agents |= map(select(.tab_id != $t))' "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
+        fi
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      rename)
         printf '{"result":{"ok":true}}\n'
         ;;
     esac
@@ -282,6 +423,7 @@ EOF
 #   terminals.json - {"result":{"terminals":[...]}}
 #   log            - recorded commands
 #   send_mode      - started | null_started | not_started_turn_advances | not_started_exits_to_shell | blocked
+#   deliveries     - one JSON line {pane, text} per message hc sent into a terminal (written by the mock)
 install_mock_hc() {
   cat >"$MOCK_BIN/hc" <<'EOF'
 #!/usr/bin/env bash
@@ -331,6 +473,8 @@ case "${1:-}" in
     text=$3
     printf '%s\n' "$text" >"$state/last_send"
     mode=$(cat "$state/send_mode" 2>/dev/null || echo started)
+    # hc refuses a blocked program; anything else goes into the terminal.
+    [ "$mode" = blocked ] || jq -cn --arg pane "$addr" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
     case "$mode" in
       started)
         printf '{"started":true}\n'
@@ -361,6 +505,7 @@ case "${1:-}" in
     ;;
   run)
     shift
+    printf 'parent=%s scope=%s sock=%s\n' "${HC_TERMINAL_ID:-}" "${HC_SCOPE:-}" "${HC_TERMINAL_SOCKET:-}" >>"$state/run_env_log"
     name="" cwd="" labels_json="{}"
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -381,17 +526,52 @@ case "${1:-}" in
     term_state=live
     [ "$spawn_state" = silent ] && reported=false
     [ "$spawn_state" = gone ] && term_state=exited
-    addr="t99"
+    seq=$(cat "$state/hc_spawn_seq" 2>/dev/null || echo 0)
+    seq=$((seq + 1))
+    printf '%s\n' "$seq" >"$state/hc_spawn_seq"
+    addr="t$((98 + seq))"
+    pid=$((5000 + seq))
+    created_ms=$((1700000000000 + seq))
+    parent_val=${HC_TERMINAL_ID:-}
+    if [ -f "$state/force_wrong_parent" ]; then
+      parent_val=$(cat "$state/force_wrong_parent")
+    fi
     tmp=$(mktemp)
-    jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
-      --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
-      --arg parent "${HC_TERMINAL_ID:-}" \
-      '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
-      "$state/terminals.json" >"$tmp"
+    if [ -f "$state/omit_spawn_incarnation" ]; then
+      jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
+        --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
+        --arg parent "$parent_val" \
+        '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
+        "$state/terminals.json" >"$tmp"
+    else
+      jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --arg k "$kind" \
+        --argjson l "$labels_json" --arg st "$spawn_state" --arg ts "$term_state" --argjson rep "$reported" \
+        --arg parent "$parent_val" --argjson pid "$pid" --argjson cms "$created_ms" \
+        '.result.terminals += [{address:$a, name:$n, state:$ts, reported:$rep, turn:1, pid:$pid, created_ms:$cms, parent:$parent, cwd:$c, foreground:{name:$k, cwd:$c}, status:(if $rep then {app:$k, state:$st} else null end), labels:$l}]' \
+        "$state/terminals.json" >"$tmp"
+    fi
     mv "$tmp" "$state/terminals.json"
     printf '{"address":"%s"}\n' "$addr"
     ;;
-  wait | kill | rm)
+  wait)
+    printf '{"ok":true}\n'
+    ;;
+  kill)
+    addr=$2
+    if [ ! -f "$state/kill_leaves_live" ] && [ -f "$state/terminals.json" ]; then
+      tmp=$(mktemp)
+      jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "exited" else . end)' "$state/terminals.json" >"$tmp"
+      mv "$tmp" "$state/terminals.json"
+    fi
+    printf '{"ok":true}\n'
+    ;;
+  rm)
+    addr=$2
+    if [ -f "$state/terminals.json" ]; then
+      tmp=$(mktemp)
+      jq --arg a "$addr" '.result.terminals |= map(select(.address != $a))' "$state/terminals.json" >"$tmp"
+      mv "$tmp" "$state/terminals.json"
+    fi
     printf '{"ok":true}\n'
     ;;
 esac
