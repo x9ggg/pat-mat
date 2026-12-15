@@ -623,16 +623,29 @@ fn verify_credentials_dir_identity(
     expected_uid: u32,
     expected_identity: Option<(u64, u64)>,
 ) -> Result<(u64, u64), PatmatError> {
-    ensure_private_dir(credentials_dir, expected_uid)?;
+    if expected_identity.is_none() {
+        ensure_private_dir(credentials_dir, expected_uid)?;
+    }
     let meta = fs::symlink_metadata(credentials_dir).map_err(|e| {
-        PatmatError::new(
-            ErrorCode::StoreFailure,
-            format!(
-                "cannot inspect credentials directory {}: {e}",
-                credentials_dir.display()
-            ),
-        )
-        .with_stage("auth")
+        if expected_identity.is_some() && e.kind() == std::io::ErrorKind::NotFound {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "credentials directory {} disappeared during credential removal",
+                    credentials_dir.display()
+                ),
+            )
+            .with_stage("auth")
+        } else {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "cannot inspect credentials directory {}: {e}",
+                    credentials_dir.display()
+                ),
+            )
+            .with_stage("auth")
+        }
     })?;
     if meta.file_type().is_symlink()
         || !meta.file_type().is_dir()
@@ -4644,7 +4657,7 @@ mod tests {
         let swap_err = rem_dir_swap
             .stage_remove()
             .expect_err("stage_remove must reject symlinked credentials_dir");
-        assert_eq!(swap_err.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(swap_err.code, ErrorCode::AuthDenied);
         assert_eq!(
             fs::read_to_string(&victim_token).unwrap(),
             "VICTIM_DO_NOT_DELETE"
@@ -4759,6 +4772,114 @@ mod tests {
         );
         fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_file(&backup_path).unwrap();
+    }
+
+    #[test]
+    fn s1_prepared_credential_removal_deleted_dir_fails_closed_without_recreating() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = test_runtime_paths(tmp.path());
+        paths.ensure_private_dirs().unwrap();
+
+        let tok_path = credential_file_path(&paths, "claude-desktop");
+        let tok_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+
+        // 1. Delete credentials_dir between prepare and stage_remove -> fails closed and NEVER
+        //    recreates credentials_dir.
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rem_stage = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        fs::remove_dir_all(&paths.credentials_dir).unwrap();
+        let stage_err = rem_stage
+            .stage_remove()
+            .expect_err("stage_remove must fail closed when credentials_dir was deleted");
+        assert_eq!(stage_err.code, ErrorCode::StoreFailure);
+        assert_eq!(
+            fs::symlink_metadata(&paths.credentials_dir)
+                .expect_err("credentials_dir must NOT be recreated by stage_remove")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // 2. Replacing credentials_dir with a fresh 0700 directory, a regular file, or loosening
+        //    permissions between prepare and stage_remove all fail closed with AuthDenied.
+        paths.ensure_private_dirs().unwrap();
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut rem_replaced =
+            PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        let moved_dir = tmp.path().join("moved-creds");
+        fs::rename(&paths.credentials_dir, &moved_dir).unwrap();
+        fs::create_dir(&paths.credentials_dir).unwrap();
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy_tok = credential_file_path(&paths, "claude-desktop");
+        fs::write(&decoy_tok, "DECOY_KEEP\n").unwrap();
+        fs::set_permissions(&decoy_tok, fs::Permissions::from_mode(0o600)).unwrap();
+        let replaced_err = rem_replaced
+            .stage_remove()
+            .expect_err("stage_remove must reject replaced credentials_dir inode");
+        assert_eq!(replaced_err.code, ErrorCode::AuthDenied);
+        assert_eq!(fs::read_to_string(&decoy_tok).unwrap(), "DECOY_KEEP\n");
+
+        fs::remove_dir_all(&paths.credentials_dir).unwrap();
+        fs::write(&paths.credentials_dir, "regular-file").unwrap();
+        let non_dir_err = rem_replaced
+            .stage_remove()
+            .expect_err("stage_remove must reject non-directory credentials_dir");
+        assert_eq!(non_dir_err.code, ErrorCode::AuthDenied);
+        fs::remove_file(&paths.credentials_dir).unwrap();
+
+        fs::rename(&moved_dir, &paths.credentials_dir).unwrap();
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let perms_err = rem_replaced
+            .stage_remove()
+            .expect_err("stage_remove must reject unsafe 0755 credentials_dir");
+        assert_eq!(perms_err.code, ErrorCode::AuthDenied);
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 3. Delete credentials_dir between stage_remove and try_restore (and Drop) -> fails closed
+        //    and NEVER recreates credentials_dir.
+        {
+            let mut rem_restore =
+                PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+            assert!(rem_restore.stage_remove().unwrap());
+            fs::remove_dir_all(&paths.credentials_dir).unwrap();
+            let restore_err = rem_restore
+                .try_restore()
+                .expect_err("try_restore must fail closed when credentials_dir was deleted");
+            assert_eq!(restore_err.code, ErrorCode::StoreFailure);
+            assert_eq!(
+                fs::symlink_metadata(&paths.credentials_dir)
+                    .expect_err("credentials_dir must NOT be recreated by try_restore")
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert_eq!(
+            fs::symlink_metadata(&paths.credentials_dir)
+                .expect_err("credentials_dir must NOT be recreated on Drop")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // 4. Delete credentials_dir between stage_remove and try_finish_committed -> fails closed
+        //    and NEVER recreates credentials_dir.
+        paths.ensure_private_dirs().unwrap();
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rem_finish = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_finish.stage_remove().unwrap());
+        fs::remove_dir_all(&paths.credentials_dir).unwrap();
+        let finish_err = rem_finish
+            .try_finish_committed()
+            .expect_err("try_finish_committed must fail closed when credentials_dir was deleted");
+        assert_eq!(finish_err.code, ErrorCode::StoreFailure);
+        assert_eq!(
+            fs::symlink_metadata(&paths.credentials_dir)
+                .expect_err("credentials_dir must NOT be recreated by try_finish_committed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]
