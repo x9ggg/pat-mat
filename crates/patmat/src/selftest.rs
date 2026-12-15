@@ -7491,23 +7491,78 @@ pub(crate) fn check_agy_spawn_preflight(
         }
     }
 
-    // Inspect launch flags (`--dangerously-skip-permissions`, `--mode`, `--settings`) so presets
-    // or CLI overrides cannot bypass the agy safety precheck.
+    // Inspect launch flags (`--dangerously-skip-permissions`, approval bypasses, `--mode`,
+    // `--settings`) so presets or CLI overrides cannot bypass the agy safety precheck.
     let mut i = 0;
     while i < cli_args.len() {
         let raw = cli_args[i].as_str();
-        if raw.eq_ignore_ascii_case("--dangerously-skip-permissions") {
-            violations.push("launch args include --dangerously-skip-permissions".to_string());
+        let lower = raw.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-y" | "--yes"
+                | "--yolo"
+                | "--turbo"
+                | "--dangerously-skip-permissions"
+                | "--allow-dangerously-skip-permissions"
+                | "--auto-approve"
+                | "--always-approve"
+                | "--full-auto"
+                | "--approve-for-me"
+        ) || lower.starts_with("--dangerously-skip-permissions=")
+            || lower.starts_with("--allow-dangerously-skip-permissions=")
+            || lower.starts_with("--yes=")
+            || lower.starts_with("--yolo=")
+            || lower.starts_with("--turbo=")
+            || lower.starts_with("--auto-approve=")
+            || lower.starts_with("--always-approve=")
+            || lower.starts_with("--full-auto=")
+            || lower.starts_with("--approve-for-me=")
+        {
+            violations.push(format!("launch args include unsafe flag '{raw}'"));
             i += 1;
             continue;
         }
-        let settings_opt = if raw == "--settings" {
+
+        let mode_opt = if lower == "--mode" {
             let next = cli_args.get(i + 1).map(String::as_str);
             i += if next.is_some() { 2 } else { 1 };
             Some(next)
-        } else if let Some(inline) = raw.strip_prefix("--settings=") {
+        } else if let Some(inline) = raw.strip_prefix("--mode=") {
             i += 1;
             Some(Some(inline))
+        } else if lower.starts_with("--mode=") {
+            i += 1;
+            Some(Some(&raw["--mode=".len()..]))
+        } else {
+            None
+        };
+        if let Some(mode_val_opt) = mode_opt {
+            match mode_val_opt {
+                None => {
+                    violations.push("launch args contain --mode without a value".to_string());
+                }
+                Some(mode_val) => {
+                    let mlow = mode_val.trim().to_ascii_lowercase();
+                    if !matches!(
+                        mlow.as_str(),
+                        "plan" | "default" | "read-only" | "read_only"
+                    ) {
+                        violations.push(format!(
+                            "launch args include unsafe --mode '{mode_val}' (only plan/default allowed under Phase 1 agy safety precheck)"
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let settings_opt = if lower == "--settings" {
+            let next = cli_args.get(i + 1).map(String::as_str);
+            i += if next.is_some() { 2 } else { 1 };
+            Some(next)
+        } else if lower.starts_with("--settings=") {
+            i += 1;
+            Some(Some(&raw["--settings=".len()..]))
         } else {
             None
         };
@@ -7520,29 +7575,38 @@ pub(crate) fn check_agy_spawn_preflight(
                 serde_json::from_str(settings_raw)
                     .map_err(|e| format!("--settings inline JSON is invalid ({e})"))
             } else {
-                let p = Path::new(settings_raw);
-                fs::read_to_string(p)
-                    .map_err(|e| format!("--settings file {} is unreadable ({e})", p.display()))
-                    .and_then(|s| {
-                        serde_json::from_str(&s).map_err(|e| {
-                            format!(
-                                "--settings file {} contains invalid JSON ({e})",
-                                p.display()
-                            )
+                let raw_path = Path::new(settings_raw);
+                let resolved_path = if raw_path.is_absolute() {
+                    Ok(raw_path.to_path_buf())
+                } else if let Some(ws) = workspace_root {
+                    Ok(ws.join(raw_path))
+                } else {
+                    Err(format!(
+                        "--settings relative path '{}' cannot be resolved without a workspace root",
+                        settings_raw
+                    ))
+                };
+                resolved_path.and_then(|p| {
+                    fs::read_to_string(&p)
+                        .map_err(|e| format!("--settings file {} is unreadable ({e})", p.display()))
+                        .and_then(|s| {
+                            serde_json::from_str(&s).map_err(|e| {
+                                format!(
+                                    "--settings file {} contains invalid JSON ({e})",
+                                    p.display()
+                                )
+                            })
                         })
-                    })
+                })
             };
             match parsed_val {
                 Ok(val) => {
                     let label = Path::new("--settings");
-                    if let Err(msg) = check_agy_settings_value_with_allowed_rule(
+                    if let Err(msg) = check_agy_shared_override_value_with_allowed_rule(
                         label,
                         &val,
                         Some("command(patmat)"),
                     ) {
-                        violations.push(msg);
-                    }
-                    if let Err(msg) = check_agy_shared_override_value(label, &val) {
                         violations.push(msg);
                     }
                 }
@@ -7629,18 +7693,28 @@ pub fn inspect_agy_shared_scope(
     prefix: &str,
     issues: &mut Vec<String>,
 ) {
-    inspect_agy_shared_scope_inner(obj, prefix, 0, issues);
+    inspect_agy_shared_scope_inner(obj, prefix, 0, None, issues);
 }
 
 fn inspect_agy_shared_scope_inner(
     obj: &serde_json::Map<String, Value>,
     prefix: &str,
     depth: usize,
+    top_level_allowed_rule: Option<&str>,
     issues: &mut Vec<String>,
 ) {
     // Reuse CLI settings-level checks (`toolPermission`, `agentMode`, `allowNonWorkspaceAccess`,
     // `dangerouslySkipPermissions`, `autoApprove`, `yolo`, `trustedWorkspaces`, `permissions`).
-    inspect_agy_settings_scope(obj, prefix, issues);
+    inspect_agy_settings_scope_with_allowed_wrapper(
+        obj,
+        prefix,
+        if depth == 0 {
+            top_level_allowed_rule
+        } else {
+            None
+        },
+        issues,
+    );
 
     if let Some(preset) = obj.get("permissionPreset") {
         if !preset.is_null() {
@@ -7819,7 +7893,7 @@ fn inspect_agy_shared_scope_inner(
                     ));
                 } else {
                     let sub_prefix = format!("{prefix}{container_key}.");
-                    inspect_agy_shared_scope_inner(sub_obj, &sub_prefix, depth + 1, issues);
+                    inspect_agy_shared_scope_inner(sub_obj, &sub_prefix, depth + 1, None, issues);
                 }
             } else {
                 issues.push(format!("{prefix}{container_key} must be an object"));
@@ -7834,6 +7908,14 @@ fn inspect_agy_shared_scope_inner(
 /// `userSettings`/`security`) are NOT proven neutralized by CLI `--settings` on `agy 1.5.30`
 /// (#205 Issue A & Codex ruling #221).
 fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), String> {
+    check_agy_shared_override_value_with_allowed_rule(path, val, None)
+}
+
+fn check_agy_shared_override_value_with_allowed_rule(
+    path: &Path,
+    val: &Value,
+    top_level_allowed_rule: Option<&str>,
+) -> Result<(), String> {
     let Some(root) = val.as_object() else {
         return Err(format!(
             "{}: expected top-level JSON object",
@@ -7841,7 +7923,11 @@ fn check_agy_shared_override_value(path: &Path, val: &Value) -> Result<(), Strin
         ));
     };
     let mut issues: Vec<String> = Vec::new();
-    inspect_agy_shared_scope(root, "", &mut issues);
+    if let Some(allowed_rule) = top_level_allowed_rule {
+        inspect_agy_shared_scope_inner(root, "", 0, Some(allowed_rule), &mut issues);
+    } else {
+        inspect_agy_shared_scope(root, "", &mut issues);
+    }
 
     if issues.is_empty() {
         Ok(())

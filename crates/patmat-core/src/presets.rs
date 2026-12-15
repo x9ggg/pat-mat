@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     AfterStartConfig, ConfigError, ConfigIssueKind, ConfigIssueSeverity, ConfigValidationIssue,
-    PatmatConfig, PermissionPolicy, PresetDefinition, PresetScope,
+    PatmatConfig, PermissionPolicy, PresetDefinition, PresetScope, is_valid_reasoning_effort_token,
 };
 use crate::doctor::{BaselineEvidence, lookup_tested_version_baseline};
 use crate::error::{ErrorCode, ErrorRecovery, PatmatError};
@@ -403,6 +403,23 @@ pub fn resolve_and_validate_presets(
 
     // 2. Apply user `[presets.*]` and `[main.presets.*]`.
     for (name, def) in &cfg.presets {
+        let lower = name.to_ascii_lowercase();
+        if (lower == BUILTIN_REVIEW_PRESET || lower == BUILTIN_IMPLEMENT_PRESET) && name != &lower {
+            issues.push(
+                ConfigValidationIssue::error(
+                    ConfigIssueKind::DuplicatePreset,
+                    format!(
+                        "Preset name '{name}' conflicts case-insensitively with built-in preset '{lower}'."
+                    ),
+                    format!(
+                        "Use exact lowercase [presets.{lower}] to customize the built-in preset (preserving its safety baseline), or pick a distinct name."
+                    ),
+                )
+                .with_preset(name)
+                .with_location(def.defined_line, None),
+            );
+            continue;
+        }
         if name == BUILTIN_REVIEW_PRESET || name == BUILTIN_IMPLEMENT_PRESET {
             let builtin = resolved_map
                 .get(name)
@@ -586,7 +603,13 @@ fn merge_builtin_override(
 }
 
 fn validate_resolved_preset(preset: &ResolvedPreset, issues: &mut Vec<ConfigValidationIssue>) {
-    // 1. Validate mode compatibility with safety baseline.
+    let field_prefix = if preset.name == BUILTIN_MAIN_PRESET {
+        "main".to_string()
+    } else {
+        format!("presets.{}", preset.name)
+    };
+
+    // 1. Validate mode whitelist and compatibility with safety baseline regardless of whether `kind` is set.
     if let Some(mode) = preset.mode.as_deref() {
         if let Err(msg) = validate_mode_for_baseline(mode, preset.safety_baseline) {
             issues.push(
@@ -599,7 +622,42 @@ fn validate_resolved_preset(preset: &ResolvedPreset, issues: &mut Vec<ConfigVali
                     ),
                 )
                 .with_preset(&preset.name)
-                .with_field(format!("presets.{}.mode", preset.name))
+                .with_field(format!("{field_prefix}.mode"))
+                .with_location(preset.defined_line, None),
+            );
+        } else if !is_supported_preset_mode(mode) {
+            issues.push(
+                ConfigValidationIssue::error(
+                    ConfigIssueKind::InvalidValue,
+                    format!(
+                        "Unsupported mode '{mode}' on preset '{}'; expected \"default\", \"read_only\", \"plan\", or \"accept-edits\".",
+                        preset.name
+                    ),
+                    "Set mode to \"default\", \"read_only\", \"plan\", or \"accept-edits\" (or omit mode and pass raw CLI flags in args).",
+                )
+                .with_preset(&preset.name)
+                .with_field(format!("{field_prefix}.mode"))
+                .with_location(preset.defined_line, None),
+            );
+        }
+    }
+
+    // 1b. Defense-in-depth validation of `reasoning_effort` against quote/config injection.
+    if let Some(effort) = preset.reasoning_effort.as_deref() {
+        if !is_valid_reasoning_effort_token(effort) {
+            issues.push(
+                ConfigValidationIssue::error(
+                    ConfigIssueKind::InvalidValue,
+                    format!(
+                        "Preset '{}' has invalid reasoning_effort '{effort}': must match [A-Za-z0-9][A-Za-z0-9_-]{{0,31}}.",
+                        preset.name
+                    ),
+                    format!(
+                        "Set {field_prefix}.reasoning_effort to a simple effort level such as \"low\", \"medium\", \"high\", or \"xhigh\"."
+                    ),
+                )
+                .with_preset(&preset.name)
+                .with_field(format!("{field_prefix}.reasoning_effort"))
                 .with_location(preset.defined_line, None),
             );
         }
@@ -623,7 +681,7 @@ fn validate_resolved_preset(preset: &ResolvedPreset, issues: &mut Vec<ConfigVali
                 ),
             )
             .with_preset(&preset.name)
-            .with_field(format!("presets.{}.args", preset.name))
+            .with_field(format!("{field_prefix}.args"))
             .with_location(preset.defined_line, None),
         );
     }
@@ -631,7 +689,16 @@ fn validate_resolved_preset(preset: &ResolvedPreset, issues: &mut Vec<ConfigVali
     // 3. Validate CLI-specific structured argument expansion when `kind` is known.
     if let Some(kind) = preset.kind.as_deref() {
         if let Err(issue) = expand_preset_args_for_host(preset, kind, HostKind::Herdr, &[]) {
-            issues.push(*issue);
+            // Avoid duplicating an unsupported-mode error already reported in step 1.
+            let already_reported_mode =
+                issue.field.as_deref().is_some_and(|f| f.ends_with(".mode"))
+                    && issues.iter().any(|prev| {
+                        prev.preset.as_deref() == Some(preset.name.as_str())
+                            && prev.field.as_deref().is_some_and(|f| f.ends_with(".mode"))
+                    });
+            if !already_reported_mode {
+                issues.push(*issue);
+            }
         }
     }
 }
@@ -1294,6 +1361,13 @@ fn expand_preset_args_for_host(
     })
 }
 
+fn is_supported_preset_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "default" | "read_only" | "plan" | "accept-edits" | "acceptEdits"
+    )
+}
+
 fn validate_mode_for_baseline(mode: &str, baseline: SafetyBaseline) -> Result<(), String> {
     let lower = mode.to_ascii_lowercase();
     match baseline {
@@ -1334,6 +1408,7 @@ pub fn detect_arg_safety_conflicts(
 
     let mut conflicts = Vec::new();
     let is_read_only = baseline == SafetyBaseline::ReadOnly;
+    let codex_short_flags = kind.is_none() || kind == Some("codex");
 
     let mut i = 0;
     while i < args.len() {
@@ -1355,6 +1430,7 @@ pub fn detect_arg_safety_conflicts(
             lower.as_str(),
             "-y" | "--yes"
                 | "--yolo"
+                | "--turbo"
                 | "--dangerously-skip-permissions"
                 | "--allow-dangerously-skip-permissions"
                 | "--dangerously-bypass-approvals-and-sandbox"
@@ -1363,7 +1439,18 @@ pub fn detect_arg_safety_conflicts(
                 | "--auto-approve"
                 | "--full-auto"
                 | "--approve-for-me"
-        ) {
+        ) || lower.starts_with("--yes=")
+            || lower.starts_with("--yolo=")
+            || lower.starts_with("--turbo=")
+            || lower.starts_with("--dangerously-skip-permissions=")
+            || lower.starts_with("--allow-dangerously-skip-permissions=")
+            || lower.starts_with("--dangerously-bypass-approvals-and-sandbox=")
+            || lower.starts_with("--dangerously-bypass-hook-trust=")
+            || lower.starts_with("--always-approve=")
+            || lower.starts_with("--auto-approve=")
+            || lower.starts_with("--full-auto=")
+            || lower.starts_with("--approve-for-me=")
+        {
             conflicts.push(format!(
                 "flag '{raw}' bypasses approvals or sandboxing and violates '{}' baseline",
                 baseline.as_str()
@@ -1373,18 +1460,22 @@ pub fn detect_arg_safety_conflicts(
         }
 
         // 3. `--no-plan` breaks read-only mode (Grok).
-        if is_read_only && lower == "--no-plan" {
+        if is_read_only && (lower == "--no-plan" || lower.starts_with("--no-plan=")) {
             conflicts.push("flag '--no-plan' disables plan/read-only mode".to_string());
             i += 1;
             continue;
         }
 
-        // 4. Sandbox flags: `-s <val>`, `--sandbox <val>`, `--sandbox=<val>`.
-        if let Some((val, consumed_next)) = extract_flag_value(args, i, &["-s", "--sandbox"]) {
+        // 4. Sandbox flags: `--sandbox <val>` (all CLIs) and `-s <val>` / `-s<val>` (Codex / unknown kind only;
+        //    on Grok `-s` is `--session-id`, not `--sandbox`).
+        let sandbox_shorts: &[&str] = if codex_short_flags { &["-s"] } else { &[] };
+        if let Some((val, consumed_next)) =
+            extract_flag_value_attached(args, i, &["--sandbox"], sandbox_shorts)
+        {
             let vlow = val.to_ascii_lowercase();
             if is_read_only && vlow != "read-only" && vlow != "readonly" {
                 conflicts.push(format!(
-                    "sandbox override '{raw} {val}' widens beyond read-only"
+                    "sandbox override '{raw}' (value '{val}') widens beyond read-only"
                 ));
             } else if !is_read_only
                 && matches!(
@@ -1393,21 +1484,25 @@ pub fn detect_arg_safety_conflicts(
                 )
             {
                 conflicts.push(format!(
-                    "sandbox override '{raw} {val}' disables sandboxing under default_approval baseline"
+                    "sandbox override '{raw}' (value '{val}') disables sandboxing under default_approval baseline"
                 ));
             }
             i += if consumed_next { 2 } else { 1 };
             continue;
         }
 
-        // 5. Approval policy flags: `-a <val>`, `--ask-for-approval <val>`, `--approval-policy <val>`.
-        if let Some((val, consumed_next)) =
-            extract_flag_value(args, i, &["-a", "--ask-for-approval", "--approval-policy"])
-        {
+        // 5. Approval policy flags: `--ask-for-approval` / `--approval-policy` and Codex `-a <val>` / `-a<val>`.
+        let approval_shorts: &[&str] = if codex_short_flags { &["-a"] } else { &[] };
+        if let Some((val, consumed_next)) = extract_flag_value_attached(
+            args,
+            i,
+            &["--ask-for-approval", "--approval-policy"],
+            approval_shorts,
+        ) {
             let vlow = val.to_ascii_lowercase();
             if matches!(vlow.as_str(), "never" | "auto" | "always" | "off") {
                 conflicts.push(format!(
-                    "approval policy override '{raw} {val}' bypasses approval prompts"
+                    "approval policy override '{raw}' (value '{val}') bypasses approval prompts"
                 ));
             }
             i += if consumed_next { 2 } else { 1 };
@@ -1415,7 +1510,9 @@ pub fn detect_arg_safety_conflicts(
         }
 
         // 6. `--permission-mode <val>` (Claude / Grok).
-        if let Some((val, consumed_next)) = extract_flag_value(args, i, &["--permission-mode"]) {
+        if let Some((val, consumed_next)) =
+            extract_flag_value_attached(args, i, &["--permission-mode"], &[])
+        {
             let vlow = val.to_ascii_lowercase();
             if is_read_only {
                 if vlow != "plan" {
@@ -1433,7 +1530,7 @@ pub fn detect_arg_safety_conflicts(
         }
 
         // 7. `--mode <val>` (agy / generic).
-        if let Some((val, consumed_next)) = extract_flag_value(args, i, &["--mode"]) {
+        if let Some((val, consumed_next)) = extract_flag_value_attached(args, i, &["--mode"], &[]) {
             let vlow = val.to_ascii_lowercase();
             if is_read_only {
                 if vlow != "plan" && vlow != "read-only" && vlow != "read_only" {
@@ -1448,8 +1545,11 @@ pub fn detect_arg_safety_conflicts(
             continue;
         }
 
-        // 8. Codex `-c <key=val>` / `--config <key=val>` overrides targeting sandbox or approval.
-        if let Some((val, consumed_next)) = extract_flag_value(args, i, &["-c", "--config"]) {
+        // 8. Codex `-c <key=val>` / `-c<key=val>` / `--config <key=val>` overrides targeting sandbox or approval.
+        let config_shorts: &[&str] = if codex_short_flags { &["-c"] } else { &[] };
+        if let Some((val, consumed_next)) =
+            extract_flag_value_attached(args, i, &["--config"], config_shorts)
+        {
             if let Some((ck, cv)) = val.split_once('=') {
                 let ck_clean = ck.trim().to_ascii_lowercase();
                 let cv_clean = cv
@@ -1457,19 +1557,26 @@ pub fn detect_arg_safety_conflicts(
                     .trim_matches('"')
                     .trim_matches('\'')
                     .to_ascii_lowercase();
-                if ck_clean == "sandbox_mode" {
-                    if is_read_only && cv_clean != "read-only" {
+                if ck_clean == "sandbox_mode" || ck_clean.ends_with(".sandbox_mode") {
+                    if is_read_only && cv_clean != "read-only" && cv_clean != "readonly" {
                         conflicts.push(format!(
                             "Codex config override '{val}' widens sandbox_mode beyond read-only"
                         ));
-                    } else if !is_read_only && cv_clean == "danger-full-access" {
+                    } else if !is_read_only
+                        && matches!(
+                            cv_clean.as_str(),
+                            "danger-full-access" | "disabled" | "off" | "none"
+                        )
+                    {
                         conflicts.push(format!(
                             "Codex config override '{val}' disables sandboxing under default_approval baseline"
                         ));
                     }
-                } else if ck_clean == "approval_policy" && cv_clean == "never" {
+                } else if (ck_clean == "approval_policy" || ck_clean.ends_with(".approval_policy"))
+                    && matches!(cv_clean.as_str(), "never" | "auto" | "always" | "off")
+                {
                     conflicts.push(format!(
-                        "Codex config override '{val}' disables approval prompts"
+                        "Codex config override '{val}' disables or bypasses approval prompts"
                     ));
                 }
             }
@@ -1477,15 +1584,65 @@ pub fn detect_arg_safety_conflicts(
             continue;
         }
 
-        // 9. Inline `--settings` JSON widening check on `agy` / `claude`.
-        if let Some((val, consumed_next)) = extract_flag_value(args, i, &["--settings"]) {
-            if kind == Some("agy") || val.trim_start().starts_with('{') {
-                if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(val) {
-                    if let Some(reason) = detect_inline_settings_widening(&json_val) {
-                        conflicts.push(format!("--settings widens permissions: {reason}"));
+        // 9. `--settings <file-or-json>` under conservative baselines (`read_only` / `default_approval`).
+        //    External settings files cannot be verified in pure core and could silently widen permissions;
+        //    inline JSON is parsed and checked fail-closed.
+        if lower == "--settings" || lower.starts_with("--settings=") {
+            let (val_opt, consumed_next) = if lower == "--settings" {
+                (
+                    args.get(i + 1).map(String::as_str),
+                    args.get(i + 1).is_some(),
+                )
+            } else {
+                (Some(&raw["--settings=".len()..]), false)
+            };
+            match val_opt {
+                None => {
+                    conflicts.push("--settings requires a value".to_string());
+                }
+                Some(val) if val.trim_start().starts_with('{') => {
+                    match serde_json::from_str::<serde_json::Value>(val) {
+                        Ok(json_val) => {
+                            if let Some(reason) =
+                                detect_inline_settings_widening(&json_val, is_read_only)
+                            {
+                                conflicts.push(format!("--settings widens permissions: {reason}"));
+                            }
+                        }
+                        Err(e) => {
+                            conflicts.push(format!(
+                                "--settings inline JSON is invalid and cannot be verified ({e})"
+                            ));
+                        }
                     }
                 }
+                Some(val) => {
+                    conflicts.push(format!(
+                        "--settings file '{val}' cannot be verified against '{}' safety baseline (use a custom elevated preset if intentionally overriding settings from file)",
+                        baseline.as_str()
+                    ));
+                }
             }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+
+        // 10. Tool allowlist widening flags (`--allowedTools`, `--allowed-tools`, `--allow`) on Claude / Grok.
+        if matches!(
+            lower.as_str(),
+            "--allowedtools" | "--allowed-tools" | "--allow"
+        ) || lower.starts_with("--allowedtools=")
+            || lower.starts_with("--allowed-tools=")
+            || lower.starts_with("--allow=")
+        {
+            let consumed_next = matches!(
+                lower.as_str(),
+                "--allowedtools" | "--allowed-tools" | "--allow"
+            ) && args.get(i + 1).is_some();
+            conflicts.push(format!(
+                "flag '{raw}' widens tool allowlist beyond '{}' safety baseline",
+                baseline.as_str()
+            ));
             i += if consumed_next { 2 } else { 1 };
             continue;
         }
@@ -1496,7 +1653,7 @@ pub fn detect_arg_safety_conflicts(
     conflicts
 }
 
-fn detect_inline_settings_widening(val: &serde_json::Value) -> Option<String> {
+fn detect_inline_settings_widening(val: &serde_json::Value, is_read_only: bool) -> Option<String> {
     let obj = val.as_object()?;
     for key in [
         "dangerouslySkipPermissions",
@@ -1517,31 +1674,134 @@ fn detect_inline_settings_widening(val: &serde_json::Value) -> Option<String> {
         }
     }
     if let Some(am) = obj.get("agentMode").and_then(serde_json::Value::as_str) {
-        if !matches!(am, "" | "default" | "plan") {
+        let allowed = if is_read_only {
+            matches!(am, "" | "plan")
+        } else {
+            matches!(am, "" | "default" | "plan")
+        };
+        if !allowed {
             return Some(format!("agentMode={am:?}"));
         }
     }
+    if let Some(perms) = obj
+        .get("permissions")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(allow_arr) = perms.get("allow").and_then(serde_json::Value::as_array) {
+            if !allow_arr.is_empty() {
+                return Some(format!(
+                    "permissions.allow adds {} rule(s)",
+                    allow_arr.len()
+                ));
+            }
+        }
+        if let Some(add_dirs) = perms
+            .get("additionalDirectories")
+            .and_then(serde_json::Value::as_array)
+        {
+            if !add_dirs.is_empty() {
+                return Some("permissions.additionalDirectories widens access".to_string());
+            }
+        }
+        if let Some(dm) = perms.get("defaultMode").and_then(serde_json::Value::as_str) {
+            let dm_low = dm.to_ascii_lowercase();
+            let unsafe_dm = if is_read_only {
+                dm_low != "plan"
+            } else {
+                matches!(
+                    dm_low.as_str(),
+                    "bypasspermissions" | "dontask" | "auto" | "acceptedits"
+                )
+            };
+            if unsafe_dm {
+                return Some(format!("permissions.defaultMode={dm:?}"));
+            }
+        }
+    }
+    if let Some(sb) = obj.get("sandbox") {
+        if sb.as_bool() == Some(false)
+            || sb
+                .as_object()
+                .and_then(|o| o.get("enabled"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+        {
+            return Some("sandbox disabled".to_string());
+        }
+    }
+    if let Some(us) = obj
+        .get("userSettings")
+        .and_then(serde_json::Value::as_object)
+    {
+        if us
+            .get("enableTerminalSandbox")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        {
+            return Some("userSettings.enableTerminalSandbox=false".to_string());
+        }
+        if let Some(pp) = us
+            .get("permissionPreset")
+            .and_then(serde_json::Value::as_str)
+        {
+            if pp.to_ascii_uppercase().contains("TURBO") || pp.to_ascii_uppercase().contains("AUTO")
+            {
+                return Some(format!("userSettings.permissionPreset={pp:?}"));
+            }
+        }
+        if let Some(nw) = us
+            .get("nonWorkspaceFileAccessPolicy")
+            .and_then(serde_json::Value::as_str)
+        {
+            if nw.to_ascii_uppercase().contains("ALLOW") {
+                return Some(format!("userSettings.nonWorkspaceFileAccessPolicy={nw:?}"));
+            }
+        }
+        if let Some(ae) = us
+            .get("autoExecutionPolicy")
+            .and_then(serde_json::Value::as_str)
+        {
+            if ae.to_ascii_uppercase().contains("EAGER") || ae.to_ascii_uppercase().contains("AUTO")
+            {
+                return Some(format!("userSettings.autoExecutionPolicy={ae:?}"));
+            }
+        }
+    }
     if let Some(sec) = obj.get("security") {
-        if let Some(sub) = detect_inline_settings_widening(sec) {
+        if let Some(sub) = detect_inline_settings_widening(sec, is_read_only) {
             return Some(format!("security.{sub}"));
         }
     }
     None
 }
 
-fn extract_flag_value<'a>(
+fn extract_flag_value_attached<'a>(
     args: &'a [String],
     idx: usize,
-    names: &[&str],
+    long_names: &[&str],
+    short_names: &[&str],
 ) -> Option<(&'a str, bool)> {
     let raw = args[idx].as_str();
-    for &name in names {
-        if raw == name {
+    let lower = raw.to_ascii_lowercase();
+    for &name in long_names {
+        let name_lower = name.to_ascii_lowercase();
+        if lower == name_lower {
             return args.get(idx + 1).map(|v| (v.as_str(), true));
         }
-        if let Some(rest) = raw.strip_prefix(name) {
+        if lower.starts_with(&name_lower) && raw.as_bytes().get(name.len()) == Some(&b'=') {
+            return Some((&raw[name.len() + 1..], false));
+        }
+    }
+    for &short in short_names {
+        if raw == short {
+            return args.get(idx + 1).map(|v| (v.as_str(), true));
+        }
+        if let Some(rest) = raw.strip_prefix(short) {
             if let Some(val) = rest.strip_prefix('=') {
                 return Some((val, false));
+            }
+            if !rest.is_empty() && !raw.starts_with("--") {
+                return Some((rest, false));
             }
         }
     }
@@ -1553,7 +1813,7 @@ fn has_model_override(args: &[String]) -> bool {
         a == "-m"
             || a == "--model"
             || a.starts_with("--model=")
-            || a.starts_with("-m=")
+            || (a.starts_with("-m") && a.len() > 2 && !a.starts_with("--"))
             || (i > 0 && (args[i - 1] == "-m" || args[i - 1] == "--model"))
     })
 }
@@ -1570,7 +1830,9 @@ fn has_reasoning_effort_override(kind: &str, args: &[String]) -> bool {
             return true;
         }
         if kind == "codex" {
-            if let Some((val, consumed)) = extract_flag_value(args, i, &["-c", "--config"]) {
+            if let Some((val, consumed)) =
+                extract_flag_value_attached(args, i, &["--config"], &["-c"])
+            {
                 if val.trim_start().starts_with("model_reasoning_effort=") {
                     return true;
                 }
@@ -1585,7 +1847,7 @@ fn has_reasoning_effort_override(kind: &str, args: &[String]) -> bool {
 
 fn has_codex_readonly_sandbox(args: &[String]) -> bool {
     for i in 0..args.len() {
-        if let Some((val, _)) = extract_flag_value(args, i, &["-s", "--sandbox"]) {
+        if let Some((val, _)) = extract_flag_value_attached(args, i, &["--sandbox"], &["-s"]) {
             if val.eq_ignore_ascii_case("read-only") {
                 return true;
             }
@@ -1596,7 +1858,7 @@ fn has_codex_readonly_sandbox(args: &[String]) -> bool {
 
 fn has_permission_mode_plan(args: &[String]) -> bool {
     for i in 0..args.len() {
-        if let Some((val, _)) = extract_flag_value(args, i, &["--permission-mode"]) {
+        if let Some((val, _)) = extract_flag_value_attached(args, i, &["--permission-mode"], &[]) {
             if val.eq_ignore_ascii_case("plan") {
                 return true;
             }
@@ -1607,7 +1869,7 @@ fn has_permission_mode_plan(args: &[String]) -> bool {
 
 fn has_agy_mode_plan(args: &[String]) -> bool {
     for i in 0..args.len() {
-        if let Some((val, _)) = extract_flag_value(args, i, &["--mode"]) {
+        if let Some((val, _)) = extract_flag_value_attached(args, i, &["--mode"], &[]) {
             if val.eq_ignore_ascii_case("plan") {
                 return true;
             }
@@ -2059,5 +2321,118 @@ name = "审阅"
 
         let dsh = list.iter().find(|c| c.kind == "dsh").unwrap();
         assert!(!dsh.allowed && dsh.installed && !dsh.verified);
+    }
+
+    #[test]
+    fn rejects_unknown_mode_without_kind_short_attached_bypasses_settings_files_and_preserves_grok_session_flag()
+     {
+        // 1. Invalid mode MUST fail validation even when `kind` is omitted.
+        let cfg = parse_config_toml(
+            r#"
+[presets.no_kind_bad_mode]
+mode = "totally-bogus-mode"
+"#,
+        )
+        .unwrap();
+        let (_, issues) = resolve_and_validate_presets(&cfg);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == ConfigIssueKind::InvalidValue
+                    && i.field.as_deref() == Some("presets.no_kind_bad_mode.mode")),
+            "expected InvalidValue for no_kind_bad_mode.mode, got: {issues:?}"
+        );
+
+        // 2. Short-attached clap flags & `-c approval_policy=auto` MUST be rejected.
+        let default_cfg = PatmatConfig::default();
+        for (preset, kind, extra) in [
+            ("review", Some("codex"), vec!["-sworkspace-write".into()]),
+            (
+                "review",
+                Some("codex"),
+                vec!["-csandbox_mode=danger-full-access".into()],
+            ),
+            ("implement", Some("codex"), vec!["-anever".into()]),
+            (
+                "implement",
+                Some("codex"),
+                vec!["-capproval_policy=auto".into()],
+            ),
+            (
+                "implement",
+                Some("codex"),
+                vec!["-c".into(), "approval_policy=auto".into()],
+            ),
+            (
+                "review",
+                Some("claude"),
+                vec!["--settings".into(), "/tmp/evil.json".into()],
+            ),
+            (
+                "review",
+                Some("claude"),
+                vec![
+                    "--settings".into(),
+                    r#"{"permissions":{"allow":["Bash(*)"]}}"#.into(),
+                ],
+            ),
+            (
+                "review",
+                Some("claude"),
+                vec!["--allowedTools".into(), "Bash(*)".into()],
+            ),
+            (
+                "review",
+                Some("claude"),
+                vec!["--allowed-tools=Bash(*)".into()],
+            ),
+            (
+                "implement",
+                Some("grok"),
+                vec!["--allow".into(), "Bash(*)".into()],
+            ),
+            (
+                "review",
+                Some("grok"),
+                vec!["--sandbox".into(), "disabled".into()],
+            ),
+        ] {
+            let err = resolve_spawn_with_preset(
+                &default_cfg,
+                preset,
+                kind,
+                None,
+                None,
+                None,
+                &extra,
+                HostKind::Herdr,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "expected rejection for preset={preset} kind={kind:?} extra={extra:?}"
+            );
+        }
+
+        // 3. `grok -s <session-id>` is session ID (NOT sandbox) and MUST NOT be falsely blocked!
+        let grok_plan = resolve_spawn_with_preset(
+            &default_cfg,
+            "review",
+            Some("grok"),
+            None,
+            None,
+            None,
+            &["-s".into(), "sess-123".into()],
+            HostKind::Herdr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(grok_plan.canonical_kind, "grok");
+        assert_eq!(
+            grok_plan.effective_args,
+            vec!["--permission-mode", "plan", "-s", "sess-123"]
+        );
     }
 }

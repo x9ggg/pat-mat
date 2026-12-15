@@ -849,6 +849,23 @@ fn register_preset(
         return;
     }
 
+    if (lower == "review" || lower == "implement") && name != lower {
+        issues.push(
+            ConfigValidationIssue::error(
+                ConfigIssueKind::DuplicatePreset,
+                format!(
+                    "Preset name '{name}' conflicts case-insensitively with built-in preset '{lower}'."
+                ),
+                format!(
+                    "Use exact lowercase [presets.{lower}] to customize the built-in preset (preserving its safety baseline), or pick a distinct name."
+                ),
+            )
+            .with_preset(name)
+            .with_location(Some(line), Some(col)),
+        );
+        return;
+    }
+
     if let Some((prev_name, prev_line)) = seen_lower.get(&lower) {
         let prev_note = match prev_line {
             Some(l) => format!(" (previously defined as '{prev_name}' at line {l})"),
@@ -966,7 +983,9 @@ fn parse_main_section(
                 }
             }
             "reasoning_effort" => {
-                if let Some(s) = parse_token_string("main", "main.reasoning_effort", node, issues) {
+                if let Some(s) =
+                    parse_reasoning_effort("main", "main.reasoning_effort", node, issues)
+                {
                     main_cfg.reasoning_effort = Some(s);
                 }
             }
@@ -1206,7 +1225,7 @@ fn parse_preset_table(
                 }
             }
             "reasoning_effort" => {
-                if let Some(s) = parse_token_string(preset_name, &field_path, node, issues) {
+                if let Some(s) = parse_reasoning_effort(preset_name, &field_path, node, issues) {
                     def.reasoning_effort = Some(s);
                 }
             }
@@ -1375,15 +1394,80 @@ fn parse_token_string(
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '"' | '\'' | '=' | '\\' | ',' | ';' | '`' | '$')
+        })
     {
         issues.push(
             ConfigValidationIssue::error(
                 ConfigIssueKind::InvalidValue,
                 format!(
-                    "Field '{field_path}' must be a non-empty single token without whitespace or control characters."
+                    "Field '{field_path}' must be a non-empty safe single token without whitespace, control characters, quotes, '=', ',', or backslashes."
                 ),
                 format!("Provide a valid single-token string for {field_path}."),
+            )
+            .with_preset(preset_name)
+            .with_field(field_path)
+            .with_location(Some(node.line), Some(node.col)),
+        );
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn is_valid_reasoning_effort_token(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 32 {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_reasoning_effort(
+    preset_name: &str,
+    field_path: &str,
+    node: &TomlNode,
+    issues: &mut Vec<ConfigValidationIssue>,
+) -> Option<String> {
+    let raw = match &node.value {
+        TomlVal::String(s) => s.as_str(),
+        _ => {
+            issues.push(
+                ConfigValidationIssue::error(
+                    ConfigIssueKind::InvalidType,
+                    format!(
+                        "Field '{field_path}' must be a string (got {}).",
+                        node.value.type_name()
+                    ),
+                    format!(
+                        "Set {field_path} to a reasoning effort level such as \"low\", \"medium\", \"high\", or \"xhigh\"."
+                    ),
+                )
+                .with_preset(preset_name)
+                .with_field(field_path)
+                .with_location(Some(node.line), Some(node.col)),
+            );
+            return None;
+        }
+    };
+    let trimmed = raw.trim();
+    if !is_valid_reasoning_effort_token(trimmed) {
+        issues.push(
+            ConfigValidationIssue::error(
+                ConfigIssueKind::InvalidValue,
+                format!(
+                    "Field '{field_path}' has invalid reasoning_effort '{trimmed}': must match [A-Za-z0-9][A-Za-z0-9_-]{{0,31}} (quotes, '=', ',', and backslashes are forbidden)."
+                ),
+                format!(
+                    "Set {field_path} to a simple effort identifier such as \"low\", \"medium\", \"high\", or \"xhigh\"."
+                ),
             )
             .with_preset(preset_name)
             .with_field(field_path)
@@ -3287,5 +3371,49 @@ kind = "dsh"
         let err = parse_config_toml(broken).unwrap_err();
         assert_eq!(err.issues[0].kind, ConfigIssueKind::SyntaxError);
         assert_eq!(err.issues[0].line, Some(1));
+    }
+
+    #[test]
+    fn rejects_builtin_case_variants_and_reasoning_effort_config_injection() {
+        // Case-variant collisions with built-in `review` / `implement` must be rejected.
+        let case_review = r#"
+[presets.Review]
+permission = "elevated"
+args = ["--yolo"]
+"#;
+        let err = parse_config_toml(case_review).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::DuplicatePreset);
+
+        let case_impl = r#"
+[presets.IMPLEMENT]
+kind = "codex"
+"#;
+        let err = parse_config_toml(case_impl).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::DuplicatePreset);
+
+        // Quote/config injection in `reasoning_effort` or `model` must be rejected.
+        let injected = r#"
+[presets.inject]
+kind = "codex"
+reasoning_effort = 'high",sandbox_mode="danger-full-access'
+"#;
+        let err = parse_config_toml(injected).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::InvalidValue);
+        assert_eq!(
+            err.issues[0].field.as_deref(),
+            Some("presets.inject.reasoning_effort")
+        );
+
+        let injected_model = r#"
+[presets.inject_model]
+kind = "codex"
+model = 'o3",bad=1'
+"#;
+        let err = parse_config_toml(injected_model).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::InvalidValue);
+        assert_eq!(
+            err.issues[0].field.as_deref(),
+            Some("presets.inject_model.model")
+        );
     }
 }

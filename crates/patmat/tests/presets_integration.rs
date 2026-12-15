@@ -884,6 +884,197 @@ args = ["--settings", "{\"toolPermission\":\"always-proceed\"}"]
     );
     let hlog = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
     assert!(!hlog.contains("tab create") && !hlog.contains("agent start"));
+
+    // 4. Clean shared config again, then verify `--mode auto`, `--mode=accept-edits`,
+    //    `--dangerously-skip-permissions=true`, `-y`, and relative `--settings` resolution
+    //    against the child's resolved `--cwd` (NOT daemon cwd).
+    fs::remove_file(shared_dir.join("config.json")).unwrap();
+    let work_dir = sb._root.path().join("agy-work");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(
+        work_dir.join("clean-settings.json"),
+        r#"{"toolPermission":"request-review","permissions":{"allow":["command(patmat)"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        work_dir.join("bad-settings.json"),
+        r#"{"toolPermission":"always-proceed"}"#,
+    )
+    .unwrap();
+
+    for unsafe_args in [
+        vec!["--mode", "auto"],
+        vec!["--mode=auto"],
+        vec!["--mode", "accept-edits"],
+        vec!["--dangerously-skip-permissions=true"],
+        vec!["-y"],
+        vec!["--settings", "bad-settings.json"],
+    ] {
+        fs::write(sb.mock_state.join("herdr.log"), "").unwrap();
+        let mut argv = vec![
+            "spawn",
+            "agy",
+            "--cwd",
+            work_dir.to_str().unwrap(),
+            "--json",
+            "--",
+        ];
+        argv.extend(unsafe_args.iter().copied());
+        let out = sb
+            .cmd(&argv)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "agy preflight must block {unsafe_args:?}; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hlog = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
+        assert!(
+            !hlog.contains("agent start"),
+            "blocked agy preflight for {unsafe_args:?} must not spawn"
+        );
+    }
+
+    // Relative `--settings clean-settings.json` resolved inside `work_dir` MUST pass preflight!
+    let rel_ok = sb
+        .cmd(&[
+            "spawn",
+            "agy",
+            "--cwd",
+            work_dir.to_str().unwrap(),
+            "--json",
+            "--",
+            "--settings",
+            "clean-settings.json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(
+        rel_ok.status.success(),
+        "clean relative --settings inside child cwd must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rel_ok.stdout),
+        String::from_utf8_lossy(&rel_ok.stderr)
+    );
+}
+
+#[test]
+fn adversarial_validation_and_baseline_override_regressions() {
+    let sb = PresetSandbox::new();
+    sb.install_mock_herdr();
+
+    // 1. Config validation catches [presets.Review], bogus mode without kind, and reasoning_effort injection.
+    for (label, toml_src, expected_issue_kind) in [
+        (
+            "case-variant-review",
+            "[presets.Review]\npermission = \"elevated\"\nargs = [\"--yolo\"]\n",
+            "duplicate_preset",
+        ),
+        (
+            "no-kind-bad-mode",
+            "[presets.no_kind_bad_mode]\nmode = \"totally-bogus-mode\"\n",
+            "invalid_value",
+        ),
+        (
+            "reasoning-effort-injection",
+            "[presets.inj]\nkind = \"codex\"\nreasoning_effort = 'high\",sandbox_mode=\"danger-full-access'\n",
+            "invalid_value",
+        ),
+    ] {
+        fs::write(sb.config_path(), toml_src).unwrap();
+        let out = sb
+            .cmd(&["presets", "--validate", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} must fail presets --validate with exit 2; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["ok"], false, "{label} must return ok=false");
+        assert_eq!(
+            doc["data"]["valid"], false,
+            "{label} must set data.valid=false"
+        );
+        assert_eq!(doc["error"]["code"], "invalid_argument");
+        assert!(
+            doc["data"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["kind"] == expected_issue_kind),
+            "{label} expected issue kind {expected_issue_kind} in data.issues, got: {doc}"
+        );
+    }
+
+    // Remove invalid config so built-in presets apply cleanly.
+    fs::remove_file(sb.config_path()).unwrap();
+
+    // 2. Short-attached flags, `-c approval_policy=auto`, `--settings <file>`, and `--allowedTools` are blocked.
+    for (preset, kind_opt, extra) in [
+        ("review", None, vec!["-sworkspace-write"]),
+        ("review", None, vec!["-csandbox_mode=danger-full-access"]),
+        ("implement", None, vec!["-anever"]),
+        ("implement", None, vec!["-capproval_policy=auto"]),
+        ("implement", None, vec!["-c", "approval_policy=auto"]),
+        ("review", Some("claude"), vec!["--settings", "/tmp/x.json"]),
+        ("review", Some("claude"), vec!["--allowedTools", "Bash(*)"]),
+    ] {
+        fs::write(sb.mock_state.join("herdr.log"), "").unwrap();
+        let mut argv = vec!["spawn"];
+        if let Some(k) = kind_opt {
+            argv.push(k);
+        }
+        argv.extend(["--preset", preset, "--cwd", "/tmp", "--json", "--"]);
+        argv.extend(extra.iter().copied());
+        let out = sb
+            .cmd(&argv)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "spawn preset={preset} kind={kind_opt:?} extra={extra:?} must exit 2; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let hlog = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
+        assert!(
+            !hlog.contains("agent start"),
+            "rejected spawn must never start host agent for {extra:?}"
+        );
+    }
+
+    // 3. `grok --preset review -- -s sess-123` MUST succeed (grok `-s` is `--session-id`, not sandbox).
+    let grok_ok = sb
+        .cmd(&[
+            "spawn", "grok", "--preset", "review", "--cwd", "/tmp", "--json", "--", "-s",
+            "sess-123",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert!(
+        grok_ok.status.success(),
+        "grok -s sess-123 must NOT be misclassified as sandbox: stdout={} stderr={}",
+        String::from_utf8_lossy(&grok_ok.stdout),
+        String::from_utf8_lossy(&grok_ok.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&grok_ok.stdout).unwrap();
+    assert_eq!(
+        doc["data"]["effective_args"],
+        json!(["--permission-mode", "plan", "-s", "sess-123"])
+    );
 }
 
 #[test]

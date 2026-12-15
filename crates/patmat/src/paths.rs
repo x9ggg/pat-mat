@@ -47,7 +47,16 @@ impl ConfigPaths {
                 validate_test_config_dir(Path::new(&raw), &prod_config, &prod_state)?
             } else if let Ok(state_raw) = std::env::var("PATMAT_STATE_DIR") {
                 let state_dir = normalize_tmp_path(Path::new(&state_raw));
-                if !state_dir.is_absolute() || state_dir == prod_state {
+                let canon_state =
+                    fs::canonicalize(&state_dir).unwrap_or_else(|_| state_dir.clone());
+                let canon_prod_state =
+                    fs::canonicalize(&prod_state).unwrap_or_else(|_| prod_state.clone());
+                if !state_dir.is_absolute()
+                    || state_dir == prod_state
+                    || state_dir.starts_with(&prod_state)
+                    || canon_state == canon_prod_state
+                    || canon_state.starts_with(&canon_prod_state)
+                {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
                         "PATMAT_TEST_MODE=1 requires an isolated absolute PATMAT_STATE_DIR or PATMAT_CONFIG_DIR",
@@ -533,7 +542,9 @@ fn validate_test_config_dir(
         || canon_dir == canon_prod_cfg
         || canon_dir.starts_with(&canon_prod_cfg)
         || dir == prod_state
+        || dir.starts_with(prod_state)
         || canon_dir == canon_prod_state
+        || canon_dir.starts_with(&canon_prod_state)
     {
         return Err(PatmatError::new(
             ErrorCode::InvalidArgument,
@@ -661,6 +672,19 @@ mod tests {
         );
         assert_eq!(
             validate_test_config_dir(&prod_cfg.join("nested"), &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        // Real production ~/.local/state/patmat and its subdirectories also rejected
+        assert_eq!(
+            validate_test_config_dir(&prod_state, &prod_cfg, &prod_state)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_test_config_dir(&prod_state.join("nested"), &prod_cfg, &prod_state)
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
