@@ -42,10 +42,11 @@ use crate::daemon::dsh::auth::OwnedRunResource;
 use crate::daemon::dsh::lifecycle::{
     DshCloseOutcome, DshDeliveryAudit, DshLaunchRequest, DshSessionSummary, HcCoreObservation,
     HcCoreProbeResult, HcTerminalProcessMatch, LaunchResourceState, SelftestOp,
-    SelftestRunBeginResult, SelftestRunResourcesResult, extract_readonly_account_credentials,
-    is_structured_hc_already_finished, is_structured_hc_not_found,
-    probe_hc_core_observation_with_runner, valid_hc_core_id, verify_hc_terminal_process_identity,
-    verify_socket_incarnation,
+    SelftestRunBeginResult, SelftestRunResourcesResult,
+    backfill_hc_terminal_process_identity_with_runner, extract_hc_terminal_pid,
+    extract_readonly_account_credentials, is_structured_hc_already_finished,
+    is_structured_hc_not_found, probe_hc_core_observation_with_runner, valid_hc_core_id,
+    verify_hc_terminal_process_identity, verify_socket_incarnation,
 };
 use crate::paths::{RuntimePaths, ensure_private_dir};
 use crate::sys::{now_utc_ms, random_16};
@@ -8986,6 +8987,29 @@ impl HcSelftestEnv {
             },
         )
     }
+
+    /// Backfill `(process_pid, process_start_us)` from `hc get --json <addr>` when
+    /// `hc run --bg --json` omits `"pid"` (real `hc 0.1.23` contract), verifying core identity
+    /// and socket incarnation before accepting any PID.
+    fn backfill_terminal_process_identity(&self, addr: &str) -> (Option<u32>, Option<u64>) {
+        let endpoint = self.socket_path.as_deref().unwrap_or("");
+        backfill_hc_terminal_process_identity_with_runner(
+            endpoint,
+            self.socket_generation.as_deref(),
+            self.core_id.as_deref(),
+            addr,
+            |timeout| {
+                self.run_hc_raw(&["get", "--json", addr], timeout)
+                    .map(|o| (o.status, o.stdout, o.stderr))
+                    .map_err(|e| e.message)
+            },
+            |timeout| {
+                self.run_hc_raw(&["server", "status", "--json"], timeout)
+                    .map(|o| (o.status, o.stdout, o.stderr))
+                    .map_err(|e| e.message)
+            },
+        )
+    }
 }
 
 impl IsolatedHostEnv for HcSelftestEnv {
@@ -9114,12 +9138,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
                     .with_host("hc")
                 })?
                 .to_string();
-            let process_pid = val
-                .get("pid")
-                .or_else(|| val.pointer("/process/pid"))
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0 && v <= i32::MAX as u64)
-                .map(|v| v as u32);
+            let process_pid = extract_hc_terminal_pid(&val);
             let process_start_us =
                 process_pid.and_then(|p| process_start_time_and_ppid(p as i32).map(|(st, _)| st));
             manifest.push_and_save(
@@ -9138,6 +9157,24 @@ impl IsolatedHostEnv for HcSelftestEnv {
                     created_at_ms: now_utc_ms(),
                 },
             );
+            // Real `hc 0.1.23` `hc run --bg --json` omits `"pid"`; backfill `(process_pid, process_start_us)`
+            // immediately from `hc get --json <addr>` after verifying core identity & socket incarnation
+            // so `resources.json` has verified process identity before cleanup runs.
+            if process_pid.is_none() {
+                let (bf_pid, bf_start_us) = self.backfill_terminal_process_identity(&addr);
+                if bf_pid.is_some() {
+                    if let Some(rec) = manifest
+                        .resources
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.host == "hc" && r.kind == "hc_terminal" && r.id == addr)
+                    {
+                        rec.process_pid = bf_pid;
+                        rec.process_start_us = bf_start_us;
+                    }
+                    let _ = write_private_json(manifest_path, manifest);
+                }
+            }
             if let Some(ref auth) = self.run_auth {
                 let _ = auth.register_resource(
                     HostKind::Hc,
@@ -9155,6 +9192,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
         let ready_deadline = Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
         for addr in addrs.values() {
             let _ = self.run_hc(&["wait", addr, "--timeout", "30"], Duration::from_secs(35));
+            let mut core_backfill_rejected = false;
             while Instant::now() < ready_deadline {
                 if let Ok(raw) = self.run_hc(&["get", "--json", addr], PROBE_TIMEOUT) {
                     if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -9171,6 +9209,45 @@ impl IsolatedHostEnv for HcSelftestEnv {
                             )
                             .with_stage("selftest")
                             .with_host("hc"));
+                        }
+                        let addr_matches = v
+                            .get("address")
+                            .and_then(Value::as_str)
+                            .is_none_or(|got| got == addr);
+                        if !core_backfill_rejected && addr_matches {
+                            let needs_pid = manifest
+                                .resources
+                                .iter()
+                                .rev()
+                                .find(|r| {
+                                    r.host == "hc" && r.kind == "hc_terminal" && r.id == *addr
+                                })
+                                .is_some_and(|r| r.process_pid.is_none());
+                            if needs_pid {
+                                if let Some(pid) = extract_hc_terminal_pid(&v) {
+                                    let start_us =
+                                        process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
+                                    let core_probe = self.probe_core_observation(Some(&core_id));
+                                    if matches!(
+                                        core_probe.observation,
+                                        HcCoreObservation::Verified(ref live_id) if live_id == &core_id
+                                    ) {
+                                        if let Some(rec) =
+                                            manifest.resources.iter_mut().rev().find(|r| {
+                                                r.host == "hc"
+                                                    && r.kind == "hc_terminal"
+                                                    && r.id == *addr
+                                            })
+                                        {
+                                            rec.process_pid = Some(pid);
+                                            rec.process_start_us = start_us;
+                                        }
+                                        let _ = write_private_json(manifest_path, manifest);
+                                    } else {
+                                        core_backfill_rejected = true;
+                                    }
+                                }
+                            }
                         }
                         if reported && st != "starting" {
                             break;
@@ -15264,5 +15341,206 @@ exit 0
             "",
             "hc server stop MUST NOT be invoked when identity_refused is non-empty"
         );
+    }
+
+    #[test]
+    fn r2_hc_selftest_backfills_pid_from_hc_get_and_fails_closed_when_missing_or_unverified() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let my_pid = std::process::id();
+        let (my_start_us, _) =
+            process_start_time_and_ppid(my_pid as i32).expect("current pid metadata");
+        let run_id = "st_r2_hc_get_backfill";
+
+        let mode_file = tmp.path().join("mode");
+        let get_count_file = tmp.path().join("get_count");
+        let action_log = tmp.path().join("actions.log");
+        let sock_path = tmp.path().join("iso.sock");
+        fs::write(&sock_path, b"s1").unwrap();
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let sock_gen = socket_generation(&sock_str);
+
+        let hc_bin = tmp.path().join("mock-hc-backfill");
+        let script = format!(
+            r#"#!/bin/sh
+mode=$(cat "{mode}" 2>/dev/null || echo ok)
+case "$1 $2" in
+  "server status")
+    if [ "$mode" = "core_replaced" ]; then
+      echo '{{"core":{{"id":"core-REPLACED"}}}}'
+    else
+      echo '{{"core":{{"id":"core-r2-iso"}}}}'
+    fi
+    exit 0
+    ;;
+  "server stop")
+    echo "server stop" >> "{log}"
+    echo '{{}}'
+    exit 0
+    ;;
+esac
+case "$1" in
+  get)
+    c=$(cat "{cnt}" 2>/dev/null || echo 0)
+    c=$((c + 1))
+    echo "$c" > "{cnt}"
+    case "$mode" in
+      omit_once)
+        if [ "$c" -eq 1 ]; then
+          echo '{{"address":"t1","state":"live"}}'
+        else
+          echo '{{"address":"t1","state":"live","pid":{pid},"foreground":{{"pid":{pid}}}}}'
+        fi
+        exit 0
+        ;;
+      omit_always)
+        echo '{{"address":"t1","state":"live"}}'
+        exit 0
+        ;;
+      bogus_pid)
+        echo '{{"address":"t1","state":"live","pid":999999}}'
+        exit 0
+        ;;
+      *)
+        echo '{{"address":"t1","state":"live","pid":{pid}}}'
+        exit 0
+        ;;
+    esac
+    ;;
+  kill|rm)
+    echo "$1 $2" >> "{log}"
+    echo '{{}}'
+    exit 0
+    ;;
+esac
+echo '{{}}'
+exit 0
+"#,
+            mode = mode_file.display(),
+            cnt = get_count_file.display(),
+            log = action_log.display(),
+            pid = my_pid,
+        );
+        fs::write(&hc_bin, script).unwrap();
+        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_env = || HcSelftestEnv {
+            run_id: run_id.to_string(),
+            session_name: "patmat-selftest-r2".to_string(),
+            hc_bin: hc_bin.clone(),
+            work_dir: tmp.path().to_path_buf(),
+            launch_cfg: SelftestLaunchConfig {
+                patmat_wrapper: tmp.path().join("patmat"),
+                work_dir: tmp.path().to_path_buf(),
+                claude_mcp_config: tmp.path().join("mcp.json"),
+                agy_settings_json: tmp.path().join("agy.json"),
+                grok_leader_socket: tmp.path().join("grok.sock"),
+                test_mode: true,
+            },
+            augmented_path: "/usr/bin:/bin".to_string(),
+            xdg_run: tmp.path().join("r"),
+            xdg_state: tmp.path().join("s"),
+            xdg_cfg: tmp.path().join("c"),
+            test_mode: true,
+            paths: RuntimePaths {
+                daemon_lock: state_dir.join("daemon.lock"),
+                spawn_lock: state_dir.join("spawn.lock"),
+                log_dir: state_dir.join("logs"),
+                backups_dir: state_dir.join("backups"),
+                credentials_dir: state_dir.join("credentials"),
+                socket_path: state_dir.join("patmat.sock"),
+                runtime_dir: state_dir.clone(),
+                state_dir: state_dir.clone(),
+                uid: unsafe { libc::geteuid() },
+                test_mode: true,
+            },
+            socket_path: Some(sock_str.clone()),
+            socket_generation: Some(sock_gen.clone()),
+            core_id: Some("core-r2-iso".to_string()),
+            run_auth: None,
+        };
+
+        let make_manifest = |pid: Option<u32>, start_us: Option<u64>| ResourceManifest {
+            run_id: run_id.to_string(),
+            resources: vec![
+                ResourceRecord {
+                    run_id: run_id.to_string(),
+                    kind: "hc_core".to_string(),
+                    host: "hc".to_string(),
+                    id: "patmat-selftest-r2".to_string(),
+                    endpoint: Some(sock_str.clone()),
+                    host_generation: Some("core-r2-iso".to_string()),
+                    instance_id: None,
+                    process_pid: None,
+                    process_start_us: None,
+                    cleanup_refused: None,
+                    created_at_ms: 1,
+                },
+                ResourceRecord {
+                    run_id: run_id.to_string(),
+                    kind: "hc_terminal".to_string(),
+                    host: "hc".to_string(),
+                    id: "t1".to_string(),
+                    endpoint: Some(sock_str.clone()),
+                    host_generation: Some("core-r2-iso".to_string()),
+                    instance_id: None,
+                    process_pid: pid,
+                    process_start_us: start_us,
+                    cleanup_refused: None,
+                    created_at_ms: 1,
+                },
+            ],
+        };
+
+        // 1. Momentary missing `pid` on attempt 1 recovers on retry -> writes verified
+        //    `(Some(pid), Some(start_us))` to `resources.json` -> cleanup succeeds cleanly!
+        fs::write(&mode_file, "omit_once").unwrap();
+        let _ = fs::remove_file(&get_count_file);
+        let _ = fs::remove_file(&action_log);
+        let mut env = make_env();
+        let (bf_pid, bf_start_us) = env.backfill_terminal_process_identity("t1");
+        assert_eq!(bf_pid, Some(my_pid));
+        assert_eq!(bf_start_us, Some(my_start_us));
+        let manifest_path = tmp.path().join("resources.json");
+        let manifest = make_manifest(bf_pid, bf_start_us);
+        write_private_json(&manifest_path, &manifest).unwrap();
+        let disk: ResourceManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(disk.resources[1].process_pid, Some(my_pid));
+        assert_eq!(disk.resources[1].process_start_us, Some(my_start_us));
+        let rep = env.cleanup(&disk, run_id);
+        assert_eq!(rep.created, 2, "{rep:?}");
+        assert_eq!(rep.removed, 2, "{rep:?}");
+        assert!(rep.retained.is_empty(), "{rep:?}");
+        assert!(rep.errors.is_empty(), "{rep:?}");
+        let ops = fs::read_to_string(&action_log).unwrap_or_default();
+        assert!(ops.contains("kill t1") && ops.contains("rm t1") && ops.contains("server stop"));
+
+        // 2. Permanent missing `pid`, bogus uninspectable `pid` (start_us == None), and replaced
+        //    core all fail closed with ZERO kill/rm/server stop!
+        for mode in ["omit_always", "bogus_pid", "core_replaced"] {
+            fs::write(&mode_file, mode).unwrap();
+            let _ = fs::remove_file(&get_count_file);
+            let _ = fs::remove_file(&action_log);
+            let mut env_fc = make_env();
+            let (p, st) = env_fc.backfill_terminal_process_identity("t1");
+            if mode == "bogus_pid" {
+                assert_eq!(p, Some(999_999));
+                assert_eq!(st, None);
+            } else {
+                assert_eq!((p, st), (None, None), "mode={mode}");
+            }
+            let rep_fc = env_fc.cleanup(&make_manifest(p, st), run_id);
+            assert_eq!(rep_fc.created, 2, "mode={mode}: {rep_fc:?}");
+            assert_eq!(rep_fc.removed, 0, "mode={mode}: {rep_fc:?}");
+            assert_eq!(rep_fc.retained.len(), 2, "mode={mode}: {rep_fc:?}");
+            assert!(!rep_fc.errors.is_empty(), "mode={mode}: {rep_fc:?}");
+            assert_eq!(
+                fs::read_to_string(&action_log).unwrap_or_default(),
+                "",
+                "mode={mode} MUST invoke ZERO hc kill / hc rm / hc server stop!"
+            );
+        }
     }
 }

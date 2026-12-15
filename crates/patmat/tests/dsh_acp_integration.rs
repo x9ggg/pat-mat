@@ -386,7 +386,7 @@ if (args[0] === "run") {
     created_ms: Date.now(),
   };
   save(db);
-  process.stdout.write(JSON.stringify({ address: addr, name, state: "live", pid: child.pid }) + "\n");
+  process.stdout.write(JSON.stringify({ address: addr, agent: argv[0] || "cmd", cwd, state: "live", turn: 0 }) + "\n");
   process.exit(0);
 }
 if (args[0] === "get") {
@@ -4807,12 +4807,14 @@ if (args[0] === "run") {{
       address: addr,
       name,
       cwd,
-      pid: replChild.pid,
+      pid: origChild.pid,
+      replaceWithPid: replChild.pid,
       created_ms: Date.now(),
     }};
     save(db);
-    // `hc run --bg` reports the original launched PID before replacement occurred.
-    process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: origChild.pid }}) + "\n");
+    // Real `hc 0.1.23` `hc run --bg --json` omits `pid`; initial backfill `hc get` observes
+    // `origChild.pid` before the terminal slot is replaced by `replChild.pid`.
+    process.stdout.write(JSON.stringify({{ address: addr, agent: "sleep", cwd, state: "live", turn: 0 }}) + "\n");
     process.exit(0);
   }}
   const sep = args.indexOf("--");
@@ -4821,7 +4823,7 @@ if (args[0] === "run") {{
   child.unref();
   db.terms[addr] = {{ address: addr, name, cwd, pid: child.pid, created_ms: Date.now() }};
   save(db);
-  process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: child.pid }}) + "\n");
+  process.stdout.write(JSON.stringify({{ address: addr, agent: argv[0] || "cmd", cwd, state: "live", turn: 0 }}) + "\n");
   process.exit(0);
 }}
 if (args[0] === "get") {{
@@ -4832,18 +4834,24 @@ if (args[0] === "get") {{
     process.stderr.write(`{{"error":"not_found"}}\n`);
     process.exit(1);
   }}
-  const alive = isAlive(t.pid);
+  const reportedPid = t.pid;
+  const alive = isAlive(reportedPid);
+  if (t.replaceWithPid) {{
+    t.pid = t.replaceWithPid;
+    delete t.replaceWithPid;
+    save(db);
+  }}
   process.stdout.write(JSON.stringify({{
     address: t.address,
     name: t.name,
     state: alive ? "live" : "finished",
     reported: false,
-    pid: t.pid,
+    pid: reportedPid,
     created_ms: t.created_ms,
     cwd: t.cwd,
     status: null,
     labels: {{}},
-    foreground: alive ? {{ name: "zsh", pid: t.pid, cwd: t.cwd }} : null,
+    foreground: alive ? {{ name: "zsh", pid: reportedPid, cwd: t.cwd }} : null,
   }}) + "\n");
   process.exit(0);
 }}
@@ -5411,13 +5419,16 @@ if (args[0] === "run") {{
     const child = spawn("/bin/sleep", ["30"], {{ detached: true, stdio: "ignore" }});
     child.unref();
     fs.appendFileSync(spawnedPidsFile, `${{child.pid}}\n`);
-    db.terms[addr] = {{ address: addr, name, cwd, pid: child.pid, created_ms: Date.now() }};
+    db.terms[addr] = {{
+      address: addr,
+      name,
+      cwd,
+      pid: child.pid,
+      omitGetPid: rmode === "sleep_missing_pid",
+      created_ms: Date.now(),
+    }};
     save(db);
-    if (rmode === "sleep_missing_pid") {{
-      process.stdout.write(JSON.stringify({{ address: addr, name, state: "live" }}) + "\n");
-    }} else {{
-      process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: child.pid }}) + "\n");
-    }}
+    process.stdout.write(JSON.stringify({{ address: addr, agent: "sleep", cwd, state: "live", turn: 0 }}) + "\n");
     process.exit(0);
   }}
   const child = spawn(argv[0], argv.slice(1), {{ cwd, detached: true, stdio: "ignore", env: process.env }});
@@ -5425,7 +5436,7 @@ if (args[0] === "run") {{
   fs.appendFileSync(spawnedPidsFile, `${{child.pid}}\n`);
   db.terms[addr] = {{ address: addr, name, cwd, pid: child.pid, created_ms: Date.now() }};
   save(db);
-  process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: child.pid }}) + "\n");
+  process.stdout.write(JSON.stringify({{ address: addr, agent: argv[0] || "cmd", cwd, state: "live", turn: 0 }}) + "\n");
   process.exit(0);
 }}
 if (args[0] === "get") {{
@@ -5437,18 +5448,21 @@ if (args[0] === "get") {{
     process.exit(1);
   }}
   const alive = isAlive(t.pid);
-  process.stdout.write(JSON.stringify({{
+  const payload = {{
     address: t.address,
     name: t.name,
     state: alive ? "live" : "finished",
     reported: false,
-    pid: t.pid,
     created_ms: t.created_ms,
     cwd: t.cwd,
     status: null,
     labels: {{}},
-    foreground: alive ? {{ name: "patmat-rs", pid: t.pid, cwd: t.cwd }} : null,
-  }}) + "\n");
+  }};
+  if (!t.omitGetPid) {{
+    payload.pid = t.pid;
+    payload.foreground = alive ? {{ name: "patmat-rs", pid: t.pid, cwd: t.cwd }} : null;
+  }}
+  process.stdout.write(JSON.stringify(payload) + "\n");
   process.exit(0);
 }}
 if (args[0] === "connect") {{
@@ -5899,4 +5913,449 @@ process.stdout.write("{{}}\n");
         0,
         "revoked runs MUST leave 0 live daemon ACP bindings: {list_check}"
     );
+}
+
+/// R2 regression for `dsh` × `hc` under real `hc 0.1.23` (`hc run --bg --json` omits `"pid"`):
+/// - (b) When `hc run --bg --json` omits `pid`, `dsh/lifecycle.rs` backfills verified
+///   `(terminal_pid, terminal_start_us)` from `hc get --json <addr>` (including bounded retry
+///   when `hc get` momentarily lacks `pid` while live) for both normal launch AND mid-launch
+///   failure cleanup BEFORE `wrapper_pid` is known.
+/// - (c) When BOTH `hc run` AND `hc get` omit `pid`, OR `hc get` returns a PID that fails kernel
+///   start-time verification, cleanup STILL fails closed with ZERO `hc kill`/`hc rm`/`hc server stop`
+///   and preserves `retained` + `workspace_retained`.
+#[test]
+fn r2_dsh_hc_launch_backfills_terminal_pid_from_hc_get_and_cleans_mid_launch_failure() {
+    let sb = DshSandbox::new();
+    let ops_log = sb.mock_state.join("hc_r2_ops.log");
+    let get_mode_file = sb.mock_state.join("hc_r2_get_mode.txt");
+    let run_mode_file = sb.mock_state.join("hc_r2_run_mode.txt");
+    let spawned_pids_file = sb.mock_state.join("hc_r2_spawned_pids.log");
+
+    let hc_bin = sb.mock_bin.join("hc");
+    let script = format!(
+        r#"#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const {{ spawn }} = require("node:child_process");
+
+const stateDir = process.env.MOCK_STATE;
+const dbPath = path.join(stateDir, "hc_state.json");
+const opsLog = {ops_log};
+const getModeFile = {get_mode_file};
+const runModeFile = {run_mode_file};
+const spawnedPidsFile = {spawned_pids_file};
+
+function load() {{
+  try {{ return JSON.parse(fs.readFileSync(dbPath, "utf8")); }}
+  catch {{ return {{ coreId: "core-r2-dsh-1", nextTerm: 1, terms: {{}} }}; }}
+}}
+function save(db) {{
+  fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+}}
+function isAlive(pid) {{
+  if (!pid || pid <= 0) return false;
+  try {{ process.kill(pid, 0); return true; }} catch {{ return false; }}
+}}
+function readText(p, fallback) {{
+  try {{ return fs.readFileSync(p, "utf8").trim(); }} catch {{ return fallback; }}
+}}
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {{
+  process.stdout.write("hc 0.1.23-mock\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "start") {{
+  const db = load();
+  const xdgRun = process.env.XDG_RUNTIME_DIR || stateDir;
+  const sess = process.env.HC_SESSION || "default";
+  const dir = path.join(xdgRun, "herdr-core");
+  fs.mkdirSync(dir, {{ recursive: true }});
+  fs.writeFileSync(path.join(dir, `${{sess}}.sock`), "mock");
+  save(db);
+  process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "status") {{
+  const db = load();
+  process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "stop") {{
+  fs.appendFileSync(opsLog, "server stop\n");
+  process.stdout.write("{{}}\n");
+  process.exit(0);
+}}
+if (args[0] === "run") {{
+  const sep = args.indexOf("--");
+  const argv = sep >= 0 ? args.slice(sep + 1) : [];
+  const nameIdx = args.indexOf("--name");
+  const name = nameIdx >= 0 ? args[nameIdx + 1] : "term";
+  const cwdIdx = args.indexOf("--cwd");
+  const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : process.cwd();
+  const rmode = readText(runModeFile, "ok");
+  const db = load();
+  const addr = `t${{db.nextTerm++}}`;
+  const child = rmode === "sleep_no_attach"
+    ? spawn("/bin/sleep", ["30"], {{ detached: true, stdio: "ignore" }})
+    : spawn(argv[0], argv.slice(1), {{ cwd, detached: true, stdio: "ignore", env: process.env }});
+  child.unref();
+  fs.appendFileSync(spawnedPidsFile, `${{child.pid}}\n`);
+  db.terms[addr] = {{
+    address: addr,
+    name,
+    cwd,
+    pid: child.pid,
+    getCalls: 0,
+    created_ms: Date.now(),
+  }};
+  save(db);
+  // Real `hc 0.1.23` contract: `hc run --bg --json` NEVER emits `pid`.
+  process.stdout.write(JSON.stringify({{ address: addr, agent: argv[0] || "sleep", cwd, state: "live", turn: 0 }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "get") {{
+  const addr = args[args.length - 1];
+  const db = load();
+  const t = db.terms[addr];
+  if (!t) {{
+    process.stderr.write(`{{"error":"not_found"}}\n`);
+    process.exit(1);
+  }}
+  t.getCalls = (t.getCalls || 0) + 1;
+  save(db);
+  const gmode = readText(getModeFile, "ok");
+  const alive = isAlive(t.pid);
+  const payload = {{
+    address: t.address,
+    name: t.name,
+    state: alive ? "live" : "finished",
+    reported: false,
+    created_ms: t.created_ms,
+    cwd: t.cwd,
+    status: null,
+    labels: {{}},
+  }};
+  if (gmode === "omit_pid_always" || (gmode === "omit_pid_once" && t.getCalls === 1)) {{
+    // Omit pid & foreground.pid to test bounded retry / fail-closed missing-PID guard.
+  }} else if (gmode === "bogus_pid") {{
+    payload.pid = 999999;
+    payload.foreground = alive ? {{ name: "patmat-rs", pid: 999999, cwd: t.cwd }} : null;
+  }} else {{
+    payload.pid = t.pid;
+    payload.foreground = alive ? {{ name: "patmat-rs", pid: t.pid, cwd: t.cwd }} : null;
+  }}
+  process.stdout.write(JSON.stringify(payload) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "kill" || args[0] === "rm") {{
+  const addr = args[1];
+  fs.appendFileSync(opsLog, `${{args[0]}} ${{addr}}\n`);
+  const db = load();
+  if (args[0] === "kill") {{
+    const t = db.terms[addr];
+    if (t && isAlive(t.pid)) {{
+      try {{ process.kill(t.pid, "SIGTERM"); }} catch {{}}
+    }}
+  }} else {{
+    delete db.terms[addr];
+    save(db);
+  }}
+  process.stdout.write("{{}}\n");
+  process.exit(0);
+}}
+process.stdout.write("{{}}\n");
+"#,
+        ops_log = serde_json::to_string(&ops_log.to_string_lossy()).unwrap(),
+        get_mode_file = serde_json::to_string(&get_mode_file.to_string_lossy()).unwrap(),
+        run_mode_file = serde_json::to_string(&run_mode_file.to_string_lossy()).unwrap(),
+        spawned_pids_file = serde_json::to_string(&spawned_pids_file.to_string_lossy()).unwrap(),
+    );
+    fs::write(&hc_bin, script).unwrap();
+    fs::set_permissions(&hc_bin, Permissions::from_mode(0o755)).unwrap();
+
+    struct ReapSpawned(PathBuf);
+    impl Drop for ReapSpawned {
+        fn drop(&mut self) {
+            if let Ok(raw) = fs::read_to_string(&self.0) {
+                for line in raw.lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        if pid > 0 {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _reap = ReapSpawned(spawned_pids_file.clone());
+
+    sb.start_daemon();
+    sb.allow_test_harness_selftest();
+
+    let hc_xdg = TempDir::new().unwrap();
+    let xdg_run = hc_xdg.path().join("r");
+    let xdg_state = hc_xdg.path().join("s");
+    let xdg_cfg = hc_xdg.path().join("c");
+    for d in [&xdg_run, &xdg_state, &xdg_cfg] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(
+        Command::new(&hc_bin)
+            .args(["server", "start", "--json"])
+            .env("PATH", sb.path_env())
+            .env("MOCK_STATE", &sb.mock_state)
+            .env("HC_SESSION", "patmat-selftest-r2dsh")
+            .env("XDG_RUNTIME_DIR", &xdg_run)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hc_sock = xdg_run.join("herdr-core/patmat-selftest-r2dsh.sock");
+    use std::os::unix::fs::MetadataExt;
+    let hc_meta = fs::metadata(&hc_sock).unwrap();
+    let hc_gen = format!("sock:{}:{}", hc_meta.dev(), hc_meta.ino());
+
+    let begin = sb.begin_selftest_run(
+        "st_r2_dsh_backfill",
+        &["hc"],
+        &[
+            "dsh_launch",
+            "dsh_close",
+            "dsh_list",
+            "run_resources",
+            "run_end",
+        ],
+        false,
+        None,
+    );
+    assert!(begin.get("error").is_none(), "begin: {begin}");
+    let tok = begin["result"]["auth_token"].as_str().unwrap().to_string();
+
+    // (b1) Normal launch with `hc run` omitting `pid` + `hc get` momentarily omitting `pid` once:
+    //      must backfill verified `(terminal_pid, terminal_start_us)` onto `OwnedRunResource`!
+    fs::write(&run_mode_file, "ok").unwrap();
+    fs::write(&get_mode_file, "omit_pid_once").unwrap();
+    let _ = fs::remove_file(&ops_log);
+    let ok_launch = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "run_id": "st_r2_dsh_backfill",
+            "auth_token": tok,
+            "host": "hc",
+            "session_name": "patmat-selftest-r2dsh",
+            "endpoint": hc_sock.to_string_lossy(),
+            "host_generation": hc_gen,
+            "hc_core_id": "core-r2-dsh-1",
+            "full_name": "r2-ok",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("r2-ok").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            "hc_session": "patmat-selftest-r2dsh",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+            "hc_xdg_state_home": xdg_state.to_string_lossy(),
+            "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+        }),
+    );
+    assert!(ok_launch.get("error").is_none(), "ok_launch: {ok_launch}");
+    let ok_pane = ok_launch["result"]["pane_id"].as_str().unwrap().to_string();
+    let ok_inst = ok_launch["result"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ok_wpid = ok_launch["result"]["wrapper_pid"].as_u64().unwrap();
+
+    let res_ok = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_resources", "run_id": "st_r2_dsh_backfill", "auth_token": tok }),
+    );
+    let rec_ok = res_ok["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pane_id"] == ok_pane)
+        .expect("tracked ok resource");
+    assert_eq!(
+        rec_ok["terminal_pid"].as_u64(),
+        Some(ok_wpid),
+        "terminal_pid must be backfilled from hc get: {rec_ok}"
+    );
+    assert!(
+        rec_ok["terminal_start_us"].as_u64().is_some_and(|s| s > 0),
+        "terminal_start_us must be captured immediately on backfill: {rec_ok}"
+    );
+
+    let close_ok = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_r2_dsh_backfill",
+            "auth_token": tok,
+            "host": "hc",
+            "endpoint": hc_sock.to_string_lossy(),
+            "pane_id": ok_pane,
+            "expected_instance_id": ok_inst,
+            "expected_host_generation": hc_gen,
+        }),
+    );
+    assert_eq!(close_ok["result"]["closed"], true, "{close_ok}");
+
+    // (b2) Mid-launch failure BEFORE `wrapper_pid` is known (`sleep_no_attach` + attach timeout):
+    //      backfilled `(terminal_pid, terminal_start_us)` enables `cleanup_unhanded_hc_terminal`
+    //      to cleanly kill + rm the orphaned terminal and record `cleaned_on_launch_failure`!
+    let fault_path = sb.state_dir.join("test_dsh_fault.json");
+    fs::write(
+        &fault_path,
+        serde_json::to_string(&json!({ "attach_timeout_ms": 250 })).unwrap(),
+    )
+    .unwrap();
+    fs::write(&run_mode_file, "sleep_no_attach").unwrap();
+    fs::write(&get_mode_file, "omit_pid_once").unwrap();
+    let _ = fs::remove_file(&ops_log);
+
+    let fail_launch = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "run_id": "st_r2_dsh_backfill",
+            "auth_token": tok,
+            "host": "hc",
+            "session_name": "patmat-selftest-r2dsh",
+            "endpoint": hc_sock.to_string_lossy(),
+            "host_generation": hc_gen,
+            "hc_core_id": "core-r2-dsh-1",
+            "full_name": "r2-timeout",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("r2-timeout").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            "hc_session": "patmat-selftest-r2dsh",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+            "hc_xdg_state_home": xdg_state.to_string_lossy(),
+            "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+        }),
+    );
+    let _ = fs::remove_file(&fault_path);
+    assert_eq!(
+        fail_launch["error"]["data"]["code"], "wait_timeout",
+        "attach timeout must fail launch: {fail_launch}"
+    );
+
+    let res_mid = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_resources", "run_id": "st_r2_dsh_backfill", "auth_token": tok }),
+    );
+    let rec_mid = res_mid["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pane_id"] != ok_pane)
+        .expect("tracked mid-launch resource");
+    assert_eq!(
+        rec_mid["state"], "cleaned_on_launch_failure",
+        "backfilled terminal_pid + start_us must allow mid-launch guard cleanup before wrapper_pid exists: {rec_mid}"
+    );
+    assert!(
+        rec_mid["terminal_pid"].as_u64().is_some(),
+        "terminal_pid must be backfilled: {rec_mid}"
+    );
+    assert!(
+        rec_mid["terminal_start_us"].as_u64().is_some_and(|s| s > 0),
+        "terminal_start_us must be backfilled: {rec_mid}"
+    );
+    assert!(
+        rec_mid.get("wrapper_pid").is_none() || rec_mid["wrapper_pid"].is_null(),
+        "wrapper_pid must still be absent on pre-attach timeout: {rec_mid}"
+    );
+    let mid_pane = rec_mid["pane_id"].as_str().unwrap();
+    let ops = fs::read_to_string(&ops_log).unwrap_or_default();
+    assert!(
+        ops.contains(&format!("kill {mid_pane}")) && ops.contains(&format!("rm {mid_pane}")),
+        "cleanup_unhanded_hc_terminal must kill and rm {mid_pane}: {ops}"
+    );
+    let _ = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_r2_dsh_backfill", "auth_token": tok }),
+    );
+
+    // (c) End-to-end fail-closed check when BOTH `hc run` and `hc get` omit `pid` OR `hc get`
+    //     returns a bogus PID failing start-time verification during mid-launch failure:
+    //     ZERO `hc kill`/`hc rm`/`hc server stop`, retains terminal + core + workspace!
+    for gmode in ["omit_pid_always", "bogus_pid"] {
+        let _ = fs::remove_file(sb.mock_state.join("hc_state.json"));
+        let _ = fs::remove_file(&ops_log);
+        fs::write(&run_mode_file, "sleep_no_attach").unwrap();
+        fs::write(&get_mode_file, gmode).unwrap();
+        fs::write(
+            &fault_path,
+            serde_json::to_string(&json!({ "attach_timeout_ms": 200 })).unwrap(),
+        )
+        .unwrap();
+
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&fault_path);
+
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "gmode={gmode} must fail closed; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&ops_log).unwrap_or_default(),
+            "",
+            "gmode={gmode}: MUST invoke ZERO hc kill / hc rm / hc server stop!"
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let combo = &rep["combinations"][0];
+        assert_eq!(combo["status"], "fail", "gmode={gmode}: {combo}");
+        let clean = &combo["cleanup"];
+        assert_eq!(clean["created"], 2, "gmode={gmode}: {clean}");
+        assert_eq!(clean["removed"], 0, "gmode={gmode}: {clean}");
+        assert_eq!(
+            clean["retained"].as_array().unwrap().len(),
+            2,
+            "gmode={gmode}: {clean}"
+        );
+        assert!(
+            !clean["errors"].as_array().unwrap().is_empty(),
+            "gmode={gmode}: {clean}"
+        );
+        assert_and_clean_retained_hc_workspace(combo, gmode);
+
+        let hc_state_after: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("hc_state.json")).unwrap())
+                .unwrap();
+        let term_pid = hc_state_after["terms"]
+            .as_object()
+            .and_then(|m| m.values().next())
+            .and_then(|t| t["pid"].as_u64())
+            .expect("retained terminal must still exist in hc_state.json")
+            as i32;
+        assert_eq!(
+            unsafe { libc::kill(term_pid, 0) },
+            0,
+            "gmode={gmode}: unverified host terminal sleep pid {term_pid} MUST remain alive"
+        );
+    }
 }

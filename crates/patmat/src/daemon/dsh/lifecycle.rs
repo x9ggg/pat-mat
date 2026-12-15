@@ -153,6 +153,10 @@ pub(crate) const HC_CORE_STATUS_BUDGET: Duration = Duration::from_secs(3);
 pub(crate) const HC_CORE_STATUS_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
 pub(crate) const HC_CORE_STATUS_MAX_ATTEMPTS: usize = 3;
 pub(crate) const HC_CORE_STATUS_RETRY_DELAY: Duration = Duration::from_millis(80);
+pub(crate) const HC_TERMINAL_PID_BACKFILL_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const HC_TERMINAL_PID_BACKFILL_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
+pub(crate) const HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS: usize = 4;
+pub(crate) const HC_TERMINAL_PID_BACKFILL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const DEFAULT_REPLY_NOTIFY_QUEUE_CAP: usize = 32;
 const DEFAULT_REPLY_NOTIFY_TTL: Duration = Duration::from_secs(300);
 const WORKER_IDLE_GRACE: Duration = Duration::from_secs(2);
@@ -1394,11 +1398,13 @@ impl DshManager {
                         &self.subprocess_limiter,
                     )?,
                 };
-                resolved_core_id = Some(verified_expected_core);
+                resolved_core_id = Some(verified_expected_core.clone());
 
                 let launched = launch_bridge_in_hc_terminal(
                     state,
                     &req.endpoint,
+                    &req.host_generation,
+                    &verified_expected_core,
                     req.pane_id.as_deref(),
                     &req.full_name,
                     &req.cwd,
@@ -1409,9 +1415,7 @@ impl DshManager {
                     &hc_env,
                     &self.subprocess_limiter,
                 )?;
-                let terminal_start_us = launched.terminal_pid.and_then(|p| {
-                    process_start_time_and_ppid(p as i32).map(|(start_us, _)| start_us)
-                });
+                let terminal_start_us = launched.terminal_start_us;
                 // F10b: Immediately register terminal ownership under `run_id` AND arm the
                 // ephemeral `HcTerminalLaunchGuard` before attach/handshake can fail or drop!
                 if let Some(ref rid) = owner_run_id {
@@ -3300,6 +3304,7 @@ fn launch_bridge_in_herdr_pane(
 struct HcLaunchedTerminal {
     pane_id: String,
     terminal_pid: Option<u32>,
+    terminal_start_us: Option<u64>,
 }
 
 /// Explicit internal observation for an `hc` core incarnation (S2 + P5).
@@ -3689,6 +3694,167 @@ fn probe_hc_core_observation(
         endpoint,
         expected_socket_gen,
         expected_core_id,
+        |timeout| {
+            run_host_command(
+                bin,
+                &["server", "status", "--json"],
+                &state.exec_env,
+                &extra,
+                None,
+                timeout,
+                limiter,
+            )
+            .map(|o| (o.status, o.stdout, o.stderr))
+            .map_err(|e| e.message)
+        },
+    )
+}
+
+/// Extract a valid positive process PID from an `hc run --bg --json` or `hc get --json` payload.
+/// Prefers top-level `/pid` (emitted by `hc 0.1.23` `hc get --json`), falling back to
+/// `/process/pid`, `/foreground/pid`, and `/program/pid`.
+pub(crate) fn extract_hc_terminal_pid(val: &Value) -> Option<u32> {
+    ["/pid", "/process/pid", "/foreground/pid", "/program/pid"]
+        .iter()
+        .find_map(|ptr| {
+            val.pointer(ptr)
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= i32::MAX as u64)
+                .map(|p| p as u32)
+        })
+}
+
+/// Backfill `(process_pid, process_start_us)` from `hc get --json <pane_id>` when
+/// `hc run --bg --json` omits `"pid"` (real `hc 0.1.23` contract).
+///
+/// Fails closed (returns `(None, None)`) unless:
+/// 1. `expected_core_id` is valid (non-empty, not `"unknown"`),
+/// 2. socket incarnation stays unchanged before & after probing,
+/// 3. `hc get --json <pane_id>` exits 0 with valid JSON, matching `address` (if present), and a
+///    valid positive PID (retrying briefly while `state == "live"` if `pid` is momentarily absent),
+/// 4. core identity is verified via `probe_hc_core_observation_with_runner` as
+///    `HcCoreObservation::Verified(live_id)` matching `expected_core_id`.
+///
+/// Immediately captures kernel `process_start_time_and_ppid(pid)` so later fail-closed cleanup
+/// verifies both PID and start time without weakening `verify_hc_terminal_process_identity`.
+pub(crate) fn backfill_hc_terminal_process_identity_with_runner<FGet, FStatus>(
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    pane_id: &str,
+    mut run_get: FGet,
+    run_status: FStatus,
+) -> (Option<u32>, Option<u64>)
+where
+    FGet: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+    FStatus: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+{
+    let Some(expected_id) = valid_hc_core_id(expected_core_id) else {
+        return (None, None);
+    };
+    if verify_socket_incarnation(endpoint, expected_socket_gen).is_some() {
+        return (None, None);
+    }
+
+    let deadline = Instant::now() + HC_TERMINAL_PID_BACKFILL_BUDGET;
+    let mut observed: Option<(u32, Option<u64>)> = None;
+
+    for attempt in 0..HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(HC_TERMINAL_PID_BACKFILL_RETRY_DELAY.min(rem));
+            if verify_socket_incarnation(endpoint, expected_socket_gen).is_some() {
+                return (None, None);
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let attempt_timeout = rem.min(HC_TERMINAL_PID_BACKFILL_ATTEMPT_TIMEOUT);
+        match run_get(attempt_timeout) {
+            Ok((Some(0), stdout, _stderr)) => {
+                let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+                    return (None, None);
+                };
+                if let Some(got_addr) = val.get("address").and_then(Value::as_str) {
+                    if got_addr != pane_id {
+                        return (None, None);
+                    }
+                }
+                if let Some(pid) = extract_hc_terminal_pid(&val) {
+                    let start_us = process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
+                    observed = Some((pid, start_us));
+                    break;
+                }
+                let is_live = val.get("state").and_then(Value::as_str) == Some("live");
+                if !is_live {
+                    return (None, None);
+                }
+            }
+            Ok(_) | Err(_) => {
+                return (None, None);
+            }
+        }
+    }
+
+    let Some((pid, start_us)) = observed else {
+        return (None, None);
+    };
+
+    let core_probe = probe_hc_core_observation_with_runner(
+        endpoint,
+        expected_socket_gen,
+        Some(expected_id),
+        run_status,
+    );
+    match core_probe.observation {
+        HcCoreObservation::Verified(live_id) if live_id == expected_id => (Some(pid), start_us),
+        _ => (None, None),
+    }
+}
+
+fn backfill_hc_terminal_process_identity(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    pane_id: &str,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> (Option<u32>, Option<u64>) {
+    let Some(bin) = state.exec_env.hc_bin.as_ref() else {
+        return (None, None);
+    };
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+    backfill_hc_terminal_process_identity_with_runner(
+        endpoint,
+        expected_socket_gen,
+        expected_core_id,
+        pane_id,
+        |timeout| {
+            run_host_command(
+                bin,
+                &["get", "--json", pane_id],
+                &state.exec_env,
+                &extra,
+                None,
+                timeout,
+                limiter,
+            )
+            .map(|o| (o.status, o.stdout, o.stderr))
+            .map_err(|e| e.message)
+        },
         |timeout| {
             run_host_command(
                 bin,
@@ -4226,6 +4392,8 @@ fn cleanup_unhanded_hc_terminal(
 fn launch_bridge_in_hc_terminal(
     state: &DaemonState,
     endpoint: &str,
+    expected_host_gen: &str,
+    expected_core_id: &str,
     existing_pane: Option<&str>,
     full_name: &str,
     cwd: &str,
@@ -4330,14 +4498,25 @@ fn launch_bridge_in_hc_terminal(
             .with_stage("dsh")
             .with_host("hc")
         })?;
-    let terminal_pid = val
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|&p| p > 0 && p <= i32::MAX as u64)
-        .map(|p| p as u32);
+    let run_pid = extract_hc_terminal_pid(&val);
+    let (terminal_pid, terminal_start_us) = if let Some(pid) = run_pid {
+        let start_us = process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
+        (Some(pid), start_us)
+    } else {
+        backfill_hc_terminal_process_identity(
+            state,
+            endpoint,
+            Some(expected_host_gen),
+            Some(expected_core_id),
+            &pane_id,
+            hc_env,
+            limiter,
+        )
+    };
     Ok(HcLaunchedTerminal {
         pane_id,
         terminal_pid,
+        terminal_start_us,
     })
 }
 
@@ -6515,6 +6694,199 @@ records:
         // Non-concrete endpoints (`""` or `"default"`) skip socket-file verification.
         assert!(verify_socket_incarnation("", Some("logical:none")).is_none());
         assert!(verify_socket_incarnation("default", Some("logical:default")).is_none());
+    }
+
+    #[test]
+    fn r2_hc_terminal_pid_backfill_retries_live_and_fails_closed_on_core_or_socket_mismatch() {
+        let my_pid = std::process::id();
+        let (my_start_us, _) =
+            process_start_time_and_ppid(my_pid as i32).expect("current pid metadata");
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("hc.sock");
+        fs::write(&sock, b"s1").unwrap();
+        let sock_meta = fs::symlink_metadata(&sock).unwrap();
+        let sock_gen = format!("sock:{}:{}", sock_meta.dev(), sock_meta.ino());
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        // 1. Momentary missing `pid` while `state == "live"` recovers on retry and captures
+        //    verified `(Some(pid), Some(start_us))` once core status matches.
+        let mut get_calls = 0usize;
+        let mut status_calls = 0usize;
+        let res = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| {
+                get_calls += 1;
+                if get_calls == 1 {
+                    Ok((
+                        Some(0),
+                        r#"{"address":"t1","state":"live"}"#.into(),
+                        String::new(),
+                    ))
+                } else {
+                    Ok((
+                        Some(0),
+                        format!(r#"{{"address":"t1","state":"live","pid":{my_pid}}}"#),
+                        String::new(),
+                    ))
+                }
+            },
+            |_| {
+                status_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-r2-1"}}"#.into(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(res, (Some(my_pid), Some(my_start_us)));
+        assert_eq!(get_calls, 2);
+        assert_eq!(status_calls, 1);
+
+        // 2. Falls back to `/foreground/pid` when top-level `/pid` is absent.
+        let res_fg = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| {
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t1","state":"live","foreground":{{"pid":{my_pid}}}}}"#),
+                    String::new(),
+                ))
+            },
+            |_| {
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-r2-1"}}"#.into(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(res_fg, (Some(my_pid), Some(my_start_us)));
+
+        // 3. Permanent missing `pid` while live exhausts bounded retries and returns `(None, None)`.
+        let mut missing_calls = 0usize;
+        let res_missing = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| {
+                missing_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"address":"t1","state":"live"}"#.into(),
+                    String::new(),
+                ))
+            },
+            |_| panic!("status probe should not run when no pid was observed"),
+        );
+        assert_eq!(res_missing, (None, None));
+        assert_eq!(missing_calls, HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS);
+
+        // 4. Non-live terminal without `pid`, non-zero exit, malformed JSON, or address mismatch
+        //    all fail closed immediately on attempt 1.
+        for (label, resp) in [
+            (
+                "finished_no_pid",
+                Ok((
+                    Some(0),
+                    r#"{"address":"t1","state":"finished"}"#.into(),
+                    String::new(),
+                )),
+            ),
+            (
+                "nonzero_exit",
+                Ok((Some(1), String::new(), r#"{"error":"backend_busy"}"#.into())),
+            ),
+            (
+                "malformed_json",
+                Ok((Some(0), "not-json".into(), String::new())),
+            ),
+            (
+                "addr_mismatch",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t99","state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+        ] {
+            let mut calls = 0usize;
+            let got = backfill_hc_terminal_process_identity_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                Some("core-r2-1"),
+                "t1",
+                |_| {
+                    calls += 1;
+                    resp.clone()
+                },
+                |_| panic!("case={label}: status probe must not run on rejected hc get"),
+            );
+            assert_eq!(got, (None, None), "case={label}");
+            assert_eq!(calls, 1, "case={label} must fail closed immediately");
+        }
+
+        // 5. Replaced/unknown/failing core status MUST reject the observed PID (fail closed!).
+        for (label, status_resp) in [
+            (
+                "core_replaced",
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-REPLACED"}}"#.into(),
+                    String::new(),
+                )),
+            ),
+            (
+                "core_unknown",
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"unknown"}}"#.into(),
+                    String::new(),
+                )),
+            ),
+            ("status_error", Ok((Some(1), String::new(), "err".into()))),
+        ] {
+            let got = backfill_hc_terminal_process_identity_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                Some("core-r2-1"),
+                "t1",
+                |_| {
+                    Ok((
+                        Some(0),
+                        format!(r#"{{"address":"t1","state":"live","pid":{my_pid}}}"#),
+                        String::new(),
+                    ))
+                },
+                |_| status_resp.clone(),
+            );
+            assert_eq!(
+                got,
+                (None, None),
+                "case={label} must refuse unverified/replaced core PID"
+            );
+        }
+
+        // 6. Socket inode replaced or missing MUST fail closed without even trusting `hc get`!
+        let sock_new = tmp.path().join("hc_new.sock");
+        fs::write(&sock_new, b"s2").unwrap();
+        fs::rename(&sock_new, &sock).unwrap();
+        let got_repl_sock = backfill_hc_terminal_process_identity_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            "t1",
+            |_| panic!("hc get must not run after socket inode changed"),
+            |_| panic!("hc status must not run after socket inode changed"),
+        );
+        assert_eq!(got_repl_sock, (None, None));
     }
 
     pub(crate) struct MockHerdrDshHarness {

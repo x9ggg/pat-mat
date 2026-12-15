@@ -534,7 +534,7 @@ case "${{1:-}}" in
       "$terms_file" >"$tmp"
     mv "$tmp" "$terms_file"
     : >"$state/screens/hc_${{core_key}}_${{addr}}.txt"
-    printf '{{"address":"%s","name":"%s","state":"live","pid":%d}}\n' "$addr" "$name" "$pid"
+    jq -nc --arg a "$addr" --arg c "$cwd" '{{address:$a,agent:"codex",cwd:$c,state:"live",turn:0}}'
     ;;
   wait)
     printf '{{"status":"idle"}}\n'
@@ -552,6 +552,20 @@ case "${{1:-}}" in
       printf '{{"error":{{"kind":"not_found","message":"no terminal %s"}}}}\n' "$addr" >&2
       exit 1
     fi
+    get_mode=$(cat "$state/hc_get_mode" 2>/dev/null || echo ok)
+    if [ "$get_mode" = "omit_pid" ]; then
+      out=$(printf '%s\n' "$out" | jq -c 'del(.pid, .foreground.pid)')
+    elif [ "$get_mode" = "omit_pid_once" ]; then
+      gcnt_file="$state/hc_cores/${{core_key}}_${{addr}}_get_count"
+      gcnt=$(cat "$gcnt_file" 2>/dev/null || echo 0)
+      gcnt=$((gcnt + 1))
+      echo "$gcnt" >"$gcnt_file"
+      if [ "$gcnt" -eq 1 ]; then
+        out=$(printf '%s\n' "$out" | jq -c 'del(.pid, .foreground.pid)')
+      fi
+    elif [ "$get_mode" = "bogus_pid" ]; then
+      out=$(printf '%s\n' "$out" | jq -c '.pid = 999999 | .foreground.pid = 999999')
+    fi
     printf '%s\n' "$out"
     ;;
   read)
@@ -562,6 +576,12 @@ case "${{1:-}}" in
     ;;
   kill)
     addr=$2
+    if [ -f "$state/snapshot_resources_before_kill" ] && [ ! -f "$state/resources_before_kill.json" ]; then
+      tcwd=$(jq -r --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0].cwd // empty' "$terms_file" 2>/dev/null || true)
+      if [ -n "$tcwd" ] && [ -f "$(dirname "$tcwd")/resources.json" ]; then
+        cp "$(dirname "$tcwd")/resources.json" "$state/resources_before_kill.json" 2>/dev/null || true
+      fi
+    fi
     printf 'kill %s\n' "$addr" >>"$state/hc_cleanup_ops.log"
     tpid=$(jq -r --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0].pid // empty' "$terms_file" 2>/dev/null || true)
     if [ -n "$tpid" ]; then
@@ -3084,6 +3104,168 @@ fn s2_p5_non_dsh_hc_cleanup_retries_transient_status_and_fails_closed_on_unknown
             !clean["errors"].as_array().unwrap().is_empty(),
             "mode={mode}: {clean}"
         );
+        assert_and_clean_retained_hc_workspace(&doc["combinations"][0], mode);
+    }
+}
+
+/// R2 regression for real `hc 0.1.23` contract (`hc run --bg --json` omits `"pid"`, while
+/// `hc get --json <addr>` emits `"pid"`):
+/// - (a) Backfills `(Some(pid), Some(start_us))` from `hc get` (including bounded retry when
+///   `hc get` momentarily lacks `pid` while terminal is `live`), persists both into
+///   `resources.json`, and completes `hc` cleanup cleanly (`removed == created`, `retained == []`).
+/// - (c) When BOTH `hc run` AND `hc get` omit `pid` OR `hc get` returns a PID that fails kernel
+///   start-time verification, cleanup STILL fails closed with ZERO `hc kill`/`hc rm`/`hc server stop`
+///   and preserves `retained` + `workspace_retained`.
+#[test]
+fn r2_hc_run_without_pid_backfills_resources_json_and_fails_closed_without_verified_pid() {
+    let sb = SelftestSandbox::new();
+    sb.install_mock_hc();
+    sb.install_mock_client("codex", "codex-cli 0.121.0-mock");
+    let ops_log = sb.mock_state.join("hc_cleanup_ops.log");
+    let snap_flag = sb.mock_state.join("snapshot_resources_before_kill");
+    let snap_path = sb.mock_state.join("resources_before_kill.json");
+
+    // (a) `hc run` omits `pid`, `hc get` omits `pid` once while live then returns real sleep PID:
+    //     must persist `(Some(pid), Some(start_us))` into `resources.json` and clean up cleanly!
+    let _ = fs::remove_file(&ops_log);
+    let _ = fs::remove_file(&snap_path);
+    fs::write(&snap_flag, "1").unwrap();
+    fs::write(sb.mock_state.join("hc_get_mode"), "omit_pid_once").unwrap();
+    let ok_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "codex", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&snap_flag);
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "hc run without pid + hc get backfill must pass cleanly; stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_doc: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_doc["status"], "pass", "{ok_doc}");
+    assert_eq!(ok_doc["cleanup"]["created"], 4, "{ok_doc}");
+    assert_eq!(ok_doc["cleanup"]["removed"], 4, "{ok_doc}");
+    assert!(
+        ok_doc["cleanup"]["retained"].as_array().unwrap().is_empty(),
+        "{ok_doc}"
+    );
+    assert!(
+        ok_doc["cleanup"]["errors"].as_array().unwrap().is_empty(),
+        "{ok_doc}"
+    );
+    assert!(
+        ok_doc["combinations"][0]["workspace_retained"].is_null(),
+        "clean teardown must remove workspace: {ok_doc}"
+    );
+
+    // Inspect exact `resources.json` persisted on disk right before cleanup issued `hc kill`:
+    assert!(
+        snap_path.is_file(),
+        "expected resources.json snapshot before hc kill"
+    );
+    let manifest_before_kill: Value =
+        serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+    let spawned_pids: std::collections::HashSet<u64> =
+        fs::read_to_string(sb.mock_state.join("hc_term_pids.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().parse::<u64>().ok())
+            .collect();
+    let term_recs: Vec<&Value> = manifest_before_kill["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "hc_terminal")
+        .collect();
+    assert_eq!(
+        term_recs.len(),
+        3,
+        "expected 3 hc_terminal records: {manifest_before_kill}"
+    );
+    for rec in term_recs {
+        let pid = rec["process_pid"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("hc_terminal missing backfilled process_pid: {rec}"));
+        let start_us = rec["process_start_us"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("hc_terminal missing backfilled process_start_us: {rec}"));
+        assert!(
+            spawned_pids.contains(&pid),
+            "backfilled process_pid {pid} not in spawned sleep PIDs {spawned_pids:?}"
+        );
+        assert!(start_us > 0, "process_start_us must be positive: {rec}");
+    }
+
+    // (c) BOTH `hc run` AND `hc get` omit `pid` OR `hc get` returns bogus PID failing start-time
+    //     verification -> cleanup STILL fails closed with ZERO kill/rm/server stop and preserves
+    //     `retained` + `workspace_retained`!
+    for mode in ["omit_pid", "bogus_pid"] {
+        let _ = fs::remove_file(&ops_log);
+        fs::write(sb.mock_state.join("hc_get_mode"), mode).unwrap();
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "hc", "--client", "codex", "--yes", "--json",
+            ])
+            .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "mode={mode} must fail closed (exit 13); stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&ops_log).unwrap_or_default(),
+            "",
+            "mode={mode} MUST invoke ZERO hc kill / hc rm / hc server stop!"
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["status"], "fail", "mode={mode}: {doc}");
+        let clean = &doc["combinations"][0]["cleanup"];
+        let created = clean["created"].as_u64().unwrap();
+        let removed = clean["removed"].as_u64().unwrap();
+        let retained = clean["retained"].as_array().unwrap();
+        assert_eq!(created, 4, "mode={mode}: {clean}");
+        assert_eq!(removed, 0, "mode={mode}: {clean}");
+        assert_eq!(retained.len() as u64, created, "mode={mode}: {clean}");
+        assert!(
+            !clean["errors"].as_array().unwrap().is_empty(),
+            "mode={mode}: {clean}"
+        );
+        // Verify persisted `resources.json` reflects unverified/missing process identity before cleanup!
+        let ws_path = PathBuf::from(
+            doc["combinations"][0]["workspace_retained"]
+                .as_str()
+                .expect("workspace_retained must be preserved"),
+        );
+        let retained_manifest: Value =
+            serde_json::from_str(&fs::read_to_string(ws_path.join("resources.json")).unwrap())
+                .unwrap();
+        for rec in retained_manifest["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "hc_terminal")
+        {
+            if mode == "omit_pid" {
+                assert!(
+                    rec.get("process_pid").is_none() || rec["process_pid"].is_null(),
+                    "mode=omit_pid must leave process_pid unset: {rec}"
+                );
+            }
+            assert!(
+                rec.get("process_start_us").is_none() || rec["process_start_us"].is_null(),
+                "mode={mode} must leave process_start_us unset: {rec}"
+            );
+        }
         assert_and_clean_retained_hc_workspace(&doc["combinations"][0], mode);
     }
 }
