@@ -1,0 +1,3 @@
+   Compiling patmat-core v0.1.0 (/workspace/demo/crates/patmat-core)
+   Compiling patmat-host v0.1.0 (/workspace/demo/crates/patmat-host)
+    Finished dev [unoptimized + debuginfo] target(s) in 1.24s

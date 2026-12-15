@@ -9,6 +9,9 @@ use patmat_core::DOING_TTL_MS;
 use patmat_core::address::validate_full_name;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{HerdrDeliveryObservation, classify_herdr_delivery};
+use patmat_core::host::{
+    classify_host_error, normalize_host_agent_status, spawn_exited_immediately_error,
+};
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, is_shell_name, recognize_agent_name,
 };
@@ -22,8 +25,8 @@ use crate::process::{
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, SpawnEvidence, SpawnSpec,
-    VerifiedInstance, WorkspaceSession,
+    HostAddress, HostAgent, HostResult, HostSpawnReadiness, ScreenSnapshot, SpawnEvidence,
+    SpawnSpec, VerifiedInstance, WorkspaceSession,
 };
 
 pub struct HerdrAdapter {
@@ -817,6 +820,13 @@ impl HostAdapter for HerdrAdapter {
                 .as_ref()
                 .map(|e| e.code)
                 .unwrap_or(ErrorCode::HostUnavailable);
+            if code == ErrorCode::TargetGone {
+                return Err(spawn_exited_immediately_error(
+                    HostKind::Herdr,
+                    &spec.kind,
+                    &new_pane,
+                ));
+            }
             return Err(
                 PatmatError::new(code, format!("Failed to start {}: {why}", spec.kind))
                     .with_stage("spawn")
@@ -984,6 +994,59 @@ impl HostAdapter for HerdrAdapter {
             })
         }
     }
+
+    fn read_screen(&self, target: &HostAddress, max_lines: usize) -> HostResult<ScreenSnapshot> {
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+        let lines_arg = max_lines.max(1).to_string();
+        let out = run_host_command(
+            bin,
+            &[
+                "agent",
+                "read",
+                &target.pane_id,
+                "--ansi",
+                "--lines",
+                &lines_arg,
+            ],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            let (host_code, err) = classify_herdr_error_with_code(&out.stderr);
+            if host_code.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::ReadFailed,
+                    format!("failed to read herdr pane {}", target.pane_id),
+                )
+                .with_stage("host")
+                .with_host("herdr")
+                .with_target(&target.pane_id));
+            }
+            return Err(err.with_target(&target.pane_id));
+        }
+        Ok(ScreenSnapshot {
+            host: HostKind::Herdr,
+            pane_id: target.pane_id.clone(),
+            raw_ansi: out.stdout,
+        })
+    }
+
+    fn interrupt(&self, target: &VerifiedInstance) -> HostResult<()> {
+        self.call_with_timeout(
+            Some(&target.session),
+            &["agent", "send-keys", &target.pane_id, "ctrl+c"],
+            INSPECT_TIMEOUT,
+        )
+        .map_err(|boxed| boxed.1.with_stage("host").with_target(&target.pane_id))?;
+        Ok(())
+    }
 }
 
 impl HerdrAdapter {
@@ -1005,7 +1068,7 @@ impl HerdrAdapter {
         if out.status == Some(0) {
             return Ok(());
         }
-        Err(classify_herdr_error(&out.stderr))
+        Err(classify_herdr_error(&out.stderr).with_stage("card"))
     }
 
     fn auto_name_pane(
@@ -1335,11 +1398,8 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
     if is_shell_name(&kind) {
         return None;
     }
-    let status = val
-        .get("agent_status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
+    let status =
+        normalize_host_agent_status(val.get("agent_status").and_then(Value::as_str)).to_string();
     let name = val
         .get("name")
         .and_then(Value::as_str)
@@ -1355,6 +1415,17 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
     let incarnation = extract_herdr_incarnation(val, &kind, test_mode);
     let identity_verified = incarnation.is_some();
 
+    let mut raw = val.clone();
+    if let Some(obj) = raw.as_object_mut() {
+        if obj
+            .get("agent_status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        {
+            obj.insert("agent_status".into(), Value::String(status.clone()));
+        }
+    }
+
     Some(HostAgent {
         pane_id,
         name,
@@ -1364,7 +1435,7 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
         listed: true,
         identity_verified,
         delivery_eligible: true,
-        raw: val.clone(),
+        raw,
     })
 }
 
@@ -1507,49 +1578,17 @@ fn classify_herdr_error_with_code(stderr: &str) -> (Option<String>, PatmatError)
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .unwrap_or(stderr.trim());
-        let mapped = match code {
-            "not_found" => ErrorCode::TargetNotFound,
-            "agent_blocked" => ErrorCode::Blocked,
-            "ambiguous" => ErrorCode::AmbiguousTarget,
-            "agent_name_taken" => ErrorCode::OperationConflict,
-            _ => ErrorCode::HostUnavailable,
-        };
         let host_code = if code.is_empty() {
             None
         } else {
             Some(code.to_string())
         };
-        return (
-            host_code,
-            PatmatError::new(mapped, msg.to_string())
-                .with_stage("host")
-                .with_host("herdr"),
-        );
-    }
-    let msg = stderr.trim();
-    if msg.contains("Operation not permitted") {
-        return (
-            None,
-            PatmatError::new(
-                ErrorCode::HostUnavailable,
-                "cannot reach the herdr socket (Operation not permitted)",
-            )
-            .with_stage("host")
-            .with_host("herdr"),
-        );
+        let err = classify_host_error(HostKind::Herdr, host_code.as_deref(), msg);
+        return (host_code, err);
     }
     (
         None,
-        PatmatError::new(
-            ErrorCode::HostUnavailable,
-            if msg.is_empty() {
-                "herdr command failed".to_string()
-            } else {
-                msg.to_string()
-            },
-        )
-        .with_stage("host")
-        .with_host("herdr"),
+        classify_host_error(HostKind::Herdr, None, stderr.trim()),
     )
 }
 
@@ -2289,5 +2328,91 @@ esac
         .unwrap();
         unlisted.listed = false;
         assert!(herdr_codex_spawn_terminal_incarnation(&unlisted).is_none());
+    }
+
+    #[test]
+    fn herdr_normalizes_error_status_and_supports_read_screen_and_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let raw = json!({
+            "pane_id": "w1:p9",
+            "name": "err-peer",
+            "agent": "codex",
+            "agent_status": "error",
+            "terminal_id": "term_9",
+            "agent_session": valid_codex_sess("uuid-err")
+        });
+        let agent = parse_herdr_agent(&raw, false).unwrap();
+        assert_eq!(agent.status, "blocked");
+        assert_eq!(
+            agent.raw.get("agent_status").and_then(Value::as_str),
+            Some("blocked")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let log_file = dir.path().join("herdr.log");
+        let sock = dir.path().join("default.sock");
+        std::fs::write(&sock, "").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+case "$*" in
+  *"agent read"*)
+    printf '› \033[2mAsk Codex to do anything\033[0m\n'
+    ;;
+  *"agent send-keys"*)
+    printf '{{"ok":true,"result":{{"sent":true}}}}\n'
+    ;;
+  *)
+    printf '{{"ok":true,"result":{{}}}}\n'
+    ;;
+esac
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        assert!(adapter.capabilities().supports_read_screen);
+        assert!(adapter.capabilities().supports_interrupt);
+        let session = WorkspaceSession {
+            host: HostKind::Herdr,
+            endpoint: sock.to_string_lossy().into_owned(),
+            session_name: "default".into(),
+            host_generation: "1:1".into(),
+        };
+        let addr = HostAddress {
+            session: session.clone(),
+            pane_id: "w1:p9".into(),
+        };
+        let snap = adapter.read_screen(&addr, 35).unwrap();
+        let assess = snap.assess();
+        assert_eq!(assess.input_state, patmat_core::InputState::Empty);
+        assert!(assess.has_placeholder);
+        let target = VerifiedInstance {
+            instance_id: "inst_err".into(),
+            session,
+            pane_id: "w1:p9".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "herdr:codex".into(),
+                value: "uuid-err".into(),
+                source: "herdr:codex".into(),
+            },
+        };
+        adapter.interrupt(&target).unwrap();
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("agent read w1:p9 --ansi --lines 35"));
+        assert!(logged.contains("agent send-keys w1:p9 ctrl+c"));
     }
 }

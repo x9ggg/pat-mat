@@ -380,7 +380,7 @@ fn finish_card_error(
     err: &PatmatError,
     now_ms: i64,
 ) {
-    let err_json = serde_json::to_string(err).ok();
+    let err_json = Some(err.to_persisted_json().to_string());
     let mut store = state.store();
     let _ = store.finish_operation(op_id, op_state, None, err_json.as_deref(), now_ms);
 }

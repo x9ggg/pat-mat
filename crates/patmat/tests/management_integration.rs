@@ -535,6 +535,7 @@ impl RawIpc {
                 proto: PROTO_VERSION,
                 client_version: "0.1.0".into(),
                 client_kind: kind,
+                capabilities: Vec::new(),
             })
             .unwrap(),
         );

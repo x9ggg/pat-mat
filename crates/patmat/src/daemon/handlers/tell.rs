@@ -599,7 +599,7 @@ pub fn handle_tell(
                 .with_request_id(&message_id)
                 .with_operation_id(op_id)
                 .with_delivery(deliv_state);
-            let err_json = serde_json::to_string(&err).ok();
+            let err_json = Some(err.to_persisted_json().to_string());
             let ev_json = serde_json::json!({
                 "host": host_kind.as_str(),
                 "receipt": false,
@@ -682,7 +682,7 @@ pub fn handle_tell(
                     .with_operation_id(op_id)
                     .with_delivery(class.delivery)
             });
-        let json = serde_json::to_string(&err).ok();
+        let json = Some(err.to_persisted_json().to_string());
         let st = match class.delivery {
             DeliveryState::Failed => "failed",
             _ => "unknown",

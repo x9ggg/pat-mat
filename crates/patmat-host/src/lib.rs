@@ -10,11 +10,38 @@ pub mod process;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::DeliveryClassification;
+use patmat_core::host::HostCapabilities;
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
+use patmat_core::screen::{ScreenAssessment, assess_screen};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub type HostResult<T> = Result<T, PatmatError>;
+
+/// Ephemeral in-memory terminal screen snapshot returned by [`HostAdapter::read_screen`].
+///
+/// Intentionally does NOT implement `Serialize` so raw terminal output can never be persisted to
+/// SQLite, WAL, logs, or structured error envelopes (Phase 2 zero-persistence boundary).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenSnapshot {
+    pub host: HostKind,
+    pub pane_id: String,
+    pub raw_ansi: String,
+}
+
+impl ScreenSnapshot {
+    /// Classify input readiness and blocking dialogs strictly in memory without retaining text.
+    pub fn assess(&self) -> ScreenAssessment {
+        assess_screen(&self.raw_ansi)
+    }
+
+    /// Return at most the last `max_lines` lines for ephemeral read-only display.
+    pub fn tail_lines(&self, max_lines: usize) -> Vec<&str> {
+        let lines: Vec<&str> = self.raw_ansi.lines().collect();
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].to_vec()
+    }
+}
 
 /// A live workspace session discovered on a host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +200,11 @@ pub struct CloseEvidence {
 pub trait HostAdapter: Send + Sync {
     fn host_kind(&self) -> HostKind;
 
+    /// Static capability profile for this host (shared between daemon, CLI, MCP, and cards).
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::for_host(self.host_kind())
+    }
+
     fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>>;
 
     fn roster(&self, session: &WorkspaceSession, now_ms: i64) -> HostResult<Vec<HostAgent>>;
@@ -240,5 +272,25 @@ pub trait HostAdapter: Send + Sync {
             ErrorCode::CapabilityUnverified,
             "dismiss migration not yet enabled on this adapter",
         ))
+    }
+
+    /// Read a bounded terminal screen snapshot in memory ONLY (never persisted to SQLite/logs).
+    fn read_screen(&self, _target: &HostAddress, _max_lines: usize) -> HostResult<ScreenSnapshot> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "screen reading not enabled on this adapter",
+        )
+        .with_stage("host")
+        .with_host(self.host_kind().as_str()))
+    }
+
+    /// Send a host-native interrupt signal/key to a verified target instance.
+    fn interrupt(&self, _target: &VerifiedInstance) -> HostResult<()> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "interrupt not enabled on this adapter",
+        )
+        .with_stage("host")
+        .with_host(self.host_kind().as_str()))
     }
 }

@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use patmat_core::address::{RosterCandidate, validate_legacy_reply_target};
 use patmat_core::envelope::SubjectSource;
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::error::{
+    ErrorCode, PatmatError, validate_persisted_evidence_json, validate_persisted_outcome_json,
+};
 use patmat_core::evidence::{DeliveryState, ExecutionState, NotificationState, ReplyKind};
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, format_id, format_message_id, is_legacy_ask_id};
@@ -1085,6 +1087,9 @@ impl Store {
         outcome_json: Option<&str>,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
+        if let Some(raw) = outcome_json {
+            validate_persisted_outcome_json(raw)?;
+        }
         self.conn
             .execute(
                 "UPDATE operations SET state = ?1, request_id = COALESCE(?2, request_id), outcome_json = ?3, updated_at = ?4 WHERE operation_id = ?5",
@@ -1162,6 +1167,7 @@ impl Store {
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert spawn_relation: {e}")))?;
 
         let outcome_json = build_outcome_json(&child_instance_id);
+        validate_persisted_outcome_json(&outcome_json)?;
         tx.execute(
             "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
             params![outcome_json, now_ms, operation_id],
@@ -1308,6 +1314,7 @@ impl Store {
         outcome_json: &str,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
+        validate_persisted_outcome_json(outcome_json)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1355,6 +1362,7 @@ impl Store {
         outcome_json: &str,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
+        validate_persisted_outcome_json(outcome_json)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1563,6 +1571,10 @@ impl Store {
         outcome_json: Option<&str>,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
+        validate_persisted_evidence_json(evidence_json)?;
+        if let Some(raw) = outcome_json {
+            validate_persisted_outcome_json(raw)?;
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1916,6 +1928,10 @@ impl Store {
         outcome_json: Option<&str>,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
+        validate_persisted_evidence_json(evidence_json)?;
+        if let Some(raw) = outcome_json {
+            validate_persisted_outcome_json(raw)?;
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4843,6 +4859,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::OperationConflict);
         assert_eq!(err.exit_code, 11);
+
+        // Zero-persistence guard: forbidden screen/dialog keys MUST be rejected before SQLite write.
+        store
+            .reserve_operation(
+                "op_screen_guard",
+                "i_a",
+                "spawn",
+                b"{\"kind\":\"claude\"}",
+                2_500,
+            )
+            .unwrap();
+        let blocked_out = store
+            .finish_operation(
+                "op_screen_guard",
+                "failed",
+                None,
+                Some(r#"{"code":"target_gone","screen_tail":"SECRET_SCREEN_CANARY"}"#),
+                2_600,
+            )
+            .unwrap_err();
+        assert_eq!(blocked_out.code, ErrorCode::StoreFailure);
+        let db_bytes = std::fs::read(dir.path().join("state.sqlite3")).unwrap();
+        assert!(
+            !db_bytes
+                .windows(b"SECRET_SCREEN_CANARY".len())
+                .any(|w| w == b"SECRET_SCREEN_CANARY"),
+            "rejected screen canary must never appear in state.sqlite3"
+        );
     }
 
     #[test]
