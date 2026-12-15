@@ -30,12 +30,18 @@ use patmat_proto::{ClientKind, DoctorDaemonResult, DoctorParams, PROTO_VERSION};
 
 use crate::client::DaemonClient;
 use crate::daemon::handlers::doctor::DoctorDaemonPayload;
+use crate::install::config::{
+    inspect_agy_allows_patmat, inspect_codex_mcp, inspect_herdr_sidebar, inspect_pointer,
+    sha256_hex,
+};
+use crate::install::manifest::InstallManifest;
+use crate::install::plan::{
+    is_executable_file, read_git_state_readonly, read_version_for_source_path,
+    resolve_git_ref_readonly,
+};
 use crate::paths::RuntimePaths;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Canonical card pointer section written by `patmat install` (`scripts/patmat:pointer_text`).
-const POINTER_TEXT: &str = "## pat&mat\n\nInside herdr or the Herdr app (`HERDR_ENV=1` or `HC_TERMINAL_ID` set), post your card on receiving a task: `patmat card --name \"<topic, <=12 cols>\" --role \"<what you own>\" --doing \"<current task>\"` (update `--doing` on task switch; use the user's language, key point in first ~20 cols). For multi-agent work, `patmat`/`pat&mat` requests, or `[pat&mat` messages, use the `pat-mat` skill (or `patmat help`).";
 
 struct KnownCli {
     bin: &'static str,
@@ -251,7 +257,19 @@ fn check_install_layer(
         }
     }
 
-    // patmat on PATH + duplicate installation detection (Q29)
+    let install_state_dir = std::env::var("PATMAT_INSTALL_STATE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state/patmat"));
+    let manifest_res = InstallManifest::load_readonly(&install_state_dir);
+    let manifest = manifest_res.as_ref().ok().and_then(|opt| opt.as_ref());
+    let expected_shim_canon =
+        shim_path.map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()));
+    let expected_root_canon =
+        repo_root.map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+
+    // patmat on PATH + source/version/duplicate/degradation detection (Q29, Issue #32 AC3)
     let patmat_hits = find_all_on_path(path_env, "patmat");
     if patmat_hits.is_empty() {
         let next = match shim_path {
@@ -272,45 +290,133 @@ fn check_install_layer(
             .with_next_step(next),
         );
     } else {
-        let mut distinct: Vec<PathBuf> = Vec::new();
+        let mut distinct: Vec<(PathBuf, PathBuf, Option<String>)> = Vec::new();
         let mut seen = HashSet::new();
         for hit in &patmat_hits {
             let canon = fs::canonicalize(hit).unwrap_or_else(|_| hit.clone());
             if seen.insert(canon.clone()) {
-                distinct.push(canon);
+                let ver = read_version_for_source_path(&canon);
+                distinct.push((hit.clone(), canon, ver));
             }
         }
+        let (first_hit, first_canon, first_ver) = &distinct[0];
         if distinct.len() > 1 {
             let list: Vec<String> = distinct
                 .iter()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|(h, c, v)| {
+                    format!(
+                        "{} -> {} ({})",
+                        h.display(),
+                        c.display(),
+                        v.as_deref().unwrap_or("unknown")
+                    )
+                })
                 .collect();
-            checks.push(
+            let mut chk = DoctorCheck::new(
+                DoctorLayer::Install,
+                "path",
+                CheckStatus::Warn,
+                format!(
+                    "Multiple distinct patmat installations found on PATH: {}",
+                    list.join("; ")
+                ),
+            )
+            .with_code("duplicate_install")
+            .with_reason("multiple_path_entries")
+            .with_path(first_hit.to_string_lossy().into_owned())
+            .with_target(first_canon.to_string_lossy().into_owned())
+            .with_next_step(
+                "Remove older patmat copies from PATH so only one installation is active.",
+            );
+            if let Some(v) = first_ver {
+                chk = chk.with_version(v.clone());
+            }
+            checks.push(chk);
+        } else {
+            let source_conflict = expected_shim_canon.as_ref().is_some_and(|exp| {
+                exp != first_canon && first_canon.parent().is_some_and(|p| p.ends_with("scripts"))
+            });
+            let local_bin_not_symlink = *first_hit == home.join(".local/bin/patmat")
+                && fs::symlink_metadata(first_hit)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false);
+            let companion_bin_missing = std::env::var("PATMAT_BIN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && first_canon
+                    .parent()
+                    .filter(|p| p.ends_with("scripts"))
+                    .and_then(Path::parent)
+                    .is_some_and(|r| !is_executable_file(&r.join("target/release/patmat-rs")));
+
+            let mut chk = if source_conflict {
+                let exp = expected_shim_canon.as_ref().unwrap();
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "path",
                     CheckStatus::Warn,
                     format!(
-                        "Multiple distinct patmat installations found on PATH: {}",
-                        list.join(", ")
+                        "patmat on PATH ({}) resolves to {} ({}), conflicting with active checkout {}",
+                        first_hit.display(),
+                        first_canon.display(),
+                        first_ver.as_deref().unwrap_or("unknown"),
+                        exp.display()
                     ),
                 )
-                .with_code("duplicate_install")
-                .with_path(patmat_hits[0].to_string_lossy().into_owned())
-                .with_next_step(
-                    "Remove older patmat copies from PATH so only one installation is active.",
-                ),
-            );
-        } else {
-            checks.push(
+                .with_code("source_conflict")
+                .with_reason("points_to_other_checkout")
+                .with_next_step("Check PATH precedence or reinstall from the intended pat-mat checkout.")
+            } else if local_bin_not_symlink {
+                DoctorCheck::new(
+                    DoctorLayer::Install,
+                    "path",
+                    CheckStatus::Warn,
+                    format!(
+                        "patmat on PATH ({}) is a standalone file rather than a symlink to scripts/patmat (version {}).",
+                        first_hit.display(),
+                        first_ver.as_deref().unwrap_or("unknown")
+                    ),
+                )
+                .with_code("non_symlink_override")
+                .with_reason("not_a_symlink")
+                .with_next_step("Remove the standalone copy and rerun patmat install.")
+            } else if companion_bin_missing {
+                DoctorCheck::new(
+                    DoctorLayer::Install,
+                    "path",
+                    CheckStatus::Warn,
+                    format!(
+                        "patmat on PATH ({} -> {}) is missing its release binary target/release/patmat-rs.",
+                        first_hit.display(),
+                        first_canon.display()
+                    ),
+                )
+                .with_code("binary_degraded")
+                .with_reason("companion_binary_missing")
+                .with_next_step("Run patmat install to build target/release/patmat-rs.")
+            } else {
+                let ver_suffix = first_ver
+                    .as_deref()
+                    .map(|v| format!(" [version {v}]"))
+                    .unwrap_or_default();
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "path",
                     CheckStatus::Pass,
-                    format!("patmat is on PATH: {}", patmat_hits[0].display()),
+                    format!(
+                        "patmat is on PATH: {} -> {}{ver_suffix}",
+                        first_hit.display(),
+                        first_canon.display()
+                    ),
                 )
-                .with_path(patmat_hits[0].to_string_lossy().into_owned()),
-            );
+            }
+            .with_path(first_hit.to_string_lossy().into_owned())
+            .with_target(first_canon.to_string_lossy().into_owned());
+            if let Some(v) = first_ver {
+                chk = chk.with_version(v.clone());
+            }
+            checks.push(chk);
         }
     }
 
@@ -347,51 +453,122 @@ fn check_install_layer(
         );
     }
 
-    // herdr sidebar config
+    // herdr sidebar config (strict TOML parse + partial-token degradation detection)
     if herdr_bin.is_some() {
         let cfg = std::env::var("HERDR_CONFIG_PATH")
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config/herdr/config.toml"));
-        let sidebar_ok = fs::read_to_string(&cfg)
-            .map(|c| c.contains("$short") && c.contains("$role") && c.contains("$doing"))
-            .unwrap_or(false);
-        if sidebar_ok {
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Install,
-                    "herdr_sidebar",
-                    CheckStatus::Pass,
-                    format!(
-                        "sidebar is configured to show $short / $role / $doing ({})",
+        let resolved_cfg = fs::canonicalize(&cfg).unwrap_or_else(|_| cfg.clone());
+        match fs::read_to_string(&cfg) {
+            Ok(content) => match inspect_herdr_sidebar(&content) {
+                Ok(info) if info.has_all_tokens() => {
+                    let style = if info.is_default { "default" } else { "custom" };
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "herdr_sidebar",
+                            CheckStatus::Pass,
+                            format!(
+                                "sidebar is configured ({style}) to show $short / $role / $doing ({})",
+                                cfg.display()
+                            ),
+                        )
+                        .with_path(cfg.to_string_lossy().into_owned())
+                        .with_target(resolved_cfg.to_string_lossy().into_owned()),
+                    );
+                }
+                Ok(info) if info.has_section => {
+                    let missing = info.missing_tokens();
+                    let code = if missing.len() < 3 {
+                        "sidebar_degraded"
+                    } else {
+                        "sidebar_unconfigured"
+                    };
+                    let reason = if missing.len() < 3 {
+                        "missing_card_tokens"
+                    } else {
+                        "custom_sidebar_without_cards"
+                    };
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "herdr_sidebar",
+                            CheckStatus::Fail,
+                            format!(
+                                "sidebar [ui.sidebar.agents] is missing {} ({})",
+                                missing.join(", "),
+                                cfg.display()
+                            ),
+                        )
+                        .with_code(code)
+                        .with_reason(reason)
+                        .with_path(cfg.to_string_lossy().into_owned())
+                        .with_target(resolved_cfg.to_string_lossy().into_owned())
+                        .with_next_step(format!(
+                            "Add {} to [ui.sidebar.agents] rows in {}, then run herdr server reload-config.",
+                            missing.join(", "),
+                            cfg.display()
+                        )),
+                    );
+                }
+                Ok(_) => {
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "herdr_sidebar",
+                            CheckStatus::Fail,
+                            format!("sidebar does not show cards yet ({})", cfg.display()),
+                        )
+                        .with_code("sidebar_unconfigured")
+                        .with_path(cfg.to_string_lossy().into_owned())
+                        .with_target(resolved_cfg.to_string_lossy().into_owned())
+                        .with_next_step(format!(
+                            "Add $short (after state_icon), $role, $doing to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
+                            cfg.display()
+                        )),
+                    );
+                }
+                Err(pe) => {
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "herdr_sidebar",
+                            CheckStatus::Fail,
+                            format!("herdr config {} failed TOML parse: {pe}", cfg.display()),
+                        )
+                        .with_code("config_parse_error")
+                        .with_reason("invalid_toml")
+                        .with_path(cfg.to_string_lossy().into_owned())
+                        .with_target(resolved_cfg.to_string_lossy().into_owned())
+                        .with_next_step(format!(
+                            "Fix TOML syntax in {} before running patmat install.",
+                            cfg.display()
+                        )),
+                    );
+                }
+            },
+            Err(_) => {
+                checks.push(
+                    DoctorCheck::new(
+                        DoctorLayer::Install,
+                        "herdr_sidebar",
+                        CheckStatus::Fail,
+                        format!("sidebar does not show cards yet ({})", cfg.display()),
+                    )
+                    .with_code("sidebar_unconfigured")
+                    .with_path(cfg.to_string_lossy().into_owned())
+                    .with_next_step(format!(
+                        "Add $short (after state_icon), $role, $doing to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
                         cfg.display()
-                    ),
-                )
-                .with_path(cfg.to_string_lossy().into_owned()),
-            );
-        } else {
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Install,
-                    "herdr_sidebar",
-                    CheckStatus::Fail,
-                    format!(
-                        "sidebar does not show cards yet ({})",
-                        cfg.display()
-                    ),
-                )
-                .with_code("sidebar_unconfigured")
-                .with_path(cfg.to_string_lossy().into_owned())
-                .with_next_step(format!(
-                    "Add $short (after state_icon), $role, $doing to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
-                    cfg.display()
-                )),
-            );
+                    )),
+                );
+            }
         }
     }
 
-    // Herdr app cards mod parity
+    // Herdr app cards mod parity, JSON validation, source & drift detection
     let app_dir = std::env::var("HERDR_APP_HOME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -415,31 +592,93 @@ fn check_install_layer(
         }
     } else if let Some(root) = repo_root {
         let mod_dir = app_dir.join("mods/patmat");
-        let main_ok = files_identical(&root.join("mods/patmat/main.js"), &mod_dir.join("main.js"));
-        let json_ok = files_identical(
-            &root.join("mods/patmat/mod.json"),
-            &mod_dir.join("mod.json"),
-        );
+        let repo_mod_dir = root.join("mods/patmat");
+        let main_path = mod_dir.join("main.js");
+        let json_path = mod_dir.join("mod.json");
+        let main_ok = files_identical(&repo_mod_dir.join("main.js"), &main_path);
+        let json_ok = files_identical(&repo_mod_dir.join("mod.json"), &json_path);
+        let mod_json_parse_err = fs::read_to_string(&json_path).ok().and_then(|raw| {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .err()
+                .map(|e| e.to_string())
+        });
+        let mod_ver = manifest
+            .map(|m| m.patmat_version.clone())
+            .unwrap_or_else(|| VERSION.to_string());
+
         if main_ok && json_ok {
             checks.push(
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "cards_mod",
                     CheckStatus::Pass,
-                    format!("the Herdr app has the cards mod ({})", mod_dir.display()),
+                    format!(
+                        "the Herdr app has the cards mod ({} <- {}, version {})",
+                        mod_dir.display(),
+                        repo_mod_dir.display(),
+                        mod_ver
+                    ),
                 )
-                .with_path(mod_dir.to_string_lossy().into_owned()),
+                .with_path(mod_dir.to_string_lossy().into_owned())
+                .with_target(repo_mod_dir.to_string_lossy().into_owned())
+                .with_version(mod_ver),
             );
-        } else {
+        } else if let Some(json_err) = mod_json_parse_err {
             checks.push(
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "cards_mod",
                     CheckStatus::Fail,
-                    "the Herdr app's cards mod is missing or outdated.",
+                    format!(
+                        "the Herdr app's cards mod is missing or outdated (mod.json invalid JSON: {json_err}; source {}).",
+                        repo_mod_dir.display()
+                    ),
+                )
+                .with_code("cards_mod_degraded")
+                .with_reason("invalid_mod_json")
+                .with_path(mod_dir.to_string_lossy().into_owned())
+                .with_version(mod_ver)
+                .with_next_step("Run patmat install."),
+            );
+        } else {
+            let mut diff_files = Vec::new();
+            if !main_ok {
+                diff_files.push("main.js");
+            }
+            if !json_ok {
+                diff_files.push("mod.json");
+            }
+            let local_modified = manifest.is_some_and(|m| {
+                ["main.js", "mod.json"].iter().any(|f| {
+                    let id = format!("cards_mod:{f}");
+                    let rec_sha = m.find_entry(&id).and_then(|e| e.content_sha256.as_deref());
+                    let cur_sha = fs::read(mod_dir.join(f)).ok().map(|b| sha256_hex(&b));
+                    matches!((rec_sha, cur_sha.as_deref()), (Some(r), Some(c)) if r != c)
+                })
+            });
+            let reason = if !main_path.exists() || !json_path.exists() {
+                "missing_files"
+            } else if local_modified {
+                "modified_locally_since_install"
+            } else {
+                "outdated_vs_checkout"
+            };
+            checks.push(
+                DoctorCheck::new(
+                    DoctorLayer::Install,
+                    "cards_mod",
+                    CheckStatus::Fail,
+                    format!(
+                        "the Herdr app's cards mod is missing or outdated ({}: {} differs from {}).",
+                        reason,
+                        diff_files.join(", "),
+                        repo_mod_dir.display()
+                    ),
                 )
                 .with_code("cards_mod_outdated")
+                .with_reason(reason)
                 .with_path(mod_dir.to_string_lossy().into_owned())
+                .with_version(mod_ver)
                 .with_next_step("Run patmat install."),
             );
         }
@@ -519,21 +758,162 @@ fn check_install_layer(
         if find_on_path(path_env, cli.bin).is_none() {
             continue;
         }
-        let skill_file = home.join(cli.skills_rel).join("pat-mat/SKILL.md");
-        if skill_file.is_file() && fs::File::open(&skill_file).is_ok() {
+        let skill_dir = home.join(cli.skills_rel).join("pat-mat");
+        let skill_file = skill_dir.join("SKILL.md");
+        let link_meta = fs::symlink_metadata(&skill_dir).ok();
+        let is_symlink = link_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
+        if is_symlink && !skill_dir.exists() {
+            let raw_target = fs::read_link(&skill_dir)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "<unreadable>".to_string());
             checks.push(
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     format!("skill_{}", cli.bin),
-                    CheckStatus::Pass,
+                    CheckStatus::Fail,
                     format!(
-                        "{} can read the skill ({})",
+                        "{}'s skill symlink {} is broken (dangling target {}).",
                         cli.bin,
-                        home.join(cli.skills_rel).join("pat-mat").display()
+                        skill_dir.display(),
+                        raw_target
                     ),
                 )
-                .with_path(skill_file.to_string_lossy().into_owned()),
+                .with_code("skill_broken_link")
+                .with_reason("dangling_symlink")
+                .with_path(skill_dir.to_string_lossy().into_owned())
+                .with_target(raw_target)
+                .with_next_step(format!(
+                    "Remove broken symlink {} and rerun patmat install.",
+                    skill_dir.display()
+                )),
             );
+        } else if skill_file.is_file() && fs::File::open(&skill_file).is_ok() {
+            let canon_dir = fs::canonicalize(&skill_dir).unwrap_or_else(|_| skill_dir.clone());
+            let skill_ver = read_version_for_source_path(&canon_dir);
+            let skill_empty = fs::metadata(&skill_file)
+                .map(|m| m.len() == 0)
+                .unwrap_or(false);
+            if skill_empty {
+                checks.push(
+                    DoctorCheck::new(
+                        DoctorLayer::Install,
+                        format!("skill_{}", cli.bin),
+                        CheckStatus::Fail,
+                        format!(
+                            "{}'s SKILL.md is empty ({}).",
+                            cli.bin,
+                            skill_file.display()
+                        ),
+                    )
+                    .with_code("skill_degraded")
+                    .with_reason("empty_skill_file")
+                    .with_path(skill_file.to_string_lossy().into_owned())
+                    .with_target(canon_dir.to_string_lossy().into_owned())
+                    .with_next_step("Restore SKILL.md and rerun patmat install."),
+                );
+            } else if let Some(ref exp_root) = expected_root_canon {
+                if &canon_dir != exp_root {
+                    let points_to_other_repo = canon_dir.join("scripts/patmat").is_file();
+                    let (code, reason, msg) = if points_to_other_repo {
+                        (
+                            "skill_source_conflict",
+                            "points_to_other_checkout",
+                            format!(
+                                "{}'s skill ({}) points to another pat-mat checkout {} ({}), expected {}",
+                                cli.bin,
+                                skill_dir.display(),
+                                canon_dir.display(),
+                                skill_ver.as_deref().unwrap_or("unknown"),
+                                exp_root.display()
+                            ),
+                        )
+                    } else if !is_symlink {
+                        (
+                            "skill_degraded",
+                            "copied_non_symlink",
+                            format!(
+                                "{}'s skill ({}) is a standalone directory copy instead of a symlink to {}",
+                                cli.bin,
+                                skill_dir.display(),
+                                exp_root.display()
+                            ),
+                        )
+                    } else {
+                        (
+                            "skill_source_conflict",
+                            "points_to_other_directory",
+                            format!(
+                                "{}'s skill ({}) points to {}, expected {}",
+                                cli.bin,
+                                skill_dir.display(),
+                                canon_dir.display(),
+                                exp_root.display()
+                            ),
+                        )
+                    };
+                    let mut chk = DoctorCheck::new(
+                        DoctorLayer::Install,
+                        format!("skill_{}", cli.bin),
+                        CheckStatus::Warn,
+                        msg,
+                    )
+                    .with_code(code)
+                    .with_reason(reason)
+                    .with_path(skill_dir.to_string_lossy().into_owned())
+                    .with_target(canon_dir.to_string_lossy().into_owned())
+                    .with_next_step(format!(
+                        "Repoint {} to {} (or rerun patmat install after removing the old link).",
+                        skill_dir.display(),
+                        exp_root.display()
+                    ));
+                    if let Some(v) = skill_ver {
+                        chk = chk.with_version(v);
+                    }
+                    checks.push(chk);
+                } else {
+                    let ver_suffix = skill_ver
+                        .as_deref()
+                        .map(|v| format!(" [version {v}]"))
+                        .unwrap_or_default();
+                    let mut chk = DoctorCheck::new(
+                        DoctorLayer::Install,
+                        format!("skill_{}", cli.bin),
+                        CheckStatus::Pass,
+                        format!(
+                            "{} can read the skill ({} -> {}{ver_suffix})",
+                            cli.bin,
+                            skill_dir.display(),
+                            canon_dir.display()
+                        ),
+                    )
+                    .with_path(skill_file.to_string_lossy().into_owned())
+                    .with_target(canon_dir.to_string_lossy().into_owned());
+                    if let Some(v) = skill_ver {
+                        chk = chk.with_version(v);
+                    }
+                    checks.push(chk);
+                }
+            } else {
+                let mut chk = DoctorCheck::new(
+                    DoctorLayer::Install,
+                    format!("skill_{}", cli.bin),
+                    CheckStatus::Pass,
+                    format!(
+                        "{} can read the skill ({} -> {})",
+                        cli.bin,
+                        skill_dir.display(),
+                        canon_dir.display()
+                    ),
+                )
+                .with_path(skill_file.to_string_lossy().into_owned())
+                .with_target(canon_dir.to_string_lossy().into_owned());
+                if let Some(v) = skill_ver {
+                    chk = chk.with_version(v);
+                }
+                checks.push(chk);
+            }
         } else {
             checks.push(
                 DoctorCheck::new(
@@ -549,119 +929,441 @@ fn check_install_layer(
         }
 
         let instr = home.join(cli.instructions_rel);
-        match fs::read_to_string(&instr) {
-            Ok(content) if content.contains("patmat card") => {
-                if pointer_is_current(&content) {
-                    checks.push(
-                        DoctorCheck::new(
-                            DoctorLayer::Install,
-                            format!("pointer_{}", cli.bin),
-                            CheckStatus::Pass,
-                            format!(
-                                "{}'s global instructions have the card pointer ({})",
-                                cli.bin,
-                                instr.display()
-                            ),
-                        )
-                        .with_path(instr.to_string_lossy().into_owned()),
-                    );
-                } else {
+        let instr_is_dangling = fs::symlink_metadata(&instr)
+            .map(|m| m.file_type().is_symlink() && !instr.exists())
+            .unwrap_or(false);
+        let resolved_instr = fs::canonicalize(&instr).unwrap_or_else(|_| instr.clone());
+        if instr_is_dangling {
+            let raw_t = fs::read_link(&instr)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "<unreadable>".to_string());
+            checks.push(
+                DoctorCheck::new(
+                    DoctorLayer::Install,
+                    format!("pointer_{}", cli.bin),
+                    CheckStatus::Fail,
+                    format!(
+                        "{}'s global instructions {} is a broken symlink -> {}.",
+                        cli.bin,
+                        instr.display(),
+                        raw_t
+                    ),
+                )
+                .with_code("pointer_broken_link")
+                .with_reason("dangling_symlink")
+                .with_path(instr.to_string_lossy().into_owned())
+                .with_target(raw_t)
+                .with_next_step(format!(
+                    "Fix broken symlink {} before running patmat install.",
+                    instr.display()
+                )),
+            );
+        } else {
+            match fs::read(&instr) {
+                Ok(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
+                    Err(e) => {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                format!("pointer_{}", cli.bin),
+                                CheckStatus::Fail,
+                                format!(
+                                    "{}'s global instructions {} is not valid UTF-8: {e}",
+                                    cli.bin,
+                                    instr.display()
+                                ),
+                            )
+                            .with_code("config_parse_error")
+                            .with_reason("invalid_utf8")
+                            .with_path(instr.to_string_lossy().into_owned())
+                            .with_target(resolved_instr.to_string_lossy().into_owned())
+                            .with_next_step(format!("Fix non-UTF-8 bytes in {}.", instr.display())),
+                        );
+                    }
+                    Ok(content) => {
+                        let pinfo = inspect_pointer(content);
+                        if pinfo.has_card_cmd && pinfo.is_current {
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                format!("pointer_{}", cli.bin),
+                                CheckStatus::Pass,
+                                format!(
+                                    "{}'s global instructions have the card pointer ({})",
+                                    cli.bin,
+                                    instr.display()
+                                ),
+                            )
+                            .with_path(instr.to_string_lossy().into_owned())
+                            .with_target(resolved_instr.to_string_lossy().into_owned());
+                            if pinfo.has_heading {
+                                chk = chk.with_version(VERSION);
+                            }
+                            checks.push(chk);
+                        } else if pinfo.has_heading && !pinfo.has_card_cmd {
+                            checks.push(
+                                DoctorCheck::new(
+                                    DoctorLayer::Install,
+                                    format!("pointer_{}", cli.bin),
+                                    CheckStatus::Fail,
+                                    format!(
+                                        "{}'s ## pat&mat section is degraded (missing `patmat card` instruction in {}).",
+                                        cli.bin,
+                                        instr.display()
+                                    ),
+                                )
+                                .with_code("pointer_degraded")
+                                .with_reason("missing_card_command")
+                                .with_path(instr.to_string_lossy().into_owned())
+                                .with_target(resolved_instr.to_string_lossy().into_owned())
+                                .with_next_step("Run `patmat pointer` and restore the ## pat&mat section."),
+                            );
+                        } else if pinfo.has_card_cmd {
+                            let ptr_id = format!("pointer:{}", cli.bin);
+                            let user_modified = manifest
+                                .and_then(|m| m.find_entry(&ptr_id))
+                                .and_then(|e| e.section_sha256.as_deref())
+                                .is_some_and(|rec| Some(rec) != pinfo.section_sha256.as_deref());
+                            if user_modified {
+                                checks.push(
+                                    DoctorCheck::new(
+                                        DoctorLayer::Install,
+                                        format!("pointer_{}", cli.bin),
+                                        CheckStatus::Warn,
+                                        format!(
+                                            "{}'s ## pat&mat card pointer was customized by user since install ({}).",
+                                            cli.bin,
+                                            instr.display()
+                                        ),
+                                    )
+                                    .with_code("pointer_user_modified")
+                                    .with_reason("modified_by_user_since_install")
+                                    .with_path(instr.to_string_lossy().into_owned())
+                                    .with_target(resolved_instr.to_string_lossy().into_owned())
+                                    .with_next_step("Compare with `patmat pointer` if you want the latest canonical pointer."),
+                                );
+                            } else {
+                                checks.push(
+                                    DoctorCheck::new(
+                                        DoctorLayer::Install,
+                                        format!("pointer_{}", cli.bin),
+                                        CheckStatus::Fail,
+                                        format!(
+                                            "{}'s card pointer is outdated ({}).",
+                                            cli.bin,
+                                            instr.display()
+                                        ),
+                                    )
+                                    .with_code("pointer_outdated")
+                                    .with_path(instr.to_string_lossy().into_owned())
+                                    .with_target(resolved_instr.to_string_lossy().into_owned())
+                                    .with_next_step("Run patmat install."),
+                                );
+                            }
+                        } else {
+                            checks.push(
+                                DoctorCheck::new(
+                                    DoctorLayer::Install,
+                                    format!("pointer_{}", cli.bin),
+                                    CheckStatus::Fail,
+                                    format!(
+                                        "{}'s global instructions lack the card pointer ({}).",
+                                        cli.bin,
+                                        instr.display()
+                                    ),
+                                )
+                                .with_code("pointer_missing")
+                                .with_path(instr.to_string_lossy().into_owned())
+                                .with_target(resolved_instr.to_string_lossy().into_owned())
+                                .with_next_step("Run patmat install."),
+                            );
+                        }
+                    }
+                },
+                Err(_) => {
                     checks.push(
                         DoctorCheck::new(
                             DoctorLayer::Install,
                             format!("pointer_{}", cli.bin),
                             CheckStatus::Fail,
                             format!(
-                                "{}'s card pointer is outdated ({}).",
+                                "{}'s global instructions lack the card pointer ({}).",
                                 cli.bin,
                                 instr.display()
                             ),
                         )
-                        .with_code("pointer_outdated")
+                        .with_code("pointer_missing")
                         .with_path(instr.to_string_lossy().into_owned())
                         .with_next_step("Run patmat install."),
                     );
                 }
             }
-            _ => {
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Install,
-                        format!("pointer_{}", cli.bin),
-                        CheckStatus::Fail,
-                        format!(
-                            "{}'s global instructions lack the card pointer ({}).",
-                            cli.bin,
-                            instr.display()
-                        ),
-                    )
-                    .with_code("pointer_missing")
-                    .with_path(instr.to_string_lossy().into_owned())
-                    .with_next_step("Run patmat install."),
-                );
-            }
         }
 
         if cli.bin == "agy" {
             let agy_set = home.join(".gemini/antigravity-cli/settings.json");
-            if agy_allows_patmat(&agy_set) {
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Install,
-                        "agy_sandbox_allow",
-                        CheckStatus::Pass,
-                        "agy allows patmat outside its sandbox",
-                    )
-                    .with_path(agy_set.to_string_lossy().into_owned()),
-                );
-            } else {
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Install,
-                        "agy_sandbox_allow",
-                        CheckStatus::Fail,
-                        "agy lacks the command(patmat) allow rule.",
-                    )
-                    .with_code("agy_allow_missing")
-                    .with_path(agy_set.to_string_lossy().into_owned())
-                    .with_next_step("Run patmat install."),
-                );
+            let resolved_agy = fs::canonicalize(&agy_set).unwrap_or_else(|_| agy_set.clone());
+            match fs::read_to_string(&agy_set) {
+                Ok(content) => match inspect_agy_allows_patmat(&content) {
+                    Ok(true) => {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "agy_sandbox_allow",
+                                CheckStatus::Pass,
+                                "agy allows patmat outside its sandbox",
+                            )
+                            .with_path(agy_set.to_string_lossy().into_owned())
+                            .with_target(resolved_agy.to_string_lossy().into_owned()),
+                        );
+                    }
+                    Ok(false) => {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "agy_sandbox_allow",
+                                CheckStatus::Fail,
+                                "agy lacks the command(patmat) allow rule.",
+                            )
+                            .with_code("agy_allow_missing")
+                            .with_path(agy_set.to_string_lossy().into_owned())
+                            .with_target(resolved_agy.to_string_lossy().into_owned())
+                            .with_next_step("Run patmat install."),
+                        );
+                    }
+                    Err(pe) => {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "agy_sandbox_allow",
+                                CheckStatus::Fail,
+                                format!(
+                                    "agy settings {} failed JSON parse: {pe}",
+                                    agy_set.display()
+                                ),
+                            )
+                            .with_code("config_parse_error")
+                            .with_reason("invalid_json")
+                            .with_path(agy_set.to_string_lossy().into_owned())
+                            .with_target(resolved_agy.to_string_lossy().into_owned())
+                            .with_next_step(format!(
+                                "Fix JSON syntax in {} before running patmat install.",
+                                agy_set.display()
+                            )),
+                        );
+                    }
+                },
+                Err(_) => {
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "agy_sandbox_allow",
+                            CheckStatus::Fail,
+                            "agy lacks the command(patmat) allow rule.",
+                        )
+                        .with_code("agy_allow_missing")
+                        .with_path(agy_set.to_string_lossy().into_owned())
+                        .with_next_step("Run patmat install."),
+                    );
+                }
             }
         }
 
         if cli.bin == "codex" {
             let cxcfg = home.join(".codex/config.toml");
             match fs::read_to_string(&cxcfg) {
-                Ok(content) if has_toml_section(&content, "[mcp_servers.patmat]") => {
-                    let sec = extract_toml_section(&content, "[mcp_servers.patmat]");
-                    if sec.contains("HC_TERMINAL_ID") {
-                        checks.push(
-                            DoctorCheck::new(
-                                DoctorLayer::Install,
-                                "mcp_codex",
-                                CheckStatus::Pass,
-                                "codex has the patmat MCP server",
-                            )
-                            .with_path(cxcfg.to_string_lossy().into_owned()),
-                        );
-                    } else {
+                Ok(content) => match inspect_codex_mcp(&content) {
+                    Err(pe) => {
                         checks.push(
                             DoctorCheck::new(
                                 DoctorLayer::Install,
                                 "mcp_codex",
                                 CheckStatus::Fail,
+                                format!("codex config {} failed TOML parse: {pe}", cxcfg.display()),
+                            )
+                            .with_code("config_parse_error")
+                            .with_reason("invalid_toml")
+                            .with_path(cxcfg.to_string_lossy().into_owned())
+                            .with_next_step(format!(
+                                "Fix TOML syntax in {} before running patmat install.",
+                                cxcfg.display()
+                            )),
+                        );
+                    }
+                    Ok(info) if !info.present => {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Fail,
+                                "codex lacks the patmat MCP server.",
+                            )
+                            .with_code("codex_mcp_missing")
+                            .with_path(cxcfg.to_string_lossy().into_owned())
+                            .with_next_step("Run patmat install."),
+                        );
+                    }
+                    Ok(info) => {
+                        let cmd_raw = info.command.clone().unwrap_or_default();
+                        let resolved_cmd = if cmd_raw.is_empty() {
+                            None
+                        } else if Path::new(&cmd_raw).is_absolute() {
+                            Some(PathBuf::from(&cmd_raw))
+                        } else {
+                            find_on_path(path_env, &cmd_raw)
+                        };
+                        let cmd_exec = resolved_cmd.as_deref().is_some_and(is_executable_file);
+                        let cmd_canon = resolved_cmd
+                            .as_deref()
+                            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                        let cmd_ver = cmd_canon.as_deref().and_then(read_version_for_source_path);
+                        let target_str = cmd_canon
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .or_else(|| (!cmd_raw.is_empty()).then_some(cmd_raw.clone()));
+
+                        let missing_hc = info.missing_env_vars.iter().any(|v| v.starts_with("HC_"));
+                        let missing_herdr = info
+                            .missing_env_vars
+                            .iter()
+                            .any(|v| v.starts_with("HERDR_"));
+                        let bad_args = !info
+                            .args
+                            .as_ref()
+                            .is_some_and(|a| a.iter().any(|s| s == "mcp"));
+
+                        if missing_hc {
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Fail,
                                 format!(
-                                    "codex's [mcp_servers.patmat] lacks HC_TERMINAL_ID / HC_TERMINAL_SOCKET / HC_SCOPE in env_vars ({}).",
+                                    "codex's [mcp_servers.patmat] lacks HC_TERMINAL_ID / HC_TERMINAL_SOCKET / HC_SCOPE in env_vars (missing: {}; {}).",
+                                    info.missing_env_vars.join(", "),
                                     cxcfg.display()
                                 ),
                             )
                             .with_code("codex_mcp_outdated")
+                            .with_reason("missing_hc_env_vars")
                             .with_path(cxcfg.to_string_lossy().into_owned())
-                            .with_next_step("Run patmat install to update [mcp_servers.patmat]."),
-                        );
+                            .with_next_step("Run patmat install to update [mcp_servers.patmat].");
+                            if let Some(t) = target_str {
+                                chk = chk.with_target(t);
+                            }
+                            if let Some(v) = cmd_ver {
+                                chk = chk.with_version(v);
+                            }
+                            checks.push(chk);
+                        } else if missing_herdr {
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Fail,
+                                format!(
+                                    "codex's [mcp_servers.patmat] is degraded: missing {} in env_vars ({}).",
+                                    info.missing_env_vars.join(", "),
+                                    cxcfg.display()
+                                ),
+                            )
+                            .with_code("codex_mcp_degraded")
+                            .with_reason("missing_herdr_env_vars")
+                            .with_path(cxcfg.to_string_lossy().into_owned())
+                            .with_next_step("Run patmat install to restore required env_vars.");
+                            if let Some(t) = target_str {
+                                chk = chk.with_target(t);
+                            }
+                            if let Some(v) = cmd_ver {
+                                chk = chk.with_version(v);
+                            }
+                            checks.push(chk);
+                        } else if bad_args {
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Fail,
+                                format!(
+                                    "codex's [mcp_servers.patmat] is degraded: args does not include \"mcp\" ({}).",
+                                    cxcfg.display()
+                                ),
+                            )
+                            .with_code("codex_mcp_degraded")
+                            .with_reason("invalid_mcp_args")
+                            .with_path(cxcfg.to_string_lossy().into_owned())
+                            .with_next_step("Set args = [\"mcp\"] under [mcp_servers.patmat].");
+                            if let Some(t) = target_str {
+                                chk = chk.with_target(t);
+                            }
+                            checks.push(chk);
+                        } else if !cmd_exec {
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Warn,
+                                format!(
+                                    "codex has [mcp_servers.patmat], but command '{}' is missing or not executable ({}).",
+                                    cmd_raw,
+                                    cxcfg.display()
+                                ),
+                            )
+                            .with_code("mcp_command_missing")
+                            .with_reason("command_not_found")
+                            .with_path(cxcfg.to_string_lossy().into_owned())
+                            .with_next_step("Update command under [mcp_servers.patmat] or rerun patmat install.");
+                            if let Some(t) = target_str {
+                                chk = chk.with_target(t);
+                            }
+                            checks.push(chk);
+                        } else if let Some(exp) = expected_shim_canon
+                            .as_ref()
+                            .filter(|e| cmd_canon.as_ref() != Some(*e))
+                        {
+                            let actual_s = target_str.clone().unwrap_or_default();
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Warn,
+                                format!(
+                                    "codex's [mcp_servers.patmat] points to {} ({}), conflicting with active checkout {}.",
+                                    actual_s,
+                                    cmd_ver.as_deref().unwrap_or("unknown"),
+                                    exp.display()
+                                ),
+                            )
+                            .with_code("mcp_source_conflict")
+                            .with_reason("points_to_other_checkout")
+                            .with_path(cxcfg.to_string_lossy().into_owned())
+                            .with_target(actual_s)
+                            .with_next_step("Update [mcp_servers.patmat].command to point to the active patmat installation.");
+                            if let Some(v) = cmd_ver {
+                                chk = chk.with_version(v);
+                            }
+                            checks.push(chk);
+                        } else {
+                            let ver_suffix = cmd_ver
+                                .as_deref()
+                                .map(|v| format!(" [version {v}]"))
+                                .unwrap_or_default();
+                            let src_suffix = target_str
+                                .as_deref()
+                                .map(|t| format!(" -> {t}"))
+                                .unwrap_or_default();
+                            let mut chk = DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "mcp_codex",
+                                CheckStatus::Pass,
+                                format!("codex has the patmat MCP server{src_suffix}{ver_suffix}"),
+                            )
+                            .with_path(cxcfg.to_string_lossy().into_owned());
+                            if let Some(t) = target_str {
+                                chk = chk.with_target(t);
+                            }
+                            if let Some(v) = cmd_ver {
+                                chk = chk.with_version(v);
+                            }
+                            checks.push(chk);
+                        }
                     }
-                }
-                _ => {
+                },
+                Err(_) => {
                     checks.push(
                         DoctorCheck::new(
                             DoctorLayer::Install,
@@ -673,6 +1375,128 @@ fn check_install_layer(
                         .with_path(cxcfg.to_string_lossy().into_owned())
                         .with_next_step("Run patmat install."),
                     );
+                }
+            }
+        }
+    }
+
+    // Ownership manifest & PATMAT_REF diagnostics (only emitted when manifest exists, is corrupt, or PATMAT_REF is set)
+    let env_ref = std::env::var("PATMAT_REF").ok().filter(|s| !s.is_empty());
+    let manifest_path = InstallManifest::manifest_path(&install_state_dir);
+    match &manifest_res {
+        Err(err_msg) => {
+            checks.push(
+                DoctorCheck::new(
+                    DoctorLayer::Install,
+                    "install_manifest",
+                    CheckStatus::Warn,
+                    format!("ownership manifest is invalid: {err_msg}"),
+                )
+                .with_code("manifest_corrupt")
+                .with_reason("invalid_manifest")
+                .with_path(manifest_path.to_string_lossy().into_owned())
+                .with_next_step("Inspect or remove the corrupted install-manifest.json and rerun patmat install."),
+            );
+        }
+        Ok(Some(m)) => {
+            let m_root_canon =
+                fs::canonicalize(&m.repo_root).unwrap_or_else(|_| PathBuf::from(&m.repo_root));
+            let checkout_mismatch = expected_root_canon
+                .as_ref()
+                .is_some_and(|exp| exp != &m_root_canon);
+            let active_ref = env_ref.as_deref().or(m.pinned_ref.as_deref());
+            let ref_mismatch = match (active_ref, repo_root) {
+                (Some(pref), Some(root)) => {
+                    let head = read_git_state_readonly(root).commit;
+                    let resolved = resolve_git_ref_readonly(root, pref);
+                    matches!((head.as_deref(), resolved.as_deref()), (Some(h), Some(r)) if h != r)
+                }
+                _ => false,
+            };
+            if checkout_mismatch {
+                checks.push(
+                    DoctorCheck::new(
+                        DoctorLayer::Install,
+                        "install_manifest",
+                        CheckStatus::Warn,
+                        format!(
+                            "ownership manifest records checkout {} (v{}), differing from current checkout {}.",
+                            m.repo_root,
+                            m.patmat_version,
+                            repo_root.map(|r| r.display().to_string()).unwrap_or_else(|| "unknown".to_string())
+                        ),
+                    )
+                    .with_code("source_conflict")
+                    .with_reason("manifest_checkout_mismatch")
+                    .with_path(manifest_path.to_string_lossy().into_owned())
+                    .with_target(m.repo_root.clone())
+                    .with_version(m.patmat_version.clone())
+                    .with_next_step("Run patmat install from the intended checkout to realign ownership."),
+                );
+            } else if ref_mismatch {
+                let pref = active_ref.unwrap_or("");
+                checks.push(
+                    DoctorCheck::new(
+                        DoctorLayer::Install,
+                        "install_manifest",
+                        CheckStatus::Warn,
+                        format!(
+                            "checkout HEAD does not match pinned PATMAT_REF={pref} (manifest v{}, {} tracked entries).",
+                            m.patmat_version,
+                            m.entries.len()
+                        ),
+                    )
+                    .with_code("ref_mismatch")
+                    .with_reason("pinned_ref_drift")
+                    .with_path(manifest_path.to_string_lossy().into_owned())
+                    .with_target(m.repo_root.clone())
+                    .with_version(m.patmat_version.clone())
+                    .with_next_step(format!("Switch checkout to {pref} or unset PATMAT_REF.")),
+                );
+            } else {
+                let ref_note = active_ref.map(|r| format!(", ref={r}")).unwrap_or_default();
+                checks.push(
+                    DoctorCheck::new(
+                        DoctorLayer::Install,
+                        "install_manifest",
+                        CheckStatus::Pass,
+                        format!(
+                            "ownership manifest tracks {} object(s) from {} (v{}{ref_note})",
+                            m.entries.len(),
+                            m.repo_root,
+                            m.patmat_version
+                        ),
+                    )
+                    .with_path(manifest_path.to_string_lossy().into_owned())
+                    .with_target(m.repo_root.clone())
+                    .with_version(m.patmat_version.clone()),
+                );
+            }
+        }
+        Ok(None) => {
+            if let (Some(pref), Some(root)) = (env_ref.as_deref(), repo_root) {
+                let head = read_git_state_readonly(root).commit;
+                let resolved = resolve_git_ref_readonly(root, pref);
+                if let (Some(h), Some(r)) = (head.as_deref(), resolved.as_deref()) {
+                    if h != r {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "patmat_ref",
+                                CheckStatus::Warn,
+                                format!(
+                                    "PATMAT_REF={pref} resolves to {r}, while checkout HEAD is {h}."
+                                ),
+                            )
+                            .with_code("ref_mismatch")
+                            .with_reason("pinned_ref_drift")
+                            .with_path(root.to_string_lossy().into_owned())
+                            .with_version(h.to_string())
+                            .with_next_step(format!(
+                                "Check out {pref} or run install.sh with PATMAT_REF={pref}."
+                            )),
+                        );
+                    }
                 }
             }
         }
@@ -1540,48 +2364,6 @@ fn files_identical(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn pointer_is_current(content: &str) -> bool {
-    let mut in_sec = false;
-    let mut actual = Vec::new();
-    for line in content.lines() {
-        if line == "## pat&mat" {
-            in_sec = true;
-            actual.push(line);
-            continue;
-        }
-        if in_sec {
-            if line.starts_with("# ") || line.starts_with("## ") {
-                break;
-            }
-            if !line.trim().is_empty() {
-                actual.push(line);
-            }
-        }
-    }
-    if !in_sec {
-        // Hand-added pointer without `## pat&mat` heading is left alone (matches baseline `pointer_current`).
-        return true;
-    }
-    let expected: Vec<&str> = POINTER_TEXT
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    actual == expected
-}
-
-fn agy_allows_patmat(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    val.get("permissions")
-        .and_then(|p| p.get("allow"))
-        .and_then(|a| a.as_array())
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("command(patmat)")))
-}
-
 fn has_toml_section(content: &str, header: &str) -> bool {
     content.lines().any(|line| {
         line == header
@@ -1589,28 +2371,6 @@ fn has_toml_section(content: &str, header: &str) -> bool {
                 .strip_prefix(header)
                 .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'))
     })
-}
-
-fn extract_toml_section(content: &str, header: &str) -> String {
-    let mut in_sec = false;
-    let mut out = Vec::new();
-    for line in content.lines() {
-        if line == header
-            || line
-                .strip_prefix(header)
-                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'))
-        {
-            in_sec = true;
-            continue;
-        }
-        if in_sec {
-            if line.starts_with('[') {
-                break;
-            }
-            out.push(line);
-        }
-    }
-    out.join("\n")
 }
 
 fn first_non_empty_line(text: &str) -> String {
@@ -1756,23 +2516,26 @@ mod tests {
 
     #[test]
     fn pointer_check_handles_current_outdated_and_custom_heading() {
-        let current = format!("# Intro\n\n{POINTER_TEXT}\n\n# Footer\n");
-        assert!(pointer_is_current(&current));
+        let current = format!(
+            "# Intro\n\n{}\n\n# Footer\n",
+            crate::install::config::POINTER_TEXT
+        );
+        assert!(inspect_pointer(&current).is_current);
 
         let outdated = "# Intro\n\n## pat&mat\n\nOld patmat card text.\n\n# Footer\n";
-        assert!(!pointer_is_current(outdated));
+        assert!(!inspect_pointer(outdated).is_current);
 
         let custom = "# Intro\n\nCustom note mentioning patmat card.\n";
-        assert!(pointer_is_current(custom));
+        assert!(inspect_pointer(custom).is_current);
     }
 
     #[test]
     fn toml_section_extraction_stops_at_next_table() {
         let cfg = "[mcp_servers.patmat]\ncommand = \"/bin/patmat\"\nenv_vars = [\"HERDR_ENV\"]\n\n[other]\nHC_TERMINAL_ID = true\n";
         assert!(has_toml_section(cfg, "[mcp_servers.patmat]"));
-        let sec = extract_toml_section(cfg, "[mcp_servers.patmat]");
-        assert!(sec.contains("HERDR_ENV"));
-        assert!(!sec.contains("HC_TERMINAL_ID"));
+        let info = inspect_codex_mcp(cfg).unwrap();
+        assert!(info.present);
+        assert!(info.missing_env_vars.iter().any(|v| v == "HC_TERMINAL_ID"));
     }
 
     #[test]

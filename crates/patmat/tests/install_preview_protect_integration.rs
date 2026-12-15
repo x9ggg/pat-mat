@@ -1,0 +1,792 @@
+//! End-to-end Rust integration tests for Issue #32 (`[29] 安装预览与配置保护`).
+//!
+//! All tests run strictly inside `tempfile::TempDir` sandboxes with explicit `HOME`, `PATH`,
+//! `PATMAT_SHIM_PATH`, `PATMAT_TEST_MODE=1`, `PATMAT_STATE_DIR`, and `PATMAT_SOCKET` so they
+//! never read or mutate real user directories or disturb a running daemon.
+
+#![cfg(feature = "test-support")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+struct InstallSandbox {
+    _root: TempDir,
+    _sock_dir: TempDir,
+    repo_dir: PathBuf,
+    shim_path: PathBuf,
+    home_dir: PathBuf,
+    bin_dir: PathBuf,
+    mock_state: PathBuf,
+    state_dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl InstallSandbox {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pminst-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let repo_dir = root.path().join("repo");
+        let home_dir = root.path().join("home");
+        let bin_dir = root.path().join("bin");
+        let mock_state = root.path().join("mock-state");
+        let state_dir = root.path().join("daemon-state");
+        for d in [
+            &repo_dir,
+            &home_dir,
+            &bin_dir,
+            &mock_state,
+            &state_dir,
+            &repo_dir.join("scripts"),
+            &repo_dir.join("mods/patmat"),
+            &home_dir.join(".config/herdr-app"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let shim_path = repo_dir.join("scripts/patmat");
+        fs::write(
+            repo_dir.join("SKILL.md"),
+            "---\nname: pat-mat\ndescription: test skill\n---\n",
+        )
+        .unwrap();
+        write_exec(&shim_path, "#!/usr/bin/env bash\nVERSION=0.1.0\nexit 0\n");
+        fs::write(repo_dir.join("mods/patmat/main.js"), "// patmat mod v1\n").unwrap();
+        fs::write(
+            repo_dir.join("mods/patmat/mod.json"),
+            "{\"title\":\"pat&mat\",\"overlay\":{\"key\":\"patmat\"}}\n",
+        )
+        .unwrap();
+
+        let socket_path = sock_dir.path().join("d.sock");
+        Self {
+            _root: root,
+            _sock_dir: sock_dir,
+            repo_dir,
+            shim_path,
+            home_dir,
+            bin_dir,
+            mock_state,
+            state_dir,
+            socket_path,
+        }
+    }
+
+    fn init_git_with_tags(&self) {
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "v1"]);
+        git(&["tag", "v0.1.0"]);
+        fs::write(self.repo_dir.join("CHANGELOG.md"), "# v2\n").unwrap();
+        git(&["add", "CHANGELOG.md"]);
+        git(&["commit", "-q", "-m", "v2"]);
+        git(&["tag", "v0.2.0"]);
+        git(&["checkout", "-q", "--detach", "v0.1.0"]);
+    }
+
+    fn install_mock_tools(&self) {
+        let herdr_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf 'herdr %s\n' "$*" >>"$state/host.log"
+case "${1:-}" in
+  --version) printf 'herdr 0.9.5\n' ;;
+  integration)
+    if [ "${2:-}" = status ]; then
+      printf 'claude: current (/mock)\ncodex: current (/mock)\nantigravity-cli: current (/mock)\n'
+    fi
+    exit 0
+    ;;
+  server) exit 0 ;;
+esac
+"#;
+        write_exec(&self.bin_dir.join("herdr"), herdr_script);
+        for cli in ["claude", "codex", "agy"] {
+            write_exec(
+                &self.bin_dir.join(cli),
+                &format!(
+                    "#!/usr/bin/env bash\nif [ \"${{1:-}}\" = --version ]; then echo \"{cli} 1.0.0\"; fi\nexit 0\n"
+                ),
+            );
+        }
+    }
+
+    fn patmat_bin(&self) -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+    }
+
+    fn base_path(&self) -> String {
+        let mut dirs = vec![
+            self.bin_dir.display().to_string(),
+            self.home_dir.join(".local/bin").display().to_string(),
+        ];
+        if let Some(jq_dir) = Command::new("which")
+            .arg("jq")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                Path::new(s.trim())
+                    .parent()
+                    .map(|p| p.display().to_string())
+            })
+            .filter(|d| !dirs.contains(d))
+        {
+            dirs.push(jq_dir);
+        }
+        for d in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let s = d.to_string();
+            if !dirs.contains(&s) {
+                dirs.push(s);
+            }
+        }
+        dirs.join(":")
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(self.patmat_bin());
+        c.args(args);
+        c.env_clear();
+        c.env("PATH", self.base_path());
+        c.env("HOME", &self.home_dir);
+        c.env("MOCK_STATE", &self.mock_state);
+        c.env("PATMAT_SHIM_PATH", &self.shim_path);
+        c.env("PATMAT_BIN", self.patmat_bin());
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", &self.state_dir);
+        c.env("PATMAT_SOCKET", &self.socket_path);
+        c
+    }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let mut out = String::new();
+    for b in h.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Snapshot every entry under `root` (relative path -> type + mode + link target / SHA-256)
+/// to prove strict zero-write invariance for `--dry-run` and failed pre-parse runs.
+fn snapshot_tree(root: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, String>) {
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            let mode = meta.permissions().mode() & 0o777;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&p).unwrap();
+                out.insert(rel, format!("link:{}", target.display()));
+            } else if meta.file_type().is_dir() {
+                out.insert(rel, format!("dir:{mode:04o}"));
+                walk(base, &p, out);
+            } else {
+                let bytes = fs::read(&p).unwrap();
+                out.insert(rel, format!("file:{mode:04o}:{}", sha256_bytes(&bytes)));
+            }
+        }
+    }
+    walk(root, root, &mut map);
+    map
+}
+
+#[test]
+fn install_and_uninstall_dry_run_are_strictly_zero_write_and_list_all_impacts() {
+    let sb = InstallSandbox::new();
+    sb.init_git_with_tags();
+    sb.install_mock_tools();
+
+    // Seed symlinked settings.json (0600), existing CLAUDE.md, and a conflicting PATH copy.
+    let dotfiles = sb._root.path().join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let real_agy = dotfiles.join("agy.json");
+    fs::write(
+        &real_agy,
+        "{\"permissions\":{\"allow\":[\"command(git)\"]}}\n",
+    )
+    .unwrap();
+    fs::set_permissions(&real_agy, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    symlink(
+        &real_agy,
+        sb.home_dir.join(".gemini/antigravity-cli/settings.json"),
+    )
+    .unwrap();
+
+    fs::create_dir_all(sb.home_dir.join(".claude")).unwrap();
+    fs::write(sb.home_dir.join(".claude/CLAUDE.md"), "# User Docs\n").unwrap();
+
+    // Conflicting older patmat binary on PATH
+    let old_bin = sb._root.path().join("old-bin");
+    fs::create_dir_all(&old_bin).unwrap();
+    write_exec(
+        &old_bin.join("patmat"),
+        "#!/usr/bin/env bash\nVERSION=0.0.9\n",
+    );
+
+    let home_before = snapshot_tree(&sb.home_dir);
+    let dotfiles_before = snapshot_tree(&dotfiles);
+
+    let out = sb
+        .cmd(&["install", "--dry-run", "--json"])
+        .env("PATH", format!("{}:{}", old_bin.display(), sb.base_path()))
+        .env("PATMAT_REF", "v0.2.0")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "install --dry-run failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["data"]["dry_run"], true);
+    assert_eq!(doc["data"]["preview_level"], "full");
+    assert_eq!(doc["data"]["pinned_ref"], "v0.2.0");
+
+    let items = doc["data"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["id"] == "bin:patmat" && i["action"] == "create")
+    );
+    let agy_item = items.iter().find(|i| i["id"] == "permission:agy").unwrap();
+    assert_eq!(agy_item["preserves_symlink"], true);
+    assert_eq!(agy_item["permissions"], "preserve 0600");
+    assert_eq!(agy_item["backup_planned"], true);
+
+    let restarts = doc["data"]["restarts"].as_array().unwrap();
+    assert!(restarts.iter().any(|r| r["component"] == "herdr"));
+    assert!(restarts.iter().any(|r| r["component"] == "patmat_daemon"));
+
+    let conflicts = doc["data"]["conflicts"].as_array().unwrap();
+    assert!(conflicts.iter().any(|c| c["kind"] == "source_conflict"));
+    assert!(conflicts.iter().any(|c| c["kind"] == "ref_mismatch"));
+
+    let incomplete = doc["data"]["incomplete_checks"].as_array().unwrap();
+    assert!(
+        incomplete
+            .iter()
+            .any(|c| c["check"] == "herdr_integration_status")
+    );
+    assert!(
+        incomplete
+            .iter()
+            .any(|c| c["check"] == "live_daemon_status")
+    );
+
+    // Prove STRICT zero writes & zero host/daemon wakes!
+    assert_eq!(
+        home_before,
+        snapshot_tree(&sb.home_dir),
+        "HOME mutated during install --dry-run"
+    );
+    assert_eq!(
+        dotfiles_before,
+        snapshot_tree(&dotfiles),
+        "dotfiles mutated during install --dry-run"
+    );
+    assert!(
+        !sb.mock_state.join("host.log").exists(),
+        "herdr must not be invoked in --dry-run"
+    );
+    assert!(
+        !sb.socket_path.exists(),
+        "daemon socket must not be created in --dry-run"
+    );
+
+    // Now run a real install, then verify `uninstall --dry-run` is ALSO strictly zero-write!
+    let inst_out = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(inst_out.status.code(), Some(0));
+    let _ = fs::remove_file(sb.mock_state.join("host.log"));
+
+    let home_after_install = snapshot_tree(&sb.home_dir);
+    let un_dry = sb
+        .cmd(&["uninstall", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(un_dry.status.code(), Some(0));
+    let un_doc: Value = serde_json::from_slice(&un_dry.stdout).unwrap();
+    assert_eq!(un_doc["ok"], true);
+    assert_eq!(un_doc["data"]["mode"], "uninstall");
+    assert_eq!(un_doc["data"]["dry_run"], true);
+    assert!(
+        un_doc["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "bin:patmat" && i["action"] == "remove")
+    );
+    assert_eq!(
+        home_after_install,
+        snapshot_tree(&sb.home_dir),
+        "HOME mutated during uninstall --dry-run"
+    );
+    assert!(!sb.mock_state.join("host.log").exists());
+}
+
+#[test]
+fn pre_parse_failure_preserves_all_original_files_with_zero_partial_writes() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // Valid CLAUDE.md + valid herdr config + BROKEN codex TOML + BROKEN agy JSON
+    fs::create_dir_all(sb.home_dir.join(".claude")).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".config/herdr")).unwrap();
+
+    fs::write(sb.home_dir.join(".claude/CLAUDE.md"), "# Keep intact\n").unwrap();
+    fs::write(
+        sb.home_dir.join(".config/herdr/config.toml"),
+        "[ui]\ntheme = \"dark\"\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.home_dir.join(".codex/config.toml"),
+        "[mcp_servers.patmat\ncommand = \"unclosed\"\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.home_dir.join(".gemini/antigravity-cli/settings.json"),
+        "{ \"permissions\": { \"allow\": [ ",
+    )
+    .unwrap();
+
+    let before = snapshot_tree(&sb.home_dir);
+
+    let out = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "pre-parse failure must exit 1");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["code"], "install_failed");
+
+    let parse_errors = doc["data"]["parse_errors"].as_array().unwrap();
+    assert_eq!(
+        parse_errors.len(),
+        2,
+        "must report ALL parse errors before mutating anything: {parse_errors:?}"
+    );
+    assert!(parse_errors.iter().any(|e| e["format"] == "toml"));
+    assert!(parse_errors.iter().any(|e| e["format"] == "json"));
+
+    // EVERY file in HOME (both broken AND healthy) must be 100% unchanged!
+    assert_eq!(before, snapshot_tree(&sb.home_dir));
+    assert!(!sb.home_dir.join(".local/bin/patmat").exists());
+    assert!(!sb.home_dir.join(".local/state/patmat").exists());
+}
+
+#[test]
+fn immutable_timestamped_backups_and_symlink_permission_preservation() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    let dotfiles = sb._root.path().join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+
+    let real_agy = dotfiles.join("agy.json");
+    fs::write(
+        &real_agy,
+        "{\n  \"custom_top\": 1,\n  \"permissions\": {\n    \"allow\": [\"command(zsh)\", \"command(alpha)\"],\n    \"deny\": [\"command(patmat)\"]\n  }\n}\n",
+    )
+    .unwrap();
+    fs::set_permissions(&real_agy, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    symlink(
+        &real_agy,
+        sb.home_dir.join(".gemini/antigravity-cli/settings.json"),
+    )
+    .unwrap();
+
+    let real_codex = dotfiles.join("codex.toml");
+    let codex_v1 = "# keep header\nmodel = \"o3\"\n\n[mcp_servers.patmat]\ncommand = \"/old/patmat\"\nargs = [\"mcp\"]\nstartup_timeout_sec = 30\nenv_vars = [\n  \"MY_CUSTOM_VAR\",\n  \"HERDR_ENV\",\n]\n\n[sandbox_workspace_write]\nnetwork_access = false\n";
+    fs::write(&real_codex, codex_v1).unwrap();
+    fs::set_permissions(&real_codex, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    symlink(&real_codex, sb.home_dir.join(".codex/config.toml")).unwrap();
+
+    // Install #1
+    let r1 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "install 1 failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let d1: Value = serde_json::from_slice(&r1.stdout).unwrap();
+    let bdir1 = d1["data"]["backup_dir"].as_str().unwrap().to_string();
+    assert!(Path::new(&bdir1).is_dir());
+
+    // Verify symlinks, modes (0600 & 0640), unrelated keys, comments, and custom env_vars preserved!
+    assert!(
+        fs::symlink_metadata(sb.home_dir.join(".gemini/antigravity-cli/settings.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(sb.home_dir.join(".codex/config.toml"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::metadata(&real_agy).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&real_codex).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let agy_txt = fs::read_to_string(&real_agy).unwrap();
+    assert!(agy_txt.contains("\"custom_top\": 1"));
+    assert!(agy_txt.find("\"custom_top\"").unwrap() < agy_txt.find("\"permissions\"").unwrap());
+    let codex_txt = fs::read_to_string(&real_codex).unwrap();
+    assert!(codex_txt.contains("# keep header"));
+    assert!(codex_txt.contains("MY_CUSTOM_VAR"));
+    assert!(codex_txt.contains("HC_TERMINAL_ID"));
+    assert!(codex_txt.contains("startup_timeout_sec = 30"));
+    assert!(codex_txt.contains("[sandbox_workspace_write]"));
+
+    // Modify codex env_vars to remove HC_SCOPE again and trigger a rapid 2nd install within the same second.
+    let codex_v2 = codex_txt.replace(", \"HC_SCOPE\"", "");
+    fs::write(&real_codex, &codex_v2).unwrap();
+    let r2 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+    let d2: Value = serde_json::from_slice(&r2.stdout).unwrap();
+    let bdir2 = d2["data"]["backup_dir"].as_str().unwrap().to_string();
+
+    // Non-overwritable: backup directories & files are distinct and old backup is intact!
+    assert_ne!(bdir1, bdir2);
+    let bak1_path = d1["data"]["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["label"] == "codex-config.toml")
+        .unwrap()["backup_path"]
+        .as_str()
+        .unwrap();
+    let bak2_path = d2["data"]["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["label"] == "codex-config.toml")
+        .unwrap()["backup_path"]
+        .as_str()
+        .unwrap();
+    assert_ne!(bak1_path, bak2_path);
+    assert_eq!(fs::read_to_string(bak1_path).unwrap(), codex_v1);
+    assert_eq!(fs::read_to_string(bak2_path).unwrap(), codex_v2);
+    assert_eq!(
+        fs::metadata(bak1_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&bdir1).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn multi_step_failure_outputs_and_persists_recovery_manifest() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    fs::create_dir_all(sb.home_dir.join(".claude")).unwrap();
+    fs::write(sb.home_dir.join(".claude/CLAUDE.md"), "# Original Claude\n").unwrap();
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    fs::write(sb.home_dir.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
+
+    // Make ~/.gemini/antigravity-cli read-only (0500) so creating the temp file for settings.json
+    // fails mid-install AFTER ~/.local/bin/patmat, CLAUDE.md, and ~/.codex/config.toml succeeded!
+    let ro_dir = sb.home_dir.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let out = sb.cmd(&["install", "--json"]).output().unwrap();
+    // Restore permissions immediately so TempDir cleanup always succeeds even on assertion failure.
+    let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700));
+
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["code"], "install_failed");
+
+    let rec = &doc["data"]["recovery_manifest"];
+    assert_eq!(rec["mode"], "install");
+    assert_eq!(rec["failed_step"], "permission:agy");
+    let applied = rec["applied_steps"].as_array().unwrap();
+    assert!(applied.iter().any(|s| s["step"] == "bin:patmat"));
+    let claude_step = applied
+        .iter()
+        .find(|s| s["step"] == "pointer:claude")
+        .unwrap();
+    let claude_bak = claude_step["backup_path"].as_str().unwrap();
+    assert_eq!(
+        fs::read_to_string(claude_bak).unwrap(),
+        "# Original Claude\n"
+    );
+    assert!(
+        claude_step["restore_hint"]
+            .as_str()
+            .unwrap()
+            .contains(claude_bak)
+    );
+
+    let saved = rec["saved_manifest_path"].as_str().unwrap();
+    assert!(Path::new(saved).is_file());
+    assert_eq!(
+        fs::metadata(saved).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn ownership_manifest_preserves_preexisting_rules_and_subsequent_user_edits() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // User ALREADY had command(patmat) in settings.json before ever running patmat install!
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    let agy_path = sb.home_dir.join(".gemini/antigravity-cli/settings.json");
+    fs::write(
+        &agy_path,
+        "{\"permissions\":{\"allow\":[\"command(patmat)\",\"command(git)\"]}}\n",
+    )
+    .unwrap();
+
+    let r1 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    // Verify ownership manifest recorded permission:agy as preexisting and pointer:claude as created.
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let entries = manifest["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .find(|e| e["id"] == "permission:agy")
+            .unwrap()["ownership"],
+        "preexisting"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .find(|e| e["id"] == "pointer:claude")
+            .unwrap()["ownership"],
+        "created"
+    );
+
+    // User modifies ## pat&mat in CLAUDE.md and cards mod main.js after install.
+    let claude_md = sb.home_dir.join(".claude/CLAUDE.md");
+    let custom_claude = fs::read_to_string(&claude_md)
+        .unwrap()
+        .replace("post your card", "post your USER-EDITED card");
+    fs::write(&claude_md, &custom_claude).unwrap();
+
+    let mod_main = sb.home_dir.join(".config/herdr-app/mods/patmat/main.js");
+    fs::write(&mod_main, "// user custom cards mod\n").unwrap();
+
+    // Uninstall must preserve:
+    //  - preexisting command(patmat) in settings.json
+    //  - user-edited ## pat&mat in CLAUDE.md
+    //  - user-edited mods/patmat/main.js
+    // while removing unmodified [mcp_servers.patmat], default sidebar, and owned symlinks!
+    let un = sb.cmd(&["uninstall"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+
+    assert_eq!(fs::read_to_string(&claude_md).unwrap(), custom_claude);
+    assert_eq!(
+        fs::read_to_string(&mod_main).unwrap(),
+        "// user custom cards mod\n"
+    );
+    let agy_after: Value = serde_json::from_str(&fs::read_to_string(&agy_path).unwrap()).unwrap();
+    assert_eq!(
+        agy_after["permissions"]["allow"],
+        serde_json::json!(["command(patmat)", "command(git)"])
+    );
+    assert!(!sb.home_dir.join(".local/bin/patmat").exists());
+    assert!(
+        !fs::read_to_string(sb.home_dir.join(".codex/config.toml"))
+            .unwrap()
+            .contains("[mcp_servers.patmat]")
+    );
+    assert!(
+        !fs::read_to_string(sb.home_dir.join(".config/herdr/config.toml"))
+            .unwrap()
+            .contains("[ui.sidebar.agents]")
+    );
+}
+
+#[test]
+fn doctor_locates_sources_versions_conflicts_and_unexpected_degradations() {
+    let sb = InstallSandbox::new();
+    sb.init_git_with_tags();
+    sb.install_mock_tools();
+
+    // Perform a clean install first.
+    let inst = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(inst.status.code(), Some(0));
+
+    // Create a second older checkout (`0.0.8`) to simulate PATH/Skill/MCP source conflicts!
+    let other_repo = sb._root.path().join("other-checkout");
+    fs::create_dir_all(other_repo.join("scripts")).unwrap();
+    fs::write(
+        other_repo.join("SKILL.md"),
+        "---\nname: pat-mat\ndescription: old\n---\n",
+    )
+    .unwrap();
+    write_exec(
+        &other_repo.join("scripts/patmat"),
+        "#!/usr/bin/env bash\nVERSION=0.0.8\nexit 0\n",
+    );
+
+    // 1. PATH duplicate: put older checkout's patmat earlier on PATH.
+    let dup_bin = sb._root.path().join("dup-bin");
+    fs::create_dir_all(&dup_bin).unwrap();
+    symlink(other_repo.join("scripts/patmat"), dup_bin.join("patmat")).unwrap();
+
+    // 2. Skill conflict: point claude's skill symlink to other_repo (0.0.8).
+    let claude_skill = sb.home_dir.join(".claude/skills/pat-mat");
+    fs::remove_file(&claude_skill).unwrap();
+    symlink(&other_repo, &claude_skill).unwrap();
+
+    // 3. Codex MCP source conflict: point command to other_repo/scripts/patmat.
+    let codex_cfg = sb.home_dir.join(".codex/config.toml");
+    let patched_codex = fs::read_to_string(&codex_cfg).unwrap().replace(
+        &*sb.home_dir.join(".local/bin/patmat").to_string_lossy(),
+        &other_repo.join("scripts/patmat").to_string_lossy(),
+    );
+    fs::write(&codex_cfg, patched_codex).unwrap();
+
+    // 4. Herdr sidebar partial degradation: drop $doing while keeping $short and $role.
+    fs::write(
+        sb.home_dir.join(".config/herdr/config.toml"),
+        "[ui.sidebar.agents]\nrows = [[\"state_icon\", \"$short\", \"$role\"]]\n",
+    )
+    .unwrap();
+
+    // 5. Cards mod unexpected degradation: corrupt mod.json to invalid JSON.
+    fs::write(
+        sb.home_dir.join(".config/herdr-app/mods/patmat/mod.json"),
+        "{ invalid json",
+    )
+    .unwrap();
+
+    let out = sb
+        .cmd(&["doctor", "--no-start", "--json"])
+        .env("PATH", format!("{}:{}", dup_bin.display(), sb.base_path()))
+        .env("PATMAT_REF", "v0.2.0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = doc["data"]["checks"].as_array().unwrap();
+
+    let find = |comp: &str| -> &Value {
+        checks
+            .iter()
+            .find(|c| c["layer"] == "install" && c["component"] == comp)
+            .unwrap_or_else(|| panic!("missing install/{comp} in {checks:?}"))
+    };
+
+    // PATH locates both copies, actual source & version (0.0.8)
+    let path_chk = find("path");
+    assert_eq!(path_chk["status"], "warn");
+    assert_eq!(path_chk["code"], "duplicate_install");
+    assert_eq!(path_chk["version"], "0.0.8");
+    assert!(
+        path_chk["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("other-checkout/scripts/patmat")
+    );
+    assert!(path_chk["message"].as_str().unwrap().contains("0.0.8"));
+    assert!(path_chk["message"].as_str().unwrap().contains("0.1.0"));
+
+    // Skill locates actual conflicting source & version (0.0.8)
+    let skill_chk = find("skill_claude");
+    assert_eq!(skill_chk["status"], "warn");
+    assert_eq!(skill_chk["code"], "skill_source_conflict");
+    assert_eq!(skill_chk["version"], "0.0.8");
+    assert!(
+        skill_chk["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("other-checkout")
+    );
+
+    // MCP locates conflicting source & version (0.0.8)
+    let mcp_chk = find("mcp_codex");
+    assert_eq!(mcp_chk["status"], "warn");
+    assert_eq!(mcp_chk["code"], "mcp_source_conflict");
+    assert_eq!(mcp_chk["version"], "0.0.8");
+    assert!(
+        mcp_chk["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("other-checkout/scripts/patmat")
+    );
+
+    // Herdr sidebar reports partial token degradation ($doing missing)
+    let sb_chk = find("herdr_sidebar");
+    assert_eq!(sb_chk["status"], "fail");
+    assert_eq!(sb_chk["code"], "sidebar_degraded");
+    assert_eq!(sb_chk["reason"], "missing_card_tokens");
+    assert!(sb_chk["message"].as_str().unwrap().contains("$doing"));
+
+    // Cards mod reports invalid JSON degradation
+    let mod_chk = find("cards_mod");
+    assert_eq!(mod_chk["status"], "fail");
+    assert_eq!(mod_chk["code"], "cards_mod_degraded");
+    assert_eq!(mod_chk["reason"], "invalid_mod_json");
+
+    // Ownership manifest reports PATMAT_REF mismatch
+    let man_chk = find("install_manifest");
+    assert_eq!(man_chk["status"], "warn");
+    assert_eq!(man_chk["code"], "ref_mismatch");
+
+    // Verify passive --no-start never woke the daemon
+    assert!(!sb.socket_path.exists());
+}

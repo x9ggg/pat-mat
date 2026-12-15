@@ -69,7 +69,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, manage, daemon, doctor, selftest, mcp, version)",
+            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -89,6 +89,8 @@ pub fn run(args: &[String]) -> i32 {
         "daemon" => run_daemon(&args[1..]),
         "doctor" => run_doctor_cli(&args[1..]),
         "selftest" => crate::selftest::run_selftest_cli(&args[1..]),
+        "install" => crate::install::run_install_cli(&args[1..]),
+        "uninstall" => crate::install::run_uninstall_cli(&args[1..]),
         "dsh-bridge" => crate::daemon::dsh::run_dsh_bridge_cli(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
         "version" | "-v" | "-V" | "--version" => {
