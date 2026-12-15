@@ -547,6 +547,10 @@ fn handle_connection(state: Arc<DaemonState>, stream: UnixStream, daemon_log: &s
         build_revision: Some(BUILD_REVISION.to_string()),
         daemon_executable,
         daemon_binary_sha256,
+        capabilities: patmat_proto::DAEMON_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
     };
     let ok_hello = RpcResponse::ok(
         hello_req.id,

@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "description": "Offline sanitized terminal screen samples for Phase 2 #26 tri-state input box, dim placeholder, blocking dialog, and unrecognizable screen regression tests.",
+  "cases": [
+    {
+      "name": "codex_empty_dim_placeholder",
+      "file": "codex_empty_dim_placeholder.ansi",
+      "input_state": "empty",
+      "prompt_kind": "none",
+      "has_placeholder": true,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": true
+    },
+    {
+      "name": "claude_empty_dim_placeholder",
+      "file": "claude_empty_dim_placeholder.ansi",
+      "input_state": "empty",
+      "prompt_kind": "none",
+      "has_placeholder": true,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": true
+    },
+    {
+      "name": "box_empty_dim_placeholder",
+      "file": "box_empty_dim_placeholder.ansi",
+      "input_state": "empty",
+      "prompt_kind": "none",
+      "has_placeholder": true,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": true
+    },
+    {
+      "name": "codex_empty_blank",
+      "file": "codex_empty_blank.ansi",
+      "input_state": "empty",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": true
+    },
+    {
+      "name": "codex_nonempty_cjk_multiline_draft",
+      "file": "codex_nonempty_cjk_multiline_draft.ansi",
+      "input_state": "nonempty",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": true,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "claude_nonempty_draft_with_dim_ghost",
+      "file": "claude_nonempty_draft_with_dim_ghost.ansi",
+      "input_state": "nonempty",
+      "prompt_kind": "none",
+      "has_placeholder": true,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "box_nonempty_cjk_multiline_draft",
+      "file": "box_nonempty_cjk_multiline_draft.ansi",
+      "input_state": "nonempty",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": true,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "dialog_approval_selector",
+      "file": "dialog_approval_selector.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "approval",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "dialog_directory_trust",
+      "file": "dialog_directory_trust.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "directory_trust",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "dialog_login_prompt",
+      "file": "dialog_login_prompt.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "login",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "dialog_hook_blocked",
+      "file": "dialog_hook_blocked.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "hook",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "dialog_codex_update",
+      "file": "dialog_codex_update.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "update",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "dialog_choice_menu",
+      "file": "dialog_choice_menu.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "choice",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "working_active_interrupt_hint",
+      "file": "working_active_interrupt_hint.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "none",
+      "has_placeholder": true,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "unrecognizable_empty",
+      "file": "unrecognizable_empty.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": false,
+      "safe_to_submit": false
+    },
+    {
+      "name": "unrecognizable_streaming_log",
+      "file": "unrecognizable_streaming_log.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": false,
+      "safe_to_submit": false
+    },
+    {
+      "name": "unrecognizable_garbled_control",
+      "file": "unrecognizable_garbled_control.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": false,
+      "safe_to_submit": false
+    },
+    {
+      "name": "unrecognizable_banner_only",
+      "file": "unrecognizable_banner_only.ansi",
+      "input_state": "unknown",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": false,
+      "safe_to_submit": false
+    }
+  ]
+}

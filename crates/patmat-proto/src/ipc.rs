@@ -235,12 +235,42 @@ pub fn parse_request(frame: &[u8]) -> Result<RpcRequest, RpcResponse> {
     Ok(req)
 }
 
+/// Feature capability identifiers advertised by the daemon in `HelloResult.capabilities`
+/// (Phase 2 #26). Clients MUST check required capabilities before sending new fields or relying
+/// on new daemon behavior, and MUST fail closed with `ErrorCode::DaemonCapabilityUnsupported`
+/// instead of silently dropping unsupported fields.
+pub mod capability {
+    /// `PatmatError` carries structured `recovery` and `retry_safe` fields.
+    pub const STRUCTURED_ERROR_RECOVERY: &str = "error.recovery.v1";
+    /// `herdr` and `hc` share unified error classification, status normalization, and zero-persistence.
+    pub const HOST_ERROR_PARITY: &str = "host.error_parity.v1";
+    /// Host adapters expose non-persisted screen input-state classification and interrupt primitives.
+    pub const HOST_SCREEN_INPUT_STATE: &str = "host.input_state.v1";
+    /// CLI `result` and `--wait` commands support `--body-only` with strict stdout/stderr separation.
+    pub const RESULT_BODY_ONLY: &str = "result.body_only.v1";
+    /// Reserved capability for Phase 2 `#27` (`spawn` with initial prompt & `initial_ask_id`).
+    /// Not advertised until `#27` lands; clients requiring `spawn --wait` fail closed until then.
+    pub const SPAWN_INITIAL_PROMPT: &str = "spawn.initial_prompt.v1";
+}
+
+/// Capabilities actively supported and advertised by this daemon build.
+pub const DAEMON_CAPABILITIES: &[&str] = &[
+    capability::STRUCTURED_ERROR_RECOVERY,
+    capability::HOST_ERROR_PARITY,
+    capability::HOST_SCREEN_INPUT_STATE,
+    capability::RESULT_BODY_ONLY,
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelloParams {
     pub proto: u32,
     pub client_version: String,
     pub client_kind: ClientKind,
+    /// Optional client capability list. Omitted on the wire when empty so legacy Phase 1
+    /// daemons (`deny_unknown_fields`) accept the handshake in a single round-trip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -257,6 +287,42 @@ pub struct HelloResult {
     pub daemon_executable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_binary_sha256: Option<String>,
+    /// Capabilities advertised by the daemon. Defaults to empty when talking to a legacy
+    /// Phase 1 daemon that does not emit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl HelloResult {
+    /// Returns true if the daemon advertised the given capability token during `hello`.
+    pub fn supports(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
+
+    /// Fail closed with `DaemonCapabilityUnsupported` (exit 12) if the daemon does not advertise
+    /// `cap`, preventing clients from silently dropping unsupported new fields on older daemons.
+    pub fn require_capability(&self, cap: &str, feature: &str) -> Result<(), PatmatError> {
+        if self.supports(cap) {
+            return Ok(());
+        }
+        Err(PatmatError::new(
+            ErrorCode::DaemonCapabilityUnsupported,
+            format!(
+                "The running patmat daemon (v{}) does not support {feature} (missing capability '{cap}').",
+                self.daemon_version
+            ),
+        )
+        .with_stage("ipc")
+        .normalized())
+    }
+
+    /// Fail closed if any capability in `caps` is missing from the daemon's `hello` handshake.
+    pub fn require_all(&self, caps: &[&str], feature: &str) -> Result<(), PatmatError> {
+        for cap in caps {
+            self.require_capability(cap, feature)?;
+        }
+        Ok(())
+    }
 }
 
 /// Parameters of every ordinary collaboration request: optional mutation `operation_id`, the caller's
@@ -594,6 +660,8 @@ pub struct DaemonStatusResult {
     pub active_connections: usize,
     #[serde(default)]
     pub active_waiters: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// Arguments for the `spawn` RPC method (rulings Q24, Q25).
@@ -638,6 +706,9 @@ pub struct SpawnResult {
     pub cwd: String,
     pub readiness: SpawnReadiness,
     pub message: String,
+    /// Optional initial ask ID when the daemon supports `spawn.initial_prompt.v1` (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask_id: Option<String>,
 }
 
 /// Arguments for the `dismiss` RPC method (rulings Q24).
@@ -1046,6 +1117,15 @@ mod tests {
         assert_eq!(legacy.build_revision, None);
         assert_eq!(legacy.daemon_executable, None);
         assert_eq!(legacy.daemon_binary_sha256, None);
+        assert!(legacy.capabilities.is_empty());
+        assert!(!legacy.supports(capability::STRUCTURED_ERROR_RECOVERY));
+        let cap_err = legacy
+            .require_capability(capability::SPAWN_INITIAL_PROMPT, "spawn --wait")
+            .unwrap_err();
+        assert_eq!(cap_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(cap_err.exit_code, 12);
+        assert_eq!(cap_err.recovery, patmat_core::ErrorRecovery::NeedsUser);
+        assert!(!cap_err.retry_safe);
 
         let populated = HelloResult {
             proto: 1,
@@ -1057,9 +1137,39 @@ mod tests {
             build_revision: Some("abc1234".into()),
             daemon_executable: Some("/usr/local/bin/patmat-rs".into()),
             daemon_binary_sha256: Some("deadbeef".into()),
+            capabilities: DAEMON_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         };
+        assert!(populated.supports(capability::STRUCTURED_ERROR_RECOVERY));
+        assert!(populated.supports(capability::HOST_ERROR_PARITY));
+        assert!(!populated.supports(capability::SPAWN_INITIAL_PROMPT));
         let encoded = serde_json::to_string(&populated).unwrap();
         let roundtrip: HelloResult = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtrip, populated);
+
+        // Wire compatibility: empty HelloParams.capabilities MUST be omitted so legacy Phase 1
+        // daemons (with `deny_unknown_fields`) accept the handshake cleanly.
+        let legacy_wire_params = HelloParams {
+            proto: PROTO_VERSION,
+            client_version: "0.1.0".into(),
+            client_kind: ClientKind::Cli,
+            capabilities: Vec::new(),
+        };
+        let encoded_params = serde_json::to_value(&legacy_wire_params).unwrap();
+        assert!(
+            encoded_params.get("capabilities").is_none(),
+            "empty capabilities must be omitted on the wire for legacy daemon compatibility"
+        );
+        // New daemons also accept explicit capabilities while still rejecting unknown fields.
+        let with_caps: HelloParams = serde_json::from_str(
+            r#"{"proto":1,"client_version":"0.2.0","client_kind":"cli","capabilities":["error.recovery.v1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_caps.capabilities,
+            vec!["error.recovery.v1".to_string()]
+        );
     }
 }

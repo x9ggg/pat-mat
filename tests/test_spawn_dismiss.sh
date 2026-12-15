@@ -253,15 +253,19 @@ test_hc_native_parent_mismatch_and_readiness_states() {
     HERDR_ENV=0 HC_TERMINAL_ID=t1 "$PATMAT" spawn kimi --cwd /tmp --full-name silent-child)
   assert_contains "$out" "It reports no status, so check with hc read"
 
-  # 4. Exited right after starting -> target_gone (exit 6)
+  # 4. Exited right after starting -> target_gone (exit 6), strictly zero screen persistence (#26)
+  local canary="PM_CANARY_HC_EXIT_SECRET_904"
   printf 'gone\n' >"$MOCK_STATE/spawn_state"
-  printf 'fatal: missing auth\n' >"$MOCK_STATE/screen"
+  printf 'fatal: missing auth %s\n' "$canary" >"$MOCK_STATE/screen"
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
     HERDR_ENV=0 HC_TERMINAL_ID=t1 "$PATMAT" spawn claude --cwd /tmp --full-name gone-child 2>&1) || rc=$?
   assert_eq 6 "$rc" "child exited immediately must return target_gone (exit 6)"
   assert_contains "$out" "exited right after starting"
-  assert_contains "$out" "fatal: missing auth"
+  assert_not_contains "$out" "$canary" "screen excerpt must never leak into error output"
+  if grep -r -a -F -q "$canary" "$MOCK_HOME/.local/state/patmat" 2>/dev/null; then
+    fail "screen canary leaked to persisted patmat state/sqlite/logs"
+  fi
 }
 
 test_mcp_spawn_dismiss_structured_content_and_codex_thread_switch() {

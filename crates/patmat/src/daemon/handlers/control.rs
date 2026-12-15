@@ -26,6 +26,10 @@ pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
         test_mode: state.paths.test_mode,
         active_connections: state.active_connections.load(Ordering::SeqCst),
         active_waiters: state.active_waiters.load(Ordering::SeqCst),
+        capabilities: patmat_proto::DAEMON_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
     };
     serde_json::to_value(res)
         .map_err(|e| RpcError::new(patmat_proto::rpc_code::INTERNAL_ERROR, e.to_string()))

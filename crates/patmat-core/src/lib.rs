@@ -8,12 +8,16 @@ pub mod doctor;
 pub mod envelope;
 pub mod error;
 pub mod evidence;
+pub mod host;
 pub mod identity;
 pub mod ids;
 pub mod roster;
+pub mod screen;
 pub mod spawn;
 
-pub use error::{DeliveryCertainty, ErrorCode, PatmatError};
+pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
+pub use host::HostCapabilities;
+pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

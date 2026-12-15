@@ -40,7 +40,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use crate::cli::{durable_ask_lookup_args, enrich_wait_error_for_known_ask};
+use crate::cli::{
+    ResultOutputMode, durable_ask_lookup_args, emit_cli_get_result,
+    enrich_wait_error_for_known_ask, want_json_flag,
+};
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::paths::{RuntimePaths, ensure_private_dir};
 use crate::sys::random_16;
@@ -2817,8 +2820,9 @@ fn run_manage_who(args: &[String]) -> i32 {
 }
 
 fn run_manage_ask(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut body_only = false;
     let mut subject: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
     let mut target: Option<String> = None;
@@ -2828,6 +2832,10 @@ fn run_manage_ask(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--body-only" => {
+                body_only = true;
                 i += 1;
             }
             "-s" | "--subject" => {
@@ -2867,7 +2875,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
                 if target.is_some() {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+                        "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
                     );
                     print_manage_err(&err, want_json_hint);
                     return err.exit_code;
@@ -2878,28 +2886,46 @@ fn run_manage_ask(args: &[String]) -> i32 {
         }
     }
 
+    let mode = match ResultOutputMode::from_flags(as_json, body_only) {
+        Ok(m) => m,
+        Err(err) => {
+            print_manage_err(&err, false);
+            return err.exit_code;
+        }
+    };
+    let wait_secs = wait_seconds.unwrap_or(0);
+    if mode.is_body_only() && wait_secs == 0 {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "manage ask: --body-only requires --wait SECONDS (with SECONDS > 0)",
+        )
+        .with_stage("input");
+        print_manage_err(&err, false);
+        return err.exit_code;
+    }
+
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+            "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
         );
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     };
     if let Err(err) = parse_management_target(&to) {
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     }
 
     let body = match read_manage_stdin_body() {
         Ok(b) => b,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     if let Err(err) = normalize_body(&body) {
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     }
 
@@ -2908,14 +2934,14 @@ fn run_manage_ask(args: &[String]) -> i32 {
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
         Ok(c) => c,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -2928,13 +2954,13 @@ fn run_manage_ask(args: &[String]) -> i32 {
     ) {
         Ok(r) => r,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let Some(grant_id) = auth_res.grant_id else {
         let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     };
 
@@ -2957,7 +2983,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
             // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
             // query the durable `RequestRecord` read-only on the same authorized connection/grant
             // (never fabricating `"data"` pre-persist and never resending `ask`).
-            let durable_record = if as_json {
+            let durable_record = if mode.is_json() {
                 durable_ask_lookup_args(&err).and_then(|lookup_args| {
                     let get_params = ManageGetResultParams {
                         auth: ManagementAuth::Cli {
@@ -2982,15 +3008,14 @@ fn run_manage_ask(args: &[String]) -> i32 {
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 eprintln!("{}", err.cli_text());
             } else {
-                print_manage_err(&err, as_json);
+                print_manage_err(&err, mode.is_json());
             }
             return err.exit_code;
         }
     };
 
-    let wait_secs = wait_seconds.unwrap_or(0);
     if wait_secs == 0 {
-        if as_json {
+        if mode.is_json() {
             let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
@@ -2999,10 +3024,11 @@ fn run_manage_ask(args: &[String]) -> i32 {
         return 0;
     }
 
-    // Q16 L1523 & Q21 L1941: Print admitted ask ID before blocking; reuse the same operation
-    // authorization on the same IPC connection for this ask's bounded wait.
+    // Q16 L1523, Q21 L1941 & Phase 2 #26: Print admitted ask ID before blocking in text mode;
+    // keep stdout clean on `--json` and `--body-only`. Reuse the same operation authorization on
+    // the same IPC connection for this ask's bounded wait.
     let ask_id = ask_res.record.id.clone();
-    if !as_json {
+    if mode == ResultOutputMode::Text {
         println!("{}", format_manage_ask_line(&ask_res));
         let _ = std::io::stdout().flush();
     }
@@ -3023,10 +3049,10 @@ fn run_manage_ask(args: &[String]) -> i32 {
         None,
         manage_interrupted,
     ) {
-        CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
         CancellableCall::Err(err) => {
             let err = enrich_wait_error_for_known_ask(err, &ask_res.record);
-            if as_json {
+            if mode.is_json() {
                 let doc = json!({ "ok": false, "data": ask_res.record, "error": err });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 eprintln!("{}", err.cli_text());
@@ -3045,8 +3071,9 @@ fn run_manage_ask(args: &[String]) -> i32 {
 }
 
 fn run_manage_result(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut body_only = false;
     let mut id: Option<String> = None;
     let mut operation_id: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
@@ -3056,6 +3083,10 @@ fn run_manage_result(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--body-only" => {
+                body_only = true;
                 i += 1;
             }
             "--operation" => {
@@ -3106,10 +3137,18 @@ fn run_manage_result(args: &[String]) -> i32 {
         }
     }
 
+    let mode = match ResultOutputMode::from_flags(as_json, body_only) {
+        Ok(m) => m,
+        Err(err) => {
+            print_manage_err(&err, false);
+            return err.exit_code;
+        }
+    };
+
     let summary = match (id.as_deref(), operation_id.as_deref()) {
         (Some(req_id), None) => {
             if let Err(err) = validate_opaque_id(req_id) {
-                print_manage_err(&err, as_json);
+                print_manage_err(&err, mode.is_json());
                 return err.exit_code;
             }
             req_id.to_string()
@@ -3120,7 +3159,7 @@ fn run_manage_result(args: &[String]) -> i32 {
                     ErrorCode::InvalidArgument,
                     format!("invalid operation_id: {op_id}"),
                 );
-                print_manage_err(&err, as_json);
+                print_manage_err(&err, mode.is_json());
                 return err.exit_code;
             }
             op_id.to_string()
@@ -3130,15 +3169,15 @@ fn run_manage_result(args: &[String]) -> i32 {
                 ErrorCode::Usage,
                 "manage result: specify either <id> or --operation <operation_id>, not both",
             );
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
         (None, None) => {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat manage result <id> [--wait SECONDS] [--json] (or: --operation <operation_id>)",
+                "usage: patmat manage result <id> [--wait SECONDS] [--body-only | --json] (or: --operation <operation_id>)",
             );
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -3152,14 +3191,14 @@ fn run_manage_result(args: &[String]) -> i32 {
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
         Ok(c) => c,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -3171,13 +3210,13 @@ fn run_manage_result(args: &[String]) -> i32 {
     ) {
         Ok(r) => r,
         Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
     let Some(grant_id) = auth_res.grant_id else {
         let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, as_json);
+        print_manage_err(&err, mode.is_json());
         return err.exit_code;
     };
 
@@ -3200,9 +3239,9 @@ fn run_manage_result(args: &[String]) -> i32 {
         None,
         manage_interrupted,
     ) {
-        CancellableCall::Ok(res) => emit_cli_manage_get_result(&res, as_json),
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
         CancellableCall::Err(err) => {
-            print_manage_err(&err, as_json);
+            print_manage_err(&err, mode.is_json());
             err.exit_code
         }
         CancellableCall::Cancelled => {
@@ -3215,7 +3254,7 @@ fn run_manage_result(args: &[String]) -> i32 {
 }
 
 fn run_manage_pair(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut client_id: Option<String> = None;
     let mut app_path: Option<String> = None;
@@ -3429,7 +3468,7 @@ fn run_manage_connections(args: &[String]) -> i32 {
 }
 
 fn run_manage_revoke(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut client_id: Option<String> = None;
     for a in args {
@@ -3633,31 +3672,6 @@ fn attach_uncertain_manage_op(err: PatmatError, op_id: &str) -> PatmatError {
         ));
     }
     err
-}
-
-fn emit_cli_manage_get_result(res: &GetResultResult, as_json: bool) -> i32 {
-    match &res.error {
-        None => {
-            if as_json {
-                let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.record.render_text());
-            }
-            0
-        }
-        Some(err) => {
-            let err = err.clone().normalized();
-            if as_json {
-                let doc = json!({ "ok": false, "data": res.record, "error": err });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.record.render_text());
-            }
-            eprintln!("{}", err.cli_text());
-            err.exit_code
-        }
-    }
 }
 
 fn print_manage_err(err: &PatmatError, as_json: bool) {

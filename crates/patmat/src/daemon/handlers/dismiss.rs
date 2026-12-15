@@ -820,7 +820,7 @@ fn finish_dismiss_op_err(
     op_state: &str,
     mut err: PatmatError,
 ) -> RpcError {
-    let err_json = serde_json::to_string(&err).ok();
+    let err_json = Some(err.to_persisted_json().to_string());
     let finish_res = {
         let mut store = state.store();
         store.finish_operation(

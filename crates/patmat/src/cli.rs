@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use patmat_core::VERSION;
-use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
 use patmat_core::roster::render_who_lines;
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
     GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, ReplyArgs, ReplyResult,
-    RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult,
+    RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -38,8 +38,52 @@ const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
 const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
 
-fn want_json_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--json")
+pub(crate) fn want_json_flag(args: &[String]) -> bool {
+    let mut has_json = false;
+    let mut has_body_only = false;
+    for arg in args.iter().take_while(|a| a.as_str() != "--") {
+        if arg == "--json" {
+            has_json = true;
+        } else if arg == "--body-only" {
+            has_body_only = true;
+        }
+    }
+    has_json && !has_body_only
+}
+
+/// Output mode for `result` and `--wait`-bearing `ask`/`spawn` commands (Phase 2 #26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResultOutputMode {
+    Text,
+    Json,
+    BodyOnly,
+}
+
+impl ResultOutputMode {
+    pub(crate) fn from_flags(as_json: bool, body_only: bool) -> Result<Self, PatmatError> {
+        if as_json && body_only {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                "--body-only cannot be combined with --json",
+            )
+            .with_stage("input"));
+        }
+        Ok(if as_json {
+            Self::Json
+        } else if body_only {
+            Self::BodyOnly
+        } else {
+            Self::Text
+        })
+    }
+
+    pub(crate) fn is_json(self) -> bool {
+        self == Self::Json
+    }
+
+    pub(crate) fn is_body_only(self) -> bool {
+        self == Self::BodyOnly
+    }
 }
 
 static CLI_INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -295,18 +339,18 @@ pub(crate) fn call_dismiss(
         })
 }
 
-fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, bool), PatmatError> {
+fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode), PatmatError> {
     if args.is_empty() {
         return Err(PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]",
+            "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]",
         ));
     }
     let kind = args[0].clone();
     if kind.is_empty() || kind.starts_with('-') {
         return Err(PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]",
+            "usage: patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]",
         ));
     }
     let mut spec = SpawnArgs {
@@ -314,6 +358,8 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, bool), PatmatError> {
         ..SpawnArgs::default()
     };
     let mut as_json = false;
+    let mut body_only = false;
+    let mut wait_seconds: Option<u64> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -338,8 +384,24 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, bool), PatmatError> {
                 spec.role = Some(val);
                 i += 2;
             }
+            "--wait" | "--timeout" => {
+                let flag = args[i].as_str();
+                let val = need_nonempty_val(flag, args.get(i + 1))?;
+                if wait_seconds.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --wait/--timeout option",
+                    ));
+                }
+                wait_seconds = Some(parse_wait_seconds_str(flag, &val)?);
+                i += 2;
+            }
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--body-only" => {
+                body_only = true;
                 i += 1;
             }
             "--" => {
@@ -354,7 +416,16 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, bool), PatmatError> {
             }
         }
     }
-    Ok((spec, as_json))
+    let mode = ResultOutputMode::from_flags(as_json, body_only)?;
+    let wait_secs = wait_seconds.unwrap_or(0);
+    if mode.is_body_only() && wait_secs == 0 {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "spawn: --body-only requires --wait SECONDS (with SECONDS > 0)",
+        )
+        .with_stage("input"));
+    }
+    Ok((spec, wait_secs, mode))
 }
 
 fn need_nonempty_val(flag: &str, val: Option<&String>) -> Result<String, PatmatError> {
@@ -369,31 +440,156 @@ fn need_nonempty_val(flag: &str, val: Option<&String>) -> Result<String, PatmatE
 
 fn run_spawn(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
-    let (spec, as_json) = match parse_cli_spawn(args) {
+    let (spec, wait_secs, mode) = match parse_cli_spawn(args) {
         Ok(v) => v,
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
         }
     };
-    match call_spawn(ClientKind::Cli, None, spec) {
-        Ok(res) => {
-            if as_json {
-                let doc = json!({ "ok": true, "data": res, "warnings": [] });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.message);
+    if wait_secs == 0 {
+        return match call_spawn(ClientKind::Cli, None, spec) {
+            Ok(res) => {
+                if mode.is_json() {
+                    let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                }
+                0
             }
-            0
-        }
+            Err(err) => {
+                print_daemon_err(&err, mode.is_json());
+                err.exit_code
+            }
+        };
+    }
+
+    // `spawn --wait` depends on daemon capability `spawn.initial_prompt.v1` (#27).
+    // Fail closed BEFORE issuing `spawn` so older daemons never silently drop `--wait` /
+    // `--body-only` or create an orphaned sub-agent.
+    let claims = match collect_caller_claims(None) {
+        Ok(c) => c,
         Err(err) => {
-            let err = err.normalized();
-            if as_json {
-                let doc = json!({ "ok": false, "error": err });
-                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+            print_daemon_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_daemon_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_daemon_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+    if let Err(err) = client.require_capability(capability::SPAWN_INITIAL_PROMPT, "spawn --wait") {
+        print_daemon_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims.clone(),
+        args: spec,
+    };
+    let res: SpawnResult = match client
+        .call_with_timeout("spawn", &params, SPAWN_IPC_TIMEOUT)
+        .map_err(|err| {
+            if err.code == ErrorCode::IpcError {
+                PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!(
+                        "Lost connection to patmat daemon during spawn (operation_id={op_id}): {}",
+                        err.message
+                    ),
+                )
+                .with_stage("ipc")
+                .with_operation_id(&op_id)
+                .with_next_step(
+                    "Run patmat who to check whether the sub-agent was started before retrying.",
+                )
+            } else {
+                err
             }
-            eprintln!("{}", err.cli_text());
+        }) {
+        Ok(r) => r,
+        Err(err) => {
+            print_daemon_err(&err, mode.is_json());
+            return err.exit_code;
+        }
+    };
+
+    let Some(ask_id) = res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
+        let err = PatmatError::new(
+            ErrorCode::NoReply,
+            format!(
+                "Spawned {}, but the daemon returned no initial request ID to wait on.",
+                res.full_name
+            ),
+        )
+        .with_stage("spawn")
+        .with_host(res.host.as_str())
+        .with_target(&res.pane_id)
+        .with_operation_id(&res.operation_id)
+        .with_recovery(ErrorRecovery::Terminal)
+        .with_retry_safe(false)
+        .with_next_step("Use patmat ask --wait to send a question and wait for a reply.");
+        print_daemon_err(&err, mode.is_json());
+        return err.exit_code;
+    };
+
+    if mode == ResultOutputMode::Text {
+        println!("{}", res.message);
+        let _ = std::io::stdout().flush();
+    }
+    install_cli_wait_sigint();
+    let get_params = OrdinaryParams {
+        operation_id: None,
+        caller: claims,
+        args: GetResultArgs {
+            id: Some(ask_id.clone()),
+            operation_id: None,
+            wait_seconds: wait_secs,
+        },
+    };
+    let timeout = Duration::from_secs(wait_secs.saturating_add(RESULT_IPC_HEADROOM_SECS));
+    match client.call_cancellable::<_, GetResultResult>(
+        "get_result",
+        &get_params,
+        timeout,
+        None,
+        cli_interrupted,
+    ) {
+        CancellableCall::Ok(get_res) => emit_cli_get_result(&get_res, mode),
+        CancellableCall::Err(mut err) => {
+            if err.request_id().is_none() {
+                err = err.with_request_id(&ask_id);
+            }
+            if err.operation_id().is_none() {
+                err = err.with_operation_id(&res.operation_id);
+            }
+            if err.host.is_none() {
+                err = err.with_host(res.host.as_str());
+            }
+            if err.target.is_none() {
+                err = err.with_target(&res.pane_id);
+            }
+            print_daemon_err(&err, mode.is_json());
             err.exit_code
+        }
+        CancellableCall::Cancelled => {
+            eprintln!(
+                "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat result {ask_id}` later to check."
+            );
+            130
         }
     }
 }
@@ -696,6 +892,7 @@ fn read_cli_stdin_body(cmd: &str) -> Result<String, PatmatError> {
 fn run_ask(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
+    let mut body_only = false;
     let mut target: Option<String> = None;
     let mut subject: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
@@ -704,6 +901,10 @@ fn run_ask(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--body-only" => {
+                body_only = true;
                 i += 1;
             }
             "-s" | "--subject" => {
@@ -755,7 +956,7 @@ fn run_ask(args: &[String]) -> i32 {
                 if target.is_some() {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+                        "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
                     );
                     print_daemon_err(&err, want_json);
                     return err.exit_code;
@@ -765,24 +966,40 @@ fn run_ask(args: &[String]) -> i32 {
             }
         }
     }
+    let mode = match ResultOutputMode::from_flags(as_json, body_only) {
+        Ok(m) => m,
+        Err(err) => {
+            print_daemon_err(&err, false);
+            return err.exit_code;
+        }
+    };
+    let wait_secs = wait_seconds.unwrap_or(0);
+    if mode.is_body_only() && wait_secs == 0 {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "ask: --body-only requires --wait SECONDS (with SECONDS > 0)",
+        )
+        .with_stage("input");
+        print_daemon_err(&err, false);
+        return err.exit_code;
+    }
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--json] <<'EOF' ...",
+            "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
         );
-        print_daemon_err(&err, want_json);
+        print_daemon_err(&err, mode.is_json());
         return err.exit_code;
     };
 
     let body = match read_cli_stdin_body("ask") {
         Ok(b) => b,
         Err(err) => {
-            print_daemon_err(&err, as_json);
+            print_daemon_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
 
-    let wait_secs = wait_seconds.unwrap_or(0);
     let ask_res = match call_ask(ClientKind::Cli, None, AskArgs { to, subject, body }) {
         Ok(res) => res,
         Err(err) => {
@@ -790,7 +1007,7 @@ fn run_ask(args: &[String]) -> i32 {
             // MF-19a / F9 / Q20 L1862: When an ask was admitted and delivery ended in exit 6
             // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
             // include the durable `RequestRecord` in `"data"` on `--json`.
-            let durable_record = if as_json {
+            let durable_record = if mode.is_json() {
                 lookup_durable_ask_record(ClientKind::Cli, None, &err, None)
             } else {
                 None
@@ -800,14 +1017,14 @@ fn run_ask(args: &[String]) -> i32 {
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 eprintln!("{}", err.cli_text());
             } else {
-                print_daemon_err(&err, as_json);
+                print_daemon_err(&err, mode.is_json());
             }
             return err.exit_code;
         }
     };
 
     if wait_secs == 0 {
-        if as_json {
+        if mode.is_json() {
             let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
@@ -816,10 +1033,12 @@ fn run_ask(args: &[String]) -> i32 {
         return 0;
     }
 
-    // Q16 L1523: In text mode, print the admitted ask ID before blocking; in JSON mode, emit one
-    // final JSON document at the end. On Ctrl-C, print the known ask ID to stderr and exit 130.
+    // Q16 L1523 & Phase 2 #26: In text mode, print the admitted ask ID before blocking;
+    // in `--json` and `--body-only` modes, keep stdout clean until final output (pure body
+    // only on `--body-only`, never printing admission ID). On Ctrl-C, print the known ask ID
+    // to stderr and exit 130.
     let ask_id = ask_res.record.id.clone();
-    if !as_json {
+    if mode == ResultOutputMode::Text {
         println!("{}", ask_res.cli_line());
         let _ = std::io::stdout().flush();
     }
@@ -835,10 +1054,10 @@ fn run_ask(args: &[String]) -> i32 {
         None,
         cli_interrupted,
     ) {
-        CancellableCall::Ok(res) => emit_cli_get_result(&res, as_json),
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
         CancellableCall::Err(err) => {
             let err = enrich_wait_error_for_known_ask(err, &ask_res.record);
-            if as_json {
+            if mode.is_json() {
                 let doc = json!({ "ok": false, "data": ask_res.record, "error": err });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 eprintln!("{}", err.cli_text());
@@ -856,8 +1075,9 @@ fn run_ask(args: &[String]) -> i32 {
     }
 }
 
-fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, bool), PatmatError> {
+fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode), PatmatError> {
     let mut as_json = false;
+    let mut body_only = false;
     let mut id: Option<String> = None;
     let mut operation_id: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
@@ -866,6 +1086,10 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, bool), PatmatErro
         match args[i].as_str() {
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--body-only" => {
+                body_only = true;
                 i += 1;
             }
             "--operation" => {
@@ -920,6 +1144,8 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, bool), PatmatErro
         }
     }
 
+    let mode = ResultOutputMode::from_flags(as_json, body_only)?;
+
     match (id.as_deref(), operation_id.as_deref()) {
         (Some(req_id), None) => {
             validate_opaque_id(req_id)?;
@@ -942,7 +1168,7 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, bool), PatmatErro
         (None, None) => {
             return Err(PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat result <id> [--wait SECONDS] [--json] (or: patmat result --operation <operation_id> [--wait SECONDS] [--json])",
+                "usage: patmat result <id> [--wait SECONDS] [--body-only | --json] (or: patmat result --operation <operation_id> [--wait SECONDS] [--body-only | --json])",
             ));
         }
     }
@@ -953,13 +1179,13 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, bool), PatmatErro
             operation_id,
             wait_seconds: wait_seconds.unwrap_or(0),
         },
-        as_json,
+        mode,
     ))
 }
 
 fn run_result(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
-    let (req, as_json) = match parse_cli_result(args) {
+    let want_json_hint = want_json_flag(args);
+    let (req, mode) = match parse_cli_result(args) {
         Ok(v) => v,
         Err(err) => {
             print_daemon_err(&err, want_json_hint);
@@ -976,9 +1202,9 @@ fn run_result(args: &[String]) -> i32 {
         install_cli_wait_sigint();
     }
     match call_get_result(ClientKind::Cli, None, req, None, cli_interrupted) {
-        CancellableCall::Ok(res) => emit_cli_get_result(&res, as_json),
+        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
         CancellableCall::Err(err) => {
-            print_daemon_err(&err, as_json);
+            print_daemon_err(&err, mode.is_json());
             err.exit_code
         }
         CancellableCall::Cancelled => {
@@ -990,10 +1216,83 @@ fn run_result(args: &[String]) -> i32 {
     }
 }
 
-fn emit_cli_get_result(res: &GetResultResult, as_json: bool) -> i32 {
+/// Resolve the pure reply body for `--body-only` mode, or produce the structured error
+/// (`no_reply` / `empty_reply` exit 14, or the daemon's own error) while keeping stdout empty.
+pub(crate) fn resolve_body_only_result(
+    res: &GetResultResult,
+) -> Result<(&str, Option<String>), PatmatError> {
+    if let Some(err) = &res.error {
+        return Err(err.clone().normalized());
+    }
+    let Some(reply) = res.record.reply.as_ref() else {
+        let mut err = PatmatError::new(
+            ErrorCode::NoReply,
+            format!(
+                "Request {} has no reply yet (answer={}).",
+                res.record.id, res.record.answer
+            ),
+        )
+        .with_stage("wait")
+        .with_host(res.record.to.host.as_str())
+        .with_target(&res.record.to.address)
+        .with_request_id(&res.record.id)
+        .with_operation_id(&res.record.operation_id);
+        if res.record.answer == "expired" {
+            err = err
+                .with_recovery(ErrorRecovery::Terminal)
+                .with_retry_safe(false)
+                .with_next_step(
+                    "The request expired before a reply was saved; send a new ask if still needed.",
+                );
+        }
+        return Err(err.normalized());
+    };
+    if reply.body.trim().is_empty() {
+        return Err(PatmatError::new(
+            ErrorCode::EmptyReply,
+            format!("Request {} received an empty reply body.", res.record.id),
+        )
+        .with_stage("result")
+        .with_host(res.record.to.host.as_str())
+        .with_target(&res.record.to.address)
+        .with_request_id(&res.record.id)
+        .with_operation_id(&res.record.operation_id)
+        .normalized());
+    }
+    let notice = if reply.kind == "refusal" {
+        Some(format!(
+            "patmat: notice: request {} received a refusal reply.",
+            res.record.id
+        ))
+    } else {
+        None
+    };
+    Ok((reply.body.as_str(), notice))
+}
+
+pub(crate) fn emit_cli_get_result(res: &GetResultResult, mode: ResultOutputMode) -> i32 {
+    if mode.is_body_only() {
+        return match resolve_body_only_result(res) {
+            Ok((body, notice)) => {
+                print!("{body}");
+                if !body.ends_with('\n') {
+                    println!();
+                }
+                if let Some(n) = notice {
+                    eprintln!("{n}");
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        };
+    }
+
     match &res.error {
         None => {
-            if as_json {
+            if mode.is_json() {
                 let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
@@ -1003,7 +1302,7 @@ fn emit_cli_get_result(res: &GetResultResult, as_json: bool) -> i32 {
         }
         Some(err) => {
             let err = err.clone().normalized();
-            if as_json {
+            if mode.is_json() {
                 // Q20 L1862: Failed waits and uncertain deliveries include `data` when a durable record exists.
                 let doc = json!({ "ok": false, "data": res.record, "error": err });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
@@ -1140,7 +1439,7 @@ fn parse_cli_reply(args: &[String]) -> Result<(Option<String>, String, bool, boo
 }
 
 fn run_reply(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let (to, re, refuse, as_json) = match parse_cli_reply(args) {
         Ok(v) => v,
         Err(err) => {
@@ -1703,5 +2002,190 @@ mod tests {
             Some(record.operation_id.as_str())
         );
         assert_eq!(enriched_stop.delivery, Some(DeliveryCertainty::Delivered));
+    }
+
+    #[test]
+    fn body_only_flag_parsing_enforces_mutual_exclusion_and_wait_requirements() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // `result --body-only` works; `--body-only --json` fails with exit 2.
+        let (req, mode) =
+            parse_cli_result(&s(&["web-0123456789abcdef0123456789abcdef", "--body-only"])).unwrap();
+        assert_eq!(mode, ResultOutputMode::BodyOnly);
+        assert_eq!(req.wait_seconds, 0);
+
+        let err = parse_cli_result(&s(&[
+            "web-0123456789abcdef0123456789abcdef",
+            "--body-only",
+            "--json",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        assert_eq!(err.exit_code, 2);
+
+        // `spawn --body-only` requires `--wait > 0` and rejects `--json`.
+        let err = parse_cli_spawn(&s(&["codex", "--body-only"])).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        assert_eq!(err.exit_code, 2);
+
+        let err = parse_cli_spawn(&s(&["codex", "--wait", "0", "--body-only"])).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        assert_eq!(err.exit_code, 2);
+
+        let err =
+            parse_cli_spawn(&s(&["codex", "--wait", "30", "--body-only", "--json"])).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        assert_eq!(err.exit_code, 2);
+
+        let (spec, wait, mode) = parse_cli_spawn(&s(&[
+            "codex",
+            "--wait",
+            "45",
+            "--body-only",
+            "--",
+            "--model",
+            "x",
+        ]))
+        .unwrap();
+        assert_eq!(spec.kind, "codex");
+        assert_eq!(wait, 45);
+        assert_eq!(mode, ResultOutputMode::BodyOnly);
+        assert_eq!(spec.args, vec!["--model", "x"]);
+
+        // `want_json_flag` MUST stop at `--` so child CLI args never spoof `--json` or suppress it.
+        assert!(!want_json_flag(&s(&[
+            "claude",
+            "--bad-flag",
+            "--",
+            "--json"
+        ])));
+        assert!(want_json_flag(&s(&[
+            "claude",
+            "--json",
+            "--bad-flag",
+            "--",
+            "--body-only"
+        ])));
+        assert!(!want_json_flag(&s(&[
+            "claude",
+            "--json",
+            "--body-only",
+            "--",
+            "x"
+        ])));
+    }
+
+    #[test]
+    fn resolve_body_only_result_handles_answered_refusal_pending_expired_and_empty() {
+        use patmat_proto::ReplyInfo;
+
+        let base_record = |answer: &str, reply: Option<ReplyInfo>| RequestRecord {
+            id: "web-0123456789abcdef0123456789abcdef".into(),
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            from: AskFromInfo {
+                from_type: "agent".into(),
+                id: "i_from".into(),
+                connection_id: None,
+                conversation_id: None,
+                address: "web@w1:p1".into(),
+                pane_id: Some("w1:p1".into()),
+                session_id: Some("ws_1".into()),
+            },
+            to: AskToInfo {
+                instance_id: "i_to".into(),
+                host: HostKind::Herdr,
+                session_id: "ws_1".into(),
+                pane_id: "w1:p2".into(),
+                address: "db@w1:p2".into(),
+            },
+            subject: "Check".into(),
+            subject_source: SubjectSource::Explicit,
+            created_at: 1000,
+            delivery: "delivered".into(),
+            execution: "started".into(),
+            answer: answer.into(),
+            acceptance: "unverified".into(),
+            reply,
+            notification: None,
+            timed_out: false,
+        };
+
+        // Pending -> no_reply (exit 14, waitable, retry_safe=true)
+        let pending = GetResultResult {
+            record: base_record("pending", None),
+            error: None,
+        };
+        let err = resolve_body_only_result(&pending).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoReply);
+        assert_eq!(err.exit_code, 14);
+        assert_eq!(err.recovery, ErrorRecovery::Waitable);
+        assert!(err.retry_safe);
+
+        // Expired -> no_reply (exit 14, terminal, retry_safe=false)
+        let expired = GetResultResult {
+            record: base_record("expired", None),
+            error: None,
+        };
+        let err = resolve_body_only_result(&expired).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoReply);
+        assert_eq!(err.exit_code, 14);
+        assert_eq!(err.recovery, ErrorRecovery::Terminal);
+        assert!(!err.retry_safe);
+
+        // Whitespace-only reply -> empty_reply (exit 14, terminal, retry_safe=false)
+        let empty = GetResultResult {
+            record: base_record(
+                "answered",
+                Some(ReplyInfo {
+                    kind: "answer".into(),
+                    by_instance_id: "i_to".into(),
+                    by_address: "db@w1:p2".into(),
+                    body: "  \n\t ".into(),
+                    saved_at: 2000,
+                }),
+            ),
+            error: None,
+        };
+        let err = resolve_body_only_result(&empty).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EmptyReply);
+        assert_eq!(err.exit_code, 14);
+        assert_eq!(err.recovery, ErrorRecovery::Terminal);
+        assert!(!err.retry_safe);
+
+        // Normal answer -> pure body, no stderr notice
+        let ok = GetResultResult {
+            record: base_record(
+                "answered",
+                Some(ReplyInfo {
+                    kind: "answer".into(),
+                    by_instance_id: "i_to".into(),
+                    by_address: "db@w1:p2".into(),
+                    body: "第一行\n第二行".into(),
+                    saved_at: 2000,
+                }),
+            ),
+            error: None,
+        };
+        let (body, notice) = resolve_body_only_result(&ok).unwrap();
+        assert_eq!(body, "第一行\n第二行");
+        assert!(notice.is_none());
+
+        // Refusal -> pure body + stderr notice
+        let refusal = GetResultResult {
+            record: base_record(
+                "refused",
+                Some(ReplyInfo {
+                    kind: "refusal".into(),
+                    by_instance_id: "i_to".into(),
+                    by_address: "db@w1:p2".into(),
+                    body: "Cannot touch prod DB".into(),
+                    saved_at: 2000,
+                }),
+            ),
+            error: None,
+        };
+        let (body, notice) = resolve_body_only_result(&refusal).unwrap();
+        assert_eq!(body, "Cannot touch prod DB");
+        assert!(notice.as_deref().unwrap().contains("refusal"));
     }
 }

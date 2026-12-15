@@ -344,7 +344,7 @@ pub fn handle_spawn(
     let evidence = match adapter.spawn(&parent_verified, &spec) {
         Ok(ev) => ev,
         Err(err) => {
-            let err_json = serde_json::to_string(&err).ok();
+            let err_json = Some(err.to_persisted_json().to_string());
             let mut store = state.store();
             let _ = store.finish_operation(
                 &operation_id,
@@ -465,6 +465,7 @@ pub fn handle_spawn(
                     cwd: resolved_cwd.clone(),
                     readiness,
                     message: message.clone(),
+                    initial_ask_id: None,
                 };
                 let s = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
                 final_result = Some(res);
