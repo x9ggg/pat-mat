@@ -40,12 +40,12 @@
 |---|---|---|---|---|---:|---|
 | `herdr 0.9.5` | S1 `round_trip_initiate` | `selftest-a-cd4132a12356ed4ffd5f9a59ec5dfe82` | `delivered`, `E1=6`, `E2=7`, `notif=delivered` (`1,409 ms`) | `90a4c7a0…b5cb3e6f` | `5,414 ms` | **PASS** |
 | `herdr 0.9.5` | S2 `round_trip_receive` | `selftest-r-183b0e878733d8d0bd21e6e68add0c85` | `delivered`, `E1=7`, `E2=8`, `notif=delivered` (`954 ms`) | `6dcb9448…b01fca06` | `4,956 ms` | **PASS** |
-| `herdr 0.9.5` | S3 `concurrent_reverse_order` | A: `selftest-a-cdc5a7d4…`<br>B: `selftest-b-3d462c57…` | `delivered`, `notif=delivered`, `reply_order=["selftest-b","selftest-a"]` | A: `cc7920c5…f8fa4f4`<br>B: `f4d51e69…d857f3a` | `9,590 ms` | **PASS** |
-| `herdr 0.9.5` | S4 `stop_waiter_reconnect` | `selftest-a-1192f5548b97fe7cf4f75d7c65167ecb` | `dsh_get_result` `E1=12`, `0->1->0` (`1797334988606 < 1797334988655 < 1797334989514`) | `c05a7e6d…1c492f91` | `5,283 ms` | **PASS** |
-| `hc 0.1.23` | S1 `round_trip_initiate` | `selftest-a-431045bff1e8a93934b6f0ee16db68d8` | `delivered`, `E1=6`, `E2=7`, `notif=delivered` (`1,344 ms`) | `3b8b2f12…19862bd1` | `5,493 ms` | **PASS** |
-| `hc 0.1.23` | S2 `round_trip_receive` | `selftest-r-96b615bba7c7f5428305181a6d39b6a8` | `delivered`, `E1=7`, `E2=8`, `notif=delivered` (`1,414 ms`) | `6f45a43d…21893428` | `5,499 ms` | **PASS** |
-| `hc 0.1.23` | S3 `concurrent_reverse_order` | A: `selftest-a-31ba3b41…`<br>B: `selftest-b-13717985…` | `delivered`, `notif=delivered`, `reply_order=["selftest-b","selftest-a"]` | A: `029a1883…44f10305`<br>B: `8a108cc5…9c922468` | `9,970 ms` | **PASS** |
-| `hc 0.1.23` | S4 `stop_waiter_reconnect` | `selftest-a-6c54b48bac2525ac2fb839fe21ff116f` | `dsh_get_result` `E1=12`, `0->1->0` (`1797335021332 < 1797335021360 < 1797335022087`) | `37175205…7dff308a` | `4,770 ms` | **PASS** |
+| `herdr 0.9.5` | S3 `concurrent_reverse_order` | A: `selftest-a-cdc5a7d4…`<br>B: `selftest-b-3d462c57…` | `delivered`, `notif=delivered`, `reply_order=["selftest-b","selftest-a"]` | A: `cc7920c5…af8fa4f4`<br>B: `f4d51e69…4d857f3a` | `9,590 ms` | **PASS** |
+| `herdr 0.9.5` | S4 `stop_waiter_reconnect` | `selftest-a-1192f5548b97fe7cf4f75d7c65167ecb` | `dsh_get_result` `E1=12`, `0->1->0` (`1797334988606 < 1797334988655 < 1797334989514`) | `c05a7e6d…ca4a8fe0` | `5,283 ms` | **PASS** |
+| `hc 0.1.23` | S1 `round_trip_initiate` | `selftest-a-431045bff1e8a93934b6f0ee16db68d8` | `delivered`, `E1=6`, `E2=7`, `notif=delivered` (`1,344 ms`) | `3b8b2f12…b10782b9` | `5,493 ms` | **PASS** |
+| `hc 0.1.23` | S2 `round_trip_receive` | `selftest-r-96b615bba7c7f5428305181a6d39b6a8` | `delivered`, `E1=7`, `E2=8`, `notif=delivered` (`1,414 ms`) | `6f45a43d…9e7d4f0e` | `5,499 ms` | **PASS** |
+| `hc 0.1.23` | S3 `concurrent_reverse_order` | A: `selftest-a-31ba3b41…`<br>B: `selftest-b-13717985…` | `delivered`, `notif=delivered`, `reply_order=["selftest-b","selftest-a"]` | A: `029a1883…33b0dcca`<br>B: `8a108cc5…11b54859` | `9,970 ms` | **PASS** |
+| `hc 0.1.23` | S4 `stop_waiter_reconnect` | `selftest-a-6c54b48bac2525ac2fb839fe21ff116f` | `dsh_get_result` `E1=12`, `0->1->0` (`1797335021332 < 1797335021360 < 1797335022087`) | `37175205…2b32ee98` | `4,770 ms` | **PASS** |
 
 ### 1A.2 Zero-Auth Probe (`st_1c6cbf65…`), Mid-Launch Failure Cleanup (`st_8fb209e5…`), & `hc` Status-Unavailable Refusal (`st_dcb93448…`) on `8dd8ab2`
 - **Zero-Auth Probe (`st_1c6cbf65a671f4100f39f188dab32845`, `d_50e18ced…`) — PASS (exit `13`, `4,638 ms`, `0` spend)**:

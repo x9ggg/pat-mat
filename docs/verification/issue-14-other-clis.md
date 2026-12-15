@@ -119,7 +119,7 @@ All `#14` / `MF-21` / `MF-22` / Ruling `#106` / `#147` / `#205` / `#221` guardra
 
 Verified before and after `st_8a84c3066c5c1c2298a82518d0412461` (`8dd8ab2`, `11/11` monitored dotfiles 100% identical pre vs post; `~/.gemini/config/config.json` `0fa8f3d30a734c45b323ffc555cc63be1706e97062f015a175f15b7d6bfb481d`, `~/.gemini/antigravity-cli/settings.json` `87c9c3ade2f1354b4c079e0375a2e88758afaa369d0413f611a4b889c7908dec`, `~/.gemini/config/mcp_config.json` `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca`) and historical `st_b6ceeb469f0384667831fce4344b0619` (`4395b4b`):
 
-| File / Symlink | SHA-256 (Before & After) | Result |
+| File / Symlink | SHA-256 (Historical `4395b4b`, Before & After) | Result |
 | --- | --- | --- |
 | `~/.gemini/config/config.json` | `da9d4e831c22b25c755c3bdc3d3fb76f6f538956880760468c8c83556e9c416b` | **IDENTICAL** |
 | `~/.gemini/config/mcp_config.json` | `614f30590ce9fcad639eb173cc7dedefa55ffe556a714d85a7124a7fe16e6cca` | **IDENTICAL** |
