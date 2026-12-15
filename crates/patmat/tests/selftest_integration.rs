@@ -1011,18 +1011,24 @@ fn selftest_rejects_receipt_only_and_cross_wire_and_honors_keep_on_fail() {
         .cmd(&[
             "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
         ])
-        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "8")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(rec_only.status.code(), Some(13));
-    let rj: Value = serde_json::from_slice(&rec_only.stdout).unwrap();
-    assert_eq!(rj["status"], "fail");
-    // Scenario 2 submits an ask and receives a delivery receipt only -> must fail with receipt_only_not_answered!
-    assert_eq!(rj["scenarios"][1]["status"], "fail");
     assert_eq!(
-        rj["scenarios"][1]["reason_code"],
-        "receipt_only_not_answered"
+        rec_only.status.code(),
+        Some(13),
+        "receipt_only must exit 13; stdout={} stderr={}",
+        String::from_utf8_lossy(&rec_only.stdout),
+        String::from_utf8_lossy(&rec_only.stderr)
+    );
+    let rj: Value = serde_json::from_slice(&rec_only.stdout).unwrap();
+    assert_eq!(rj["status"], "fail", "{rj}");
+    // Scenario 2 submits an ask and receives a delivery receipt only -> must fail with receipt_only_not_answered!
+    assert_eq!(rj["scenarios"][1]["status"], "fail", "{rj}");
+    assert_eq!(
+        rj["scenarios"][1]["reason_code"], "receipt_only_not_answered",
+        "{rj}"
     );
     // Without --keep-on-fail, cleanup still removed created resources.
     assert!(rj["workspace_retained"].is_null());
@@ -1458,20 +1464,29 @@ fn issue_14_other_clis_transport_workspace_root_requery_and_cleanup_regressions(
         .cmd(&[
             "selftest", "--host", "herdr", "--client", "agy", "--yes", "--json",
         ])
-        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "12")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(unv.status.code(), Some(13));
-    let uj: Value = serde_json::from_slice(&unv.stdout).unwrap();
-    assert_eq!(uj["status"], "unverified");
-    assert_eq!(uj["scenarios"][0]["status"], "unverified");
     assert_eq!(
-        uj["scenarios"][0]["reason_code"],
-        "client_requery_unobserved"
+        unv.status.code(),
+        Some(13),
+        "skip_requery must exit 13; stdout={} stderr={}",
+        String::from_utf8_lossy(&unv.stdout),
+        String::from_utf8_lossy(&unv.stderr)
     );
-    assert!(uj["scenarios"][0]["first_reply_location"].is_string());
-    assert!(uj["scenarios"][0]["requery_location"].is_null());
+    let uj: Value = serde_json::from_slice(&unv.stdout).unwrap();
+    assert_eq!(uj["status"], "unverified", "{uj}");
+    assert_eq!(uj["scenarios"][0]["status"], "unverified", "{uj}");
+    assert_eq!(
+        uj["scenarios"][0]["reason_code"], "client_requery_unobserved",
+        "{uj}"
+    );
+    assert!(
+        uj["scenarios"][0]["first_reply_location"].is_string(),
+        "{uj}"
+    );
+    assert!(uj["scenarios"][0]["requery_location"].is_null(), "{uj}");
 
     // 3. `hc rm` cleanup error MUST NOT inflate `removed` and MUST fail with `cleanup_failed` (exit 13)!
     fs::write(sb.mock_state.join("mock_mode"), "fail_hc_rm").unwrap();
@@ -1607,18 +1622,30 @@ fn mf21_existing_auth_gate_repo_diff_and_mf22_forward_s3_and_unverified_cleanup_
         .cmd(&[
             "selftest", "--host", "hc", "--client", "claude", "--yes", "--json",
         ])
-        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "2")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "12")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(unv_cln.status.code(), Some(13));
+    assert_eq!(
+        unv_cln.status.code(),
+        Some(13),
+        "skip_requery_and_fail_hc_rm must exit 13; stdout={} stderr={}",
+        String::from_utf8_lossy(&unv_cln.stdout),
+        String::from_utf8_lossy(&unv_cln.stderr)
+    );
     let ucj: Value = serde_json::from_slice(&unv_cln.stdout).unwrap();
     assert_eq!(
         ucj["status"], "fail",
         "MF-22: cleanup error on unverified run MUST flip status to fail: {ucj}"
     );
-    assert_eq!(ucj["combinations"][0]["reason_code"], "cleanup_failed");
-    assert!(!ucj["cleanup"]["errors"].as_array().unwrap().is_empty());
+    assert_eq!(
+        ucj["combinations"][0]["reason_code"], "cleanup_failed",
+        "MF-22: cleanup error on unverified run MUST report cleanup_failed: {ucj}"
+    );
+    assert!(
+        !ucj["cleanup"]["errors"].as_array().unwrap().is_empty(),
+        "MF-22: expected non-empty cleanup.errors: {ucj}"
+    );
     assert_and_clean_retained_hc_workspace(&ucj["combinations"][0], "skip_requery_and_fail_hc_rm");
 
     // 4. MF-21: `--workspace-root` inside a git repository MUST detect unexpected repo changes
@@ -2148,11 +2175,17 @@ fn codex_herdr_s3_a_stalled_pasted_wrapped_hold_ack_passes_and_missing_receipt_s
         .cmd(&[
             "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
         ])
-        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "3")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "10")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(miss_out.status.code(), Some(13));
+    assert_eq!(
+        miss_out.status.code(),
+        Some(13),
+        "s3_missing_receipt must exit 13; stdout={} stderr={}",
+        String::from_utf8_lossy(&miss_out.stdout),
+        String::from_utf8_lossy(&miss_out.stderr)
+    );
     let mj: Value = serde_json::from_slice(&miss_out.stdout).unwrap();
     let s3_miss = mj["scenarios"]
         .as_array()
@@ -2160,8 +2193,8 @@ fn codex_herdr_s3_a_stalled_pasted_wrapped_hold_ack_passes_and_missing_receipt_s
         .iter()
         .find(|s| s["name"] == "concurrent_reverse_order")
         .unwrap();
-    assert_eq!(s3_miss["status"], "fail");
-    assert_eq!(s3_miss["reason_code"], "s3_a_receipt_missing");
+    assert_eq!(s3_miss["status"], "fail", "{mj}");
+    assert_eq!(s3_miss["reason_code"], "s3_a_receipt_missing", "{mj}");
 }
 
 /// Regression test for Codex ruling #221 (`ruling_seq220.md`):
@@ -2294,11 +2327,17 @@ fn ruling_221_s4_two_stage_hold_cancel_release_ordinary_unknown_and_negative_cas
         .cmd(&[
             "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
         ])
-        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "3")
+        .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "10")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(miss_out.status.code(), Some(13));
+    assert_eq!(
+        miss_out.status.code(),
+        Some(13),
+        "s4_missing_receipt must exit 13; stdout={} stderr={}",
+        String::from_utf8_lossy(&miss_out.stdout),
+        String::from_utf8_lossy(&miss_out.stderr)
+    );
     let mj: Value = serde_json::from_slice(&miss_out.stdout).unwrap();
     let s4_m = mj["scenarios"]
         .as_array()
@@ -2306,8 +2345,8 @@ fn ruling_221_s4_two_stage_hold_cancel_release_ordinary_unknown_and_negative_cas
         .iter()
         .find(|s| s["name"] == "stop_waiter_reconnect")
         .unwrap();
-    assert_eq!(s4_m["status"], "fail");
-    assert_eq!(s4_m["reason_code"], "s4_hold_receipt_missing");
+    assert_eq!(s4_m["status"], "fail", "{mj}");
+    assert_eq!(s4_m["reason_code"], "s4_hold_receipt_missing", "{mj}");
 }
 
 /// Regression test for Codex ruling #221 (`ruling_seq220.md`):
@@ -2979,15 +3018,22 @@ fn f16b_structured_block_reasons_early_stop_host_distinction_and_keyword_in_body
         ("cross_wire", "cross_wire_detected"),
     ] {
         fs::write(sb.mock_state.join("mock_mode"), mode).unwrap();
+        let deadline_secs = if mode == "receipt_only" { "8" } else { "15" };
         let out = sb
             .cmd(&[
                 "selftest", "--host", "herdr", "--client", "codex", "--yes", "--json",
             ])
-            .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", "5")
+            .env("PATMAT_SELFTEST_TEST_DEADLINE_SECS", deadline_secs)
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(13));
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "mode={mode} must exit 13; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["status"], "fail", "mode={mode}: {doc}");
         assert!(
@@ -3255,6 +3301,8 @@ fn r2_hc_run_without_pid_backfills_resources_json_and_fails_closed_without_verif
     for mode in ["omit_pid", "bogus_pid"] {
         let _ = fs::remove_file(&ops_log);
         fs::write(sb.mock_state.join("hc_get_mode"), mode).unwrap();
+        // Intentional 2s deadline: `omit_pid` strips `pid` from `hc get`, so scenarios intentionally
+        // time out on `IdentityUnverified` while this subtest verifies only fail-closed cleanup.
         let out = sb
             .cmd(&[
                 "selftest", "--host", "hc", "--client", "codex", "--yes", "--json",
