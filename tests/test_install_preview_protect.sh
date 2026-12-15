@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=tests/helpers.sh
+. "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
+
+# Produce a deterministic recursive snapshot of files/symlinks/modes/contents under $1.
+tree_fingerprint() {
+  local dir=$1
+  if [ ! -d "$dir" ]; then
+    printf 'ABSENT\n'
+    return 0
+  fi
+  (
+    cd "$dir"
+    find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r p; do
+      if [ -L "$p" ]; then
+        printf 'L %s -> %s\n' "$p" "$(readlink "$p")"
+      elif [ -d "$p" ]; then
+        printf 'D %s\n' "$p"
+      elif [ -f "$p" ]; then
+        printf 'F %s %s\n' "$p" "$(cksum "$p" | awk '{print $1 ":" $2}')"
+      fi
+    done
+  )
+}
+
+make_unbuilt_checkout() {
+  local dest="$TEST_SANDBOX/unbuilt-checkout"
+  mkdir -p "$dest/scripts" "$dest/mods/patmat"
+  cp "$REPO_ROOT/SKILL.md" "$dest/SKILL.md"
+  cp "$REPO_ROOT/scripts/patmat" "$dest/scripts/patmat"
+  chmod +x "$dest/scripts/patmat"
+  cp "$REPO_ROOT/mods/patmat/main.js" "$dest/mods/patmat/main.js"
+  cp "$REPO_ROOT/mods/patmat/mod.json" "$dest/mods/patmat/mod.json"
+  printf '[workspace]\n' >"$dest/Cargo.toml"
+  git init -q "$dest"
+  git -C "$dest" config user.name "Test"
+  git -C "$dest" config user.email "test@example.com"
+  git -C "$dest" add .
+  git -C "$dest" commit -q -m "v1"
+  git -C "$dest" tag v0.1.0
+  printf '\n# v2\n' >>"$dest/SKILL.md"
+  git -C "$dest" add SKILL.md
+  git -C "$dest" commit -q -m "v2"
+  git -C "$dest" tag v0.2.0
+  git -C "$dest" checkout -q --detach v0.1.0
+  printf '%s' "$dest"
+}
+
+test_unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon() {
+  local checkout
+  checkout=$(make_unbuilt_checkout)
+
+  # Trap cargo, herdr, and hc: ANY invocation during --dry-run MUST fail the test!
+  local tool
+  for tool in cargo herdr hc; do
+    cat >"$MOCK_BIN/$tool" <<EOF
+#!/usr/bin/env bash
+printf 'FORBIDDEN %s %s\n' "$tool" "\$*" >>"\$MOCK_STATE/forbidden.log"
+exit 99
+EOF
+    chmod +x "$MOCK_BIN/$tool"
+  done
+  make_dummy_bin claude
+  make_dummy_bin codex
+  make_dummy_bin agy
+
+  mkdir -p "$MOCK_HOME/.claude" "$MOCK_HOME/.codex" "$MOCK_HOME/.gemini/antigravity-cli" "$TEST_SANDBOX/dotfiles"
+  printf '# Existing Claude\n' >"$MOCK_HOME/.claude/CLAUDE.md"
+  printf '[mcp_servers.patmat]\ncommand = "patmat"\nargs = ["mcp"]\n' >"$MOCK_HOME/.codex/config.toml"
+  printf '{"permissions":{"allow":["command(git)"]}}\n' >"$TEST_SANDBOX/dotfiles/agy.json"
+  ln -s "$TEST_SANDBOX/dotfiles/agy.json" "$MOCK_HOME/.gemini/antigravity-cli/settings.json"
+
+  local home_before checkout_before
+  home_before=$(tree_fingerprint "$MOCK_HOME")
+  checkout_before=$(tree_fingerprint "$checkout")
+
+  # 1. patmat install --dry-run (text) with PATMAT_BIN="" and NO target/release/patmat-rs
+  local out
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_REF="v0.2.0" "$checkout/scripts/patmat" install --dry-run)
+  assert_contains "$out" "preview_level=basic" "unbuilt checkout must use basic zero-write preview"
+  assert_contains "$out" "zero writes performed"
+  assert_contains "$out" "PATMAT_REF  : v0.2.0"
+  assert_contains "$out" "ref_mismatch"
+  assert_contains "$out" "preserve_symlink=true"
+  assert_contains "$out" "Incomplete checks"
+  assert_contains "$out" "rust_binary_missing"
+  assert_contains "$out" "strict_config_parse"
+
+  # 2. patmat install --dry-run --json
+  local out_json
+  out_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_REF="v0.2.0" "$checkout/scripts/patmat" install --dry-run --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out_json")"
+  assert_eq "basic" "$(jq -r '.data.preview_level' <<<"$out_json")"
+  assert_eq "v0.2.0" "$(jq -r '.data.pinned_ref' <<<"$out_json")"
+  assert_eq "true" "$(jq -r '.data.incomplete_checks | any(.check == "rust_binary_missing")' <<<"$out_json")"
+
+  # 3. patmat uninstall --dry-run (text & JSON) without compiled binary
+  local un_out un_json
+  un_out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$checkout/scripts/patmat" uninstall --dry-run)
+  assert_contains "$un_out" "patmat uninstall --dry-run (preview_level=basic"
+  assert_contains "$un_out" "rust_binary_missing"
+
+  un_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$checkout/scripts/patmat" uninstall --dry-run --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$un_json")"
+  assert_eq "uninstall" "$(jq -r '.data.mode' <<<"$un_json")"
+  assert_eq "basic" "$(jq -r '.data.preview_level' <<<"$un_json")"
+  assert_eq "true" "$(jq -r '.data.items | any(.id == "mcp:codex")' <<<"$un_json")" "unbuilt uninstall --dry-run --json must include mcp:codex"
+  assert_eq "true" "$(jq -r '.data.items | any(.id == "permission:agy" and .preserves_symlink == true)' <<<"$un_json")" "unbuilt uninstall --dry-run --json must include permission:agy"
+
+  # 4. Blocking errors in unbuilt --dry-run --json MUST emit top-level .error and error conflict!
+  local rc=0 bad_bin_json
+  bad_bin_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="/nonexistent/patmat-rs" "$checkout/scripts/patmat" install --dry-run --json) || rc=$?
+  assert_eq 1 "$rc" "invalid PATMAT_BIN must exit 1 in unbuilt --dry-run --json"
+  assert_eq "false" "$(jq -r '.ok' <<<"$bad_bin_json")"
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$bad_bin_json")"
+  assert_eq "install" "$(jq -r '.error.stage' <<<"$bad_bin_json")"
+  assert_eq "/nonexistent/patmat-rs" "$(jq -r '.error.target' <<<"$bad_bin_json")"
+  assert_eq "true" "$(jq -r '.data.conflicts | any(.kind == "invalid_patmat_bin" and .severity == "error")' <<<"$bad_bin_json")"
+
+  # Missing SKILL.md in an incomplete checkout must also emit top-level .error & missing_skill_md conflict!
+  local incomplete_checkout="$TEST_SANDBOX/incomplete-checkout"
+  mkdir -p "$incomplete_checkout/scripts"
+  cp "$REPO_ROOT/scripts/patmat" "$incomplete_checkout/scripts/patmat"
+  chmod +x "$incomplete_checkout/scripts/patmat"
+  local incomplete_real
+  incomplete_real=$(cd "$incomplete_checkout" && pwd -P)
+  rc=0
+  local missing_skill_json
+  missing_skill_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$incomplete_checkout/scripts/patmat" install --dry-run --json) || rc=$?
+  assert_eq 1 "$rc" "missing SKILL.md must exit 1 in unbuilt --dry-run --json"
+  assert_eq "false" "$(jq -r '.ok' <<<"$missing_skill_json")"
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$missing_skill_json")"
+  assert_eq "install" "$(jq -r '.error.stage' <<<"$missing_skill_json")"
+  assert_eq "$incomplete_real/SKILL.md" "$(jq -r '.error.target' <<<"$missing_skill_json")"
+  assert_eq "true" "$(jq -r '.data.conflicts | any(.kind == "missing_skill_md" and .severity == "error")' <<<"$missing_skill_json")"
+
+  # Prove ZERO cargo/herdr/hc invocations, ZERO target/ dir created, ZERO HOME/checkout writes, ZERO daemon socket!
+  [ ! -f "$MOCK_STATE/forbidden.log" ] || fail "forbidden command executed during --dry-run: $(cat "$MOCK_STATE/forbidden.log")"
+  [ ! -e "$checkout/target" ] || fail "target/ must not be created during --dry-run"
+  [ ! -S "$PATMAT_SOCKET" ] || fail "daemon must not be started during --dry-run"
+  assert_eq "$home_before" "$(tree_fingerprint "$MOCK_HOME")" "HOME tree changed during unbuilt --dry-run"
+  assert_eq "$checkout_before" "$(tree_fingerprint "$checkout")" "checkout tree changed during unbuilt --dry-run"
+}
+
+test_install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref() {
+  local checkout remote uncloned_dest
+  checkout=$(make_unbuilt_checkout)
+  remote="$checkout"
+  uncloned_dest="$TEST_SANDBOX/not-cloned-yet"
+
+  # Trap cargo so any build attempt fails.
+  cat >"$MOCK_BIN/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf 'FORBIDDEN cargo %s\n' "$*" >>"$MOCK_STATE/forbidden.log"
+exit 99
+EOF
+  chmod +x "$MOCK_BIN/cargo"
+
+  local home_before
+  home_before=$(tree_fingerprint "$MOCK_HOME")
+
+  # 1. Uncloned PATMAT_HOME with --dry-run & PATMAT_REF
+  local out
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_HOME="$uncloned_dest" PATMAT_REPO="$remote" PATMAT_REF="v0.2.0" \
+    "$REPO_ROOT/install.sh" --dry-run)
+  assert_contains "$out" "preview_level=basic"
+  assert_contains "$out" "PATMAT_REF  : v0.2.0"
+  assert_contains "$out" "repository_not_cloned"
+  [ ! -e "$uncloned_dest" ] || fail "install.sh --dry-run must NOT clone or create PATMAT_HOME"
+
+  # 2. Uncloned PATMAT_HOME with PATMAT_DRY_RUN=1 --json
+  local out_json
+  out_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_HOME="$uncloned_dest" PATMAT_REPO="$remote" PATMAT_REF="v0.2.0" PATMAT_DRY_RUN=1 \
+    "$REPO_ROOT/install.sh" --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out_json")"
+  assert_eq "v0.2.0" "$(jq -r '.data.pinned_ref' <<<"$out_json")"
+  assert_eq "true" "$(jq -r '.data.incomplete_checks | any(.check == "repository_not_cloned")' <<<"$out_json")"
+  [ ! -e "$uncloned_dest" ] || fail "PATMAT_DRY_RUN=1 must NOT create PATMAT_HOME"
+
+  # 3. Existing checkout at v0.1.0 with PATMAT_REF=v0.2.0 --dry-run must NOT fetch/checkout!
+  local head_before out_existing
+  head_before=$(git -C "$checkout" rev-parse HEAD)
+  out_existing=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_HOME="$checkout" PATMAT_REPO="$remote" PATMAT_REF="v0.2.0" \
+    "$REPO_ROOT/install.sh" --dry-run)
+  assert_contains "$out_existing" "git fetch/pull/checkout skipped"
+  assert_contains "$out_existing" "PATMAT_REF  : v0.2.0"
+  assert_eq "$head_before" "$(git -C "$checkout" rev-parse HEAD)" "install.sh --dry-run must NOT advance git HEAD"
+
+  [ ! -f "$MOCK_STATE/forbidden.log" ] || fail "cargo must not run during install.sh --dry-run"
+  assert_eq "$home_before" "$(tree_fingerprint "$MOCK_HOME")" "HOME mutated during install.sh --dry-run"
+}
+
+test_cli_parse_protection_backups_manifest_recovery_and_doctor() {
+  install_mock_herdr
+  make_dummy_bin claude
+  make_dummy_bin codex
+  make_dummy_bin agy
+  cat >"$MOCK_STATE/integration_status" <<'EOF'
+claude: current (/mock)
+codex: current (/mock)
+antigravity-cli: current (/mock)
+EOF
+
+  mkdir -p "$MOCK_HOME/.claude" "$MOCK_HOME/.codex" "$MOCK_HOME/.gemini/antigravity-cli" "$MOCK_HOME/.config/herdr-app"
+  printf '# User Claude\n' >"$MOCK_HOME/.claude/CLAUDE.md"
+  printf 'model = "o3"\n' >"$MOCK_HOME/.codex/config.toml"
+  printf '{ broken json' >"$MOCK_HOME/.gemini/antigravity-cli/settings.json"
+
+  # 1. Broken JSON blocks install BEFORE touching CLAUDE.md, codex/config.toml, or ~/.local/bin/patmat!
+  local out rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" install 2>&1) || rc=$?
+  assert_eq 1 "$rc" "corrupt settings.json must abort install"
+  assert_contains "$out" "original preserved unchanged"
+  [ ! -e "$MOCK_HOME/.local/bin/patmat" ] || fail "parse failure must not create ~/.local/bin/patmat"
+  assert_eq "# User Claude" "$(cat "$MOCK_HOME/.claude/CLAUDE.md")" "healthy CLAUDE.md must stay untouched"
+  assert_eq "{ broken json" "$(cat "$MOCK_HOME/.gemini/antigravity-cli/settings.json")" "corrupt file must stay intact"
+
+  # 2. Fix settings.json as a symlink (0600) and install -> succeeds with backups & ownership manifest!
+  rm -f "$MOCK_HOME/.gemini/antigravity-cli/settings.json"
+  mkdir -p "$TEST_SANDBOX/dotfiles"
+  printf '{"permissions":{"allow":["command(git)"]}}\n' >"$TEST_SANDBOX/dotfiles/agy.json"
+  chmod 600 "$TEST_SANDBOX/dotfiles/agy.json"
+  ln -s "$TEST_SANDBOX/dotfiles/agy.json" "$MOCK_HOME/.gemini/antigravity-cli/settings.json"
+
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" install)
+  assert_contains "$out" "Done."
+  assert_contains "$out" "backups:"
+  [ -L "$MOCK_HOME/.gemini/antigravity-cli/settings.json" ] || fail "symlink must be preserved"
+  [ -f "$MOCK_HOME/.local/state/patmat/install-manifest.json" ] || fail "ownership manifest must be created"
+
+  # 3. Verify doctor --no-start --json reports resolved sources, versions, and clean manifest!
+  local doc_json
+  doc_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" doctor --no-start --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$doc_json")"
+  assert_eq "pass" "$(jq -r '.data.checks[] | select(.layer=="install" and .component=="install_manifest") | .status' <<<"$doc_json")"
+  assert_contains "$(jq -r '.data.checks[] | select(.layer=="install" and .component=="path") | .target' <<<"$doc_json")" "scripts/patmat"
+  assert_contains "$(jq -r '.data.checks[] | select(.layer=="install" and .component=="mcp_codex") | .target' <<<"$doc_json")" "scripts/patmat"
+
+  # 4. Simulate multi-step failure on uninstall by making ~/.codex read-only (0500) -> emits Recovery manifest!
+  chmod 500 "$MOCK_HOME/.codex"
+  rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    "$PATMAT" uninstall 2>&1) || rc=$?
+  chmod 700 "$MOCK_HOME/.codex"
+  assert_eq 1 "$rc" "unwritable ~/.codex must fail uninstall cleanly"
+  assert_contains "$out" "Recovery manifest"
+  assert_contains "$out" "mcp:codex"
+  assert_contains "$out" "applied steps"
+}
+
+echo "Running install preview & config protection tests..."
+run_test "unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon" test_unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon
+run_test "install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref" test_install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref
+run_test "cli_parse_protection_backups_manifest_recovery_and_doctor" test_cli_parse_protection_backups_manifest_recovery_and_doctor
+
+printf 'install preview/protect tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
+[ "$TESTS_FAILED" -eq 0 ]

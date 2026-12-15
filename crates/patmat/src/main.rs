@@ -5,6 +5,7 @@ mod cli;
 mod client;
 mod daemon;
 mod doctor;
+mod install;
 mod manage;
 mod mcp;
 mod paths;
