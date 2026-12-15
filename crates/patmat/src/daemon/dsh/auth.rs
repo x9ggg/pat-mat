@@ -151,6 +151,8 @@ pub struct OwnedRunResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_start_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_start_us: Option<u64>,
@@ -1211,6 +1213,7 @@ impl SelftestRunRegistry {
                 instance_id: None,
                 acp_session_id: None,
                 terminal_pid: None,
+                terminal_start_us: None,
                 wrapper_pid: None,
                 wrapper_start_us: None,
                 dsh_pid: None,
@@ -1235,6 +1238,7 @@ impl SelftestRunRegistry {
         pane_id: &str,
         kind: &str,
         terminal_pid: Option<u32>,
+        terminal_start_us: Option<u64>,
     ) {
         let norm_ep = normalize_endpoint(endpoint);
         let key = BindingKey::new(host, &norm_ep, pane_id);
@@ -1252,6 +1256,9 @@ impl SelftestRunRegistry {
                 if terminal_pid.is_some() {
                     existing.terminal_pid = terminal_pid;
                 }
+                if terminal_start_us.is_some() {
+                    existing.terminal_start_us = terminal_start_us;
+                }
                 existing.state = LaunchResourceState::Launching;
                 existing.cleanup_error = None;
             } else {
@@ -1265,6 +1272,7 @@ impl SelftestRunRegistry {
                     instance_id: None,
                     acp_session_id: None,
                     terminal_pid,
+                    terminal_start_us,
                     wrapper_pid: None,
                     wrapper_start_us: None,
                     dsh_pid: None,
@@ -1387,6 +1395,7 @@ impl SelftestRunRegistry {
                     instance_id: Some(binding.instance_id.clone()),
                     acp_session_id: Some(binding.acp_session_id.clone()),
                     terminal_pid: None,
+                    terminal_start_us: None,
                     wrapper_pid: Some(binding.wrapper_pid),
                     wrapper_start_us: Some(binding.wrapper_start_us),
                     dsh_pid: Some(binding.dsh_pid),

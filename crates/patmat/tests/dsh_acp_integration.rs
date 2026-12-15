@@ -1472,7 +1472,9 @@ fn mf01_selftest_provenance_enforced_mf17_busy_reply_waits_and_mf21_isolated_hom
     let iso_home_a = sb.dsh_home.join("iso_home_a");
     let iso_home_r = sb.dsh_home.join("iso_home_r");
     fs::create_dir_all(&iso_home_a).unwrap();
+    fs::set_permissions(&iso_home_a, Permissions::from_mode(0o700)).unwrap();
     fs::create_dir_all(&iso_home_r).unwrap();
+    fs::set_permissions(&iso_home_r, Permissions::from_mode(0o700)).unwrap();
 
     for (pane, name, iso_h) in [
         (&pane_a, "dsh-a", &iso_home_a),
@@ -5076,5 +5078,720 @@ process.stdout.write("{{}}\n");
         clean["created"].as_u64().unwrap(),
         clean["removed"].as_u64().unwrap() + retained.len() as u64,
         "F10(b) accounting created == removed + retained must hold: {clean}"
+    );
+}
+
+/// S2 regression: `dsh_launch` MUST reject `0755`, `0777`, non-directory, valid symlink, and
+/// dangling symlink for BOTH `dsh_home` and `isolated_home` WITHOUT auto-`chmod` or launching
+/// any host command.
+#[test]
+fn s2_isolated_dir_permissions_and_non_symlink_validation_end_to_end() {
+    let sb = DshSandbox::new();
+    sb.install_mock_herdr();
+    sb.start_daemon();
+    let (sock, host_gen, pane_a, _pane_r) = seed_mock_herdr_session(&sb);
+
+    let ok_dir = sb.dsh_home.join("ok_target_0700");
+    fs::create_dir_all(&ok_dir).unwrap();
+    fs::set_permissions(&ok_dir, Permissions::from_mode(0o700)).unwrap();
+
+    let dir_0755 = sb.dsh_home.join("bad_0755");
+    fs::create_dir(&dir_0755).unwrap();
+    fs::set_permissions(&dir_0755, Permissions::from_mode(0o755)).unwrap();
+
+    let dir_0777 = sb.dsh_home.join("bad_0777");
+    fs::create_dir(&dir_0777).unwrap();
+    fs::set_permissions(&dir_0777, Permissions::from_mode(0o777)).unwrap();
+
+    let reg_file = sb.dsh_home.join("not_a_dir");
+    fs::write(&reg_file, b"plain").unwrap();
+
+    let valid_link = sb.dsh_home.join("valid_symlink");
+    std::os::unix::fs::symlink(&ok_dir, &valid_link).unwrap();
+
+    let dangling_link = sb.dsh_home.join("dangling_symlink");
+    std::os::unix::fs::symlink(sb.dsh_home.join("missing_target"), &dangling_link).unwrap();
+
+    let good_dsh_home = sb.dsh_home.join("valid_dsh_home");
+    fs::create_dir(&good_dsh_home).unwrap();
+    fs::set_permissions(&good_dsh_home, Permissions::from_mode(0o700)).unwrap();
+
+    let cases: [(&str, &std::path::Path, Option<u32>); 5] = [
+        ("mode_0755", &dir_0755, Some(0o755)),
+        ("mode_0777", &dir_0777, Some(0o777)),
+        ("non_directory", &reg_file, None),
+        ("valid_symlink", &valid_link, None),
+        ("dangling_symlink", &dangling_link, None),
+    ];
+
+    for (label, bad_path, expected_unchanged_mode) in cases {
+        // 1. Reject as `dsh_home`.
+        let r_dsh = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane_a,
+                "full_name": format!("bad-dsh-{label}"),
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": bad_path.to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(
+            r_dsh.get("error").is_some(),
+            "dsh_home={label} MUST be rejected: {r_dsh}"
+        );
+
+        // 2. Reject as `isolated_home`.
+        let r_iso = sb.rpc(
+            "selftest",
+            "selftest",
+            json!({
+                "action": "dsh_launch",
+                "host": "herdr",
+                "session_name": "test",
+                "endpoint": sock,
+                "host_generation": host_gen,
+                "pane_id": pane_a,
+                "full_name": format!("bad-iso-{label}"),
+                "cwd": sb.work.to_string_lossy(),
+                "dsh_home": good_dsh_home.to_string_lossy(),
+                "isolated_home": bad_path.to_string_lossy(),
+                "patmat_bin": bin_path().to_string_lossy(),
+                "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            }),
+        );
+        assert!(
+            r_iso.get("error").is_some(),
+            "isolated_home={label} MUST be rejected: {r_iso}"
+        );
+
+        // Existing loose directory permissions MUST NOT be auto-chmodded.
+        if let Some(orig_mode) = expected_unchanged_mode {
+            let actual_mode = fs::symlink_metadata(bad_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual_mode, orig_mode,
+                "daemon must NEVER auto-chmod rejected dir {label}"
+            );
+        }
+    }
+
+    // Confirm zero ACP bindings were created.
+    let list = sb.rpc("selftest", "selftest", json!({ "action": "dsh_list" }));
+    assert_eq!(list["result"]["bindings"].as_array().unwrap().len(), 0);
+}
+
+/// S2 + P5 dual-layer `hc` fail-closed cleanup & auth revocation end-to-end matrix:
+/// - Rejects `"unknown"` or unverified `hc_core_id` BEFORE creating an `hc` terminal;
+/// - Transient `hc server status` failure once recovers on retry and cleans up cleanly;
+/// - Persistent status failure / timeout / invalid JSON / empty ID / `"unknown"` / replaced core
+///   with identical PID / socket disappeared or replaced / missing PID -> ZERO `kill`/`rm`/`stop`
+///   across BOTH daemon guard and coordinator, accurate `retained` + `errors` accounting
+///   (`created == removed + retained.len()`), and selftest auth + daemon ACP bindings still revoked!
+#[test]
+fn s2_p5_hc_dual_layer_fail_closed_cleanup_and_auth_revocation_e2e() {
+    let sb = DshSandbox::new();
+    let ops_log = sb.mock_state.join("hc_destructive_ops.log");
+    let run_log = sb.mock_state.join("hc_run.log");
+    let status_mode_file = sb.mock_state.join("hc_status_mode.txt");
+    let status_count_file = sb.mock_state.join("hc_status_count.txt");
+    let run_mode_file = sb.mock_state.join("hc_run_mode.txt");
+    let spawned_pids_file = sb.mock_state.join("hc_spawned_pids.log");
+
+    let hc_bin = sb.mock_bin.join("hc");
+    let script = format!(
+        r#"#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const {{ spawn }} = require("node:child_process");
+
+const stateDir = process.env.MOCK_STATE;
+const dbPath = path.join(stateDir, "hc_state.json");
+const opsLog = {ops_log};
+const runLog = {run_log};
+const statusModeFile = {status_mode_file};
+const statusCountFile = {status_count_file};
+const runModeFile = {run_mode_file};
+const spawnedPidsFile = {spawned_pids_file};
+
+function load() {{
+  try {{ return JSON.parse(fs.readFileSync(dbPath, "utf8")); }}
+  catch {{ return {{ coreId: "core-s2p5-1", nextTerm: 1, terms: {{}} }}; }}
+}}
+function save(db) {{
+  fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+}}
+function isAlive(pid) {{
+  if (!pid || pid <= 0) return false;
+  try {{ process.kill(pid, 0); return true; }} catch {{ return false; }}
+}}
+function readText(p, fallback) {{
+  try {{ return fs.readFileSync(p, "utf8").trim(); }} catch {{ return fallback; }}
+}}
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {{
+  process.stdout.write("hc 0.1.23-mock\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "start") {{
+  const db = load();
+  const xdgRun = process.env.XDG_RUNTIME_DIR || stateDir;
+  const sess = process.env.HC_SESSION || "default";
+  const dir = path.join(xdgRun, "herdr-core");
+  fs.mkdirSync(dir, {{ recursive: true }});
+  fs.writeFileSync(path.join(dir, `${{sess}}.sock`), "mock");
+  save(db);
+  process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "status") {{
+  const db = load();
+  const mode = readText(statusModeFile, "ok");
+  const prev = parseInt(readText(statusCountFile, "0"), 10) || 0;
+  const cur = prev + 1;
+  fs.writeFileSync(statusCountFile, String(cur));
+  if (mode === "fail_once") {{
+    if (cur === 1) {{
+      process.stderr.write(`{{"error":"transient_unavailable"}}\n`);
+      process.exit(1);
+    }}
+    process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+    process.exit(0);
+  }}
+  if (mode === "fail") {{
+    process.stderr.write(`{{"error":"core_unreachable"}}\n`);
+    process.exit(1);
+  }}
+  if (mode === "bad_json") {{
+    process.stdout.write("not-json{{\n");
+    process.exit(0);
+  }}
+  if (mode === "empty_id") {{
+    process.stdout.write(JSON.stringify({{ core: {{ id: "" }} }}) + "\n");
+    process.exit(0);
+  }}
+  if (mode === "unknown_id") {{
+    process.stdout.write(JSON.stringify({{ core: {{ id: "unknown" }} }}) + "\n");
+    process.exit(0);
+  }}
+  if (mode === "replaced_core") {{
+    process.stdout.write(JSON.stringify({{ core: {{ id: "core-s2p5-REPLACED" }} }}) + "\n");
+    process.exit(0);
+  }}
+  if (mode === "timeout") {{
+    setTimeout(() => {{
+      process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+      process.exit(0);
+    }}, 5000);
+    return;
+  }}
+  process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "server" && args[1] === "stop") {{
+  fs.appendFileSync(opsLog, "server stop\n");
+  process.stdout.write("{{}}\n");
+  process.exit(0);
+}}
+if (args[0] === "run") {{
+  fs.appendFileSync(runLog, "run\n");
+  const sep = args.indexOf("--");
+  const argv = sep >= 0 ? args.slice(sep + 1) : [];
+  const nameIdx = args.indexOf("--name");
+  const name = nameIdx >= 0 ? args[nameIdx + 1] : "term";
+  const cwdIdx = args.indexOf("--cwd");
+  const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : process.cwd();
+  const rmode = readText(runModeFile, "ok");
+  const db = load();
+  const addr = `t${{db.nextTerm++}}`;
+  if (rmode === "sleep_no_attach" || rmode === "sleep_missing_pid") {{
+    const child = spawn("/bin/sleep", ["30"], {{ detached: true, stdio: "ignore" }});
+    child.unref();
+    fs.appendFileSync(spawnedPidsFile, `${{child.pid}}\n`);
+    db.terms[addr] = {{ address: addr, name, cwd, pid: child.pid, created_ms: Date.now() }};
+    save(db);
+    if (rmode === "sleep_missing_pid") {{
+      process.stdout.write(JSON.stringify({{ address: addr, name, state: "live" }}) + "\n");
+    }} else {{
+      process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: child.pid }}) + "\n");
+    }}
+    process.exit(0);
+  }}
+  const child = spawn(argv[0], argv.slice(1), {{ cwd, detached: true, stdio: "ignore", env: process.env }});
+  child.unref();
+  fs.appendFileSync(spawnedPidsFile, `${{child.pid}}\n`);
+  db.terms[addr] = {{ address: addr, name, cwd, pid: child.pid, created_ms: Date.now() }};
+  save(db);
+  process.stdout.write(JSON.stringify({{ address: addr, name, state: "live", pid: child.pid }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "get") {{
+  const addr = args[args.length - 1];
+  const db = load();
+  const t = db.terms[addr];
+  if (!t) {{
+    process.stderr.write(`{{"error":"not_found"}}\n`);
+    process.exit(1);
+  }}
+  const alive = isAlive(t.pid);
+  process.stdout.write(JSON.stringify({{
+    address: t.address,
+    name: t.name,
+    state: alive ? "live" : "finished",
+    reported: false,
+    pid: t.pid,
+    created_ms: t.created_ms,
+    cwd: t.cwd,
+    status: null,
+    labels: {{}},
+    foreground: alive ? {{ name: "patmat-rs", pid: t.pid, cwd: t.cwd }} : null,
+  }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "connect") {{
+  const db = load();
+  const terms = Object.values(db.terms).map((t) => {{
+    const alive = isAlive(t.pid);
+    return {{
+      address: t.address,
+      name: t.name,
+      state: alive ? "live" : "finished",
+      reported: false,
+      pid: t.pid,
+      created_ms: t.created_ms,
+      cwd: t.cwd,
+      status: null,
+      labels: {{}},
+      foreground: alive ? {{ name: "patmat-rs", pid: t.pid, cwd: t.cwd }} : null,
+    }};
+  }});
+  process.stdout.write(JSON.stringify({{ jsonrpc: "2.0", id: 1, result: {{ terminals: terms }} }}) + "\n");
+  process.exit(0);
+}}
+if (args[0] === "kill" || args[0] === "rm") {{
+  const addr = args[1];
+  fs.appendFileSync(opsLog, `${{args[0]}} ${{addr}}\n`);
+  const db = load();
+  if (args[0] === "kill") {{
+    const t = db.terms[addr];
+    if (t && isAlive(t.pid)) {{
+      try {{ process.kill(t.pid, "SIGTERM"); }} catch {{}}
+    }}
+  }} else {{
+    delete db.terms[addr];
+    save(db);
+  }}
+  process.stdout.write("{{}}\n");
+  process.exit(0);
+}}
+process.stdout.write("{{}}\n");
+"#,
+        ops_log = serde_json::to_string(&ops_log.to_string_lossy()).unwrap(),
+        run_log = serde_json::to_string(&run_log.to_string_lossy()).unwrap(),
+        status_mode_file = serde_json::to_string(&status_mode_file.to_string_lossy()).unwrap(),
+        status_count_file = serde_json::to_string(&status_count_file.to_string_lossy()).unwrap(),
+        run_mode_file = serde_json::to_string(&run_mode_file.to_string_lossy()).unwrap(),
+        spawned_pids_file = serde_json::to_string(&spawned_pids_file.to_string_lossy()).unwrap(),
+    );
+    fs::write(&hc_bin, script).unwrap();
+    fs::set_permissions(&hc_bin, Permissions::from_mode(0o755)).unwrap();
+
+    // Ensure any `/bin/sleep 30` child spawned during tests is reaped on exit/panic.
+    struct ReapSpawned(PathBuf);
+    impl Drop for ReapSpawned {
+        fn drop(&mut self) {
+            if let Ok(raw) = fs::read_to_string(&self.0) {
+                for line in raw.lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        if pid > 0 {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _reap = ReapSpawned(spawned_pids_file.clone());
+
+    sb.start_daemon();
+    sb.allow_test_harness_selftest();
+
+    let hc_xdg = TempDir::new().unwrap();
+    let xdg_run = hc_xdg.path().join("r");
+    let xdg_state = hc_xdg.path().join("s");
+    let xdg_cfg = hc_xdg.path().join("c");
+    for d in [&xdg_run, &xdg_state, &xdg_cfg] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(
+        Command::new(&hc_bin)
+            .args(["server", "start", "--json"])
+            .env("PATH", sb.path_env())
+            .env("MOCK_STATE", &sb.mock_state)
+            .env("HC_SESSION", "patmat-selftest-s2p5")
+            .env("XDG_RUNTIME_DIR", &xdg_run)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hc_sock = xdg_run.join("herdr-core/patmat-selftest-s2p5.sock");
+    use std::os::unix::fs::MetadataExt;
+    let hc_meta = fs::metadata(&hc_sock).unwrap();
+    let hc_gen = format!("sock:{}:{}", hc_meta.dev(), hc_meta.ino());
+
+    // 1. Pre-launch rejection: `"unknown"` `hc_core_id` OR missing `hc_core_id` when status returns
+    //    `"unknown"`/failure MUST reject BEFORE invoking `hc run`!
+    let begin = sb.begin_selftest_run(
+        "st_s2p5_prelaunch",
+        &["hc"],
+        &[
+            "dsh_launch",
+            "dsh_close",
+            "dsh_list",
+            "run_resources",
+            "run_end",
+        ],
+        false,
+        None,
+    );
+    let tok = begin["result"]["auth_token"].as_str().unwrap().to_string();
+    let _ = fs::remove_file(&run_log);
+
+    let rej_unknown_arg = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "run_id": "st_s2p5_prelaunch",
+            "auth_token": tok,
+            "host": "hc",
+            "session_name": "patmat-selftest-s2p5",
+            "endpoint": hc_sock.to_string_lossy(),
+            "host_generation": hc_gen,
+            "hc_core_id": "unknown",
+            "full_name": "bad-unknown",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("bad-unknown").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            "hc_session": "patmat-selftest-s2p5",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+            "hc_xdg_state_home": xdg_state.to_string_lossy(),
+            "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+        }),
+    );
+    assert_eq!(
+        rej_unknown_arg["error"]["data"]["code"],
+        "identity_unverified"
+    );
+
+    fs::write(&status_mode_file, "unknown_id").unwrap();
+    let rej_probe_unknown = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "run_id": "st_s2p5_prelaunch",
+            "auth_token": tok,
+            "host": "hc",
+            "session_name": "patmat-selftest-s2p5",
+            "endpoint": hc_sock.to_string_lossy(),
+            "host_generation": hc_gen,
+            "full_name": "bad-probe",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("bad-probe").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            "hc_session": "patmat-selftest-s2p5",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+            "hc_xdg_state_home": xdg_state.to_string_lossy(),
+            "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+        }),
+    );
+    assert_eq!(
+        rej_probe_unknown["error"]["data"]["code"],
+        "identity_unverified"
+    );
+    assert_eq!(
+        fs::read_to_string(&run_log).unwrap_or_default(),
+        "",
+        "hc run MUST NOT be invoked when expected core_id is unknown or unverified"
+    );
+
+    // 2. Socket disappears / socket replaced (different inode) on a live bound session MUST NOT
+    //    downgrade `dsh_close` to PID-only auth; `run_end` still revokes auth & releases binding!
+    fs::write(&status_mode_file, "ok").unwrap();
+    fs::write(&run_mode_file, "ok").unwrap();
+    let ok_launch = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_launch",
+            "run_id": "st_s2p5_prelaunch",
+            "auth_token": tok,
+            "host": "hc",
+            "session_name": "patmat-selftest-s2p5",
+            "endpoint": hc_sock.to_string_lossy(),
+            "host_generation": hc_gen,
+            "hc_core_id": "core-s2p5-1",
+            "full_name": "sock-check",
+            "cwd": sb.work.to_string_lossy(),
+            "dsh_home": sb.dsh_home.join("sock-check").to_string_lossy(),
+            "patmat_bin": bin_path().to_string_lossy(),
+            "dsh_bin_override": sb.mock_bin.join("dsh").to_string_lossy(),
+            "hc_session": "patmat-selftest-s2p5",
+            "hc_xdg_runtime_dir": xdg_run.to_string_lossy(),
+            "hc_xdg_state_home": xdg_state.to_string_lossy(),
+            "hc_xdg_config_home": xdg_cfg.to_string_lossy(),
+        }),
+    );
+    assert!(ok_launch.get("error").is_none(), "ok_launch: {ok_launch}");
+    let sock_endpoint = ok_launch["result"]["endpoint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sock_pane = ok_launch["result"]["pane_id"].as_str().unwrap().to_string();
+    let sock_inst = ok_launch["result"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unlink socket while core status and PID STILL match -> MUST fail closed (`identity_unverified`)!
+    fs::remove_file(&hc_sock).unwrap();
+    let close_sock_gone = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_s2p5_prelaunch",
+            "auth_token": tok,
+            "host": "hc",
+            "endpoint": sock_endpoint,
+            "pane_id": sock_pane,
+            "expected_instance_id": sock_inst,
+            "expected_host_generation": hc_gen,
+        }),
+    );
+    assert_eq!(
+        close_sock_gone["error"]["data"]["code"], "identity_unverified",
+        "missing socket MUST NOT downgrade to PID-only close: {close_sock_gone}"
+    );
+
+    // Recreate socket with a NEW inode -> MUST fail closed (`stale_instance`)!
+    fs::write(&hc_sock, "replaced-sock").unwrap();
+    let close_sock_repl = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({
+            "action": "dsh_close",
+            "run_id": "st_s2p5_prelaunch",
+            "auth_token": tok,
+            "host": "hc",
+            "endpoint": sock_endpoint,
+            "pane_id": sock_pane,
+            "expected_instance_id": sock_inst,
+            "expected_host_generation": hc_gen,
+        }),
+    );
+    assert_eq!(
+        close_sock_repl["error"]["data"]["code"], "stale_instance",
+        "replaced socket inode MUST fail closed with stale_instance: {close_sock_repl}"
+    );
+
+    // Revoking selftest run MUST still release the exact daemon-owned ACP binding cleanly!
+    let _ = fs::remove_file(&ops_log);
+    let end_res = sb.rpc_raw(
+        "selftest",
+        "selftest",
+        json!({ "action": "run_end", "run_id": "st_s2p5_prelaunch", "auth_token": tok }),
+    );
+    assert_eq!(end_res["result"]["revoked"], true);
+    assert_eq!(end_res["result"]["closed_bindings"], 1);
+    assert_eq!(
+        fs::read_to_string(&ops_log).unwrap_or_default(),
+        "",
+        "run_end eviction must NEVER invoke hc kill/rm/stop"
+    );
+
+    // 3. End-to-end `selftest --host hc --client dsh --yes --json`:
+    //    Transient `server status` failure ONCE -> recovers on retry -> normal cleanup succeeds!
+    let _ = fs::remove_file(sb.mock_state.join("hc_state.json"));
+    let _ = fs::remove_file(&ops_log);
+    let _ = fs::remove_file(&status_count_file);
+    fs::write(&status_mode_file, "fail_once").unwrap();
+    fs::write(&run_mode_file, "ok").unwrap();
+    let rec_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        rec_out.status.code(),
+        Some(13), // zero-credential probe -> unverified (exit 13)
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&rec_out.stdout),
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_rep: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    assert_eq!(
+        rec_rep["status"], "unverified",
+        "transient status failure recovering on retry must NOT fail cleanup: {rec_rep}"
+    );
+    let rec_clean = &rec_rep["combinations"][0]["cleanup"];
+    assert_eq!(rec_clean["created"], 2);
+    assert_eq!(rec_clean["removed"], 2);
+    assert_eq!(rec_clean["retained"].as_array().unwrap().len(), 0);
+    assert_eq!(rec_clean["errors"].as_array().unwrap().len(), 0);
+
+    // 4. End-to-end `selftest` with persistent status faults (fail / bad_json / empty_id /
+    //    unknown_id / timeout) AND core replaced with identical PID:
+    //    BOTH daemon AND coordinator perform ZERO `kill`/`rm`/`server stop`, keep accurate
+    //    `created == removed + retained.len()`, AND leave 0 live ACP bindings!
+    let fault_path = sb.state_dir.join("test_dsh_fault.json");
+    for (label, status_mode, run_mode, attach_timeout) in [
+        ("status_fail_live_binding", "fail", "ok", None),
+        ("status_bad_json_live_binding", "bad_json", "ok", None),
+        ("status_empty_id_live_binding", "empty_id", "ok", None),
+        ("status_unknown_live_binding", "unknown_id", "ok", None),
+        ("status_timeout_live_binding", "timeout", "ok", None),
+        (
+            "core_replaced_same_pid_mid_launch",
+            "replaced_core",
+            "sleep_no_attach",
+            Some(200u64),
+        ),
+        (
+            "missing_pid_mid_launch",
+            "ok",
+            "sleep_missing_pid",
+            Some(200u64),
+        ),
+    ] {
+        let _ = fs::remove_file(sb.mock_state.join("hc_state.json"));
+        let _ = fs::remove_file(&ops_log);
+        let _ = fs::remove_file(&status_count_file);
+        fs::write(&status_mode_file, status_mode).unwrap();
+        fs::write(&run_mode_file, run_mode).unwrap();
+        if let Some(ms) = attach_timeout {
+            fs::write(
+                &fault_path,
+                serde_json::to_string(&json!({ "attach_timeout_ms": ms })).unwrap(),
+            )
+            .unwrap();
+        } else {
+            let _ = fs::remove_file(&fault_path);
+        }
+
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "hc", "--client", "dsh", "--yes", "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&fault_path);
+
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "case={label} must fail; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&ops_log).unwrap_or_default(),
+            "",
+            "case={label}: BOTH daemon and coordinator MUST invoke ZERO hc kill/rm/server stop!"
+        );
+
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let combo = &rep["combinations"][0];
+        assert_eq!(combo["status"], "fail", "case={label}: {combo}");
+        let clean = &combo["cleanup"];
+        let created = clean["created"].as_u64().unwrap();
+        let removed = clean["removed"].as_u64().unwrap();
+        let retained = clean["retained"].as_array().unwrap();
+        let errors = clean["errors"].as_array().unwrap();
+        assert_eq!(created, 2, "case={label}: {clean}");
+        assert_eq!(removed, 0, "case={label}: {clean}");
+        assert_eq!(
+            created,
+            removed + retained.len() as u64,
+            "case={label}: F10(b) accounting created == removed + retained violated: {clean}"
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").starts_with("hc:hc_terminal:")),
+            "case={label}: hc_terminal must be retained: {clean}"
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").starts_with("hc:hc_core:")),
+            "case={label}: hc_core must be retained (no server stop!): {clean}"
+        );
+        assert!(!errors.is_empty(), "case={label}: errors must be recorded");
+
+        // Verify physical post-teardown process state:
+        // - For live bound `dsh` cases (`run_mode == "ok"`): `run_end` (`revoke_selftest_run`) MUST
+        //   have evicted the daemon's ACP session (closing the bridge socket so `dsh-bridge` exits
+        //   on EOF WITHOUT any `hc kill`/`hc rm`/`hc server stop`!).
+        // - For mid-launch `sleep_no_attach` / `sleep_missing_pid`: the host terminal sleep process
+        //   MUST remain alive because both daemon guard and coordinator refused `hc kill`.
+        let hc_state_after: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("hc_state.json")).unwrap())
+                .unwrap();
+        let term_pid = hc_state_after["terms"]
+            .as_object()
+            .and_then(|m| m.values().next())
+            .and_then(|t| t["pid"].as_u64())
+            .expect("retained terminal must still exist in hc_state.json")
+            as i32;
+        if run_mode == "ok" {
+            let exit_deadline = Instant::now() + Duration::from_secs(4);
+            let mut bridge_exited = false;
+            while Instant::now() < exit_deadline {
+                let rc = unsafe { libc::kill(term_pid, 0) };
+                if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    bridge_exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                bridge_exited,
+                "case={label}: daemon run_end revocation MUST close ACP binding so dsh-bridge pid {term_pid} exits without hc kill"
+            );
+        } else {
+            assert_eq!(
+                unsafe { libc::kill(term_pid, 0) },
+                0,
+                "case={label}: unverified/replaced host terminal pid {term_pid} MUST remain alive"
+            );
+        }
+    }
+
+    // Confirm no lingering live `dsh` ACP bindings remain registered in the daemon after all
+    // revoked runs above (daemon `run_end` -> `revoke_selftest_run` evicted every exact binding).
+    let list_check = sb.rpc("selftest", "selftest", json!({ "action": "dsh_list" }));
+    assert_eq!(
+        list_check["result"]["bindings"].as_array().unwrap().len(),
+        0,
+        "revoked runs MUST leave 0 live daemon ACP bindings: {list_check}"
     );
 }

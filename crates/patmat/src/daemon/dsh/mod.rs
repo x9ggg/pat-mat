@@ -2239,8 +2239,9 @@ mod tests {
 
         // 6. `ensure_private_non_symlink_dir` rejects dangling & live symlinks and regular files,
         //    and creates valid real directories cleanly.
+        let uid = unsafe { libc::geteuid() };
         assert_eq!(
-            lifecycle::ensure_private_non_symlink_dir(&dangling, "dsh_home", HostKind::Herdr)
+            lifecycle::ensure_private_non_symlink_dir(&dangling, "dsh_home", HostKind::Herdr, uid)
                 .unwrap_err()
                 .code,
             ErrorCode::AuthDenied
@@ -2250,24 +2251,26 @@ mod tests {
                 &nested_under_dangling,
                 "isolated_home",
                 HostKind::Herdr,
+                uid,
             )
             .unwrap_err()
             .code,
             ErrorCode::AuthDenied
         );
         assert_eq!(
-            lifecycle::ensure_private_non_symlink_dir(&live_link, "dsh_home", HostKind::Herdr)
+            lifecycle::ensure_private_non_symlink_dir(&live_link, "dsh_home", HostKind::Herdr, uid)
                 .unwrap_err()
                 .code,
             ErrorCode::AuthDenied
         );
         assert_eq!(
-            lifecycle::ensure_private_non_symlink_dir(&reg_file, "dsh_home", HostKind::Herdr)
+            lifecycle::ensure_private_non_symlink_dir(&reg_file, "dsh_home", HostKind::Herdr, uid)
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
         );
-        lifecycle::ensure_private_non_symlink_dir(&resolved, "dsh_home", HostKind::Herdr).unwrap();
+        lifecycle::ensure_private_non_symlink_dir(&resolved, "dsh_home", HostKind::Herdr, uid)
+            .unwrap();
         assert!(resolved.is_dir());
         assert!(
             !std::fs::symlink_metadata(&resolved)

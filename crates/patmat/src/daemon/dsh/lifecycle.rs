@@ -148,6 +148,10 @@ const ATTACH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
 const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HC_CORE_STATUS_BUDGET: Duration = Duration::from_secs(3);
+pub(crate) const HC_CORE_STATUS_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1200);
+pub(crate) const HC_CORE_STATUS_MAX_ATTEMPTS: usize = 3;
+pub(crate) const HC_CORE_STATUS_RETRY_DELAY: Duration = Duration::from_millis(80);
 const DEFAULT_REPLY_NOTIFY_QUEUE_CAP: usize = 32;
 const DEFAULT_REPLY_NOTIFY_TTL: Duration = Duration::from_secs(300);
 const WORKER_IDLE_GRACE: Duration = Duration::from_secs(2);
@@ -932,7 +936,7 @@ impl DshManager {
                 .with_host(req.host.as_str()));
             }
         }
-        ensure_private_non_symlink_dir(dsh_home_path, "dsh_home", req.host)?;
+        ensure_private_non_symlink_dir(dsh_home_path, "dsh_home", req.host, state.paths.uid)?;
 
         // Validate optional isolated `HOME` (MF-21: must be absolute and never the user's real `$HOME`).
         // Always ensure a dedicated isolated HOME exists so `dsh` never inherits the user's real HOME.
@@ -956,11 +960,16 @@ impl DshManager {
                     .with_host(req.host.as_str()));
                 }
             }
-            ensure_private_non_symlink_dir(hp, "isolated_home", req.host)?;
+            ensure_private_non_symlink_dir(hp, "isolated_home", req.host, state.paths.uid)?;
             raw_home.clone()
         } else {
             let fallback_home = dsh_home_path.join("isolated_home");
-            ensure_private_non_symlink_dir(&fallback_home, "isolated_home", req.host)?;
+            ensure_private_non_symlink_dir(
+                &fallback_home,
+                "isolated_home",
+                req.host,
+                state.paths.uid,
+            )?;
             fallback_home.to_string_lossy().into_owned()
         };
 
@@ -1159,14 +1168,22 @@ impl DshManager {
             expected_core_id: Option<String>,
             pane_id: String,
             hc_env: Vec<(String, String)>,
-            expected_pids: Vec<u32>,
+            expected_processes: Vec<(u32, Option<u64>)>,
             disarmed: bool,
         }
 
         impl HcTerminalLaunchGuard<'_> {
-            fn record_pid(&mut self, pid: u32) {
-                if pid > 0 && !self.expected_pids.contains(&pid) {
-                    self.expected_pids.push(pid);
+            fn record_process(&mut self, pid: u32, start_us: Option<u64>) {
+                if pid == 0 {
+                    return;
+                }
+                if let Some(existing) = self.expected_processes.iter_mut().find(|(p, _)| *p == pid)
+                {
+                    if existing.1.is_none() && start_us.is_some() {
+                        existing.1 = start_us;
+                    }
+                } else {
+                    self.expected_processes.push((pid, start_us));
                 }
             }
 
@@ -1187,7 +1204,7 @@ impl DshManager {
                     self.expected_core_id.as_deref(),
                     &self.pane_id,
                     &self.hc_env,
-                    &self.expected_pids,
+                    &self.expected_processes,
                     &self.manager.subprocess_limiter,
                 );
                 if let Some(ref rid) = self.run_id {
@@ -1215,7 +1232,7 @@ impl DshManager {
         }
 
         let owner_run_id = req.run_id.clone();
-        let mut resolved_core_id: Option<String> = req.hc_core_id.clone();
+        let mut resolved_core_id: Option<String> = None;
         let mut hc_guard: Option<HcTerminalLaunchGuard<'_>> = None;
 
         let pane_id = match req.host {
@@ -1252,15 +1269,56 @@ impl DshManager {
                             &pane,
                             "herdr_pane",
                             None,
+                            None,
                         );
                 }
                 pane
             }
             HostKind::Hc => {
-                if resolved_core_id.is_none() {
-                    resolved_core_id =
-                        probe_hc_core_id(state, &req.endpoint, &hc_env, &self.subprocess_limiter);
+                // S2 + P5: Obtain a trustworthy expected core ID AND verify socket incarnation
+                // BEFORE creating an `hc` terminal (reject missing or `"unknown"` sentinel).
+                if let Some(sock_fail) =
+                    verify_socket_incarnation(&req.endpoint, Some(&req.host_generation))
+                {
+                    return Err(PatmatError::new(
+                        if sock_fail.observation == HcCoreObservation::Replaced {
+                            ErrorCode::StaleInstance
+                        } else {
+                            ErrorCode::IdentityUnverified
+                        },
+                        format!(
+                            "refused hc dsh launch before terminal creation: {}",
+                            sock_fail
+                                .detail
+                                .unwrap_or_else(|| "unable to verify hc socket incarnation".into())
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host("hc"));
                 }
+                let verified_expected_core = match req.hc_core_id.as_deref() {
+                    Some(raw) => valid_hc_core_id(Some(raw))
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            PatmatError::new(
+                                ErrorCode::IdentityUnverified,
+                                format!(
+                                    "refused hc dsh launch: invalid or unknown expected hc_core_id ({raw:?})"
+                                ),
+                            )
+                            .with_stage("dsh")
+                            .with_host("hc")
+                        })?,
+                    None => probe_hc_core_id_fresh(
+                        state,
+                        &req.endpoint,
+                        Some(&req.host_generation),
+                        &hc_env,
+                        &self.subprocess_limiter,
+                    )?,
+                };
+                resolved_core_id = Some(verified_expected_core);
+
                 let launched = launch_bridge_in_hc_terminal(
                     state,
                     &req.endpoint,
@@ -1274,6 +1332,9 @@ impl DshManager {
                     &hc_env,
                     &self.subprocess_limiter,
                 )?;
+                let terminal_start_us = launched.terminal_pid.and_then(|p| {
+                    process_start_time_and_ppid(p as i32).map(|(start_us, _)| start_us)
+                });
                 // F10b: Immediately register terminal ownership under `run_id` AND arm the
                 // ephemeral `HcTerminalLaunchGuard` before attach/handshake can fail or drop!
                 if let Some(ref rid) = owner_run_id {
@@ -1289,6 +1350,7 @@ impl DshManager {
                             &launched.pane_id,
                             "hc_terminal",
                             launched.terminal_pid,
+                            terminal_start_us,
                         );
                 }
                 let mut guard = HcTerminalLaunchGuard {
@@ -1300,11 +1362,11 @@ impl DshManager {
                     expected_core_id: resolved_core_id.clone(),
                     pane_id: launched.pane_id.clone(),
                     hc_env: hc_env.clone(),
-                    expected_pids: Vec::new(),
+                    expected_processes: Vec::new(),
                     disarmed: false,
                 };
                 if let Some(tpid) = launched.terminal_pid {
-                    guard.record_pid(tpid);
+                    guard.record_process(tpid, terminal_start_us);
                 }
                 hc_guard = Some(guard);
                 launched.pane_id
@@ -1366,7 +1428,7 @@ impl DshManager {
             .with_host(req.host.as_str()));
         };
         if let Some(ref mut guard) = hc_guard {
-            guard.record_pid(wrapper_pid);
+            guard.record_process(wrapper_pid, Some(wrapper_start_us));
         }
         if let Some(ref rid) = owner_run_id {
             self.runs
@@ -1558,7 +1620,7 @@ impl DshManager {
             .with_host(req.host.as_str()));
         }
         if let Some(ref mut guard) = hc_guard {
-            guard.record_pid(dsh_pid);
+            guard.record_process(dsh_pid, Some(dsh_start_us));
         }
         if let Some(ref rid) = owner_run_id {
             self.runs
@@ -1628,12 +1690,28 @@ impl DshManager {
             })?;
 
         // Clear timeouts before handing the reader (preserving any buffered bytes!) and stream
-        // to the long-lived ACP client!
+        // to the long-lived ACP client! Wrap the writer side so dropping it on `AcpClient::close`
+        // issues `shutdown(Shutdown::Both)` to deliver immediate EOF to `dsh-bridge` even while
+        // the reader thread still holds a cloned FD of the same Unix socket.
+        struct ShutdownOnDropUnixStream(UnixStream);
+        impl Write for ShutdownOnDropUnixStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        impl Drop for ShutdownOnDropUnixStream {
+            fn drop(&mut self) {
+                let _ = self.0.shutdown(std::net::Shutdown::Both);
+            }
+        }
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         let _ = reader.get_ref().set_read_timeout(None);
         drop(writer);
-        let acp = AcpClient::start(Box::new(reader), Box::new(stream));
+        let acp = AcpClient::start(Box::new(reader), Box::new(ShutdownOnDropUnixStream(stream)));
 
         // 5. Complete ACP `initialize` and `session/new` mounting ONLY ordinary `patmat-rs mcp`.
         if test_fault_fail_stage(state, "acp_initialize") {
@@ -2476,32 +2554,48 @@ impl DshManager {
         }
 
         let Some(sess) = self.get_session(host, endpoint, pane_id) else {
-            // Session was already evicted from `self.sessions`; verify the owned `dsh` process is
-            // truly gone before confirming `already_gone` (F10b: only explicit target-gone counts!).
-            let still_same_proc = process_start_time_and_ppid(grant.dsh_pid as i32)
-                .is_some_and(|(st, _)| st == grant.dsh_start_us);
-            if still_same_proc {
-                return Err(PatmatError::new(
-                    ErrorCode::InternalError,
-                    format!(
-                        "dsh binding on {} ({pane_id}) missing from registry while owned pid {} is still alive",
-                        host.as_str(),
-                        grant.dsh_pid
-                    ),
-                )
-                .with_stage("dsh")
-                .with_host(host.as_str()));
+            // Session was already evicted from `self.sessions`; verify via kernel evidence
+            // (NEVER treating `process_start_time_and_ppid() == None` alone as exited!) before
+            // confirming `already_gone` (F10b + S2/P5).
+            match observe_process_identity(grant.dsh_pid, grant.dsh_start_us) {
+                ProcessIdentityObservation::SameProcessAlive => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InternalError,
+                        format!(
+                            "dsh binding on {} ({pane_id}) missing from registry while owned pid {} is still alive",
+                            host.as_str(),
+                            grant.dsh_pid
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                ProcessIdentityObservation::Unverified => {
+                    return Err(PatmatError::new(
+                        ErrorCode::IdentityUnverified,
+                        format!(
+                            "dsh binding on {} ({pane_id}) missing from registry and kernel could not confirm owned pid {} exited",
+                            host.as_str(),
+                            grant.dsh_pid
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host(host.as_str()));
+                }
+                ProcessIdentityObservation::ConfirmedExited
+                | ProcessIdentityObservation::ReplacedOrReused => {
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_binding_closed(run_id, host, endpoint, pane_id);
+                    return Ok(DshCloseOutcome {
+                        closed: false,
+                        status: "already_gone".to_string(),
+                        target_gone: true,
+                        instance_id: Some(grant.instance_id),
+                    });
+                }
             }
-            self.runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .mark_binding_closed(run_id, host, endpoint, pane_id);
-            return Ok(DshCloseOutcome {
-                closed: false,
-                status: "already_gone".to_string(),
-                target_gone: true,
-                instance_id: Some(grant.instance_id),
-            });
         };
 
         let live = sess.snapshot_binding();
@@ -2519,56 +2613,105 @@ impl DshManager {
             .with_host(host.as_str()));
         }
 
-        // Verify live host/core generation before closing so replacement host instances are never touched.
+        // Verify live host/core generation before closing so replacement or unverified host
+        // instances are never treated as verified targets (S2 + P5).
         if host == HostKind::Hc {
-            if let Some(ref exp_core) = sess.core_id {
-                if let Some(live_core) = probe_hc_core_id(
-                    state,
-                    &live.endpoint,
-                    &sess.hc_env,
-                    &self.subprocess_limiter,
-                ) {
-                    if &live_core != exp_core {
-                        return Err(PatmatError::new(
-                            ErrorCode::StaleInstance,
-                            format!(
-                                "refused close on hc ({pane_id}): core generation changed ({exp_core} -> {live_core})"
-                            ),
-                        )
-                        .with_stage("dsh")
-                        .with_host("hc"));
-                    }
+            let core_probe = probe_hc_core_observation(
+                state,
+                &live.endpoint,
+                Some(&live.host_generation),
+                sess.core_id.as_deref(),
+                &sess.hc_env,
+                &self.subprocess_limiter,
+            );
+            match core_probe.observation {
+                HcCoreObservation::Verified(_) => {}
+                HcCoreObservation::Replaced => {
+                    return Err(PatmatError::new(
+                        ErrorCode::StaleInstance,
+                        format!(
+                            "refused close on hc ({pane_id}): {}",
+                            core_probe
+                                .detail
+                                .unwrap_or_else(|| "core generation changed".to_string())
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host("hc"));
+                }
+                HcCoreObservation::Unverified => {
+                    return Err(PatmatError::new(
+                        ErrorCode::IdentityUnverified,
+                        format!(
+                            "refused close on hc ({pane_id}): {}",
+                            core_probe.detail.unwrap_or_else(|| {
+                                "unable to verify hc core generation".to_string()
+                            })
+                        ),
+                    )
+                    .with_stage("dsh")
+                    .with_host("hc"));
+                }
+                HcCoreObservation::ConfirmedGone => {
+                    // Original core is explicitly confirmed gone: release only the exact local ACP
+                    // handle owned by this daemon without claiming host terminal disappearance.
+                    self.evict_session(state, &sess);
+                    self.runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_binding_closed(run_id, host, endpoint, pane_id);
+                    return Ok(DshCloseOutcome {
+                        closed: true,
+                        status: "closed".to_string(),
+                        target_gone: false,
+                        instance_id: Some(live.instance_id),
+                    });
                 }
             }
-        }
-        if !live.endpoint.is_empty()
-            && live.endpoint != "default"
-            && Path::new(&live.endpoint).exists()
-            && live.host_generation.starts_with("sock:")
+        } else if let Some(sock_fail) =
+            verify_socket_incarnation(&live.endpoint, Some(&live.host_generation))
         {
-            let live_sock_gen = endpoint_generation(&live.endpoint);
-            if live_sock_gen != live.host_generation {
+            let code = if sock_fail.observation == HcCoreObservation::Replaced {
+                ErrorCode::StaleInstance
+            } else {
+                ErrorCode::IdentityUnverified
+            };
+            return Err(PatmatError::new(
+                code,
+                format!(
+                    "refused close on {} ({pane_id}): {}",
+                    host.as_str(),
+                    sock_fail
+                        .detail
+                        .unwrap_or_else(|| "host socket generation unverified".to_string())
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str()));
+        }
+
+        // Verify kernel process identity: refuse if PID was reused by a different process or if
+        // kernel identity could not be verified (NEVER treat `proc_pidinfo == None` alone as gone).
+        match observe_process_identity(live.dsh_pid, live.dsh_start_us) {
+            ProcessIdentityObservation::SameProcessAlive
+            | ProcessIdentityObservation::ConfirmedExited => {}
+            ProcessIdentityObservation::ReplacedOrReused => {
                 return Err(PatmatError::new(
                     ErrorCode::StaleInstance,
                     format!(
-                        "refused close on {} ({pane_id}): host socket generation changed ({} -> {live_sock_gen})",
+                        "refused close on {} ({pane_id}): dsh pid {} was replaced (start time changed)",
                         host.as_str(),
-                        live.host_generation
+                        live.dsh_pid
                     ),
                 )
                 .with_stage("dsh")
                 .with_host(host.as_str()));
             }
-        }
-
-        // Verify kernel process identity: if PID was reused by a different process, refuse to signal
-        // the replacement process and surface StaleInstance after detaching only our stale handle.
-        if let Some((cur_start, _)) = process_start_time_and_ppid(live.dsh_pid as i32) {
-            if cur_start != live.dsh_start_us {
+            ProcessIdentityObservation::Unverified => {
                 return Err(PatmatError::new(
-                    ErrorCode::StaleInstance,
+                    ErrorCode::IdentityUnverified,
                     format!(
-                        "refused close on {} ({pane_id}): dsh pid {} was replaced (start time changed)",
+                        "refused close on {} ({pane_id}): cannot verify kernel identity of dsh pid {}",
                         host.as_str(),
                         live.dsh_pid
                     ),
@@ -3074,13 +3217,371 @@ struct HcLaunchedTerminal {
     terminal_pid: Option<u32>,
 }
 
-fn probe_hc_core_id(
+/// Explicit internal observation for an `hc` core incarnation (S2 + P5).
+/// Replaces ambiguous `Option<String>` in both daemon and selftest coordinator security decisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HcCoreObservation {
+    Verified(String),
+    Replaced,
+    /// Reserved for explicit, unambiguous host-level proof that the original core has exited;
+    /// current `hc server status` offers no such proof, so failures stay `Unverified`.
+    #[allow(dead_code)]
+    ConfirmedGone,
+    Unverified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HcCoreProbeResult {
+    pub(crate) observation: HcCoreObservation,
+    pub(crate) detail: Option<String>,
+}
+
+/// Kernel process observation distinguishing confirmed `ESRCH` exit from query failures (S2 + P5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessIdentityObservation {
+    SameProcessAlive,
+    ReplacedOrReused,
+    ConfirmedExited,
+    Unverified,
+}
+
+/// Outcome of verifying `hc get` observed PIDs against expected `(pid, start_us)` tuples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HcTerminalProcessMatch {
+    MatchedAlive,
+    MatchedFinishedExited,
+    LiveProcessExitedRace,
+    Refused(String),
+}
+
+/// Reject missing, empty, or `"unknown"` sentinel `hc` core IDs uniformly (S2 + P5).
+pub(crate) fn valid_hc_core_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+}
+
+/// Verify a recorded `"sock:<dev>:<ino>"` endpoint generation against live filesystem metadata.
+/// Returns `Some(HcCoreProbeResult)` when the socket is missing, replaced, symlinked, or
+/// uninspectable; returns `None` when verified (or when no socket generation was recorded).
+pub(crate) fn verify_socket_incarnation(
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+) -> Option<HcCoreProbeResult> {
+    let expected_sock = expected_socket_gen.filter(|s| s.starts_with("sock:"))?;
+    if endpoint.is_empty() || endpoint == "default" {
+        return None;
+    }
+    match fs::symlink_metadata(endpoint) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Some(HcCoreProbeResult {
+                    observation: HcCoreObservation::Replaced,
+                    detail: Some(format!("host socket path replaced by symlink ({endpoint})")),
+                });
+            }
+            let live_sock_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+            if live_sock_gen != expected_sock {
+                return Some(HcCoreProbeResult {
+                    observation: HcCoreObservation::Replaced,
+                    detail: Some(format!(
+                        "socket generation changed ({expected_sock} -> {live_sock_gen})"
+                    )),
+                });
+            }
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some(format!(
+                "expected host socket disappeared ({endpoint}, expected {expected_sock})"
+            )),
+        }),
+        Err(e) => Some(HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some(format!("cannot inspect host socket {endpoint}: {e}")),
+        }),
+    }
+}
+
+/// Parse `/core/id` from `hc server status --json`, rejecting invalid JSON, empty strings, and `"unknown"`.
+pub(crate) fn parse_hc_core_status_json(stdout: &str) -> Result<String, String> {
+    let val: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("hc server status returned malformed JSON: {e}"))?;
+    valid_hc_core_id(val.pointer("/core/id").and_then(Value::as_str))
+        .map(str::to_string)
+        .ok_or_else(|| "hc server status missing valid /core/id (empty or unknown)".to_string())
+}
+
+/// Returns `true` ONLY when `hc` returned a structured JSON `not_found` error (NEVER matches broad
+/// free-text substrings like `"socket not found"` or `"hc not found"`!).
+pub(crate) fn is_structured_hc_not_found(stdout: &str, stderr: &str) -> bool {
+    for raw in [stderr, stdout] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(err) = v.get("error") {
+                if err.as_str() == Some("not_found")
+                    || err.get("kind").and_then(Value::as_str) == Some("not_found")
+                    || err.get("code").and_then(Value::as_str) == Some("not_found")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY when `hc kill` returned a structured JSON `not_found` / `finished` error.
+pub(crate) fn is_structured_hc_already_finished(stdout: &str, stderr: &str) -> bool {
+    for raw in [stderr, stdout] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(err) = v.get("error") {
+                let kind = err
+                    .as_str()
+                    .or_else(|| err.get("kind").and_then(Value::as_str))
+                    .or_else(|| err.get("code").and_then(Value::as_str));
+                if matches!(kind, Some("not_found" | "finished" | "already_finished")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inspect kernel identity of `pid` against `expected_start_us` without treating
+/// `process_start_time_and_ppid() == None` alone as confirmed process exit.
+pub(crate) fn observe_process_identity(
+    pid: u32,
+    expected_start_us: u64,
+) -> ProcessIdentityObservation {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return ProcessIdentityObservation::Unverified;
+    }
+    if let Some((cur_start, _)) = process_start_time_and_ppid(pid as i32) {
+        return if cur_start == expected_start_us {
+            ProcessIdentityObservation::SameProcessAlive
+        } else {
+            ProcessIdentityObservation::ReplacedOrReused
+        };
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        ProcessIdentityObservation::ConfirmedExited
+    } else {
+        ProcessIdentityObservation::Unverified
+    }
+}
+
+/// Verify observed PIDs from `hc get --json` against expected `(pid, start_us)` identities,
+/// failing closed on missing PIDs, replaced processes, PID reuse, or unverified kernel identity.
+pub(crate) fn verify_hc_terminal_process_identity(
+    pane_id: &str,
+    observed_pids: &[u32],
+    expected_processes: &[(u32, Option<u64>)],
+    is_live: bool,
+) -> HcTerminalProcessMatch {
+    if expected_processes.is_empty() {
+        return HcTerminalProcessMatch::Refused(format!(
+            "expected process pid missing for hc terminal {pane_id}"
+        ));
+    }
+    let exp_pids: Vec<u32> = expected_processes.iter().map(|(p, _)| *p).collect();
+    if observed_pids.is_empty() {
+        return HcTerminalProcessMatch::Refused(format!(
+            "hc get response missing process pid (expected {exp_pids:?})"
+        ));
+    }
+
+    let mut found_finished_exited = false;
+    let mut found_live_exited_race = false;
+    let mut reused_err: Option<String> = None;
+    let mut unverified_err: Option<String> = None;
+
+    for &(exp_pid, exp_start_opt) in expected_processes {
+        for &obs in observed_pids {
+            if obs == exp_pid {
+                if let Some(exp_start) = exp_start_opt {
+                    match observe_process_identity(obs, exp_start) {
+                        ProcessIdentityObservation::SameProcessAlive => {
+                            return HcTerminalProcessMatch::MatchedAlive;
+                        }
+                        ProcessIdentityObservation::ConfirmedExited => {
+                            if !is_live {
+                                found_finished_exited = true;
+                            } else {
+                                found_live_exited_race = true;
+                            }
+                        }
+                        ProcessIdentityObservation::ReplacedOrReused => {
+                            reused_err = Some(format!(
+                                "terminal process pid {obs} was reused (start time changed)"
+                            ));
+                        }
+                        ProcessIdentityObservation::Unverified => {
+                            unverified_err = Some(format!(
+                                "cannot verify kernel identity of terminal pid {obs}"
+                            ));
+                        }
+                    }
+                } else {
+                    return if is_live {
+                        HcTerminalProcessMatch::MatchedAlive
+                    } else {
+                        HcTerminalProcessMatch::MatchedFinishedExited
+                    };
+                }
+            } else if patmat_host::process::is_process_descendant(obs as i32, exp_pid as i32)
+                || patmat_host::process::is_process_descendant(exp_pid as i32, obs as i32)
+            {
+                if let Some(exp_start) = exp_start_opt {
+                    match observe_process_identity(exp_pid, exp_start) {
+                        ProcessIdentityObservation::SameProcessAlive => {
+                            return HcTerminalProcessMatch::MatchedAlive;
+                        }
+                        ProcessIdentityObservation::ReplacedOrReused => {
+                            reused_err = Some(format!(
+                                "terminal ancestor/descendant pid {exp_pid} was reused (start time changed)"
+                            ));
+                        }
+                        ProcessIdentityObservation::ConfirmedExited
+                        | ProcessIdentityObservation::Unverified => {
+                            unverified_err = Some(format!(
+                                "cannot verify kernel identity of related pid {exp_pid}"
+                            ));
+                        }
+                    }
+                } else {
+                    return HcTerminalProcessMatch::MatchedAlive;
+                }
+            }
+        }
+    }
+
+    if found_finished_exited {
+        return HcTerminalProcessMatch::MatchedFinishedExited;
+    }
+    if found_live_exited_race {
+        return HcTerminalProcessMatch::LiveProcessExitedRace;
+    }
+    if let Some(err) = reused_err {
+        return HcTerminalProcessMatch::Refused(err);
+    }
+    if let Some(err) = unverified_err {
+        return HcTerminalProcessMatch::Refused(err);
+    }
+    HcTerminalProcessMatch::Refused(format!(
+        "terminal process replaced (expected {exp_pids:?}, observed {observed_pids:?})"
+    ))
+}
+
+/// Probe `hc` core incarnation against `expected_core_id` and optional socket generation within a
+/// single bounded retry budget, returning an explicit [`HcCoreObservation`] (S2 + P5).
+pub(crate) fn probe_hc_core_observation_with_runner<F>(
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    mut run_status: F,
+) -> HcCoreProbeResult
+where
+    F: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+{
+    let Some(expected_id) = valid_hc_core_id(expected_core_id) else {
+        return HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some("expected hc core_id is missing or unknown".to_string()),
+        };
+    };
+
+    if let Some(sock_fail) = verify_socket_incarnation(endpoint, expected_socket_gen) {
+        return sock_fail;
+    }
+
+    let deadline = Instant::now() + HC_CORE_STATUS_BUDGET;
+    let mut last_err = "hc server status did not return a verified core id".to_string();
+
+    for attempt in 0..HC_CORE_STATUS_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(HC_CORE_STATUS_RETRY_DELAY.min(rem));
+            if let Some(sock_fail) = verify_socket_incarnation(endpoint, expected_socket_gen) {
+                return sock_fail;
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let attempt_timeout = rem.min(HC_CORE_STATUS_ATTEMPT_TIMEOUT);
+        match run_status(attempt_timeout) {
+            Ok((Some(0), stdout, _stderr)) => match parse_hc_core_status_json(&stdout) {
+                Ok(live_id) => {
+                    if live_id == expected_id {
+                        if let Some(sock_fail) =
+                            verify_socket_incarnation(endpoint, expected_socket_gen)
+                        {
+                            return sock_fail;
+                        }
+                        return HcCoreProbeResult {
+                            observation: HcCoreObservation::Verified(live_id),
+                            detail: None,
+                        };
+                    }
+                    return HcCoreProbeResult {
+                        observation: HcCoreObservation::Replaced,
+                        detail: Some(format!(
+                            "core generation changed ({expected_id} -> {live_id})"
+                        )),
+                    };
+                }
+                Err(parse_err) => {
+                    last_err = parse_err;
+                }
+            },
+            Ok((status, _stdout, stderr)) => {
+                let trimmed = stderr.trim();
+                last_err = if trimmed.is_empty() {
+                    format!("hc server status exited with status {status:?}")
+                } else {
+                    format!("hc server status failed (exit {status:?}): {trimmed}")
+                };
+            }
+            Err(err) => {
+                last_err = format!("hc server status invocation failed: {err}");
+            }
+        }
+    }
+
+    HcCoreProbeResult {
+        observation: HcCoreObservation::Unverified,
+        detail: Some(last_err),
+    }
+}
+
+fn probe_hc_core_observation(
     state: &DaemonState,
     endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
     hc_env: &[(String, String)],
     limiter: &SubprocessLimiter,
-) -> Option<String> {
-    let bin = state.exec_env.hc_bin.as_ref()?;
+) -> HcCoreProbeResult {
+    let Some(bin) = state.exec_env.hc_bin.as_ref() else {
+        return HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some("hc binary not found".to_string()),
+        };
+    };
     let mut extra: Vec<(&str, &str)> = Vec::new();
     if !endpoint.is_empty() && endpoint != "default" {
         extra.push(("HC_TERMINAL_SOCKET", endpoint));
@@ -3089,38 +3590,194 @@ fn probe_hc_core_id(
     for (k, v) in hc_env {
         extra.push((k.as_str(), v.as_str()));
     }
-    let out = run_host_command(
-        bin,
-        &["server", "status", "--json"],
-        &state.exec_env,
-        &extra,
-        None,
-        INSPECT_TIMEOUT,
-        limiter,
+    probe_hc_core_observation_with_runner(
+        endpoint,
+        expected_socket_gen,
+        expected_core_id,
+        |timeout| {
+            run_host_command(
+                bin,
+                &["server", "status", "--json"],
+                &state.exec_env,
+                &extra,
+                None,
+                timeout,
+                limiter,
+            )
+            .map(|o| (o.status, o.stdout, o.stderr))
+            .map_err(|e| e.message)
+        },
     )
-    .ok()?;
-    if out.status != Some(0) {
-        return None;
-    }
-    let val: Value = serde_json::from_str(out.stdout.trim()).ok()?;
-    val.pointer("/core/id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
-/// Create or verify a private (`0700`) non-symlink directory, rejecting any live or dangling
-/// symlink at the target or along non-existent ancestors and propagating all `DirBuilder::create`
-/// errors (F3).
+/// Obtain a trustworthy initial `hc` core ID BEFORE creating a new `hc` terminal when caller did
+/// not supply `hc_core_id`. Fails closed on missing binary, status failure, invalid JSON, empty ID,
+/// or `"unknown"` sentinel (S2 + P5).
+fn probe_hc_core_id_fresh(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    hc_env: &[(String, String)],
+    limiter: &SubprocessLimiter,
+) -> Result<String, PatmatError> {
+    let bin = state.exec_env.hc_bin.as_ref().ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::HostUnavailable,
+            "refused hc dsh launch: hc binary not found",
+        )
+        .with_stage("dsh")
+        .with_host("hc")
+    })?;
+    if let Some(sock_fail) = verify_socket_incarnation(endpoint, expected_socket_gen) {
+        return Err(PatmatError::new(
+            if sock_fail.observation == HcCoreObservation::Replaced {
+                ErrorCode::StaleInstance
+            } else {
+                ErrorCode::IdentityUnverified
+            },
+            format!(
+                "refused hc dsh launch before terminal creation: {}",
+                sock_fail
+                    .detail
+                    .unwrap_or_else(|| "unable to verify hc socket incarnation".into())
+            ),
+        )
+        .with_stage("dsh")
+        .with_host("hc"));
+    }
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HC_TERMINAL_SOCKET", endpoint));
+        extra.push(("HC_SOCKET", endpoint));
+    }
+    for (k, v) in hc_env {
+        extra.push((k.as_str(), v.as_str()));
+    }
+
+    let deadline = Instant::now() + HC_CORE_STATUS_BUDGET;
+    let mut last_err = "hc server status did not return a valid /core/id".to_string();
+    for attempt in 0..HC_CORE_STATUS_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(HC_CORE_STATUS_RETRY_DELAY.min(rem));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let timeout = rem.min(HC_CORE_STATUS_ATTEMPT_TIMEOUT);
+        match run_host_command(
+            bin,
+            &["server", "status", "--json"],
+            &state.exec_env,
+            &extra,
+            None,
+            timeout,
+            limiter,
+        ) {
+            Ok(out) if out.status == Some(0) => match parse_hc_core_status_json(&out.stdout) {
+                Ok(id) => return Ok(id),
+                Err(e) => last_err = e,
+            },
+            Ok(out) => {
+                let trimmed = out.stderr.trim();
+                last_err = if trimmed.is_empty() {
+                    format!("hc server status exited with status {:?}", out.status)
+                } else {
+                    format!("hc server status failed (exit {:?}): {trimmed}", out.status)
+                };
+            }
+            Err(e) => last_err = e.message,
+        }
+    }
+
+    Err(PatmatError::new(
+        ErrorCode::IdentityUnverified,
+        format!("refused hc dsh launch: unable to obtain trustworthy hc core_id ({last_err})"),
+    )
+    .with_stage("dsh")
+    .with_host("hc"))
+}
+
+fn validate_private_non_symlink_dir_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    label: &str,
+    host: HostKind,
+    expected_uid: u32,
+) -> Result<(), PatmatError> {
+    if meta.file_type().is_symlink() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not be or traverse a symlink: {}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{label} path is not a directory: {}", path.display()),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    if meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} directory {} is owned by uid {}, expected {expected_uid}",
+                path.display(),
+                meta.uid()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} directory {} has insecure permissions (mode {mode:04o}); owner-only 0700 required",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    Ok(())
+}
+
+/// Create or verify a private (`0700`) non-symlink directory owned by `expected_uid`, rejecting
+/// any live or dangling symlink at the target or along non-existent ancestors, rejecting insecure
+/// permissions or wrong ownership without auto-`chmod`, and propagating all `DirBuilder::create`
+/// errors (F3 + S2).
 pub(crate) fn ensure_private_non_symlink_dir(
     path: &Path,
     label: &str,
     host: HostKind,
+    expected_uid: u32,
 ) -> Result<(), PatmatError> {
     let mut cur = path;
     loop {
         match fs::symlink_metadata(cur) {
             Ok(meta) => {
+                if cur == path {
+                    return validate_private_non_symlink_dir_metadata(
+                        path,
+                        &meta,
+                        label,
+                        host,
+                        expected_uid,
+                    );
+                }
                 if meta.file_type().is_symlink() {
                     return Err(PatmatError::new(
                         ErrorCode::AuthDenied,
@@ -3139,9 +3796,6 @@ pub(crate) fn ensure_private_non_symlink_dir(
                     )
                     .with_stage("dsh")
                     .with_host(host.as_str()));
-                }
-                if cur == path {
-                    return Ok(());
                 }
                 break;
             }
@@ -3195,23 +3849,13 @@ pub(crate) fn ensure_private_non_symlink_dir(
         .with_stage("dsh")
         .with_host(host.as_str())
     })?;
-    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_dir() {
-        return Err(PatmatError::new(
-            ErrorCode::AuthDenied,
-            format!(
-                "{label} must be a real directory (symlinks rejected): {}",
-                path.display()
-            ),
-        )
-        .with_stage("dsh")
-        .with_host(host.as_str()));
-    }
-    Ok(())
+    validate_private_non_symlink_dir_metadata(path, &post_meta, label, host, expected_uid)
 }
 
 /// Cleanup helper invoked by `HcTerminalLaunchGuard::drop` on any mid-launch failure after
-/// `hc run --bg` succeeded (F10b). Verifies core generation + terminal + process instance
-/// before issuing `hc kill` / `hc rm`, so replacement resources are NEVER killed.
+/// `hc run --bg` succeeded (F10b + S2/P5). Verifies core incarnation (`HcCoreObservation`),
+/// socket generation, terminal record, and process `(pid, start_us)` BEFORE issuing `hc kill` /
+/// `hc rm`, so replacement or unverified resources are NEVER killed.
 #[allow(clippy::too_many_arguments)]
 fn cleanup_unhanded_hc_terminal(
     state: &DaemonState,
@@ -3220,7 +3864,7 @@ fn cleanup_unhanded_hc_terminal(
     expected_core_id: Option<&str>,
     pane_id: &str,
     hc_env: &[(String, String)],
-    expected_pids: &[u32],
+    expected_processes: &[(u32, Option<u64>)],
     limiter: &SubprocessLimiter,
 ) -> Result<(), String> {
     let Some(bin) = state.exec_env.hc_bin.as_ref() else {
@@ -3229,28 +3873,47 @@ fn cleanup_unhanded_hc_terminal(
         ));
     };
 
-    // 1. Verify hc core generation (socket generation + core_id) before touching any terminal.
-    if !endpoint.is_empty()
-        && endpoint != "default"
-        && Path::new(endpoint).exists()
-        && expected_host_gen.starts_with("sock:")
-    {
-        let live_sock_gen = endpoint_generation(endpoint);
-        if live_sock_gen != expected_host_gen {
+    // 1. Fail-closed verification of hc core incarnation + socket generation via HcCoreObservation.
+    let core_probe = probe_hc_core_observation(
+        state,
+        endpoint,
+        Some(expected_host_gen),
+        expected_core_id,
+        hc_env,
+        limiter,
+    );
+    match core_probe.observation {
+        HcCoreObservation::Verified(_) => {}
+        HcCoreObservation::Replaced => {
             return Err(format!(
-                "refused mid-launch cleanup of hc terminal {pane_id}: socket generation changed ({expected_host_gen} -> {live_sock_gen})"
+                "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+                core_probe
+                    .detail
+                    .unwrap_or_else(|| "hc core generation replaced".to_string())
+            ));
+        }
+        HcCoreObservation::ConfirmedGone => {
+            return Err(format!(
+                "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+                core_probe
+                    .detail
+                    .unwrap_or_else(|| "hc core is gone; terminal removal unconfirmed".to_string())
+            ));
+        }
+        HcCoreObservation::Unverified => {
+            return Err(format!(
+                "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+                core_probe
+                    .detail
+                    .unwrap_or_else(|| "unable to verify hc core generation".to_string())
             ));
         }
     }
-    if let Some(exp_core) = expected_core_id.filter(|s| !s.is_empty() && *s != "unknown") {
-        let live_core = probe_hc_core_id(state, endpoint, hc_env, limiter);
-        if let Some(ref actual) = live_core {
-            if actual != exp_core {
-                return Err(format!(
-                    "refused mid-launch cleanup of hc terminal {pane_id}: core generation changed ({exp_core} -> {actual})"
-                ));
-            }
-        }
+
+    if expected_processes.is_empty() {
+        return Err(format!(
+            "refused mid-launch cleanup of hc terminal {pane_id}: expected process pid missing"
+        ));
     }
 
     let mut extra: Vec<(&str, &str)> = Vec::new();
@@ -3263,71 +3926,90 @@ fn cleanup_unhanded_hc_terminal(
     }
 
     // 2. Inspect target terminal BEFORE killing/removing to confirm it still belongs to our launch.
-    let get_out = run_host_command(
-        bin,
-        &["get", "--json", pane_id],
-        &state.exec_env,
-        &extra,
-        None,
-        INSPECT_TIMEOUT,
-        limiter,
-    )
-    .map_err(|e| {
-        format!(
-            "hc get {pane_id} during launch cleanup failed: {}",
-            e.message
+    let mut needs_kill = false;
+    for attempt in 0..2 {
+        let get_out = run_host_command(
+            bin,
+            &["get", "--json", pane_id],
+            &state.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            limiter,
         )
-    })?;
+        .map_err(|e| {
+            format!(
+                "hc get {pane_id} during launch cleanup failed: {}",
+                e.message
+            )
+        })?;
 
-    let needs_kill = if get_out.status != Some(0) {
-        let combined = format!("{} {}", get_out.stdout, get_out.stderr).to_ascii_lowercase();
-        if combined.contains("not_found") || combined.contains("not found") {
-            // Explicit target-gone confirmation.
-            return Ok(());
+        if get_out.status != Some(0) {
+            if is_structured_hc_not_found(&get_out.stdout, &get_out.stderr) {
+                // Explicit structured `not_found` from our verified core.
+                return Ok(());
+            }
+            return Err(format!(
+                "hc get {pane_id} failed during launch cleanup (exit {:?}): {}",
+                get_out.status,
+                get_out.stderr.trim()
+            ));
         }
-        return Err(format!(
-            "hc get {pane_id} failed during launch cleanup (exit {:?}): {}",
-            get_out.status,
-            get_out.stderr.trim()
-        ));
-    } else {
+
         let val: Value = serde_json::from_str(get_out.stdout.trim()).map_err(|e| {
             format!("hc get {pane_id} returned malformed JSON during launch cleanup: {e}")
         })?;
         let is_live = val.get("state").and_then(Value::as_str) == Some("live");
-        if !expected_pids.is_empty() {
-            let mut observed_pids = Vec::new();
-            for ptr in ["/pid", "/process/pid", "/foreground/pid", "/program/pid"] {
-                if let Some(p) = val
-                    .pointer(ptr)
-                    .and_then(Value::as_u64)
-                    .filter(|&p| p > 0 && p <= u32::MAX as u64)
-                {
-                    observed_pids.push(p as u32);
-                }
-            }
-            if is_live && observed_pids.is_empty() {
-                return Err(format!(
-                    "refused mid-launch cleanup of hc terminal {pane_id}: live terminal missing process pid (expected {expected_pids:?})"
-                ));
-            }
-            if !observed_pids.is_empty() {
-                let matches = observed_pids.iter().any(|&obs| {
-                    expected_pids.iter().any(|&exp| {
-                        obs == exp
-                            || patmat_host::process::is_process_descendant(obs as i32, exp as i32)
-                            || patmat_host::process::is_process_descendant(exp as i32, obs as i32)
-                    })
-                });
-                if !matches {
-                    return Err(format!(
-                        "refused mid-launch cleanup of hc terminal {pane_id}: terminal process replaced (expected {expected_pids:?}, observed {observed_pids:?})"
-                    ));
-                }
+        let mut observed_pids = Vec::new();
+        for ptr in ["/pid", "/process/pid", "/foreground/pid", "/program/pid"] {
+            if let Some(p) = val
+                .pointer(ptr)
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0 && p <= u32::MAX as u64)
+            {
+                observed_pids.push(p as u32);
             }
         }
-        is_live
-    };
+        match verify_hc_terminal_process_identity(
+            pane_id,
+            &observed_pids,
+            expected_processes,
+            is_live,
+        ) {
+            HcTerminalProcessMatch::MatchedAlive => {
+                needs_kill = is_live;
+                break;
+            }
+            HcTerminalProcessMatch::MatchedFinishedExited => {
+                needs_kill = false;
+                break;
+            }
+            HcTerminalProcessMatch::LiveProcessExitedRace => {
+                if attempt == 0 {
+                    thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
+                return Err(format!(
+                    "refused mid-launch cleanup of hc terminal {pane_id}: hc get reported live terminal while kernel reported process exited"
+                ));
+            }
+            HcTerminalProcessMatch::Refused(reason) => {
+                return Err(format!(
+                    "refused mid-launch cleanup of hc terminal {pane_id}: {reason}"
+                ));
+            }
+        }
+    }
+
+    // Re-check socket incarnation immediately before issuing destructive host commands.
+    if let Some(sock_fail) = verify_socket_incarnation(endpoint, Some(expected_host_gen)) {
+        return Err(format!(
+            "refused mid-launch cleanup of hc terminal {pane_id}: {}",
+            sock_fail
+                .detail
+                .unwrap_or_else(|| "socket generation changed before kill/rm".to_string())
+        ));
+    }
 
     // 3. Kill (if live) and remove the verified ephemeral hc terminal.
     if needs_kill {
@@ -3341,15 +4023,14 @@ fn cleanup_unhanded_hc_terminal(
             limiter,
         )
         .map_err(|e| format!("hc kill {pane_id} failed: {}", e.message))?;
-        if kill_out.status != Some(0) {
-            let low = format!("{} {}", kill_out.stdout, kill_out.stderr).to_ascii_lowercase();
-            if !low.contains("not_found") && !low.contains("finished") {
-                return Err(format!(
-                    "hc kill {pane_id} failed (exit {:?}): {}",
-                    kill_out.status,
-                    kill_out.stderr.trim()
-                ));
-            }
+        if kill_out.status != Some(0)
+            && !is_structured_hc_already_finished(&kill_out.stdout, &kill_out.stderr)
+        {
+            return Err(format!(
+                "hc kill {pane_id} failed (exit {:?}): {}",
+                kill_out.status,
+                kill_out.stderr.trim()
+            ));
         }
     }
 
@@ -3363,15 +4044,12 @@ fn cleanup_unhanded_hc_terminal(
         limiter,
     )
     .map_err(|e| format!("hc rm {pane_id} failed: {}", e.message))?;
-    if rm_out.status != Some(0) {
-        let low = format!("{} {}", rm_out.stdout, rm_out.stderr).to_ascii_lowercase();
-        if !low.contains("not_found") {
-            return Err(format!(
-                "hc rm {pane_id} failed (exit {:?}): {}",
-                rm_out.status,
-                rm_out.stderr.trim()
-            ));
-        }
+    if rm_out.status != Some(0) && !is_structured_hc_not_found(&rm_out.stdout, &rm_out.stderr) {
+        return Err(format!(
+            "hc rm {pane_id} failed (exit {:?}): {}",
+            rm_out.status,
+            rm_out.stderr.trim()
+        ));
     }
     Ok(())
 }
@@ -4942,6 +5620,7 @@ mod tests {
         let dsh_home = tmp.path().join("dsh_home");
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&dsh_home).unwrap();
+        fs::set_permissions(&dsh_home, fs::Permissions::from_mode(0o700)).unwrap();
         let state = test_state_with_mode(tmp.path(), false);
 
         let base_req = DshLaunchRequest {
@@ -5237,6 +5916,7 @@ records:
         let dsh_home = tmp.path().join("dsh_home");
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&dsh_home).unwrap();
+        fs::set_permissions(&dsh_home, fs::Permissions::from_mode(0o700)).unwrap();
         let state = test_state_with_mode(tmp.path(), false);
 
         let req = DshLaunchRequest {
@@ -5267,5 +5947,304 @@ records:
         let err = state.dsh.launch_and_bind(&state, req).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert!(err.message.contains("existing_auth_source_override"));
+    }
+
+    #[test]
+    fn s2_ensure_private_non_symlink_dir_enforces_uid_mode_type_without_auto_chmod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Existing 0700 real directory owned by expected_uid succeeds.
+        let ok_dir = tmp.path().join("ok_0700");
+        fs::create_dir(&ok_dir).unwrap();
+        fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_non_symlink_dir(&ok_dir, "dsh_home", HostKind::Hc, uid).unwrap();
+
+        // 2. Existing 0755 and 0777 directories are rejected WITHOUT auto-chmod.
+        for (name, bad_mode) in [("bad_0755", 0o755u32), ("bad_0777", 0o777u32)] {
+            let p = tmp.path().join(name);
+            fs::create_dir(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err =
+                ensure_private_non_symlink_dir(&p, "isolated_home", HostKind::Hc, uid).unwrap_err();
+            assert_eq!(err.code, ErrorCode::AuthDenied);
+            assert!(
+                err.message.contains("insecure permissions"),
+                "unexpected err: {err:?}"
+            );
+            let mode_after = fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode_after, bad_mode,
+                "ensure_private_non_symlink_dir must NEVER auto-chmod existing dir {name}"
+            );
+        }
+
+        // 3. Wrong owner UID is rejected for BOTH existing and newly created directories.
+        let wrong_uid = uid.wrapping_add(1);
+        let err_uid_existing =
+            ensure_private_non_symlink_dir(&ok_dir, "dsh_home", HostKind::Hc, wrong_uid)
+                .unwrap_err();
+        assert_eq!(err_uid_existing.code, ErrorCode::AuthDenied);
+        assert!(err_uid_existing.message.contains("owned by uid"));
+
+        let new_wrong_uid = tmp.path().join("new_wrong_uid");
+        let err_uid_new =
+            ensure_private_non_symlink_dir(&new_wrong_uid, "dsh_home", HostKind::Hc, wrong_uid)
+                .unwrap_err();
+        assert_eq!(err_uid_new.code, ErrorCode::AuthDenied);
+        assert!(err_uid_new.message.contains("owned by uid"));
+
+        // 4. Non-directory (regular file), valid symlink, and dangling symlink are all rejected.
+        let reg_file = tmp.path().join("not_a_dir");
+        fs::write(&reg_file, b"file").unwrap();
+        assert_eq!(
+            ensure_private_non_symlink_dir(&reg_file, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        let valid_link = tmp.path().join("valid_link");
+        std::os::unix::fs::symlink(&ok_dir, &valid_link).unwrap();
+        assert_eq!(
+            ensure_private_non_symlink_dir(&valid_link, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        let dangling_link = tmp.path().join("dangling_link");
+        std::os::unix::fs::symlink(tmp.path().join("does_not_exist"), &dangling_link).unwrap();
+        assert_eq!(
+            ensure_private_non_symlink_dir(&dangling_link, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+
+        // 5. Newly created directory succeeds with 0700 mode.
+        let created_dir = tmp.path().join("created").join("nested");
+        ensure_private_non_symlink_dir(&created_dir, "dsh_home", HostKind::Hc, uid).unwrap();
+        let meta = fs::symlink_metadata(&created_dir).unwrap();
+        assert!(meta.file_type().is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn s2_p5_hc_core_observation_retries_transient_failure_and_fails_closed_on_faults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("core.sock");
+        fs::write(&sock, b"sock").unwrap();
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        let sock_gen = format!("sock:{}:{}", meta.dev(), meta.ino());
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        // 1. Transient failure once -> recovers on attempt 2 -> Verified.
+        let mut calls = 0usize;
+        let recovered = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Ok((Some(1), String::new(), "temporary busy".to_string()))
+                } else {
+                    Ok((
+                        Some(0),
+                        r#"{"core":{"id":"core-1"}}"#.to_string(),
+                        String::new(),
+                    ))
+                }
+            },
+        );
+        assert_eq!(
+            recovered.observation,
+            HcCoreObservation::Verified("core-1".into())
+        );
+        assert_eq!(calls, 2);
+
+        // 2. Persistent failure, timeout/invocation error, invalid JSON, empty ID, and `"unknown"`
+        //    all return `Unverified` (NEVER `Verified` or `ConfirmedGone`).
+        for (label, resp) in [
+            (
+                "nonzero_exit",
+                Ok((Some(1), String::new(), "core unreachable".to_string())),
+            ),
+            ("timeout_err", Err("timed out".to_string())),
+            (
+                "invalid_json",
+                Ok((Some(0), "not-json{".to_string(), String::new())),
+            ),
+            (
+                "missing_id",
+                Ok((Some(0), r#"{"core":{}}"#.to_string(), String::new())),
+            ),
+            (
+                "empty_id",
+                Ok((Some(0), r#"{"core":{"id":""}}"#.to_string(), String::new())),
+            ),
+            (
+                "unknown_sentinel",
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"unknown"}}"#.to_string(),
+                    String::new(),
+                )),
+            ),
+        ] {
+            let mut attempts = 0usize;
+            let obs = probe_hc_core_observation_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                Some("core-1"),
+                |_| {
+                    attempts += 1;
+                    resp.clone()
+                },
+            );
+            assert_eq!(
+                obs.observation,
+                HcCoreObservation::Unverified,
+                "case {label} must fail closed as Unverified: {obs:?}"
+            );
+            assert_eq!(attempts, HC_CORE_STATUS_MAX_ATTEMPTS);
+        }
+
+        // 3. Missing or `"unknown"` expected_core_id fails closed immediately with 0 calls.
+        for bad_expected in [None, Some(""), Some("unknown"), Some("UNKNOWN")] {
+            let mut invoked = 0usize;
+            let obs = probe_hc_core_observation_with_runner(
+                &sock_str,
+                Some(&sock_gen),
+                bad_expected,
+                |_| {
+                    invoked += 1;
+                    Ok((
+                        Some(0),
+                        r#"{"core":{"id":"unknown"}}"#.to_string(),
+                        String::new(),
+                    ))
+                },
+            );
+            assert_eq!(obs.observation, HcCoreObservation::Unverified);
+            assert_eq!(invoked, 0);
+        }
+
+        // 4. Replaced core ID fails closed immediately as `Replaced` without retrying.
+        let mut repl_calls = 0usize;
+        let repl = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                repl_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-2"}}"#.to_string(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(repl.observation, HcCoreObservation::Replaced);
+        assert_eq!(repl_calls, 1);
+
+        // 5. Socket replaced (different inode) -> `Replaced` without invoking status!
+        let sock_replaced = tmp.path().join("core_repl.sock");
+        fs::write(&sock_replaced, b"new").unwrap();
+        fs::rename(&sock_replaced, &sock).unwrap();
+        let mut sock_repl_calls = 0usize;
+        let obs_sock_repl = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                sock_repl_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-1"}}"#.to_string(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(obs_sock_repl.observation, HcCoreObservation::Replaced);
+        assert_eq!(sock_repl_calls, 0);
+
+        // 6. Socket disappears -> `Unverified` (NEVER `ConfirmedGone` and NEVER downgraded!).
+        fs::remove_file(&sock).unwrap();
+        let mut sock_gone_calls = 0usize;
+        let obs_sock_gone = probe_hc_core_observation_with_runner(
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-1"),
+            |_| {
+                sock_gone_calls += 1;
+                Ok((
+                    Some(0),
+                    r#"{"core":{"id":"core-1"}}"#.to_string(),
+                    String::new(),
+                ))
+            },
+        );
+        assert_eq!(obs_sock_gone.observation, HcCoreObservation::Unverified);
+        assert_eq!(sock_gone_calls, 0);
+    }
+
+    #[test]
+    fn s2_p5_structured_not_found_and_pid_reuse_verification_fail_closed() {
+        // Structured JSON `not_found` accepted; broad free-text substrings rejected.
+        assert!(is_structured_hc_not_found("", r#"{"error":"not_found"}"#));
+        assert!(is_structured_hc_not_found(
+            "",
+            r#"{"error":{"kind":"not_found","message":"no terminal t1"}}"#
+        ));
+        assert!(is_structured_hc_not_found(
+            "",
+            r#"{"error":{"code":"not_found","message":"missing"}}"#
+        ));
+        assert!(!is_structured_hc_not_found("", "socket not found"));
+        assert!(!is_structured_hc_not_found("", "hc: command not found"));
+        assert!(!is_structured_hc_not_found(
+            "",
+            r#"{"error":{"kind":"internal","message":"core not found"}}"#
+        ));
+
+        // Process verification rejects missing, replaced, and reused PIDs.
+        let my_pid = std::process::id();
+        let (my_start_us, _) =
+            process_start_time_and_ppid(my_pid as i32).expect("current pid metadata");
+        assert_eq!(
+            verify_hc_terminal_process_identity("t1", &[my_pid], &[], true),
+            HcTerminalProcessMatch::Refused(
+                "expected process pid missing for hc terminal t1".into()
+            )
+        );
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[], &[(my_pid, Some(my_start_us))], true),
+            HcTerminalProcessMatch::Refused(_)
+        ));
+        assert!(matches!(
+            verify_hc_terminal_process_identity(
+                "t1",
+                &[my_pid],
+                &[(my_pid, Some(my_start_us.wrapping_add(1)))],
+                true
+            ),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("reused")
+        ));
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[999_999], &[(my_pid, Some(my_start_us))], true),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("replaced")
+        ));
+        assert_eq!(
+            verify_hc_terminal_process_identity(
+                "t1",
+                &[my_pid],
+                &[(my_pid, Some(my_start_us))],
+                true
+            ),
+            HcTerminalProcessMatch::MatchedAlive
+        );
     }
 }
