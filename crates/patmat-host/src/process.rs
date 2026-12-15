@@ -385,8 +385,12 @@ pub fn endpoint_generation(socket_path: &str) -> String {
 }
 
 /// Check whether `ancestor_pid` appears in the parent chain of `pid` (bounded depth).
+///
+/// Fails closed for `pid <= 1` or `ancestor_pid <= 1` (invalid PIDs, kernel PID `0`, and
+/// `launchd`/`init` PID `1`) because every user process descends from PID `1` and callers use
+/// this helper exclusively for user-process / terminal-tree ownership verification.
 pub fn is_process_descendant(pid: i32, ancestor_pid: i32) -> bool {
-    if pid <= 0 || ancestor_pid <= 0 {
+    if pid <= 1 || ancestor_pid <= 1 {
         return false;
     }
     if pid == ancestor_pid {
@@ -397,13 +401,81 @@ pub fn is_process_descendant(pid: i32, ancestor_pid: i32) -> bool {
         let Some((_, ppid)) = process_start_time_and_ppid(cur) else {
             return false;
         };
-        if ppid == ancestor_pid {
-            return true;
-        }
         if ppid <= 1 || ppid == cur {
             return false;
+        }
+        if ppid == ancestor_pid {
+            return true;
         }
         cur = ppid;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_process_descendant_rejects_pid_one_and_non_positive_pids() {
+        let my_pid = std::process::id() as i32;
+        assert!(my_pid > 1);
+
+        assert!(!is_process_descendant(my_pid, 1));
+        assert!(!is_process_descendant(1, 1));
+        assert!(!is_process_descendant(1, my_pid));
+        assert!(!is_process_descendant(my_pid, 0));
+        assert!(!is_process_descendant(0, my_pid));
+        assert!(!is_process_descendant(0, 0));
+        assert!(!is_process_descendant(-1, my_pid));
+        assert!(!is_process_descendant(my_pid, -1));
+        assert!(is_process_descendant(my_pid, my_pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_process_descendant_accepts_live_non_init_child_and_rejects_reverse_or_pid1() {
+        let my_pid = std::process::id() as i32;
+        assert!(my_pid > 1);
+        let my_ppid = process_start_time_and_ppid(my_pid).map(|(_, ppid)| ppid);
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived /bin/sleep child");
+        let child_pid = child.id() as i32;
+
+        let child_descends_from_self = is_process_descendant(child_pid, my_pid);
+        let self_descends_from_child = is_process_descendant(my_pid, child_pid);
+        let child_descends_from_pid1 = is_process_descendant(child_pid, 1);
+        let child_descends_from_grandparent = my_ppid
+            .filter(|&ppid| ppid > 1)
+            .map(|ppid| is_process_descendant(child_pid, ppid));
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            child_descends_from_self,
+            "direct child {child_pid} must be recognized as descendant of {my_pid}"
+        );
+        assert!(
+            !self_descends_from_child,
+            "parent {my_pid} must not be recognized as descendant of its child {child_pid}"
+        );
+        assert!(
+            !child_descends_from_pid1,
+            "PID 1 must never match as an ancestor for child {child_pid}"
+        );
+        if let Some(matches_grandparent) = child_descends_from_grandparent {
+            assert!(
+                matches_grandparent,
+                "child {child_pid} must be recognized as descendant of non-1 grandparent {:?}",
+                my_ppid
+            );
+        }
+    }
 }
