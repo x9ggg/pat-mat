@@ -1173,6 +1173,12 @@ fn handle_dsh_who_readonly(
             name: Some(ws.session_name),
             endpoint: Some(ws.endpoint),
         },
+        scope: patmat_core::roster::RosterScope::All,
+        query: Vec::new(),
+        matches: Vec::new(),
+        ambiguous: false,
+        no_match: None,
+        warnings: Vec::new(),
     };
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }

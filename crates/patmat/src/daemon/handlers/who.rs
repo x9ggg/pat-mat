@@ -5,15 +5,19 @@
 //! records in SQLite without holding a DB transaction across host calls, and preserves the exact
 //! baseline host-normalized agent objects.
 
+use std::collections::HashMap;
+
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
+use patmat_core::roster::{RosterAgentMeta, RosterScope, RosterSearchContext, search_roster};
 use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
 use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
-    ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoResult, rpc_code,
+    ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoCandidateSummary, WhoMatch,
+    WhoNoMatchInfo, WhoResult, rpc_code,
 };
-use patmat_store::Store;
+use patmat_store::{InstanceRecord, Store};
 use serde_json::Value;
 
 use crate::daemon::dsh;
@@ -167,6 +171,33 @@ pub fn handle_who(
         ));
     };
 
+    // Validate query terms before touching host or store.
+    let mut normalized_query = Vec::with_capacity(parsed.args.query.len());
+    for raw in &parsed.args.query {
+        if raw.contains('\0') {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "who query term must not contain NUL bytes",
+                )
+                .with_stage("input"),
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "who query terms must be non-empty",
+                )
+                .with_stage("input"),
+            ));
+        }
+        normalized_query.push(trimmed.to_string());
+    }
+    let scope = parsed.args.scope;
+    let has_filters = !normalized_query.is_empty() || scope != RosterScope::All;
+
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
 
@@ -190,7 +221,7 @@ pub fn handle_who(
                 .map(|inc| (pane, agent, inc))
         })
     });
-    let agents = {
+    let (agents, meta_by_pane, caller_instance_id, caller_is_sub_agent) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -198,6 +229,10 @@ pub fn handle_who(
             .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
         let agents = dsh::augment_roster(state, &caller.session, snapshot.agents);
+
+        let mut inst_by_pane: HashMap<String, InstanceRecord> = HashMap::new();
+        let mut active_relations = Vec::new();
+        let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
 
         let mut store = state.store();
         if let Ok(sess_rec) = store.upsert_workspace_session(
@@ -234,7 +269,7 @@ pub fn handle_who(
             let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
             for a in &agents {
                 if let Some(inc) = &a.incarnation {
-                    let _ = store.reconcile_instance(
+                    if let Ok(rec) = store.reconcile_instance(
                         &sess_rec.session_id,
                         &a.pane_id,
                         &a.kind,
@@ -242,12 +277,14 @@ pub fn handle_who(
                         a.name.as_deref(),
                         now,
                         random_16,
-                    );
+                    ) {
+                        inst_by_pane.insert(a.pane_id.clone(), rec);
+                    }
                 }
             }
             if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
                 if !agents.iter().any(|a| a.pane_id == caller_pane) {
-                    let _ = store.reconcile_instance(
+                    if let Ok(rec) = store.reconcile_instance(
                         &sess_rec.session_id,
                         caller_pane,
                         &caller_agent.kind,
@@ -255,21 +292,178 @@ pub fn handle_who(
                         caller_agent.name.as_deref(),
                         now,
                         random_16,
-                    );
+                    ) {
+                        inst_by_pane.insert(caller_pane.to_string(), rec);
+                    }
+                }
+            }
+
+            if has_filters {
+                if let Ok(rels) = store.list_active_spawn_relations_in_session(&sess_rec.session_id)
+                {
+                    for (rel, _) in &rels {
+                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                            (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
+                        }) {
+                            parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
+                        } else if let Ok(Some(parent_rec)) =
+                            store.get_instance(&rel.parent_instance_id)
+                        {
+                            parent_pane_by_inst
+                                .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
+                        }
+                    }
+                    active_relations = rels;
                 }
             }
         }
-        agents
+        drop(store);
+
+        let mut child_to_parent: HashMap<String, String> = HashMap::new();
+        for (rel, _) in active_relations {
+            child_to_parent.insert(rel.child_instance_id, rel.parent_instance_id);
+        }
+
+        let caller_instance_id = caller
+            .pane_id
+            .as_deref()
+            .and_then(|p| inst_by_pane.get(p))
+            .map(|rec| rec.instance_id.clone());
+        let caller_is_sub_agent = caller_instance_id
+            .as_deref()
+            .is_some_and(|cid| child_to_parent.contains_key(cid));
+
+        let mut meta_by_pane: HashMap<String, RosterAgentMeta> = HashMap::new();
+        for a in &agents {
+            let inst_id = inst_by_pane
+                .get(&a.pane_id)
+                .map(|rec| rec.instance_id.clone());
+            let parent_instance_id = inst_id
+                .as_deref()
+                .and_then(|cid| child_to_parent.get(cid))
+                .cloned();
+            let parent_pane_id = parent_instance_id
+                .as_deref()
+                .and_then(|pid| parent_pane_by_inst.get(pid))
+                .cloned();
+            let is_sub_agent = parent_instance_id.is_some();
+            meta_by_pane.insert(
+                a.pane_id.clone(),
+                RosterAgentMeta {
+                    pane_id: a.pane_id.clone(),
+                    instance_id: inst_id,
+                    is_sub_agent,
+                    parent_instance_id,
+                    parent_pane_id,
+                },
+            );
+        }
+
+        (
+            agents,
+            meta_by_pane,
+            caller_instance_id,
+            caller_is_sub_agent,
+        )
     };
 
-    let result = WhoResult {
-        agents: agents.into_iter().map(|a| a.raw).collect(),
-        me: caller.pane_id,
-        session: SessionSummary {
-            host: caller.session.host,
-            name: Some(caller.session.session_name),
-            endpoint: Some(caller.session.endpoint),
-        },
+    let raw_agents: Vec<Value> = agents.into_iter().map(|a| a.raw).collect();
+
+    let result = if !has_filters {
+        WhoResult {
+            agents: raw_agents,
+            me: caller.pane_id,
+            session: SessionSummary {
+                host: caller.session.host,
+                name: Some(caller.session.session_name),
+                endpoint: Some(caller.session.endpoint),
+            },
+            scope: RosterScope::All,
+            query: Vec::new(),
+            matches: Vec::new(),
+            ambiguous: false,
+            no_match: None,
+            warnings: Vec::new(),
+        }
+    } else {
+        let outcome = search_roster(
+            &raw_agents,
+            &meta_by_pane,
+            &RosterSearchContext {
+                host: caller.session.host,
+                session_name: &caller.session.session_name,
+                caller_pane_id: caller.pane_id.as_deref(),
+                caller_instance_id: caller_instance_id.as_deref(),
+                caller_is_sub_agent,
+                scope,
+                query: &normalized_query,
+            },
+        );
+        let matched_agents: Vec<Value> = outcome
+            .entries
+            .iter()
+            .map(|e| raw_agents[e.index].clone())
+            .collect();
+        let matches: Vec<WhoMatch> = outcome
+            .entries
+            .into_iter()
+            .map(|e| WhoMatch {
+                pane_id: e.pane_id,
+                full_name: e.full_name,
+                short: e.short,
+                qualified_address: e.qualified_address,
+                session_address: e.session_address,
+                agent: e.kind,
+                status: e.status,
+                cwd: e.cwd,
+                role: e.role,
+                doing: e.doing,
+                agent_role: if e.is_sub_agent {
+                    "sub_agent".to_string()
+                } else {
+                    "main".to_string()
+                },
+                parent_pane_id: e.parent_pane_id,
+                is_me: e.is_me,
+                duplicate_name: e.duplicate_name,
+                match_kind: e.match_kind,
+                matched_fields: e.matched_fields,
+            })
+            .collect();
+        let no_match = outcome.no_match.map(|nm| WhoNoMatchInfo {
+            reason: nm.reason,
+            missing_info: nm.missing_info,
+            candidates: nm
+                .candidates
+                .into_iter()
+                .map(|c| WhoCandidateSummary {
+                    pane_id: c.pane_id,
+                    qualified_address: c.qualified_address,
+                    short: c.short,
+                    agent: c.kind,
+                    cwd: c.cwd,
+                    role: c.role,
+                    doing: c.doing,
+                    missing_card_fields: c.missing_card_fields,
+                })
+                .collect(),
+            auto_dispatched: nm.auto_dispatched,
+        });
+        WhoResult {
+            agents: matched_agents,
+            me: caller.pane_id,
+            session: SessionSummary {
+                host: caller.session.host,
+                name: Some(caller.session.session_name),
+                endpoint: Some(caller.session.endpoint),
+            },
+            scope,
+            query: normalized_query,
+            matches,
+            ambiguous: outcome.ambiguous,
+            no_match,
+            warnings: Vec::new(),
+        }
     };
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
@@ -422,7 +616,7 @@ esac
             let params = serde_json::to_value(OrdinaryParams {
                 caller: claims_who,
                 operation_id: None,
-                args: WhoArgs {},
+                args: WhoArgs::default(),
             })
             .unwrap();
             handle_who(
@@ -631,7 +825,7 @@ esac
         let params = serde_json::to_value(OrdinaryParams {
             caller: claims,
             operation_id: None,
-            args: WhoArgs {},
+            args: WhoArgs::default(),
         })
         .unwrap();
         let _ = handle_who(
@@ -786,7 +980,7 @@ esac
             let params = serde_json::to_value(OrdinaryParams {
                 caller: peer_claims.clone(),
                 operation_id: None,
-                args: WhoArgs {},
+                args: WhoArgs::default(),
             })
             .unwrap();
             let val = handle_who(
@@ -1075,7 +1269,7 @@ esac
             let params = serde_json::to_value(OrdinaryParams {
                 caller: claims.clone(),
                 operation_id: None,
-                args: WhoArgs {},
+                args: WhoArgs::default(),
             })
             .unwrap();
             handle_who(

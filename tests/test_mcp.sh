@@ -69,11 +69,14 @@ test_mcp_tools_list_env_gating() {
   assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
 
-  # Inside herdr with HERDR_PANE_ID: 9 tools (baseline 7 + doctor + get_result), who has json, doctor has no_start, get_result has id/operation_id/wait_seconds
+  # Inside herdr with HERDR_PANE_ID: 10 tools (Phase 1 9 tools + #21 me), who has json/query/scope/peers/mine, doctor has no_start, get_result has id/operation_id/wait_seconds
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 9 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 10 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq "object" "$(jq -r '.result.tools[] | select(.name=="me") | .inputSchema.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
+  assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.query.type' <<<"$out")"
+  assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.scope.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="doctor") | .inputSchema.properties.no_start.type' <<<"$out")"
   assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="ask") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
   assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="get_result") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
@@ -214,6 +217,24 @@ test_mcp_and_cli_result_query_and_wait() {
   assert_eq "Index verified." "$(jq -r '.data.reply.body' <<<"$res_cli")"
 }
 
+test_mcp_me_and_who_filters() {
+  seed_mcp_herdr
+  local out
+  out=$(
+    printf '%s\n%s\n%s\n' \
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"me","arguments":{}}}' \
+      '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{"query":"数据","peers":true}}}' \
+      '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"who","arguments":{"peers":true,"mine":true}}}' \
+      | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp
+  )
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')" "MCP me must succeed"
+  assert_eq "w1:p1" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.structuredContent.data.pane_id')"
+  assert_eq "false" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')" "MCP filtered who must succeed"
+  assert_eq "w1:p2" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.structuredContent.data.matches[0].pane_id')"
+  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.isError')" "MCP peers+mine conflict must fail"
+  assert_eq "invalid_argument" "$(printf '%s\n' "$out" | sed -n '3p' | jq -r '.result.structuredContent.error.code')"
+}
+
 echo "Running MCP server tests..."
 run_test "mcp_resilience_and_protocol" test_mcp_resilience_and_protocol
 run_test "mcp_tools_list_env_gating" test_mcp_tools_list_env_gating
@@ -222,6 +243,7 @@ run_test "mcp_argument_validation_and_injection_safety" test_mcp_argument_valida
 run_test "mcp_codex_thread_id_and_hc_spawn_block" test_mcp_codex_thread_id_and_hc_spawn_block
 run_test "mcp_log_file_and_version" test_mcp_log_file_and_version
 run_test "mcp_and_cli_result_query_and_wait" test_mcp_and_cli_result_query_and_wait
+run_test "mcp_me_and_who_filters" test_mcp_me_and_who_filters
 
 printf 'MCP tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

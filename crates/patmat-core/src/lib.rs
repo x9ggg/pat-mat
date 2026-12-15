@@ -11,12 +11,14 @@ pub mod evidence;
 pub mod host;
 pub mod identity;
 pub mod ids;
+pub mod naming_config;
 pub mod roster;
 pub mod screen;
 pub mod spawn;
 
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 pub use host::HostCapabilities;
+pub use naming_config::{DefaultFullNameRule, MissingCardPolicy, NamingCardConfig};
 pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.

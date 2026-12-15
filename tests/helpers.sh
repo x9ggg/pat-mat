@@ -47,7 +47,7 @@ new_sandbox() {
   # Scrub inherited host/thread/MCP env so no test leaks the host shell's identity (rulings Q28).
   unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_BIN_PATH
   unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HC_SESSION
-  unset CODEX_THREAD_ID PATMAT_MCP_LOG
+  unset CODEX_THREAD_ID PATMAT_MCP_LOG PATMAT_CONFIG_DIR
 
   TEST_SANDBOX=$(mktemp -d -t patmat-test.XXXXXX)
   MOCK_BIN="$TEST_SANDBOX/bin"

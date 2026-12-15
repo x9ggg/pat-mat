@@ -20,8 +20,9 @@ use patmat_proto::{OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnRes
 use patmat_store::OperationReservation;
 use serde_json::{Value, json};
 
-use crate::daemon::handlers::ask::project_codex_caller_identity;
+use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
 use crate::daemon::state::DaemonState;
+use crate::naming_config::evaluate_collab_card_policy;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_spawn(
@@ -265,9 +266,13 @@ pub fn handle_spawn(
         }
     }
 
-    // 4b. Project verified Codex thread claim (`sid` + auto-name) on herdr before spawning (F8).
+    // 4b. Card completeness policy (#21 AC3) & verified Codex thread claim (`sid` + auto-name)
+    //     on herdr before spawning (F8).
+    let (naming_cfg, card_warnings) =
+        evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "spawn", host_kind.as_str())
+            .map_err(|e| RpcError::application(&e))?;
     let prev_name = caller_agent.name.clone();
-    caller_agent = project_codex_caller_identity(
+    caller_agent = project_codex_caller_identity_with_rule(
         adapter,
         host_kind,
         &caller.session,
@@ -276,6 +281,7 @@ pub fn handle_spawn(
         &caller_incarnation,
         &parsed.caller,
         now,
+        naming_cfg.default_full_name,
     )
     .map_err(|e| RpcError::application(&e))?;
     if caller_agent.name != prev_name {
@@ -466,6 +472,7 @@ pub fn handle_spawn(
                     readiness,
                     message: message.clone(),
                     initial_ask_id: None,
+                    warnings: card_warnings.clone(),
                 };
                 let s = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
                 final_result = Some(res);

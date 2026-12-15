@@ -119,6 +119,7 @@ error_codes! {
     AlreadyAnswered => ("already_answered", 11),
     OperationConflict => ("operation_conflict", 11),
     ChildWorking => ("child_working", 11),
+    CardIncomplete => ("card_incomplete", 11),
     HostUnsupported => ("host_unsupported", 12),
     ClientUnsupported => ("client_unsupported", 12),
     CapabilityUnverified => ("capability_unverified", 12),
@@ -250,6 +251,7 @@ impl ErrorCode {
             ErrorCode::AlreadyAnswered | ErrorCode::OperationConflict | ErrorCode::ChildWorking => {
                 "state"
             }
+            ErrorCode::CardIncomplete => "card",
             ErrorCode::ClientUnsupported | ErrorCode::CapabilityUnverified => "capability",
             ErrorCode::DaemonCapabilityUnsupported => "ipc",
             ErrorCode::SelftestIncomplete => "selftest",
@@ -288,6 +290,7 @@ impl ErrorCode {
             | ErrorCode::SchemaTooNew
             | ErrorCode::DaemonCapabilityUnsupported
             | ErrorCode::InputStateUnknown
+            | ErrorCode::CardIncomplete
             | ErrorCode::SelftestIncomplete => ErrorRecovery::NeedsUser,
             ErrorCode::Usage
             | ErrorCode::InvalidArgument
@@ -336,6 +339,7 @@ impl ErrorCode {
                 | ErrorCode::NoReply
                 | ErrorCode::InputNotEmpty
                 | ErrorCode::ReadFailed
+                | ErrorCode::CardIncomplete
         )
     }
 
@@ -434,6 +438,9 @@ impl ErrorCode {
             }
             ErrorCode::InputStateUnknown => Some(
                 "Inspect the target terminal before retrying; input readiness could not be confirmed.",
+            ),
+            ErrorCode::CardIncomplete => Some(
+                "Post your card with `patmat card --name \"<topic, <=12 cols>\" --role \"<what you own>\"`, then retry.",
             ),
             _ => None,
         }

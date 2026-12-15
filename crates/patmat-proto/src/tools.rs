@@ -29,13 +29,22 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools for Phase 1 (#6 baseline 7 tools + #12 `doctor` + #9 `get_result`).
+/// Ordinary in-host MCP tools (#6 baseline 7 tools + #12 `doctor` + #9 `get_result` + #21 `me`).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
         {
+            "name": "me",
+            "description": "Inspect your own verified agent identity, card completeness, workspace session, role type (main/sub-agent), and active sub-agents (strictly read-only, zero side effects).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        },
+        {
             "name": "who",
-            "description": "List online agents (full name, label, CLI, status, cwd, role, doing).",
+            "description": "List or search online agents in this workspace session by name, short label, session, directory, role, or current task.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -43,6 +52,26 @@ pub fn ordinary_mcp_tools() -> Value {
                     "json": {
                         "type": "boolean",
                         "description": "Return raw JSON including pane_id."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional search terms (space-separated) matched across name, label, session, directory, role, and doing."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "peers", "mine"],
+                        "default": "all",
+                        "description": "Filter roster visibility: all (default), peers (other Main Agents), or mine (sub-agents you started)."
+                    },
+                    "peers": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Shorthand for scope=\"peers\" (list other Main Agents only)."
+                    },
+                    "mine": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Shorthand for scope=\"mine\" (list sub-agents you started)."
                     }
                 }
             }
@@ -338,10 +367,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_tools_include_doctor_get_result_and_exclude_dsh() {
+    fn ordinary_tools_include_me_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 10);
+        let me = arr.iter().find(|t| t["name"] == "me").unwrap();
+        assert_eq!(me["inputSchema"]["additionalProperties"], false);
+        assert_eq!(me["inputSchema"]["properties"], json!({}));
+        let who = arr.iter().find(|t| t["name"] == "who").unwrap();
+        assert_eq!(who["inputSchema"]["properties"]["query"]["type"], "string");
+        assert_eq!(
+            who["inputSchema"]["properties"]["scope"]["enum"],
+            json!(["all", "peers", "mine"])
+        );
+        assert_eq!(who["inputSchema"]["properties"]["peers"]["type"], "boolean");
+        assert_eq!(who["inputSchema"]["properties"]["mine"]["type"], "boolean");
         let doctor = arr.iter().find(|t| t["name"] == "doctor").unwrap();
         assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
         assert_eq!(

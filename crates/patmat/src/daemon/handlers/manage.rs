@@ -2008,7 +2008,11 @@ pub fn handle_ask_agent(
     };
 
     let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
-        let res = AskResult { record, to_brief };
+        let res = AskResult {
+            record,
+            to_brief,
+            warnings: Vec::new(),
+        };
         let json = serde_json::to_string(&res).ok();
         ("completed", json, Ok(res))
     } else {

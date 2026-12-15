@@ -21,9 +21,12 @@ use patmat_store::{InstanceRecord, NoticeAdmission, OperationReservation};
 use serde_json::Value;
 
 use crate::daemon::dsh;
-use crate::daemon::handlers::ask::{classify_deliver_err_certainty, project_codex_caller_identity};
+use crate::daemon::handlers::ask::{
+    classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
+};
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
+use crate::naming_config::evaluate_collab_card_policy;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_tell(
@@ -124,8 +127,9 @@ pub fn handle_tell(
         ));
     };
 
-    // 3. Codex thread initial claim projection on herdr when needed (F8; rulings Q12 L1165).
-    //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
+    // 3. Card completeness policy (#21 AC3) & Codex thread initial claim projection on herdr
+    //    when needed (F8; rulings Q12 L1165). Skip both on already-recorded operations so
+    //    idempotent replays always return their recorded outcome with zero host writes.
     let op_already_recorded = {
         let store = state.store();
         store
@@ -133,8 +137,15 @@ pub fn handle_tell(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    if !op_already_recorded {
-        caller_agent = project_codex_caller_identity(
+    let card_warnings = if !op_already_recorded {
+        let (naming_cfg, warnings) = evaluate_collab_card_policy(
+            &state.paths,
+            &caller_agent.raw,
+            "tell",
+            host_kind.as_str(),
+        )
+        .map_err(|e| RpcError::application(&e))?;
+        caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
             &caller.session,
@@ -143,9 +154,13 @@ pub fn handle_tell(
             &caller_inc,
             &parsed.caller,
             now,
+            naming_cfg.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
-    }
+        warnings
+    } else {
+        Vec::new()
+    };
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
     //    per-session reconciliation lock (MF-10 / rulings Q11). Verify the caller against the
@@ -667,6 +682,7 @@ pub fn handle_tell(
                 name: Some(caller.session.session_name),
                 endpoint: Some(caller.session.endpoint),
             },
+            warnings: card_warnings,
         };
         let json = serde_json::to_string(&res).ok();
         ("completed", json, Ok(res))

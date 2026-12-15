@@ -3,6 +3,7 @@
 
 use patmat_core::envelope::SubjectSource;
 use patmat_core::identity::{CallerClaims, HostKind};
+use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +30,7 @@ pub mod rpc_code {
 pub enum Method {
     Hello,
     Ping,
+    Me,
     Who,
     Card,
     Ask,
@@ -53,6 +55,7 @@ impl Method {
     pub const ALL: &'static [Method] = &[
         Method::Hello,
         Method::Ping,
+        Method::Me,
         Method::Who,
         Method::Card,
         Method::Ask,
@@ -77,6 +80,7 @@ impl Method {
         match self {
             Method::Hello => "hello",
             Method::Ping => "ping",
+            Method::Me => "me",
             Method::Who => "who",
             Method::Card => "card",
             Method::Ask => "ask",
@@ -248,6 +252,12 @@ pub mod capability {
     pub const HOST_SCREEN_INPUT_STATE: &str = "host.input_state.v1";
     /// CLI `result` and `--wait` commands support `--body-only` with strict stdout/stderr separation.
     pub const RESULT_BODY_ONLY: &str = "result.body_only.v1";
+    /// Strictly read-only `me` identity self-inspection (`Method::Me`) with zero SQLite/host writes (#21).
+    pub const ME_READONLY: &str = "me.readonly.v1";
+    /// Extended `who` / `find` query & scope filtering (`query`, `scope = peers|mine`) with match diagnostics (#21).
+    pub const WHO_QUERY_V1: &str = "who.query.v1";
+    /// Optional `[naming]` (`project-cli`) and `[card]` missing-card hint/strict policy (#21).
+    pub const NAMING_CARD_POLICY: &str = "card.policy.v1";
     /// Reserved capability for Phase 2 `#27` (`spawn` with initial prompt & `initial_ask_id`).
     /// Not advertised until `#27` lands; clients requiring `spawn --wait` fail closed until then.
     pub const SPAWN_INITIAL_PROMPT: &str = "spawn.initial_prompt.v1";
@@ -259,6 +269,9 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::HOST_ERROR_PARITY,
     capability::HOST_SCREEN_INPUT_STATE,
     capability::RESULT_BODY_ONLY,
+    capability::ME_READONLY,
+    capability::WHO_QUERY_V1,
+    capability::NAMING_CARD_POLICY,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -336,10 +349,226 @@ pub struct OrdinaryParams<A> {
     pub args: A,
 }
 
-/// `who` takes no arguments; text or JSON rendering is the client's choice.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_default_scope(scope: &RosterScope) -> bool {
+    *scope == RosterScope::All
+}
+
+/// Arguments for the strictly read-only `me` IPC method (Issue #21).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WhoArgs {}
+pub struct MeArgs {}
+
+/// Caller card status returned by `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeCardInfo {
+    pub full_name: Option<String>,
+    pub short: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    pub complete: bool,
+    #[serde(default)]
+    pub missing_fields: Vec<String>,
+}
+
+/// Authoritative parent info for a sub-agent caller returned by `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeParentInfo {
+    pub instance_id: String,
+    pub pane_id: Option<String>,
+    pub address: Option<String>,
+}
+
+/// Live sub-agent owned by the caller returned by `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeChildSummary {
+    pub instance_id: String,
+    pub pane_id: String,
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub status: String,
+}
+
+/// Strictly read-only identity self-inspection payload returned by IPC `me` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeResult {
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub pane_id: String,
+    pub instance_id: Option<String>,
+    pub full_name: Option<String>,
+    pub address: String,
+    pub qualified_address: String,
+    pub kind: String,
+    pub status: String,
+    pub cwd: Option<String>,
+    pub identity_verified: bool,
+    pub delivery_eligible: bool,
+    /// `"main"` or `"sub_agent"`.
+    pub agent_role: String,
+    pub parent: Option<MeParentInfo>,
+    #[serde(default)]
+    pub children: Vec<MeChildSummary>,
+    pub card: MeCardInfo,
+    /// Exact host-normalized agent object (same shape as an entry in `who --json`).
+    pub agent: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl MeResult {
+    /// Human-readable identity self-inspection summary for CLI and MCP `me`.
+    pub fn render_text(&self, home: &str) -> String {
+        let short_part = match self.card.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let cwd_str = self
+            .cwd
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| tilde_path(p, home))
+            .unwrap_or_else(|| "(unknown)".to_string());
+        let role_str = self
+            .card
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        let doing_str = self
+            .card
+            .doing
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(none)");
+        let session_label = match self.host {
+            HostKind::Herdr => format!(
+                "herdr/{}",
+                self.session.name.as_deref().unwrap_or("default")
+            ),
+            HostKind::Hc => "hc/app".to_string(),
+        };
+        let role_desc = if self.agent_role == "sub_agent" {
+            match self.parent.as_ref() {
+                Some(p) => {
+                    let target = p
+                        .address
+                        .as_deref()
+                        .or(p.pane_id.as_deref())
+                        .unwrap_or(&p.instance_id);
+                    format!("sub-agent of {target}")
+                }
+                None => "sub-agent".to_string(),
+            }
+        } else {
+            "main".to_string()
+        };
+        let verified = if self.identity_verified { "yes" } else { "no" };
+        let card_status = if self.card.complete {
+            "complete".to_string()
+        } else {
+            format!(
+                "incomplete (missing: {})",
+                self.card.missing_fields.join(", ")
+            )
+        };
+        let mut lines = vec![
+            format!(
+                "me: {}{}  |  {}  |  {}  |  {}  |  role: {}  |  doing: {}",
+                self.address, short_part, self.kind, self.status, cwd_str, role_str, doing_str
+            ),
+            format!(
+                "address: {}  |  session: {}  |  type: {}  |  verified: {}  |  card: {}",
+                self.qualified_address, session_label, role_desc, verified, card_status
+            ),
+        ];
+        if !self.children.is_empty() {
+            let child_list = self
+                .children
+                .iter()
+                .map(|c| format!("{} ({}, {})", c.address, c.kind, c.status))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "sub-agents ({}): {}",
+                self.children.len(),
+                child_list
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Arguments for `who` / `find`. Unfiltered calls serialize as `{}` for Phase 1 daemon compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoArgs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_scope")]
+    pub scope: RosterScope,
+}
+
+impl WhoArgs {
+    /// True when any Phase 2 #21 filter or query is active (requires `WHO_QUERY_V1`).
+    pub fn has_filters(&self) -> bool {
+        !self.query.is_empty() || self.scope != RosterScope::All
+    }
+}
+
+/// Structured match entry returned by filtered `who` / `find` (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoMatch {
+    pub pane_id: String,
+    pub full_name: Option<String>,
+    pub short: Option<String>,
+    pub qualified_address: String,
+    pub session_address: String,
+    pub agent: String,
+    pub status: String,
+    pub cwd: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    /// `"main"` or `"sub_agent"`.
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    pub is_me: bool,
+    pub duplicate_name: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<RosterMatchKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_fields: Vec<String>,
+}
+
+/// Concise summary of an available candidate when a search matches zero agents (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoCandidateSummary {
+    pub pane_id: String,
+    pub qualified_address: String,
+    pub short: Option<String>,
+    pub agent: String,
+    pub cwd: Option<String>,
+    pub role: Option<String>,
+    pub doing: Option<String>,
+    #[serde(default)]
+    pub missing_card_fields: Vec<String>,
+}
+
+/// Structured explanation when a filtered `who` / `find` query matches zero agents (Issue #21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoNoMatchInfo {
+    pub reason: String,
+    #[serde(default)]
+    pub missing_info: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<WhoCandidateSummary>,
+    pub auto_dispatched: bool,
+}
 
 /// The verified workspace session a request was scoped to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +585,18 @@ pub struct WhoResult {
     /// The caller's own pane when the daemon identified it.
     pub me: Option<String>,
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "is_default_scope")]
+    pub scope: RosterScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<String>,
+    #[serde(default)]
+    pub matches: Vec<WhoMatch>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_match: Option<WhoNoMatchInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Arguments for the `card` IPC method (Issue #7; rulings Q13).
@@ -386,6 +627,8 @@ pub struct CardResult {
     /// Exact host-normalized agent object read back after updating the card.
     pub agent: Value,
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl CardResult {
@@ -434,6 +677,8 @@ pub struct TellResult {
     pub delivery: String,
     pub execution: String,
     pub session: SessionSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl TellResult {
@@ -530,6 +775,8 @@ pub struct AskResult {
     #[serde(flatten)]
     pub record: RequestRecord,
     pub to_brief: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl AskResult {
@@ -709,6 +956,8 @@ pub struct SpawnResult {
     /// Optional initial ask ID when the daemon supports `spawn.initial_prompt.v1` (#27).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Arguments for the `dismiss` RPC method (rulings Q24).
@@ -1170,6 +1419,30 @@ mod tests {
         assert_eq!(
             with_caps.capabilities,
             vec!["error.recovery.v1".to_string()]
+        );
+
+        // #21 capabilities are advertised and default WhoArgs serializes as empty `{}` for Phase 1 compat.
+        assert!(populated.supports(capability::ME_READONLY));
+        assert!(populated.supports(capability::WHO_QUERY_V1));
+        assert!(populated.supports(capability::NAMING_CARD_POLICY));
+        assert_eq!(
+            serde_json::to_value(WhoArgs::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(!WhoArgs::default().has_filters());
+        assert!(
+            WhoArgs {
+                query: vec!["sql".into()],
+                scope: RosterScope::All,
+            }
+            .has_filters()
+        );
+        assert!(
+            WhoArgs {
+                query: Vec::new(),
+                scope: RosterScope::Peers,
+            }
+            .has_filters()
         );
     }
 }

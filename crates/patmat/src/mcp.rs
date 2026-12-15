@@ -27,17 +27,18 @@ use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
+use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
-    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, management_mcp_tools, ordinary_mcp_tools,
-    rpc_code,
+    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, WhoArgs, management_mcp_tools,
+    ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
     call_ask, call_card, call_dismiss, call_get_result, call_reply, call_spawn, call_tell,
-    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_who, format_who_output,
-    lookup_durable_ask_record,
+    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
+    format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -60,6 +61,7 @@ const MAX_CONCURRENT_MCP_WAITS: usize = 16;
 
 /// Known ordinary collaboration tools matching `patmat_proto::ordinary_mcp_tools()` 1-to-1.
 pub const ORDINARY_TOOL_NAMES: &[&str] = &[
+    "me",
     "who",
     "card",
     "ask",
@@ -728,7 +730,8 @@ enum ParsedManagementTool {
 }
 
 enum ParsedTool {
-    Who { as_json: bool },
+    Me,
+    Who { as_json: bool, args: WhoArgs },
     Card(CardArgs),
     Ask { args: AskArgs, wait_seconds: u64 },
     Reply(ReplyArgs),
@@ -971,8 +974,22 @@ fn parse_tool_arguments(
     map: Map<String, Value>,
 ) -> Result<ParsedTool, PatmatError> {
     match tool_name {
+        "me" => {
+            if let Some((k, _)) = map.into_iter().next() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("me: unknown argument {k}"),
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedTool::Me)
+        }
         "who" => {
             let mut as_json = false;
+            let mut query_terms: Vec<String> = Vec::new();
+            let mut explicit_scope: Option<RosterScope> = None;
+            let mut peers = false;
+            let mut mine = false;
             for (k, v) in map {
                 match k.as_str() {
                     "json" => match v {
@@ -986,6 +1003,69 @@ fn parse_tool_arguments(
                             .with_stage("mcp"));
                         }
                     },
+                    "query" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                query_terms =
+                                    trimmed.split_whitespace().map(str::to_string).collect();
+                            }
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: query must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "scope" => match v {
+                        Value::Null => {}
+                        Value::String(s) => match s.as_str() {
+                            "all" => explicit_scope = Some(RosterScope::All),
+                            "peers" => explicit_scope = Some(RosterScope::Peers),
+                            "mine" => explicit_scope = Some(RosterScope::Mine),
+                            other => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!(
+                                        "who: invalid scope \"{other}\"; expected \"all\", \"peers\", or \"mine\""
+                                    ),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        },
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: scope must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "peers" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => peers = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: peers must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "mine" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => mine = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: mine must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -995,7 +1075,43 @@ fn parse_tool_arguments(
                     }
                 }
             }
-            Ok(ParsedTool::Who { as_json })
+            if peers && mine {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "who: peers and mine cannot both be true",
+                )
+                .with_stage("mcp"));
+            }
+            let bool_scope = if peers {
+                Some(RosterScope::Peers)
+            } else if mine {
+                Some(RosterScope::Mine)
+            } else {
+                None
+            };
+            let scope = match (explicit_scope, bool_scope) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "who: scope=\"{}\" conflicts with {}",
+                            a.as_str(),
+                            b.as_str()
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+                (Some(a), _) => a,
+                (None, Some(b)) => b,
+                (None, None) => RosterScope::All,
+            };
+            Ok(ParsedTool::Who {
+                as_json,
+                args: WhoArgs {
+                    query: query_terms,
+                    scope,
+                },
+            })
         }
         "card" => {
             let mut card_args = CardArgs::default();
@@ -1621,25 +1737,56 @@ fn run_mcp_manage_get_result(
     }
 }
 
+fn append_mcp_warnings(base: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return base;
+    }
+    let mut out = base;
+    for w in warnings {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Note: ");
+        out.push_str(w);
+    }
+    out
+}
+
 fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -> ToolOutcome {
     match call.parsed {
-        ParsedTool::Who { as_json } => match fetch_who(ClientKind::Mcp, call.thread_override) {
+        ParsedTool::Me => match fetch_me(ClientKind::Mcp, call.thread_override) {
             Ok(res) => {
-                let text = format_who_output(&res, as_json);
-                let data = json!({
-                    "agents": res.agents,
-                    "me": res.me,
-                    "session": res.session,
-                });
-                ToolOutcome::ok(text, data, Vec::new())
+                let home = std::env::var("HOME").unwrap_or_default();
+                let text = append_mcp_warnings(res.render_text(&home), &res.warnings);
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
+        ParsedTool::Who { as_json, args } => {
+            let filtered = args.has_filters();
+            match fetch_who(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = format_who_output(&res, as_json);
+                    let data = if filtered {
+                        serde_json::to_value(&res).unwrap_or(Value::Null)
+                    } else {
+                        json!({
+                            "agents": res.agents,
+                            "me": res.me,
+                            "session": res.session,
+                        })
+                    };
+                    ToolOutcome::ok(text, data, res.warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedTool::Card(args) => match call_card(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
-                let text = res.cli_line();
+                let text = append_mcp_warnings(res.cli_line(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, Vec::new())
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
@@ -1664,9 +1811,9 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 }
             };
             if wait_seconds == 0 {
-                let text = ask_res.cli_line();
+                let text = append_mcp_warnings(ask_res.cli_line(), &ask_res.warnings);
                 let data = serde_json::to_value(&ask_res.record).unwrap_or(Value::Null);
-                return ToolOutcome::ok(text, data, Vec::new());
+                return ToolOutcome::ok(text, data, ask_res.warnings);
             }
             let get_args = GetResultArgs {
                 id: Some(ask_res.record.id.clone()),
@@ -1677,6 +1824,7 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 call.thread_override,
                 get_args,
                 Some(&ask_res.record),
+                ask_res.warnings,
                 cancel,
             )
         }
@@ -1688,20 +1836,22 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             }
             Err(err) => ToolOutcome::err(&err),
         },
-        ParsedTool::GetResult(args) => run_mcp_get_result(call.thread_override, args, None, cancel),
+        ParsedTool::GetResult(args) => {
+            run_mcp_get_result(call.thread_override, args, None, Vec::new(), cancel)
+        }
         ParsedTool::Tell(args) => match call_tell(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
-                let text = res.cli_line();
+                let text = append_mcp_warnings(res.cli_line(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, Vec::new())
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
         ParsedTool::Spawn(args) => match call_spawn(ClientKind::Mcp, call.thread_override, args) {
             Ok(res) => {
-                let text = res.message.clone();
+                let text = append_mcp_warnings(res.message.clone(), &res.warnings);
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, Vec::new())
+                ToolOutcome::ok(text, data, res.warnings)
             }
             Err(err) => ToolOutcome::err(&err),
         },
@@ -1743,13 +1893,17 @@ fn run_mcp_get_result(
     thread_override: Option<String>,
     args: GetResultArgs,
     known_record: Option<&RequestRecord>,
+    warnings: Vec<String>,
     cancel: Option<&CancelToken>,
 ) -> ToolOutcome {
     match call_get_result(ClientKind::Mcp, thread_override, args, cancel, || false) {
         CancellableCall::Ok(res) => {
             let data = serde_json::to_value(&res.record).unwrap_or(Value::Null);
             match res.error {
-                None => ToolOutcome::ok(res.record.render_text(), data, Vec::new()),
+                None => {
+                    let text = append_mcp_warnings(res.record.render_text(), &warnings);
+                    ToolOutcome::ok(text, data, warnings)
+                }
                 Some(err) => {
                     let err = err.normalized();
                     let text = format!("{}\n{}", res.record.render_text(), err.cli_text());

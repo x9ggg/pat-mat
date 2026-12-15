@@ -11,6 +11,7 @@ pub mod dismiss;
 pub mod doctor;
 pub mod get_result;
 pub mod manage;
+pub mod me;
 pub mod reply;
 pub mod spawn;
 pub mod tell;
@@ -51,6 +52,7 @@ pub fn dispatch(
         Method::Ping => control::handle_ping(),
         Method::DaemonStatus => control::handle_status(state),
         Method::DaemonStop => control::handle_stop(state),
+        Method::Me => me::handle_me(state, client_kind, peer, req.params),
         Method::Who => who::handle_who(state, client_kind, peer, req.params),
         Method::Card => card::handle_card(state, client_kind, peer, req.params),
         Method::Ask => ask::handle_ask(state, client_kind, peer, req.params),

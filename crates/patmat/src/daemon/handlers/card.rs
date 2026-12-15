@@ -6,7 +6,7 @@
 //!   -> Verify host projection -> Persist current_name & completed op atomically -> Return CardResult.
 
 use patmat_core::address::{
-    auto_name_candidates, validate_display_name, validate_full_name_for_host,
+    auto_name_candidates_with_rule, validate_display_name, validate_full_name_for_host,
 };
 use patmat_core::envelope::sanitize_single_line;
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
+use crate::naming_config::load_naming_card_config_or_warn;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_card(
@@ -230,6 +231,8 @@ pub fn handle_card(
     let live_agent = fresh.agent.unwrap();
 
     // 7. Execute HostAdapter::update_card (NO SQLite transaction held).
+    //    `card` MUST NEVER be blocked by config errors or strict card mode (#21 AC3).
+    let (naming_cfg, cfg_warn) = load_naming_card_config_or_warn(&state.paths);
     let home = std::env::var("HOME").ok();
     let agent_cwd = live_agent
         .raw
@@ -243,7 +246,12 @@ pub fn handle_card(
         short: validated_short.clone(),
         role: validated_role.clone(),
         doing: validated_doing.clone(),
-        auto_name_candidates: auto_name_candidates(agent_cwd, home.as_deref(), &live_agent.kind),
+        auto_name_candidates: auto_name_candidates_with_rule(
+            agent_cwd,
+            home.as_deref(),
+            &live_agent.kind,
+            naming_cfg.default_full_name,
+        ),
         codex_thread_id: if host_kind == HostKind::Herdr {
             parsed.caller.thread_id.clone()
         } else {
@@ -319,6 +327,11 @@ pub fn handle_card(
     let projected_role = token_non_empty(tokens, "role");
     let projected_doing = token_non_empty(tokens, "doing");
 
+    let mut warnings = Vec::new();
+    if let Some(w) = cfg_warn {
+        warnings.push(w);
+    }
+
     let result = CardResult {
         operation_id: op_id.to_string(),
         instance_id: Some(caller_inst.instance_id.clone()),
@@ -333,6 +346,7 @@ pub fn handle_card(
             name: Some(caller.session.session_name),
             endpoint: Some(caller.session.endpoint),
         },
+        warnings,
     };
     let outcome_json = serde_json::to_string(&result)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;

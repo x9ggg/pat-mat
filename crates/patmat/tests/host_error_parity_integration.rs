@@ -1227,6 +1227,7 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                 initial_ask_id: Some(
                                     "worker-0123456789abcdef0123456789abcdef".into(),
                                 ),
+                                warnings: Vec::new(),
                             };
                             RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())
                         }

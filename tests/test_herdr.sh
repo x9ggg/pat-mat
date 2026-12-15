@@ -331,6 +331,35 @@ test_spawn_and_dismiss_herdr() {
   assert_contains "$out" "Closed sub-agent web-codex-2 (tab tab-new-2)"
 }
 
+test_me_and_find_herdr() {
+  install_mock_herdr
+  seed_herdr_agents
+
+  local out rc=0
+  : >"$MOCK_STATE/log"
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" me --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out")" "me --json must succeed"
+  assert_eq "w1:p1" "$(jq -r '.data.pane_id' <<<"$out")"
+  assert_eq "web" "$(jq -r '.data.full_name' <<<"$out")"
+  assert_eq "true" "$(jq -r '.data.card.complete' <<<"$out")"
+  assert_eq 0 "$(grep -c 'report-metadata\|rename' "$MOCK_STATE/log" || true)" "me must perform zero host writes"
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" find "数据库" --peers --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out")" "find --peers --json must succeed"
+  assert_eq "w1:p2" "$(jq -r '.data.matches[0].pane_id' <<<"$out")"
+  assert_eq "exact" "$(jq -r '.data.matches[0].match_kind' <<<"$out")"
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" find "nonexistent-role" --peers)
+  assert_contains "$out" "Nothing was dispatched"
+
+  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" who --peers --mine 2>&1) || rc=$?
+  assert_eq 2 "$rc" "who --peers --mine must exit 2"
+}
+
 echo "Running herdr backend tests..."
 run_test "detect_backend_errors" test_detect_backend_errors
 run_test "who_format_and_flags" test_who_format_and_flags
@@ -340,6 +369,7 @@ run_test "auto_name_non_ascii_dir" test_auto_name_non_ascii_dir
 run_test "ask_reply_tell_and_guards" test_ask_reply_tell_and_guards
 run_test "herdr_incarnation_and_rename_and_replacement" test_herdr_incarnation_and_rename_and_replacement
 run_test "spawn_and_dismiss_herdr" test_spawn_and_dismiss_herdr
+run_test "me_and_find_herdr" test_me_and_find_herdr
 
 printf 'herdr tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
