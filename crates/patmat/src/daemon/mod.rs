@@ -6,7 +6,7 @@ pub mod handlers;
 pub mod state;
 
 use std::fs;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -42,6 +42,23 @@ const fn resolve_build_revision(raw: Option<&'static str>) -> &'static str {
 /// Compile-time git revision embedded by `build.rs` (fallback `"unknown"`).
 pub const BUILD_REVISION: &str = resolve_build_revision(option_env!("PATMAT_BUILD_REVISION"));
 
+/// Stream a file through SHA-256 using a fixed 64 KiB buffer so hashing the executable never
+/// allocates a multi-megabyte `Vec<u8>`.
+fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(hex(&hasher.finalize()))
+}
+
 /// Cached immutable identity `(canonical_executable, sha256_hex)` of the currently running
 /// `patmat-rs` binary, computed once so client and daemon identities are reported consistently.
 pub fn current_binary_identity() -> (Option<String>, Option<String>) {
@@ -53,9 +70,7 @@ pub fn current_binary_identity() -> (Option<String>, Option<String>) {
             };
             let canonical = fs::canonicalize(&exe).unwrap_or(exe);
             let exe_str = canonical.to_string_lossy().into_owned();
-            let sha = fs::read(&canonical)
-                .ok()
-                .map(|bytes| hex(&Sha256::digest(&bytes)));
+            let sha = sha256_file_hex(&canonical);
             (Some(exe_str), sha)
         })
         .clone()
@@ -250,6 +265,11 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     };
     let exec_env =
         HostExecEnv::resolve(&startup_path, home.as_deref(), mock_state, !paths.test_mode);
+
+    // Pre-compute immutable binary identity before binding the listener socket so the first
+    // `hello` handshake (bounded by Q5's 2s `HELLO_TIMEOUT`) never stalls on executable I/O or
+    // SHA-256 hashing under CPU/disk contention.
+    let _ = current_binary_identity();
 
     // 5. Bind listener socket with mode 0600 (rulings Q6, Q9 step 8).
     let listener = UnixListener::bind(&paths.socket_path).map_err(|e| {
@@ -648,4 +668,37 @@ fn send_response(writer: &mut BufWriter<UnixStream>, resp: &RpcResponse) -> bool
         return false;
     };
     write_frame(writer, &bytes).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sha256_file_hex_streams_identically_to_in_memory_digest() {
+        let dir = TempDir::new().unwrap();
+        for (name, data) in [
+            ("empty.bin", Vec::new()),
+            ("small.bin", b"patmat-binary-identity".to_vec()),
+            (
+                "multichunk.bin",
+                (0..(64 * 1024 * 3 + 137))
+                    .map(|i| (i % 251) as u8)
+                    .collect::<Vec<u8>>(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, &data).unwrap();
+            let expected = hex(&Sha256::digest(&data));
+            assert_eq!(sha256_file_hex(&path).as_deref(), Some(expected.as_str()));
+        }
+        assert!(sha256_file_hex(&dir.path().join("missing.bin")).is_none());
+
+        let (exe, sha) = current_binary_identity();
+        let exe_path = exe.expect("current_exe should resolve");
+        let expected = sha256_file_hex(std::path::Path::new(&exe_path));
+        assert_eq!(sha, expected);
+        assert_eq!(sha.as_deref().map(str::len), Some(64));
+    }
 }

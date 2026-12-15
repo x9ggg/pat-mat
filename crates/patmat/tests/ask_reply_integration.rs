@@ -300,6 +300,18 @@ fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[track_caller]
+fn assert_exit_code(out: &std::process::Output, expected: i32, ctx: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(expected),
+        "{ctx}: expected exit {expected}, got {:?}; stdout={}; stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn seed_three_herdr_agents(sb: &Sandbox) {
     fs::write(
         sb.mock_state.join("agents.json"),
@@ -384,7 +396,7 @@ fn concurrent_asks_out_of_order_replies_escaped_summary_and_all_q15_forms() {
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")],
         "Please drop users table.",
     );
-    assert!(a3.status.success());
+    assert_exit_code(&a3, 0, "ask a3");
     let a3_json: Value = serde_json::from_slice(&a3.stdout).unwrap();
     let id3 = a3_json["data"]["id"].as_str().unwrap().to_string();
 
@@ -424,7 +436,7 @@ fn concurrent_asks_out_of_order_replies_escaped_summary_and_all_q15_forms() {
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "Refused: destructive action outside scope.",
     );
-    assert!(r3.status.success());
+    assert_exit_code(&r3, 0, "refusal reply r3");
     let r3_json: Value = serde_json::from_slice(&r3.stdout).unwrap();
     assert_eq!(r3_json["data"]["answer"], "answered");
     assert_eq!(r3_json["data"]["reply"]["kind"], "refusal");
@@ -445,7 +457,7 @@ fn concurrent_asks_out_of_order_replies_escaped_summary_and_all_q15_forms() {
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "changed my mind",
     );
-    assert_eq!(r3_dup.status.code(), Some(11));
+    assert_exit_code(&r3_dup, 11, "duplicate reply r3_dup");
     let r3_dup_json: Value = serde_json::from_slice(&r3_dup.stdout).unwrap();
     assert_eq!(r3_dup_json["error"]["code"], "already_answered");
 
@@ -499,7 +511,7 @@ fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement()
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
         "TOP_SECRET_ASK_PAYLOAD",
     );
-    assert!(ask_out.status.success());
+    assert_exit_code(&ask_out, 0, "initial secret ask");
     let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
         .as_str()
         .unwrap()
@@ -512,7 +524,7 @@ fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement()
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "legacy reply",
     );
-    assert_eq!(legacy.status.code(), Some(5));
+    assert_exit_code(&legacy, 5, "legacy_unlinked reply");
     assert_eq!(
         serde_json::from_slice::<Value>(&legacy.stdout).unwrap()["error"]["code"],
         "legacy_unlinked"
@@ -524,7 +536,7 @@ fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement()
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "unknown reply",
     );
-    assert_eq!(unk.status.code(), Some(5));
+    assert_exit_code(&unk, 5, "unknown_id reply");
     assert_eq!(
         serde_json::from_slice::<Value>(&unk.stdout).unwrap()["error"]["code"],
         "unknown_id"
@@ -536,7 +548,7 @@ fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement()
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")],
         "forged answer",
     );
-    assert_eq!(imp.status.code(), Some(9));
+    assert_exit_code(&imp, 9, "impersonator reply");
     let imp_text = format!(
         "{}{}",
         String::from_utf8_lossy(&imp.stdout),
@@ -556,7 +568,7 @@ fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement()
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "misrouted reply",
     );
-    assert_eq!(wrong.status.code(), Some(9));
+    assert_exit_code(&wrong, 9, "wrong target reply");
     assert_eq!(
         serde_json::from_slice::<Value>(&wrong.stdout).unwrap()["error"]["code"],
         "target_mismatch"
@@ -591,7 +603,7 @@ fn rejects_unknown_legacy_impersonation_wrong_target_and_same_name_replacement()
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "impostor replacement",
     );
-    assert_eq!(replaced.status.code(), Some(9));
+    assert_exit_code(&replaced, 9, "replaced recipient reply");
     assert_eq!(
         serde_json::from_slice::<Value>(&replaced.stdout).unwrap()["error"]["code"],
         "stale_instance"
@@ -612,7 +624,7 @@ fn concurrent_duplicate_replies_have_strictly_one_winner() {
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
         "Race me.",
     );
-    assert!(ask_out.status.success());
+    assert_exit_code(&ask_out, 0, "race check ask");
     let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
         .as_str()
         .unwrap()
@@ -732,7 +744,7 @@ fn store_write_failure_never_reports_success_and_notification_failure_preserves_
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "must not be reported saved",
     );
-    assert_eq!(fail_rep.status.code(), Some(10));
+    assert_exit_code(&fail_rep, 10, "injected reply store failure");
     let fail_json: Value = serde_json::from_slice(&fail_rep.stdout).unwrap();
     assert_eq!(fail_json["ok"], false);
     assert_eq!(fail_json["error"]["code"], "store_failure");
@@ -812,7 +824,7 @@ fn store_write_failure_never_reports_success_and_notification_failure_preserves_
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "saved despite offline requester",
     );
-    assert_eq!(gone_rep.status.code(), Some(0));
+    assert_exit_code(&gone_rep, 0, "reply with offline requester");
     let gone_json: Value = serde_json::from_slice(&gone_rep.stdout).unwrap();
     assert_eq!(gone_json["ok"], true);
     assert_eq!(gone_json["data"]["answer"], "answered");
@@ -871,7 +883,7 @@ fn hc_delivery_unknown_then_reply_preserves_independent_dimensions() {
         &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")],
         "Did you get this?",
     );
-    assert_eq!(ask_out.status.code(), Some(7));
+    assert_exit_code(&ask_out, 7, "hc delivery_unknown ask");
     let ask_err: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
     assert_eq!(ask_err["error"]["code"], "delivery_unknown");
     assert_eq!(ask_err["error"]["delivery"], "unknown");
@@ -890,7 +902,7 @@ fn hc_delivery_unknown_then_reply_preserves_independent_dimensions() {
         &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t2")],
         &mcp_input,
     );
-    assert_eq!(rep_out.status.code(), Some(0));
+    assert_exit_code(&rep_out, 0, "hc formal MCP reply after delivery_unknown");
     let frames: Vec<Value> = String::from_utf8_lossy(&rep_out.stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -951,7 +963,7 @@ fn mf09_tx_a_and_tx_c_store_failures_return_store_failure_with_request_id() {
         .env("HERDR_PANE_ID", "w1:p1")
         .output()
         .unwrap();
-    assert!(warm.status.success());
+    assert_exit_code(&warm, 0, "mf09 warm-up who");
 
     // 1. Tx A fault injection (`BEFORE INSERT ON asks`) -> exit 10 `store_failure`, 0 deliveries!
     sb.stop_daemon();
@@ -973,7 +985,7 @@ fn mf09_tx_a_and_tx_c_store_failures_return_store_failure_with_request_id() {
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
         "tx a body",
     );
-    assert_eq!(tx_a.status.code(), Some(10));
+    assert_exit_code(&tx_a, 10, "mf09 Tx A store failure");
     let tx_a_json: Value = serde_json::from_slice(&tx_a.stdout).unwrap();
     assert_eq!(tx_a_json["error"]["code"], "store_failure");
     assert_eq!(sb.deliveries().len(), deliv_before);
@@ -1000,7 +1012,7 @@ fn mf09_tx_a_and_tx_c_store_failures_return_store_failure_with_request_id() {
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
         "tx c ok body",
     );
-    assert_eq!(tx_c_ok.status.code(), Some(10));
+    assert_exit_code(&tx_c_ok, 10, "mf09 Tx C ok-path store failure");
     let tx_c_ok_json: Value = serde_json::from_slice(&tx_c_ok.stdout).unwrap();
     assert_eq!(tx_c_ok_json["error"]["code"], "store_failure");
     assert!(tx_c_ok_json["error"]["request_id"].as_str().is_some());
@@ -1066,7 +1078,7 @@ esac
         .env("HC_TERMINAL_ID", "t1")
         .output()
         .unwrap();
-    assert!(warm_hc.status.success());
+    assert_exit_code(&warm_hc, 0, "mf09 hc warm-up who");
     sb_hc.stop_daemon();
     {
         let store = Store::open(&sb_hc.state_dir, 8_000).unwrap();
@@ -1109,7 +1121,7 @@ fn mf11_reply_notification_skips_when_original_requester_instance_ended_and_reap
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")],
         "Check reappearance safety",
     );
-    assert!(ask_out.status.success());
+    assert_exit_code(&ask_out, 0, "mf11 initial ask");
     let ask_json: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
     let ask_id = ask_json["data"]["id"].as_str().unwrap().to_string();
 
@@ -1154,7 +1166,7 @@ fn mf11_reply_notification_skips_when_original_requester_instance_ended_and_reap
         &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")],
         "answer saved, must not notify invalidated requester",
     );
-    assert_eq!(rep_out.status.code(), Some(0));
+    assert_exit_code(&rep_out, 0, "mf11 reply after requester reappeared");
     let rep_json: Value = serde_json::from_slice(&rep_out.stdout).unwrap();
     assert_eq!(rep_json["data"]["answer"], "answered");
     assert_eq!(
@@ -1181,7 +1193,7 @@ fn mf15_ask_operation_id_replay_works_after_target_blocks_or_disappears() {
         .env("HERDR_PANE_ID", "w1:p1")
         .output()
         .unwrap();
-    assert!(warm.status.success());
+    assert_exit_code(&warm, 0, "mf15 warm-up who");
 
     let op_id = "op_44444444444444444444444444444444";
     let params = json!({
@@ -1386,7 +1398,7 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
         &web_env,
         "pre blocked body",
     );
-    assert_eq!(cli_pre_out.status.code(), Some(6));
+    assert_exit_code(&cli_pre_out, 6, "f9 pre-persistence blocked");
     let cli_pre: Value = serde_json::from_slice(&cli_pre_out.stdout).unwrap();
     let mcp_pre = run_formal_mcp_call(
         &sb,
@@ -1418,7 +1430,7 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
         &web_env,
         "post blocked body",
     );
-    assert_eq!(cli_post_out.status.code(), Some(6));
+    assert_exit_code(&cli_post_out, 6, "f9 post-persistence blocked");
     let cli_post: Value = serde_json::from_slice(&cli_post_out.stdout).unwrap();
     assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_b + 1);
     let mcp_post = run_formal_mcp_call(
@@ -1445,7 +1457,7 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
         &web_env,
         "uncertain body",
     );
-    assert_eq!(cli_unk_out.status.code(), Some(7));
+    assert_exit_code(&cli_unk_out, 7, "f9 delivery_unknown ask");
     let cli_unk: Value = serde_json::from_slice(&cli_unk_out.stdout).unwrap();
     assert_eq!(sb.deliveries().len(), deliv_before_c + 1);
 
@@ -1487,7 +1499,7 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
         &web_env,
         "lookup fail body",
     );
-    assert_eq!(cli_lf_out.status.code(), Some(7));
+    assert_exit_code(&cli_lf_out, 7, "f9 delivery_unknown lookup failure");
     let cli_lf: Value = serde_json::from_slice(&cli_lf_out.stdout).unwrap();
     assert_eq!(sb.deliveries().len(), deliv_before_e + 1);
     assert_eq!(count_herdr_prompt_calls(&sb), prompts_before_e + 1);
@@ -1547,7 +1559,7 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
 
     let deliv_before_get = sb.deliveries().len();
     let cli_get_out = sb.run_with_stdin(&["result", &mcp_unk_id, "--json"], &web_env, "");
-    assert_eq!(cli_get_out.status.code(), Some(0));
+    assert_exit_code(&cli_get_out, 0, "f9 result recovery after late reply");
     let cli_get: Value = serde_json::from_slice(&cli_get_out.stdout).unwrap();
     let mcp_get = run_formal_mcp_call(&sb, &web_env, "get_result", json!({"id": mcp_unk_id}));
     assert_eq!(mcp_get["isError"], false);

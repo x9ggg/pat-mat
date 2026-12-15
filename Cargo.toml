@@ -27,3 +27,9 @@ libc = "0.2"
 getrandom = "0.3"
 sha2 = "0.10"
 tempfile = "3"
+
+# Compile `sha2` with optimizations even in dev/test builds so `current_binary_identity()`
+# hashing the debug `patmat-rs` binary during daemon startup and `selftest` completes in
+# milliseconds instead of burning ~1s of CPU per test daemon under CI contention.
+[profile.dev.package.sha2]
+opt-level = 3
