@@ -5,7 +5,7 @@
 - **应用包**：`/Applications/Antigravity.app`（`2.40.0`、`com.google.antigravity`、Team `EQHXZ8M8AV`）
 - **开发与演进修订**：初版实现 `fbe30f3` → 评审修复 `8ad7071` → Phase C 历史实机 `4395b4b` / 裁决 #234 `f10507f`（`safe_to_suggest_shared_write: true`）→ 预合入评审加固 `a936f1f` / `90cdbbc`（`F4` 直连 IPC peer 实时身份、`F5` 规范 `patmat-rs` 路径、`F7` 原子凭据事务、`F9` MCP `err_with_data`）→ **最新同版本锁定候选实机验收 `5ef039c1b1155e601645dbb1c02caee23c07b4b7`**（锁定发布二进制 SHA-256 `317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`，常驻 Daemon `d_50f0945c27c0b05eb76b04b8a430b01c` PID `42211`）。
 - **验证日期**：`2026-12-15`（CST / Batch 4 `5ef039c` 同版本复验；历史 Phase C 基线 `2026-12-13` UTC）
-- **总体结论**：**PASS（`5ef039c` 同版本真实 GUI 双宿主问答、原样 `F5` 配置合并、`F4` 单跳 `language_server` + peer 身份、真实 `agy 1.5.30` 共享配置 `NONE`/`auth_denied`、`F9` `herdr` `delivery_unknown` `err_with_data` 恢复及停用 `1 -> 0` 全部通过）**；注：离线迟到回复重连与在线 `patmat manage revoke` Touch ID 撤销已在隔离 Daemon 套件（`desktop_antigravity` `5/5`）中验证，且共享管理层的 F7 在线轮换与旧连接即时拒绝已在同版本 Claude Desktop 实机验证。
+- **总体结论**：**PASS（`5ef039c` 同版本真实 GUI 双宿主问答、原样 `F5` 配置合并、`F4` 单跳 `language_server` + peer 身份、真实 `agy 1.5.30` 共享配置 `NONE`/`auth_denied`、`F9` `herdr` `delivery_unknown` `err_with_data` 恢复及停用 `1 -> 0` 全部通过）**；注：离线迟到回复重连与在线 `patmat manage revoke` 已在隔离 Daemon 套件（`desktop_antigravity` `5/5`）中通过，**真实 Touch ID `patmat manage revoke antigravity-desktop` 为 `NOT EXECUTED`**（不得以 Claude Desktop 实机结果替代）。
 
 ---
 
@@ -34,7 +34,7 @@
 | Native application signature | **PASS**（`/Applications/Antigravity.app` `2.40.0` 及 `Contents/Resources/bin/language_server` `codesign --verify --deep --strict` exit `0`） | **PASS**（同左） |
 | Real launcher provenance | **PASS**（`5ef039c` 实机：`pid=16616 patmat-rs <- pid=16589 Contents/Resources/bin/language_server <- pid=16574 Contents/MacOS/Antigravity`，`1 active connection(s)`；同共享配置下真实 `agy 1.5.30` CLI 返回 `NONE`/0 工具且 `daemon.log` 记 `auth_denied`，直接 shell 与错误客户端均记 `[]`/`auth_denied`） | **PASS**（同左） |
 | Real Desktop roundtrip & `get_result` | **PASS**（`5ef039c` 实机：`herdr/patmat-b4-desk/desk-herdr@w1:p1`，`mgr-29ada612aa107e8ddac2b35654262091`，回复 `AGY-5EF039C-HERDR-A`；`herdr` 如实返回 `delivery_unknown` + `F9` `err_with_data` 无重发，独立 `get_result` 取回精确 token） | **PASS**（`5ef039c` 实机：`hc/app/desk-hc@t25`，`mgr-c3288e78e064b9b5b251b8c7e4d69f3b`，回复 `AGY-5EF039C-HC-B`；`delivered` + `execution=started`，首次答复与独立 `get_result` 精确匹配） |
-| Real disable / reconnect / revoke | **LIVE DISABLE PASS**（`5ef039c`：恢复配置并重启 `Antigravity.app` 后连接 `1 -> 0`）；离线迟到回复重连与 `manage revoke` 见隔离套件 `desktop_antigravity` `5/5`（共享管理层 `F7` 实机轮换已由同版本 Claude Desktop 实证） | **LIVE DISABLE PASS**（同左） |
+| Real disable / reconnect / revoke | **LIVE DISABLE PASS**（`5ef039c`：恢复配置并重启 `Antigravity.app` 后连接 `1 -> 0`）；离线迟到回复重连与隔离 `revoke` 通过 `desktop_antigravity` `5/5`；**真实 Touch ID `manage revoke`：`NOT EXECUTED`**（Claude 实机结果不代验本客户端） | **LIVE DISABLE PASS**（同左） |
 | Ticket acceptance | **PASS**（`5ef039c` 同版本真实 GUI 验收通过；`safe_to_suggest_shared_write: true` 已于 `f10507f` 落地） | **PASS**（同左） |
 
 ---

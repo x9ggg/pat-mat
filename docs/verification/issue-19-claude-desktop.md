@@ -8,7 +8,7 @@
 - **总体结论**：**PASS（`5ef039c` 同版本原样 `F5` 配对配置、3/3 负测拒绝、`F4` 单跳 `disclaimer` 链、Chat 1 双宿主问答与退出后 `+6.8s` 离线迟到回复、Session 2 重连全量 `get_result` 恢复、**`F7` 在线凭据轮换与仍打开旧连接即时 `auth_denied` 拒绝**及逐字节配置恢复全部通过）**。
 - **诚实范围边界与残余风险**：
   1. **并发 `Claude Code`（`claude` CLI）发送者分离**：**`DEFERRED BY USER`**（未启动 `claude` CLI；隔离套件 `desktop_claude` `7/7` 已验证）。
-  2. **在线 `patmat manage revoke claude-desktop` Touch ID 撤销**：隔离 Daemon 套件 `desktop_claude`（`7/7`）已验证；Batch 4 在真实运行态的 `Claude.app` 上实机验证了等效的 **`F7` 在线重新配对轮换 + 活跃连接原子失效 + 旧连接实时 `auth_denied`**。
+  2. **在线 `patmat manage revoke claude-desktop` 真实 Touch ID 撤销（`5ef039c` 基线）**：**`NOT EXECUTED`**（隔离 Daemon 套件 `desktop_claude` `7/7` 已通过；`5ef039c` 实机仅验证了 **`F7` 在线重新配对轮换 + 活跃连接原子失效 + 旧连接实时 `auth_denied`**，轮换不替代正式 `revoke`）。
   3. **Artifact `full-access` 共用 `disclaimer` 残余风险（裁决 #234）**：详见第 4 节。
 
 ---

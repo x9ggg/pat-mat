@@ -29,7 +29,7 @@ Even if a valid paired credential file exists on disk, the daemon rejects (`tool
 - External `node` (`/opt/homebrew/bin/node`) or bundled `Contents/Resources/runtime/bin/node`
 - Bundled CLI shim `Contents/Resources/runtime/cli/link-entry` (despite sharing Team ID `NAN929V4UM`)
 - Non-utility Electron helpers: `DeepSeek Harness Helper (Renderer)`, `(GPU)`, and `(Plugin)`
-- Interactive shells (`sh`, `bash`, `zsh`, etc.), terminal hosts (`herdr`, `hc`), or unsigned/ad-hoc helpers
+- Interactive shells (`sh`, `bash`, `zsh`, etc., as normal child processes; see the in-app `bash -> execve` residual risk below), terminal hosts (`herdr`, `hc`), or unsigned/ad-hoc helpers
 - Any non-matching IPC peer executable (live peer identity must match the daemon’s own verified canonical `patmat-rs` binary)
 
 ### Known Residual Host-Architecture Risk (`dsh-desktop-host` `bash -> execve` In-Place Replacement)

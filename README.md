@@ -70,9 +70,13 @@ Management entry points let you inspect and message live agents across both `her
   - Commands: `patmat manage who`, `patmat manage ask`, `patmat manage result`, `patmat manage pair`, `patmat manage revoke`, `patmat manage connections`.
   - Works from a plain macOS terminal or inside `herdr` / `hc`. Every management CLI operation requires **local user authentication** (macOS Touch ID / password via `LocalAuthentication`); canceling authentication fails closed (exit `9`, `auth_denied`) with zero requests created and zero deliveries.
 - **Desktop Management MCP Server (`patmat-manage`)**:
-  - Separate stdio entry (`<verified-patmat-rs> mcp --manage --client <client-id>`) exposing strictly **3 management tools**: `list_agents`, `ask_agent`, and `get_result`.
+  - Separate stdio entry (`<verified-patmat-rs> mcp --manage --client <client-id>`) exposing strictly **3 read/discovery/Q&A management tools**: `list_agents`, `ask_agent`, and `get_result` (zero file-write, shell-execution, `spawn`, or `dismiss` tools).
   - Pairing via `patmat manage pair <client-id> --app "<path>"` verifies the macOS application bundle signature via `Security.framework`, stores the credential only in a private `0600` daemon state file (never in Desktop config files), and emits registration guidance pointing directly to the daemon’s **verified canonical `patmat-rs` binary path** (not the `~/.local/bin/patmat` Bash shim).
-  - Runtime connections enforce both verified macOS launcher provenance and live peer `patmat-rs` executable identity; direct shell or CLI invocations fail closed (`tools/list -> []`, `auth_denied`).
+  - Runtime connections enforce both verified macOS launcher provenance and live peer `patmat-rs` executable identity: standalone shell and standalone CLI invocations (including shared-config `agy` / `codex` CLIs and ordinary in-app `bash` sub-shells) fail closed (`tools/list -> []`, `auth_denied`), subject to the per-app desktop-host residual boundaries disclosed below.
+  - **Desktop Pairing Security Disclosures** *(review before pairing)*:
+    - **Claude Desktop (`claude-desktop`)**: Artifact Apps granted `full-access` share the same `Contents/Helpers/disclaimer` launch helper provenance chain as MCP. Do not grant `full-access` to untrusted Artifacts while `claude-desktop` is paired.
+    - **DeepSeek Harness Desktop (`deepseek-desktop`)**: Connectors MCP and the built-in `bash` tool share `dsh-desktop-host`; in-place `bash -> execve` process replacement (`exec <patmat-rs> ...`) cannot be distinguished by parent-PID ancestry alone. Restrict or gate untrusted automated `bash` execution while paired, and run `patmat manage revoke deepseek-desktop` when unused.
+    - Management MCP currently exposes strictly the 3 discovery/Q&A tools above (`list_agents`, `ask_agent`, `get_result`). See each client’s setup and security runbook for full boundaries and mitigations.
   - Setup runbooks: [Claude Desktop](docs/desktop/claude.md), [Antigravity Desktop](docs/desktop/antigravity.md), [Codex Desktop](docs/desktop/codex.md), and [DeepSeek Harness Desktop](docs/desktop/deepseek.md).
 
 ## `dsh` (DeepSeek CLI) Phase 1 Boundary

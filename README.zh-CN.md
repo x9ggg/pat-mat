@@ -70,9 +70,13 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
   - 子命令：`patmat manage who`、`patmat manage ask`、`patmat manage result`、`patmat manage pair`、`patmat manage revoke`、`patmat manage connections`。
   - 可在普通 macOS 终端或 `herdr` / `hc` 内显式调用；所有管理 CLI 操作均要求**本机用户认证**（macOS Touch ID / `LocalAuthentication`），取消认证时直接 fail-closed 拒绝（退出码 `9`，`auth_denied`），不创建请求、不触发投递。
 - **独立 Desktop 管理 MCP 服务（`patmat-manage`）**：
-  - 独立 stdio 入口（`<verified-patmat-rs> mcp --manage --client <client-id>`），严格仅暴露 **3 个管理工具**：`list_agents`、`ask_agent`、`get_result`。
+  - 独立 stdio 入口（`<verified-patmat-rs> mcp --manage --client <client-id>`），严格仅暴露 **3 个只读/发现/问答管理工具**：`list_agents`、`ask_agent`、`get_result`（无文件写入、命令执行、`spawn` 或 `dismiss` 工具）。
   - 执行 `patmat manage pair <client-id> --app "<path>"` 时，会经 `Security.framework` 验签桌面应用包、仅在守护进程私有 `0600` 目录保存凭据（绝不写入桌面端配置文件），并输出指向守护进程**已验证规范 `patmat-rs` 二进制绝对路径**的注册配置（而非 `~/.local/bin/patmat` Bash 包装脚本）。
-  - 运行时同时校验 macOS 启动进程链来源与直连 IPC peer 的实时 `patmat-rs` 可执行身份；直接从 shell 或 CLI 调用会 fail-closed 拒绝（`tools/list -> []`，`auth_denied`）。
+  - 运行时同时校验 macOS 启动进程链来源与直连 IPC peer 的实时 `patmat-rs` 可执行身份：独立终端 shell 与独立 CLI 调用（含共享配置下的 `agy` / `codex` CLI 及应用内普通 `bash` 子进程）均 fail-closed 拒绝（`tools/list -> []`，`auth_denied`）；但桌面端应用内宿主子进程仍存在下述残余边界，切勿将其视为绝对来源隔离。
+  - **配对安全提示**（*配对前请先确认*）：
+    - **Claude Desktop（`claude-desktop`）**：部分 Artifact 在获得 `full-access` 权限后可能与 MCP 共用相同的 `Contents/Helpers/disclaimer` 启动辅助程序链。配对期间不要向不可信 Artifact 授予 `full-access` 权限。
+    - **DeepSeek Harness Desktop（`deepseek-desktop`）**：连接器 MCP 与内置 `bash` 工具共用 `dsh-desktop-host`；`bash -> execve` 原地进程替换（`exec <patmat-rs> ...`）无法仅凭进程链祖先区分。配对期间应限制或人工审批不可信的自动化 `bash` 执行，不再使用时执行 `patmat manage revoke deepseek-desktop` 撤销配对。
+    - 管理 MCP 当前严格仅开放上述 3 个发现与问答工具（`list_agents`、`ask_agent`、`get_result`），详细限制与缓解措施见对应桌面端安全手册。
   - 各桌面端配置与操作手册：[Claude Desktop](docs/desktop/claude.md)、[Antigravity Desktop](docs/desktop/antigravity.md)、[Codex Desktop](docs/desktop/codex.md)、[DeepSeek Harness Desktop](docs/desktop/deepseek.md)。
 
 ## `dsh`（DeepSeek CLI）第一期边界

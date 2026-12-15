@@ -5,7 +5,7 @@
 - **唯一有效验收对象**：`/Applications/ChatGPT.app`（`26.1209.41427` build `40556`，`com.openai.codex`，Team `2DC432GLL2`）内的 **Codex 视图**（**ChatGPT Work 与终端 `codex` CLI 均不可代验**）
 - **开发与演进修订**：初版实现 `386d32e` → 双跳 provenance + `KERN_PROCARGS2` argv 校验 `918feee`（`2a8b52b`）→ Phase C 历史实机 `4395b4b` / 裁决 #234 `f10507f`（保持 `safe_to_suggest_shared_write: false`）→ 预合入评审加固 `a936f1f` / `90cdbbc`（`F4` 直连 IPC peer 实时身份、`F5` 规范 `patmat-rs` 路径、`F7` 原子凭据事务）→ **最新同版本锁定候选实机验收 `5ef039c1b1155e601645dbb1c02caee23c07b4b7`**（锁定发布二进制 SHA-256 `317b9a1166b3b9903013276e434b873e4cdcd491e5d25c643ef5ee98d3ebb553`，常驻 Daemon `d_50f0945c27c0b05eb76b04b8a430b01c` PID `42211`）。
 - **验证日期**：`2026-12-15`（CST / Batch 4 `5ef039c` 同版本复验；历史 Phase C 基线 `2026-12-13` UTC）
-- **总体结论**：**PASS（`5ef039c` 同版本真实 Codex 视图原样 `F5` 配置、双跳有序 provenance `5 -> 0`、并发 A/B 严格倒序问答、真实 `codex 0.177.3` CLI `NONE_CODEX_CLI`/`auth_denied` 与停用恢复全部通过）**；**`safe_to_suggest_shared_write: false` 严格保留**（因 `app-server` 随应用全局拉起且 ChatGPT Work 未探测）；注：离线迟到回复重连与在线 `patmat manage revoke` Touch ID 撤销已在隔离 Daemon 套件（`desktop_codex` `7/7`）中验证，且共享管理层的 F7 在线轮换与旧连接即时拒绝已在同版本 Claude Desktop 实机验证。
+- **总体结论**：**PASS（`5ef039c` 同版本真实 Codex 视图原样 `F5` 配置、双跳有序 provenance `5 -> 0`、并发 A/B 严格倒序问答、真实 `codex 0.177.3` CLI `NONE_CODEX_CLI`/`auth_denied` 与停用恢复全部通过）**；**`safe_to_suggest_shared_write: false` 严格保留**（因 `app-server` 随应用全局拉起且 ChatGPT Work 未探测）；注：离线迟到回复重连与隔离 `revoke` 已在 `desktop_codex`（`7/7`）中通过，**真实 Touch ID `patmat manage revoke codex-desktop` 为 `NOT EXECUTED`**（不得以 Claude Desktop 实机结果替代）。
 
 ---
 
@@ -35,7 +35,7 @@
 | Native application signature | **PASS**（主应用 `/Applications/ChatGPT.app` `26.1209.41427`、`Codex (Aperitif).app` 与 `CodexCLI.app/Contents/MacOS/codex` 验签通过）；未签名脚本 `codex-cli/bin/codex` 保持 fail-closed 拒绝 | **PASS**（同左） |
 | Real launcher provenance | **PASS**（`5ef039c` 实机双跳 `[CodexCLI.app/Contents/MacOS/codex app-server -> Codex (Aperitif).app NodeService] -> ChatGPT.app`，连接 **`5 -> 0`**；真实独立 `codex 0.177.3` CLI 返回 `NONE_CODEX_CLI` + `daemon.log` `auth_denied`，直接 shell 与错误客户端均返回 `[]`/`auth_denied`） | **PASS**（同左） |
 | Real Desktop roundtrip & concurrent A/B | **PASS**（`5ef039c` 实机：Codex 视图 Thread B `mgr-5df60d27…` 向 `herdr/patmat-b4-desk/desk-herdr@w1:p1` 并发提问并在 Thread A 未答前率先落盘 `CDX-5EF039C-B-HERDR`） | **PASS**（`5ef039c` 实机：Codex 视图 Thread A `mgr-5dbf111f…` 向 `hc/app/desk-hc@t25` 延迟提问，严格满足 `1797270700793 < 1797270706512 < 1797270710212 < 1797270730559`，精确取回 `CDX-5EF039C-A-HC`，零串线） |
-| Real disable / reconnect / revoke | **LIVE DISABLE PASS**（`5ef039c`：恢复 `~/.codex/config.toml` 并重启 `ChatGPT.app` 后连接 `5 -> 0`）；离线迟到回复重连与 `manage revoke` 见隔离套件 `desktop_codex` `7/7`（共享管理层 `F7` 实机轮换已由同版本 Claude Desktop 实证） | **LIVE DISABLE PASS**（同左） |
+| Real disable / reconnect / revoke | **LIVE DISABLE PASS**（`5ef039c`：恢复 `~/.codex/config.toml` 并重启 `ChatGPT.app` 后连接 `5 -> 0`）；离线迟到回复重连与隔离 `revoke` 通过 `desktop_codex` `7/7`；**真实 Touch ID `manage revoke`：`NOT EXECUTED`**（Claude 实机结果不代验本客户端） | **LIVE DISABLE PASS**（同左） |
 | Ticket acceptance | **PASS**（`5ef039c` 同版本 Codex 视图限定；`safe_to_suggest_shared_write` 维持 `false`） | **PASS**（同左） |
 
 ---
