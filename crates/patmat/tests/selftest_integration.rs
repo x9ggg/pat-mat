@@ -469,9 +469,29 @@ case "${{1:-}}" in
         if [ -f "$state/hc_cores/${{core_key}}_override_id" ]; then
           core_id=$(cat "$state/hc_cores/${{core_key}}_override_id")
         fi
+        st_mode=$(cat "$state/hc_status_mode" 2>/dev/null || echo ok)
+        if [ "$st_mode" = "fail" ]; then
+          printf '{{"error":{{"kind":"unavailable","message":"mock core status failed"}}}}\n' >&2
+          exit 1
+        elif [ "$st_mode" = "unknown" ]; then
+          printf '{{"core":{{"id":"unknown","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n'
+          exit 0
+        elif [ "$st_mode" = "replaced" ]; then
+          printf '{{"core":{{"id":"core-REPLACED","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n'
+          exit 0
+        elif [ "$st_mode" = "fail_once" ]; then
+          cnt=$(cat "$state/hc_status_count" 2>/dev/null || echo 0)
+          cnt=$((cnt + 1))
+          echo "$cnt" >"$state/hc_status_count"
+          if [ "$cnt" -eq 1 ]; then
+            printf '{{"error":{{"kind":"unavailable","message":"transient status busy"}}}}\n' >&2
+            exit 1
+          fi
+        fi
         printf '{{"core":{{"id":"%s","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n' "$core_id"
         ;;
       stop)
+        printf 'server stop %s\n' "$core_key" >>"$state/hc_cleanup_ops.log"
         rm -f "$sock_file" "$terms_file" "$state/hc_cores/${{core_key}}_seq"
         printf '{{"stopped":true}}\n'
         ;;
@@ -494,13 +514,14 @@ case "${{1:-}}" in
     n=$((n + 1))
     echo "$n" >"$state/hc_cores/${{core_key}}_seq"
     addr="t${{n}}"
+    pid=$((40000 + n))
     tmp=$(mktemp)
-    jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --argjson p "$((40000 + n))" \
+    jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --argjson p "$pid" \
       '.result.terminals += [{{"address":$a,"name":$n,"state":"live","reported":true,"turn":1,"pid":$p,"created_ms":1700000000000,"cwd":$c,"foreground":{{"name":"codex","pid":$p,"cwd":$c}},"status":{{"app":"codex","state":"idle"}},"labels":{{"patmat.name":$n}}}}]' \
       "$terms_file" >"$tmp"
     mv "$tmp" "$terms_file"
     : >"$state/screens/hc_${{core_key}}_${{addr}}.txt"
-    printf '{{"address":"%s","name":"%s","state":"live"}}\n' "$addr" "$name"
+    printf '{{"address":"%s","name":"%s","state":"live","pid":%d}}\n' "$addr" "$name" "$pid"
     ;;
   wait)
     printf '{{"status":"idle"}}\n'
@@ -528,12 +549,14 @@ case "${{1:-}}" in
     ;;
   kill)
     addr=$2
+    printf 'kill %s\n' "$addr" >>"$state/hc_cleanup_ops.log"
     tmp=$(mktemp)
     jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "finished" else . end)' "$terms_file" >"$tmp"
     mv "$tmp" "$terms_file"
     ;;
   rm)
     addr=$2
+    printf 'rm %s\n' "$addr" >>"$state/hc_cleanup_ops.log"
     mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
     if ([ "$mode" = "fail_hc_rm" ] || [ "$mode" = "skip_requery_and_fail_hc_rm" ]) && [ "$addr" = "t1" ]; then
       printf '{{"error":{{"kind":"internal","message":"mock rm denied for %s"}}}}\n' "$addr" >&2
@@ -2881,4 +2904,83 @@ fn f16b_structured_block_reasons_early_stop_host_distinction_and_keyword_in_body
     let prose_doc: Value = serde_json::from_slice(&prose_out.stdout).unwrap();
     assert_eq!(prose_doc["status"], "pass");
     assert!(prose_doc.get("block_reason").is_none() || prose_doc["block_reason"].is_null());
+}
+
+/// S2 + P5 regression for non-`dsh` `hc` selftest coordinator cleanup:
+/// - Transient `server status` failure once recovers on retry and cleans all 4 resources cleanly;
+/// - Persistent failure, `"unknown"` sentinel, and replaced core ID forbid ANY `hc kill`/`hc rm`/
+///   `hc server stop` and preserve `created == removed + retained.len()`.
+#[test]
+fn s2_p5_non_dsh_hc_cleanup_retries_transient_status_and_fails_closed_on_unknown_or_replaced_core()
+{
+    let sb = SelftestSandbox::new();
+    sb.install_mock_hc();
+    sb.install_mock_client("claude", "2.1.339-mock (Claude Code)");
+    let ops_log = sb.mock_state.join("hc_cleanup_ops.log");
+
+    // 1. Transient `hc server status` failure once -> recovers on retry -> all 4 resources removed!
+    let _ = fs::remove_file(&ops_log);
+    let _ = fs::remove_file(sb.mock_state.join("hc_status_count"));
+    fs::write(sb.mock_state.join("hc_status_mode"), "fail_once").unwrap();
+    let ok_out = sb
+        .cmd(&[
+            "selftest", "--host", "hc", "--client", "claude", "--yes", "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "transient hc status failure recovering on retry must pass; stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_doc: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_doc["cleanup"]["created"], 4);
+    assert_eq!(ok_doc["cleanup"]["removed"], 4);
+    assert!(ok_doc["cleanup"]["retained"].as_array().unwrap().is_empty());
+    assert!(ok_doc["cleanup"]["errors"].as_array().unwrap().is_empty());
+
+    // 2. Persistent status failure, `"unknown"` core ID, and replaced core ID -> ZERO kill/rm/stop!
+    for mode in ["fail", "unknown", "replaced"] {
+        let _ = fs::remove_file(&ops_log);
+        fs::write(sb.mock_state.join("hc_status_mode"), mode).unwrap();
+        let out = sb
+            .cmd(&[
+                "selftest", "--host", "hc", "--client", "claude", "--yes", "--json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "mode={mode} must fail cleanup (exit 13); stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&ops_log).unwrap_or_default(),
+            "",
+            "mode={mode} MUST invoke ZERO hc kill / hc rm / hc server stop!"
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["status"], "fail", "mode={mode}: {doc}");
+        assert_eq!(
+            doc["combinations"][0]["reason_code"], "cleanup_failed",
+            "mode={mode}: {doc}"
+        );
+        let clean = &doc["combinations"][0]["cleanup"];
+        let created = clean["created"].as_u64().unwrap();
+        let removed = clean["removed"].as_u64().unwrap();
+        let retained = clean["retained"].as_array().unwrap();
+        assert_eq!(created, 4, "mode={mode}: {clean}");
+        assert_eq!(removed, 0, "mode={mode}: {clean}");
+        assert_eq!(retained.len() as u64, created, "mode={mode}: {clean}");
+        assert!(
+            !clean["errors"].as_array().unwrap().is_empty(),
+            "mode={mode}: {clean}"
+        );
+    }
 }
