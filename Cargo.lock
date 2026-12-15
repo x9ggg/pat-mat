@@ -272,6 +272,7 @@ dependencies = [
 name = "patmat-store"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "patmat-core",
  "rusqlite",
  "serde",

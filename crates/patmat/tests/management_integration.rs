@@ -3977,3 +3977,238 @@ fn f9_manage_cli_ask_attaches_durable_data_on_exit_6_7_and_wait_ipc_drop() {
         "enriched wait error must guide caller to patmat manage result: {wait_doc}"
     );
 }
+
+#[test]
+fn s1_credentials_dir_symlink_revoke_refusal_and_0644_recovery_regressions() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _ = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({
+        "allow_mock_bundles": true,
+        "allowed_clients": ["claude-desktop"]
+    }));
+
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6YDW");
+    let claude_app_str = claude_app.to_str().unwrap();
+
+    // 1. Pair `claude-desktop` cleanly -> daemon running, valid 0600 `.token`.
+    let pair_out = sb.run_no_stdin(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        pair_out.status.success(),
+        "initial pair failed: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let creds_dir = sb.state_dir.join("credentials");
+    let cred_path = creds_dir.join("claude-desktop.token");
+    let backup_path = creds_dir.join(".claude-desktop.prev");
+    let daemon_stderr_log = sb.state_dir.join("logs/daemon-stderr.log");
+    let token_t1 = fs::read_to_string(&cred_path).unwrap().trim().to_string();
+    assert_eq!(token_t1.len(), 64);
+
+    // 2. Replace `credentials` dir with a symlink to a victim directory while daemon is running:
+    //    `manage revoke` MUST fail closed and MUST NOT delete or rename the victim file.
+    let saved_real_creds = sb.home_dir.join("saved-real-credentials");
+    let victim_dir = sb.home_dir.join("victim-credentials");
+    fs::create_dir_all(&victim_dir).unwrap();
+    fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let victim_file = victim_dir.join("claude-desktop.token");
+    fs::write(&victim_file, "VICTIM_TOKEN_DO_NOT_DELETE\n").unwrap();
+
+    fs::rename(&creds_dir, &saved_real_creds).unwrap();
+    std::os::unix::fs::symlink(&victim_dir, &creds_dir).unwrap();
+
+    let revoke_sym = sb.run_no_stdin(&["manage", "revoke", "claude-desktop", "--json"], &[]);
+    assert!(
+        !revoke_sym.status.success(),
+        "manage revoke must refuse symlinked credentials dir"
+    );
+    let rev_doc: Value = serde_json::from_slice(&revoke_sym.stdout).expect("revoke error json");
+    assert_eq!(rev_doc["error"]["code"], "daemon_unavailable");
+    assert_eq!(
+        fs::read_to_string(&victim_file).unwrap(),
+        "VICTIM_TOKEN_DO_NOT_DELETE\n",
+        "victim file in symlink target must remain completely untouched"
+    );
+    assert!(
+        !victim_dir.join(".claude-desktop.prev").exists(),
+        "victim dir must have zero staged backup files"
+    );
+
+    // Restore real credentials directory and confirm pairing is still intact.
+    fs::remove_file(&creds_dir).unwrap();
+    fs::rename(&saved_real_creds, &creds_dir).unwrap();
+    assert!(
+        try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t1).is_ok(),
+        "failed symlink revoke must leave original pairing active"
+    );
+
+    // 3. 0644 `.token` WITH valid 0600 matching `.prev` -> daemon restart atomically restores
+    //    0600 `.token`, cleans `.prev`, and writes sanitized anomaly record stating NOT rotated.
+    sb.stop_daemon();
+    fs::write(&backup_path, format!("{token_t1}\n")).unwrap();
+    fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let after_restore = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+    assert!(
+        after_restore.status.success(),
+        "daemon restart with 0644 token + valid 0600 .prev must recover: {}",
+        String::from_utf8_lossy(&after_restore.stderr)
+    );
+    assert_eq!(fs::read_to_string(&cred_path).unwrap().trim(), token_t1);
+    assert_eq!(
+        fs::symlink_metadata(&cred_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!backup_path.exists());
+    assert_credentials_dir_clean(&sb.state_dir, &["claude-desktop.token"]);
+    assert!(try_desktop_authorize(&sb.socket_path, "claude-desktop", &token_t1).is_ok());
+
+    let log_after_restore = fs::read_to_string(&daemon_stderr_log).unwrap_or_default();
+    assert!(
+        log_after_restore.contains("client=claude-desktop")
+            && log_after_restore.contains("observed_mode=0644")
+            && log_after_restore.contains("action=restored_from_private_backup")
+            && log_after_restore.contains("credential_rotated=false")
+            && log_after_restore.contains("NOT rotated"),
+        "daemon stderr log must contain sanitized restore anomaly note: {log_after_restore}"
+    );
+    assert!(
+        !log_after_restore.contains(&token_t1),
+        "anomaly log must NEVER leak raw credential token"
+    );
+    assert!(
+        !log_after_restore.contains(&sb.state_dir.display().to_string()),
+        "anomaly log must NEVER leak state_dir filesystem path"
+    );
+
+    // Second restart after restore MUST be idempotent (zero additional anomaly lines).
+    let restored_anomaly_count = log_after_restore
+        .lines()
+        .filter(|l| l.contains("credential_recovery_anomaly"))
+        .count();
+    sb.stop_daemon();
+    assert!(
+        sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+            .status
+            .success()
+    );
+    let log_after_second_restart = fs::read_to_string(&daemon_stderr_log).unwrap_or_default();
+    assert_eq!(
+        log_after_second_restart
+            .lines()
+            .filter(|l| l.contains("credential_recovery_anomaly"))
+            .count(),
+        restored_anomaly_count,
+        "second recovery after restore must be idempotent with zero extra anomalies"
+    );
+
+    // 4. 0644 `.token` WITHOUT valid matching `.prev` -> daemon restart retains original `.token`
+    //    (does NOT delete it), emits sanitized diagnostic, and desktop MCP `read_credential_file`
+    //    explicitly refuses the 0644 file.
+    sb.stop_daemon();
+    assert!(!backup_path.exists());
+    fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let after_retain = sb.run_no_stdin(&["manage", "connections", "--json"], &[]);
+    assert!(
+        after_retain.status.success(),
+        "daemon restart with retained 0644 token must not delete or crash: {}",
+        String::from_utf8_lossy(&after_retain.stderr)
+    );
+    assert!(
+        cred_path.exists(),
+        "0644 .token without matching .prev MUST be retained on disk"
+    );
+    assert_eq!(fs::read_to_string(&cred_path).unwrap().trim(), token_t1);
+    assert_eq!(
+        fs::symlink_metadata(&cred_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+
+    let log_after_retain = fs::read_to_string(&daemon_stderr_log).unwrap_or_default();
+    assert!(
+        log_after_retain.contains("client=claude-desktop")
+            && log_after_retain.contains("observed_mode=0644")
+            && log_after_retain.contains("action=retained_refused"),
+        "daemon stderr log must contain sanitized retained_refused diagnostic: {log_after_retain}"
+    );
+    assert!(!log_after_retain.contains(&token_t1));
+    assert!(!log_after_retain.contains(&sb.state_dir.display().to_string()));
+    assert!(
+        !log_after_retain.contains("doctor"),
+        "diagnostic must not falsely claim doctor inspects per-token permissions"
+    );
+
+    let mut mcp_refused = sb.spawn_mcp(&["mcp", "--manage", "--client", "claude-desktop"], &[]);
+    mcp_refused.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    }));
+    let _ = mcp_refused.recv();
+    mcp_refused.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    mcp_refused.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    assert_eq!(
+        mcp_refused.recv()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "retained 0644 credential must expose zero management MCP tools"
+    );
+    mcp_refused.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": "list_agents", "arguments": {} }
+    }));
+    let refused_call = mcp_refused.recv();
+    assert_eq!(refused_call["result"]["isError"], true);
+    assert_eq!(
+        refused_call["result"]["structuredContent"]["error"]["code"],
+        "auth_denied"
+    );
+    assert!(
+        refused_call["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unsafe permissions 0644"),
+        "MCP tool call must surface explicit read_credential_file permission refusal: {refused_call}"
+    );
+    mcp_refused.close_and_wait();
+
+    // Restart idempotence on retained 0644 `.token`: still retained, never deleted.
+    sb.stop_daemon();
+    assert!(
+        sb.run_no_stdin(&["manage", "connections", "--json"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        cred_path.exists(),
+        "second restart must continue retaining 0644 .token"
+    );
+    sb.stop_daemon();
+}

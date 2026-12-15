@@ -570,73 +570,160 @@ impl Drop for PreparedCredentialFile {
     }
 }
 
+fn validate_removable_credential_meta(
+    path: &Path,
+    meta: &fs::Metadata,
+    expected_uid: u32,
+    kind_label: &str,
+) -> Result<(), PatmatError> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "refusing to unlink symlinked or non-regular {kind_label} {}",
+                path.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    if meta.uid() != expected_uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "refusing to unlink foreign-owned {kind_label} {}",
+                path.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    Ok(())
+}
+
+fn inspect_optional_removable_credential(
+    path: &Path,
+    expected_uid: u32,
+    kind_label: &str,
+) -> Result<Option<fs::Metadata>, PatmatError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            validate_removable_credential_meta(path, &meta, expected_uid, kind_label)?;
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!("cannot inspect {kind_label} {}: {e}", path.display()),
+        )
+        .with_stage("auth")),
+    }
+}
+
+fn verify_credentials_dir_identity(
+    credentials_dir: &Path,
+    expected_uid: u32,
+    expected_identity: Option<(u64, u64)>,
+) -> Result<(u64, u64), PatmatError> {
+    ensure_private_dir(credentials_dir, expected_uid)?;
+    let meta = fs::symlink_metadata(credentials_dir).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::StoreFailure,
+            format!(
+                "cannot inspect credentials directory {}: {e}",
+                credentials_dir.display()
+            ),
+        )
+        .with_stage("auth")
+    })?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || meta.uid() != expected_uid
+        || (meta.permissions().mode() & 0o077) != 0
+    {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "refusing unsafe credentials directory {}",
+                credentials_dir.display()
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let identity = (meta.dev(), meta.ino());
+    if let Some(expected) = expected_identity {
+        if identity != expected {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "credentials directory {} was replaced during credential removal",
+                    credentials_dir.display()
+                ),
+            )
+            .with_stage("auth"));
+        }
+    }
+    Ok(identity)
+}
+
+fn sanitize_client_id_for_log(client_id: &str) -> String {
+    let cleaned: String = client_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sync_verified_dir_best_effort(dir: &Path) {
+    if let Ok(d) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)
+    {
+        let _ = d.sync_all();
+    }
+}
+
 /// Reversible 2-phase credential file removal for coordinated `manage revoke` (F7).
 pub struct PreparedCredentialRemoval {
+    client_id: String,
     target: PathBuf,
     backup_path: PathBuf,
     credentials_dir: PathBuf,
+    uid: u32,
+    dir_identity: (u64, u64),
+    staged_identity: Option<(u64, u64)>,
     moved: bool,
     committed: bool,
+    last_error: Option<PatmatError>,
     #[cfg(feature = "test-support")]
     fault_stage: Option<String>,
 }
 
 impl PreparedCredentialRemoval {
     pub fn prepare(paths: &RuntimePaths, client_id: &str) -> Result<Self, PatmatError> {
+        let dir_identity =
+            verify_credentials_dir_identity(&paths.credentials_dir, paths.uid, None)?;
         let target = credential_file_path(paths, client_id);
         let backup_path = credential_backup_path(paths, client_id);
+        inspect_optional_removable_credential(&target, paths.uid, "credential file")?;
+        inspect_optional_removable_credential(&backup_path, paths.uid, "credential backup")?;
         #[cfg(feature = "test-support")]
         let fault_stage = take_test_pair_fault(paths);
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "refusing to unlink symlinked or non-regular credential file {}",
-                        target.display()
-                    ),
-                )
-                .with_stage("auth"));
-            }
-            if meta.uid() != paths.uid {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "refusing to unlink foreign-owned credential file {}",
-                        target.display()
-                    ),
-                )
-                .with_stage("auth"));
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(&backup_path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "refusing symlinked or non-regular credential backup {}",
-                        backup_path.display()
-                    ),
-                )
-                .with_stage("auth"));
-            }
-            if meta.uid() != paths.uid {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "refusing foreign-owned credential backup {}",
-                        backup_path.display()
-                    ),
-                )
-                .with_stage("auth"));
-            }
-        }
         Ok(PreparedCredentialRemoval {
+            client_id: client_id.to_string(),
             target,
             backup_path,
             credentials_dir: paths.credentials_dir.clone(),
+            uid: paths.uid,
+            dir_identity,
+            staged_identity: None,
             moved: false,
             committed: false,
+            last_error: None,
             #[cfg(feature = "test-support")]
             fault_stage,
         })
@@ -648,8 +735,16 @@ impl PreparedCredentialRemoval {
     }
 
     pub fn stage_remove(&mut self) -> Result<bool, PatmatError> {
-        match fs::symlink_metadata(&self.target) {
-            Ok(_) => {
+        verify_credentials_dir_identity(&self.credentials_dir, self.uid, Some(self.dir_identity))?;
+        let backup_meta = inspect_optional_removable_credential(
+            &self.backup_path,
+            self.uid,
+            "credential backup",
+        )?;
+        let target_meta =
+            inspect_optional_removable_credential(&self.target, self.uid, "credential file")?;
+        match target_meta {
+            Some(tmeta) => {
                 fs::rename(&self.target, &self.backup_path).map_err(|e| {
                     PatmatError::new(
                         ErrorCode::StoreFailure,
@@ -660,7 +755,8 @@ impl PreparedCredentialRemoval {
                     )
                     .with_stage("auth")
                 })?;
-                sync_dir_best_effort(&self.credentials_dir);
+                sync_verified_dir_best_effort(&self.credentials_dir);
+                self.staged_identity = Some((tmeta.dev(), tmeta.ino()));
                 self.moved = true;
                 #[cfg(feature = "test-support")]
                 if self.fault_stage.as_deref() == Some("revoke_crash_after_stage_before_commit") {
@@ -668,42 +764,157 @@ impl PreparedCredentialRemoval {
                 }
                 Ok(true)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let _ = fs::remove_file(&self.backup_path);
+            None => {
+                if backup_meta.is_some() {
+                    if let Err(e) = fs::remove_file(&self.backup_path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            return Err(PatmatError::new(
+                                ErrorCode::StoreFailure,
+                                format!(
+                                    "failed to remove stale credential backup {}: {e}",
+                                    self.backup_path.display()
+                                ),
+                            )
+                            .with_stage("auth"));
+                        }
+                    }
+                    sync_verified_dir_best_effort(&self.credentials_dir);
+                }
                 Ok(false)
             }
-            Err(e) => Err(PatmatError::new(
+        }
+    }
+
+    pub fn try_restore(&mut self) -> Result<(), PatmatError> {
+        if !self.moved {
+            return Ok(());
+        }
+        verify_credentials_dir_identity(&self.credentials_dir, self.uid, Some(self.dir_identity))?;
+        let backup_meta = inspect_optional_removable_credential(
+            &self.backup_path,
+            self.uid,
+            "credential backup",
+        )?
+        .ok_or_else(|| {
+            PatmatError::new(
                 ErrorCode::StoreFailure,
                 format!(
-                    "cannot inspect credential file {}: {e}",
+                    "staged credential backup {} disappeared before restore",
+                    self.backup_path.display()
+                ),
+            )
+            .with_stage("auth")
+        })?;
+        if let Some(expected_id) = self.staged_identity {
+            if (backup_meta.dev(), backup_meta.ino()) != expected_id {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "staged credential backup {} identity changed before restore",
+                        self.backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+        inspect_optional_removable_credential(&self.target, self.uid, "credential file")?;
+        fs::rename(&self.backup_path, &self.target).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::StoreFailure,
+                format!(
+                    "failed to restore staged credential file {}: {e}",
                     self.target.display()
                 ),
             )
-            .with_stage("auth")),
-        }
+            .with_stage("auth")
+        })?;
+        sync_verified_dir_best_effort(&self.credentials_dir);
+        self.moved = false;
+        self.staged_identity = None;
+        Ok(())
     }
 
     pub fn restore(&mut self) {
-        if self.moved {
-            let _ = fs::rename(&self.backup_path, &self.target);
-            sync_dir_best_effort(&self.credentials_dir);
+        if let Err(err) = self.try_restore() {
+            eprintln!(
+                "patmat: credential_removal_restore_error: client={} code={}",
+                sanitize_client_id_for_log(&self.client_id),
+                err.code
+            );
             self.moved = false;
+            self.staged_identity = None;
+            self.last_error = Some(err);
         }
     }
 
-    pub fn finish_committed(&mut self) {
+    pub fn try_finish_committed(&mut self) -> Result<(), PatmatError> {
         self.committed = true;
-        if self.moved {
-            let _ = fs::remove_file(&self.backup_path);
-            sync_dir_best_effort(&self.credentials_dir);
-            self.moved = false;
+        if !self.moved {
+            return Ok(());
         }
+        verify_credentials_dir_identity(&self.credentials_dir, self.uid, Some(self.dir_identity))?;
+        let Some(backup_meta) = inspect_optional_removable_credential(
+            &self.backup_path,
+            self.uid,
+            "credential backup",
+        )?
+        else {
+            self.moved = false;
+            self.staged_identity = None;
+            return Ok(());
+        };
+        if let Some(expected_id) = self.staged_identity {
+            if (backup_meta.dev(), backup_meta.ino()) != expected_id {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "staged credential backup {} identity changed before cleanup",
+                        self.backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+        if let Err(e) = fs::remove_file(&self.backup_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "failed to remove staged credential backup {}: {e}",
+                        self.backup_path.display()
+                    ),
+                )
+                .with_stage("auth"));
+            }
+        }
+        sync_verified_dir_best_effort(&self.credentials_dir);
+        self.moved = false;
+        self.staged_identity = None;
+        Ok(())
+    }
+
+    pub fn finish_committed(&mut self) {
+        if let Err(err) = self.try_finish_committed() {
+            eprintln!(
+                "patmat: credential_removal_finish_error: client={} code={}",
+                sanitize_client_id_for_log(&self.client_id),
+                err.code
+            );
+            self.moved = false;
+            self.staged_identity = None;
+            self.last_error = Some(err);
+        }
+    }
+
+    #[cfg(test)]
+    fn last_error(&self) -> Option<&PatmatError> {
+        self.last_error.as_ref()
     }
 }
 
 impl Drop for PreparedCredentialRemoval {
     fn drop(&mut self) {
-        if self.moved && !self.committed {
+        if self.moved && !self.committed && self.last_error.is_none() {
             self.restore();
         }
     }
@@ -4347,6 +4558,248 @@ mod tests {
         assert!(
             verify_live_code_identity(swap_child.0, &copied_sleep_canon, None).is_err(),
             "swapping executable on disk at the same canonical path must fail live code identity"
+        );
+    }
+
+    fn test_runtime_paths(root: &Path) -> RuntimePaths {
+        let state_dir = root.join("state");
+        let runtime_dir = root.join("run");
+        let uid = crate::paths::effective_uid();
+        RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("patmatd.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid,
+        }
+    }
+
+    #[test]
+    fn s1_prepared_credential_removal_rejects_unsafe_dir_and_propagates_metadata_errors() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = test_runtime_paths(tmp.path());
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let victim_dir = tmp.path().join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let victim_token = victim_dir.join("claude-desktop.token");
+        fs::write(&victim_token, "VICTIM_DO_NOT_DELETE").unwrap();
+
+        // 1. Symlinked credentials_dir -> prepare refuses before touching anything.
+        symlink(&victim_dir, &paths.credentials_dir).unwrap();
+        let sym_err = PreparedCredentialRemoval::prepare(&paths, "claude-desktop")
+            .err()
+            .expect("symlinked credentials_dir must fail prepare");
+        assert_eq!(sym_err.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(
+            fs::read_to_string(&victim_token).unwrap(),
+            "VICTIM_DO_NOT_DELETE"
+        );
+        fs::remove_file(&paths.credentials_dir).unwrap();
+
+        // 2. Non-directory credentials_dir -> prepare refuses.
+        fs::write(&paths.credentials_dir, "not a dir").unwrap();
+        let file_err = PreparedCredentialRemoval::prepare(&paths, "claude-desktop")
+            .err()
+            .expect("non-directory credentials_dir must fail prepare");
+        assert_eq!(file_err.code, ErrorCode::DaemonUnavailable);
+        fs::remove_file(&paths.credentials_dir).unwrap();
+
+        // 3. Unsafe permissions (0755) credentials_dir -> prepare refuses.
+        fs::create_dir(&paths.credentials_dir).unwrap();
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let perm_err = PreparedCredentialRemoval::prepare(&paths, "claude-desktop")
+            .err()
+            .expect("0755 credentials_dir must fail prepare");
+        assert_eq!(perm_err.code, ErrorCode::AuthDenied);
+
+        // 4. Non-NotFound metadata error (mode 0000 dir -> EACCES on target stat) -> prepare MUST
+        //    propagate StoreFailure instead of silently ignoring non-NotFound errors.
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let eacces_err = PreparedCredentialRemoval::prepare(&paths, "claude-desktop")
+            .err()
+            .expect("EACCES inspecting target must propagate from prepare");
+        assert_eq!(eacces_err.code, ErrorCode::StoreFailure);
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 5. credentials_dir swapped to symlink between prepare and stage_remove -> stage_remove
+        //    refuses and leaves victim untouched.
+        let tok_path = credential_file_path(&paths, "claude-desktop");
+        fs::write(&tok_path, "aaaa\n").unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rem_dir_swap =
+            PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        let moved_real_dir = tmp.path().join("real-creds-moved");
+        fs::rename(&paths.credentials_dir, &moved_real_dir).unwrap();
+        symlink(&victim_dir, &paths.credentials_dir).unwrap();
+        let swap_err = rem_dir_swap
+            .stage_remove()
+            .expect_err("stage_remove must reject symlinked credentials_dir");
+        assert_eq!(swap_err.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(
+            fs::read_to_string(&victim_token).unwrap(),
+            "VICTIM_DO_NOT_DELETE"
+        );
+        fs::remove_file(&paths.credentials_dir).unwrap();
+        fs::rename(&moved_real_dir, &paths.credentials_dir).unwrap();
+
+        // 6. target replaced by symlink between prepare and stage_remove -> stage_remove refuses.
+        let mut rem_target_swap =
+            PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        fs::remove_file(&tok_path).unwrap();
+        symlink(&victim_token, &tok_path).unwrap();
+        let target_swap_err = rem_target_swap
+            .stage_remove()
+            .expect_err("stage_remove must reject symlinked target");
+        assert_eq!(target_swap_err.code, ErrorCode::AuthDenied);
+        assert_eq!(
+            fs::read_to_string(&victim_token).unwrap(),
+            "VICTIM_DO_NOT_DELETE"
+        );
+        fs::remove_file(&tok_path).unwrap();
+
+        // 7. target missing and backup_path replaced by symlink between prepare and stage_remove ->
+        //    stage_remove refuses and never unlinks symlink.
+        let backup_path = credential_backup_path(&paths, "claude-desktop");
+        let mut rem_backup_swap =
+            PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        symlink(&victim_token, &backup_path).unwrap();
+        let backup_swap_err = rem_backup_swap
+            .stage_remove()
+            .expect_err("stage_remove must reject symlinked backup when target is missing");
+        assert_eq!(backup_swap_err.code, ErrorCode::AuthDenied);
+        assert!(fs::symlink_metadata(&backup_path).is_ok());
+        assert_eq!(
+            fs::read_to_string(&victim_token).unwrap(),
+            "VICTIM_DO_NOT_DELETE"
+        );
+        fs::remove_file(&backup_path).unwrap();
+    }
+
+    #[test]
+    fn s1_prepared_credential_removal_validates_restore_and_finish_committed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = test_runtime_paths(tmp.path());
+        paths.ensure_private_dirs().unwrap();
+
+        let tok_path = credential_file_path(&paths, "claude-desktop");
+        let backup_path = credential_backup_path(&paths, "claude-desktop");
+        let tok_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        // 1. Happy path: stage_remove -> try_restore restores original token cleanly.
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rem = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem.stage_remove().unwrap());
+        assert!(!tok_path.exists());
+        assert!(backup_path.exists());
+        rem.try_restore().unwrap();
+        assert_eq!(fs::read_to_string(&tok_path).unwrap().trim(), tok_hex);
+        assert!(!backup_path.exists());
+
+        // 2. Restore rejects changed backup inode and records last_error via restore().
+        let mut rem_inode = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_inode.stage_remove().unwrap());
+        fs::remove_file(&backup_path).unwrap();
+        fs::write(&backup_path, "different-inode\n").unwrap();
+        let inode_err = rem_inode
+            .try_restore()
+            .expect_err("try_restore must reject replaced backup inode");
+        assert_eq!(inode_err.code, ErrorCode::AuthDenied);
+        rem_inode.restore();
+        assert_eq!(
+            rem_inode.last_error().map(|e| e.code),
+            Some(ErrorCode::AuthDenied)
+        );
+        assert!(!tok_path.exists());
+        fs::remove_file(&backup_path).unwrap();
+
+        // 3. Finish rejects symlinked backup without unlinking it.
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "KEEP_ME").unwrap();
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rem_fin_sym = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_fin_sym.stage_remove().unwrap());
+        fs::remove_file(&backup_path).unwrap();
+        symlink(&outside, &backup_path).unwrap();
+        let fin_sym_err = rem_fin_sym
+            .try_finish_committed()
+            .expect_err("try_finish_committed must reject symlinked backup");
+        assert_eq!(fin_sym_err.code, ErrorCode::AuthDenied);
+        assert!(fs::symlink_metadata(&backup_path).is_ok());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "KEEP_ME");
+        fs::remove_file(&backup_path).unwrap();
+
+        // 4. Finish propagates non-NotFound remove_file I/O errors (read-only 0500 dir -> EACCES).
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rem_fin_io = PreparedCredentialRemoval::prepare(&paths, "claude-desktop").unwrap();
+        assert!(rem_fin_io.stage_remove().unwrap());
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let fin_io_err = rem_fin_io
+            .try_finish_committed()
+            .expect_err("try_finish_committed must propagate EACCES from remove_file");
+        assert_eq!(fin_io_err.code, ErrorCode::StoreFailure);
+        rem_fin_io.finish_committed();
+        assert_eq!(
+            rem_fin_io.last_error().map(|e| e.code),
+            Some(ErrorCode::StoreFailure)
+        );
+        fs::set_permissions(&paths.credentials_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&backup_path).unwrap();
+    }
+
+    #[test]
+    fn s1_read_credential_file_refuses_retained_0644_token_after_store_recovery() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = test_runtime_paths(tmp.path());
+        paths.ensure_private_dirs().unwrap();
+
+        let tok_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+        let hash = patmat_store::sha256_bytes(tok_hex.as_bytes());
+        {
+            let mut store = patmat_store::Store::open(&paths.state_dir, 1_000).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "desktop",
+                    "Claude Desktop",
+                    r#"{"version":2}"#,
+                    &hash,
+                    1_000,
+                )
+                .unwrap();
+        }
+        let tok_path = credential_file_path(&paths, "claude-desktop");
+        fs::write(&tok_path, format!("{tok_hex}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Store startup recovery retains the 0644 token and emits a sanitized anomaly.
+        let store = patmat_store::Store::open(&paths.state_dir, 2_000).unwrap();
+        assert!(tok_path.exists());
+        assert_eq!(store.credential_recovery_anomalies().len(), 1);
+        assert!(!store.credential_recovery_anomalies()[0].restored_from_backup);
+
+        // Runtime read_credential_file explicitly refuses the retained 0644 credential.
+        let err = read_credential_file(&paths, "claude-desktop")
+            .expect_err("read_credential_file must refuse retained 0644 token");
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+        assert!(
+            err.message.contains("unsafe permissions 0644"),
+            "unexpected error message: {}",
+            err.message
         );
     }
 }
