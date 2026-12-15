@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// Tri-state input box readiness. Only `Empty` permits submitting a new message without risking
 /// overwriting a user's in-progress draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "lowercase")]
 pub enum InputState {
     Empty,
     NonEmpty,
@@ -1015,6 +1015,21 @@ mod tests {
             assert_eq!(a.input_state, InputState::Unknown, "raw={raw:?}");
             assert!(!a.recognizable, "raw={raw:?}");
             assert!(!a.safe_to_submit(), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn input_state_serde_matches_as_str_and_spec_contract() {
+        for (variant, expected) in [
+            (InputState::Empty, "empty"),
+            (InputState::NonEmpty, "nonempty"),
+            (InputState::Unknown, "unknown"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let encoded = serde_json::to_value(variant).unwrap();
+            assert_eq!(encoded, serde_json::Value::String(expected.to_string()));
+            let decoded: InputState = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, variant);
         }
     }
 }

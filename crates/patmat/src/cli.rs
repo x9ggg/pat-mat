@@ -38,8 +38,17 @@ const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
 const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
 
-fn want_json_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--json") && !args.iter().any(|a| a == "--body-only")
+pub(crate) fn want_json_flag(args: &[String]) -> bool {
+    let mut has_json = false;
+    let mut has_body_only = false;
+    for arg in args.iter().take_while(|a| a.as_str() != "--") {
+        if arg == "--json" {
+            has_json = true;
+        } else if arg == "--body-only" {
+            has_body_only = true;
+        }
+    }
+    has_json && !has_body_only
 }
 
 /// Output mode for `result` and `--wait`-bearing `ask`/`spawn` commands (Phase 2 #26).
@@ -1428,7 +1437,7 @@ fn parse_cli_reply(args: &[String]) -> Result<(Option<String>, String, bool, boo
 }
 
 fn run_reply(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let (to, re, refuse, as_json) = match parse_cli_reply(args) {
         Ok(v) => v,
         Err(err) => {
@@ -2040,6 +2049,28 @@ mod tests {
         assert_eq!(wait, 45);
         assert_eq!(mode, ResultOutputMode::BodyOnly);
         assert_eq!(spec.args, vec!["--model", "x"]);
+
+        // `want_json_flag` MUST stop at `--` so child CLI args never spoof `--json` or suppress it.
+        assert!(!want_json_flag(&s(&[
+            "claude",
+            "--bad-flag",
+            "--",
+            "--json"
+        ])));
+        assert!(want_json_flag(&s(&[
+            "claude",
+            "--json",
+            "--bad-flag",
+            "--",
+            "--body-only"
+        ])));
+        assert!(!want_json_flag(&s(&[
+            "claude",
+            "--json",
+            "--body-only",
+            "--",
+            "x"
+        ])));
     }
 
     #[test]

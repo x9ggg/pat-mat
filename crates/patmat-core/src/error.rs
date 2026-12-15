@@ -401,6 +401,7 @@ impl ErrorCode {
             ErrorCode::SchemaTooNew => {
                 Some("Upgrade patmat to a version supporting this database schema.")
             }
+            ErrorCode::Usage => Some("Run patmat help to inspect valid commands and flags."),
             ErrorCode::OperationConflict => Some(
                 "Inspect current state (patmat who) or choose a different name/operation ID before retrying.",
             ),
@@ -806,12 +807,87 @@ pub const FORBIDDEN_PERSISTED_KEYS: &[&str] = &[
 const MAX_PERSISTED_EVIDENCE_STR_BYTES: usize = 256;
 const MAX_PERSISTED_ERROR_MSG_BYTES: usize = 512;
 
-/// Collapse newlines/controls and clamp a diagnostic error message to a bounded single line
-/// suitable for structured persistence and CLI/MCP presentation.
+/// Strip ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS, and 2-byte ESC) so terminal styling
+/// fragments like `[31m` / `[0m` never remain in persisted error messages.
+fn strip_ansi_sequences(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameter/intermediate bytes 0x20..=0x3F until final byte 0x40..=0x7E.
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\).
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    // DCS / APC / PM / SOS: terminated by ST (\x1b\\).
+                    while let Some(c) = chars.next() {
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(c) if (' '..='~').contains(&c) => {
+                    // 2-byte ESC sequence (e.g. ESC c, ESC ( B).
+                    chars.next();
+                    if (' '..='/').contains(&c) {
+                        for next_c in chars.by_ref() {
+                            if ('0'..='~').contains(&next_c) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if ch == '\u{009b}' {
+            // 8-bit CSI.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else if ch == '\u{009d}' {
+            // 8-bit OSC.
+            for c in chars.by_ref() {
+                if c == '\x07' || c == '\u{009c}' {
+                    break;
+                }
+            }
+        } else {
+            stripped.push(ch);
+        }
+    }
+    stripped
+}
+
+/// Strip ANSI escape sequences, collapse newlines/controls, and clamp a diagnostic error message
+/// to a bounded single line suitable for structured persistence and CLI/MCP presentation.
 pub fn sanitize_persisted_error_message(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_PERSISTED_ERROR_MSG_BYTES));
+    let clean = strip_ansi_sequences(raw);
+    let mut out = String::with_capacity(clean.len().min(MAX_PERSISTED_ERROR_MSG_BYTES));
     let mut in_space = true;
-    for ch in raw.chars() {
+    for ch in clean.chars() {
         let is_sep = ch.is_whitespace()
             || ch.is_control()
             || matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}');
@@ -1142,8 +1218,11 @@ mod tests {
             );
         }
 
-        let err =
-            PatmatError::new(ErrorCode::TargetGone, "line1\nline2\t\x1b[31mred").with_host("hc");
+        let err = PatmatError::new(
+            ErrorCode::TargetGone,
+            "line1\nline2\t\x1b[31mred\x1b[0m \x1b]0;hidden-title\x07ok",
+        )
+        .with_host("hc");
         let persisted = err.to_persisted_json();
         let obj = persisted.as_object().unwrap();
         for key in obj.keys() {
@@ -1154,5 +1233,9 @@ mod tests {
         }
         let msg = obj["message"].as_str().unwrap();
         assert!(!msg.contains('\n'));
+        assert!(!msg.contains("[31m"));
+        assert!(!msg.contains("[0m"));
+        assert!(!msg.contains("hidden-title"));
+        assert_eq!(msg, "line1 line2 red ok");
     }
 }

@@ -24,6 +24,9 @@ pub struct HostCapabilities {
     pub supports_tabs: bool,
     /// Whether the host exposes read-only terminal screen reading (`herdr agent read` / `hc read`).
     pub supports_read_screen: bool,
+    /// Whether screen reads preserve ANSI SGR styling (`herdr agent read --ansi` = true;
+    /// `hc 0.1.23` `hc read` strips ANSI SGR to plain text = false).
+    pub supports_screen_ansi: bool,
     /// Whether the host supports sending an interrupt signal/key (`herdr agent send-keys` / `hc interrupt`).
     pub supports_interrupt: bool,
     /// Whether the host reports a native `parent` field on spawned terminals (`hc` = true).
@@ -44,6 +47,7 @@ pub const HERDR_CAPABILITIES: HostCapabilities = HostCapabilities {
     address_kind: "pane",
     supports_tabs: true,
     supports_read_screen: true,
+    supports_screen_ansi: true,
     supports_interrupt: true,
     supports_native_parent: false,
     supports_unreported_listing: false,
@@ -58,6 +62,7 @@ pub const HC_CAPABILITIES: HostCapabilities = HostCapabilities {
     address_kind: "terminal",
     supports_tabs: false,
     supports_read_screen: true,
+    supports_screen_ansi: false,
     supports_interrupt: true,
     supports_native_parent: true,
     supports_unreported_listing: true,
@@ -88,6 +93,8 @@ pub fn normalize_host_agent_status(raw: Option<&str>) -> &'static str {
     };
     if s.eq_ignore_ascii_case("idle") || s.eq_ignore_ascii_case("ready") {
         "idle"
+    } else if s.eq_ignore_ascii_case("done") {
+        "done"
     } else if s.eq_ignore_ascii_case("working")
         || s.eq_ignore_ascii_case("running")
         || s.eq_ignore_ascii_case("busy")
@@ -139,16 +146,17 @@ pub fn classify_host_error(
         }
         Some("blocked" | "agent_blocked" | "agent_not_ready") => (ErrorCode::Blocked, "host"),
         Some("ambiguous" | "ambiguous_target") => (ErrorCode::AmbiguousTarget, "routing"),
-        Some("agent_name_taken" | "name_taken" | "already_exists") => {
+        Some("agent_name_taken" | "name_taken" | "already_exists" | "conflict") => {
             (ErrorCode::OperationConflict, "state")
         }
         Some("busy" | "agent_pane_busy" | "pane_busy" | "rate_limited") => {
             (ErrorCode::Busy, "host")
         }
-        Some("pane_closed" | "agent_exited" | "exited" | "not_live" | "gone" | "target_gone") => {
-            (ErrorCode::TargetGone, "host")
-        }
-        Some("invalid_argument" | "invalid_params" | "bad_request") => {
+        Some(
+            "pane_closed" | "agent_exited" | "exited" | "finished" | "not_live" | "gone"
+            | "target_gone",
+        ) => (ErrorCode::TargetGone, "host"),
+        Some("invalid_argument" | "invalid_params" | "bad_request" | "usage" | "needs_target") => {
             (ErrorCode::InvalidArgument, "input")
         }
         Some("permission_denied" | "unauthorized" | "forbidden") => {
@@ -215,6 +223,8 @@ mod tests {
         assert_eq!(h.address_kind, "pane");
         assert_eq!(c.address_kind, "terminal");
         assert!(h.supports_read_screen && c.supports_read_screen);
+        assert!(h.supports_screen_ansi);
+        assert!(!c.supports_screen_ansi);
         assert!(h.supports_interrupt && c.supports_interrupt);
         assert_eq!(h.doing_ttl_ms, DOING_TTL_MS);
         assert_eq!(c.doing_ttl_ms, DOING_TTL_MS);
@@ -223,6 +233,8 @@ mod tests {
     #[test]
     fn status_normalization_aligns_error_with_blocked_card_semantics() {
         assert_eq!(normalize_host_agent_status(Some("idle")), "idle");
+        assert_eq!(normalize_host_agent_status(Some("done")), "done");
+        assert_eq!(normalize_host_agent_status(Some("DONE")), "done");
         assert_eq!(normalize_host_agent_status(Some("working")), "working");
         assert_eq!(normalize_host_agent_status(Some("blocked")), "blocked");
         assert_eq!(normalize_host_agent_status(Some("error")), "blocked");
@@ -308,6 +320,38 @@ mod tests {
                 false,
             ),
             (
+                "agent_name_taken",
+                "conflict",
+                ErrorCode::OperationConflict,
+                11,
+                ErrorRecovery::Terminal,
+                false,
+            ),
+            (
+                "pane_closed",
+                "finished",
+                ErrorCode::TargetGone,
+                6,
+                ErrorRecovery::Terminal,
+                false,
+            ),
+            (
+                "invalid_params",
+                "usage",
+                ErrorCode::InvalidArgument,
+                2,
+                ErrorRecovery::Terminal,
+                false,
+            ),
+            (
+                "invalid_params",
+                "needs_target",
+                ErrorCode::InvalidArgument,
+                2,
+                ErrorRecovery::Terminal,
+                false,
+            ),
+            (
                 "unavailable",
                 "unavailable",
                 ErrorCode::HostUnavailable,
@@ -333,13 +377,16 @@ mod tests {
             assert_eq!(eh.stage, ec.stage);
         }
 
-        // Multiline/control-laden stderr is sanitized to a single line.
+        // Multiline/control-laden/ANSI stderr is sanitized to a single clean line (no `[31m` residue).
         let sanitized = classify_host_error(
             HostKind::Hc,
             None,
             "line1\n\x1b[31msecret screen dump\x1b[0m\nline3",
         );
         assert!(!sanitized.message.contains('\n'));
+        assert!(!sanitized.message.contains("[31m"));
+        assert!(!sanitized.message.contains("[0m"));
+        assert_eq!(sanitized.message, "line1 secret screen dump line3");
     }
 
     #[test]

@@ -1046,11 +1046,14 @@ impl HostAdapter for HcAdapter {
     }
 
     fn interrupt(&self, target: &VerifiedInstance) -> HostResult<()> {
+        // Real `hc 0.1.23` defaults `hc interrupt` to `--timeout 10`s. Explicitly pass
+        // `--timeout 5` and wait up to `DISMISS_TIMEOUT` (15s) so the host always returns a
+        // structured JSON result instead of being SIGKILL'd by a shorter subprocess timeout.
         let out = self.run_hc(
             &target.session,
-            &["interrupt", &target.pane_id, "--json"],
+            &["interrupt", &target.pane_id, "--timeout", "5", "--json"],
             &[],
-            INSPECT_TIMEOUT,
+            DISMISS_TIMEOUT,
         )?;
         if out.status != Some(0) {
             return Err(classify_hc_error(&out.stderr)
@@ -2218,6 +2221,19 @@ printf '{{}}\n'
         let agent = normalize_hc_terminal(&raw, 1000).unwrap();
         assert_eq!(agent.status, "blocked");
 
+        // Real `hc 0.1.23` reports `"done"` when an agent finishes a turn; preserve `"done"`.
+        let done_raw = json!({
+            "address": "t_done",
+            "state": "live",
+            "reported": true,
+            "program": {"name": "codex", "pid": std::process::id()},
+            "foreground": {"name": "codex", "pid": std::process::id()},
+            "status": {"app": "codex", "state": "done"},
+            "labels": {"patmat.name": "done-cx"}
+        });
+        let done_agent = normalize_hc_terminal(&done_raw, 1000).unwrap();
+        assert_eq!(done_agent.status, "done");
+
         let dir = tempfile::tempdir().unwrap();
         let mock_hc = dir.path().join("hc");
         let log_file = dir.path().join("hc.log");
@@ -2225,10 +2241,14 @@ printf '{{}}\n'
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "{}"
 if [ "$1" = "read" ]; then
-  printf '› \033[2mAsk Codex to do anything\033[0m\n'
+  printf '› \n\n  demo-model · 100%% left · /workspace/demo\n'
   exit 0
 fi
 if [ "$1" = "interrupt" ]; then
+  if [ "$2" = "t_finished" ]; then
+    printf '{{"error":{{"kind":"finished","message":"t_finished has finished"}}}}\n' >&2
+    exit 11
+  fi
   printf '{{"ok":true,"result":{{"interrupted":true}}}}\n'
   exit 0
 fi
@@ -2248,6 +2268,7 @@ printf '{{"ok":true,"result":{{}}}}\n'
         };
         let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
         assert!(adapter.capabilities().supports_read_screen);
+        assert!(!adapter.capabilities().supports_screen_ansi);
         assert!(adapter.capabilities().supports_interrupt);
         let session = adapter.resolve_session(None).unwrap();
         let addr = HostAddress {
@@ -2257,10 +2278,9 @@ printf '{{"ok":true,"result":{{}}}}\n'
         let snap = adapter.read_screen(&addr, 40).unwrap();
         let assess = snap.assess();
         assert_eq!(assess.input_state, patmat_core::InputState::Empty);
-        assert!(assess.has_placeholder);
         let target = VerifiedInstance {
             instance_id: "inst_err".into(),
-            session,
+            session: session.clone(),
             pane_id: "t_err".into(),
             kind: "codex".into(),
             incarnation: Incarnation {
@@ -2270,8 +2290,27 @@ printf '{{"ok":true,"result":{{}}}}\n'
             },
         };
         adapter.interrupt(&target).unwrap();
+
+        // Real `hc 0.1.23` returns `kind="finished"` (exit 11) on exited terminals -> TargetGone (exit 6).
+        let finished_target = VerifiedInstance {
+            instance_id: "inst_fin".into(),
+            session,
+            pane_id: "t_finished".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "proc".into(),
+                value: "1:2".into(),
+                source: "hc".into(),
+            },
+        };
+        let fin_err = adapter.interrupt(&finished_target).unwrap_err();
+        assert_eq!(fin_err.code, ErrorCode::TargetGone);
+        assert_eq!(fin_err.exit_code, 6);
+        assert_eq!(fin_err.recovery, patmat_core::ErrorRecovery::Terminal);
+        assert!(!fin_err.retry_safe);
+
         let logged = std::fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("read t_err --lines 40"));
-        assert!(logged.contains("interrupt t_err --json"));
+        assert!(logged.contains("interrupt t_err --timeout 5 --json"));
     }
 }

@@ -41,7 +41,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::cli::{
-    ResultOutputMode, durable_ask_lookup_args, emit_cli_get_result, enrich_wait_error_for_known_ask,
+    ResultOutputMode, durable_ask_lookup_args, emit_cli_get_result,
+    enrich_wait_error_for_known_ask, want_json_flag,
 };
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::paths::{RuntimePaths, ensure_private_dir};
@@ -2819,8 +2820,7 @@ fn run_manage_who(args: &[String]) -> i32 {
 }
 
 fn run_manage_ask(args: &[String]) -> i32 {
-    let want_json_hint =
-        args.iter().any(|a| a == "--json") && !args.iter().any(|a| a == "--body-only");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut body_only = false;
     let mut subject: Option<String> = None;
@@ -3071,8 +3071,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
 }
 
 fn run_manage_result(args: &[String]) -> i32 {
-    let want_json_hint =
-        args.iter().any(|a| a == "--json") && !args.iter().any(|a| a == "--body-only");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut body_only = false;
     let mut id: Option<String> = None;
@@ -3255,7 +3254,7 @@ fn run_manage_result(args: &[String]) -> i32 {
 }
 
 fn run_manage_pair(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut client_id: Option<String> = None;
     let mut app_path: Option<String> = None;
@@ -3469,7 +3468,7 @@ fn run_manage_connections(args: &[String]) -> i32 {
 }
 
 fn run_manage_revoke(args: &[String]) -> i32 {
-    let want_json_hint = args.iter().any(|a| a == "--json");
+    let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut client_id: Option<String> = None;
     for a in args {

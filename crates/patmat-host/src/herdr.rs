@@ -2349,6 +2349,21 @@ esac
             Some("blocked")
         );
 
+        let done_raw = json!({
+            "pane_id": "w1:p10",
+            "name": "done-peer",
+            "agent": "codex",
+            "agent_status": "done",
+            "terminal_id": "term_10",
+            "agent_session": valid_codex_sess("uuid-done")
+        });
+        let done_agent = parse_herdr_agent(&done_raw, false).unwrap();
+        assert_eq!(done_agent.status, "done");
+        assert_eq!(
+            done_agent.raw.get("agent_status").and_then(Value::as_str),
+            Some("done")
+        );
+
         let dir = tempfile::tempdir().unwrap();
         let mock_herdr = dir.path().join("herdr");
         let log_file = dir.path().join("herdr.log");
@@ -2383,6 +2398,7 @@ esac
         };
         let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
         assert!(adapter.capabilities().supports_read_screen);
+        assert!(adapter.capabilities().supports_screen_ansi);
         assert!(adapter.capabilities().supports_interrupt);
         let session = WorkspaceSession {
             host: HostKind::Herdr,

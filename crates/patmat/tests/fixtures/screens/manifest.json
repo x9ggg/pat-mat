@@ -45,7 +45,7 @@
     {
       "name": "codex_nonempty_cjk_multiline_draft",
       "file": "codex_nonempty_cjk_multiline_draft.ansi",
-      "input_state": "non_empty",
+      "input_state": "nonempty",
       "prompt_kind": "none",
       "has_placeholder": false,
       "multiline_draft": true,
@@ -55,7 +55,7 @@
     {
       "name": "claude_nonempty_draft_with_dim_ghost",
       "file": "claude_nonempty_draft_with_dim_ghost.ansi",
-      "input_state": "non_empty",
+      "input_state": "nonempty",
       "prompt_kind": "none",
       "has_placeholder": true,
       "multiline_draft": false,
@@ -65,7 +65,7 @@
     {
       "name": "box_nonempty_cjk_multiline_draft",
       "file": "box_nonempty_cjk_multiline_draft.ansi",
-      "input_state": "non_empty",
+      "input_state": "nonempty",
       "prompt_kind": "none",
       "has_placeholder": false,
       "multiline_draft": true,

@@ -1368,6 +1368,32 @@ fn verify_body_only_on_host(is_herdr: bool) {
         assert!(!out.stderr.is_empty());
     }
 
+    // Child CLI flags after `--` must NEVER spoof `--json` or suppress outer `--json`.
+    let passthrough_json = sb.run_no_stdin(
+        &["spawn", "claude", "--bad-flag", "--", "--json"],
+        &alice_env,
+    );
+    assert_eq!(passthrough_json.status.code(), Some(2));
+    assert!(
+        passthrough_json.stdout.is_empty(),
+        "child `--json` after `--` must not spoof JSON output: {:?}",
+        String::from_utf8_lossy(&passthrough_json.stdout)
+    );
+    let passthrough_body_only = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--json",
+            "--bad-flag",
+            "--",
+            "--body-only",
+        ],
+        &alice_env,
+    );
+    let (pt_shape, _) = extract_cli_json_error(&passthrough_body_only);
+    assert_eq!(pt_shape.code, "usage");
+    assert_eq!(pt_shape.exit_code, 2);
+
     // 2. Pending `result --body-only` -> exit 14 (`no_reply`), empty stdout, stderr diagnostic
     let ask_out = sb.run_with_stdin(&["ask", "bob", "--json"], &alice_env, "需要哪几个文件？\n");
     assert!(ask_out.status.success());
