@@ -4,6 +4,7 @@
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
 pub mod address;
+pub mod config;
 pub mod doctor;
 pub mod envelope;
 pub mod error;
@@ -11,6 +12,7 @@ pub mod evidence;
 pub mod host;
 pub mod identity;
 pub mod ids;
+pub mod presets;
 pub mod roster;
 pub mod screen;
 pub mod spawn;

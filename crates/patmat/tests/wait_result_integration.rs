@@ -1135,7 +1135,7 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let list_resp = read_json(&mut mcp_out);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 10);
 
     // 2. Non-blocking wait: start `get_result{id: id_a, wait_seconds: 20}` (id=10), then
     //    IMMEDIATELY send `ping` (id=11) and `who` (id=12). Both MUST answer BEFORE id=10!
@@ -1832,6 +1832,7 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
             "dismiss",
             "doctor",
             "get_result",
+            "list_presets",
             "reply",
             "spawn",
             "tell",

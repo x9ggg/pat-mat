@@ -141,6 +141,18 @@ impl HostExecEnv {
             hc_bin,
         }
     }
+
+    /// Look up an executable binary by name along this sanitized PATH (respects `test_mode`
+    /// isolation because `self.path` omits production directories in test mode).
+    pub fn find_binary(&self, name: &str) -> Option<PathBuf> {
+        let dirs: Vec<String> = self
+            .path
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        find_in_dirs(&dirs, name)
+    }
 }
 
 fn find_in_dirs(dirs: &[String], name: &str) -> Option<PathBuf> {

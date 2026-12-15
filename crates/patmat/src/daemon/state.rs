@@ -372,6 +372,7 @@ mod tests {
         let expected_schema = store.schema_version();
         let paths = RuntimePaths {
             state_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().join("config"),
             runtime_dir: dir.path().to_path_buf(),
             socket_path: dir.path().join("d.sock"),
             daemon_lock: dir.path().join("daemon.lock"),

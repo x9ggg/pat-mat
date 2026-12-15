@@ -95,12 +95,14 @@ test_mcp_schema_and_runtime_contract_sync() {
   tools=$(jq -c '.result.tools' <<<"$resp")
 
   # Every tool must declare type=object, additionalProperties=false, and valid required keys.
-  # Stage #9 exposes 9 ordinary tools (baseline 7 + doctor + get_result).
+  # Phase 2 #23 exposes 10 ordinary tools (Phase 1 9 tools + list_presets).
   jq -e '
-    length == 9 and
+    length == 10 and
     any(.[]; .name == "doctor" and .inputSchema.properties.no_start.type == "boolean") and
     any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer") and
     any(.[]; .name == "get_result" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.operation_id.type == "string") and
+    any(.[]; .name == "list_presets" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.validate.type == "boolean") and
+    any(.[]; .name == "spawn" and .inputSchema.properties.preset.type == "string") and
     all(.[];
       .inputSchema.type == "object" and
       .inputSchema.additionalProperties == false and

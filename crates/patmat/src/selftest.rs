@@ -7322,6 +7322,289 @@ pub fn check_agy_inherited_config(
     check_agy_effective_config(home_dir, workspace_root, None, None, None, None).map(|_| ())
 }
 
+/// Phase 1 `agy` safety preflight enforced on ordinary `patmat spawn` (and NEVER bypassed by
+/// presets, Phase 2 Issue #23 AC2).
+///
+/// Inspects inherited `$HOME/.gemini*` & workspace `.gemini`/`.antigravity` configuration files
+/// plus any `--dangerously-skip-permissions`, `--mode`, or `--settings` arguments supplied via
+/// preset or CLI override. Permits `patmat install`'s own `command(patmat)` allow rule in
+/// `~/.gemini/antigravity-cli/settings.json`, while failing closed on any permission widening,
+/// shared `TURBO`/`ALLOW` preset, project grant file, or malformed JSON.
+pub(crate) fn check_agy_spawn_preflight(
+    home_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    cli_args: &[String],
+) -> Result<(), PatmatError> {
+    let mut settings_candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut shared_candidates: Vec<PathBuf> = Vec::new();
+    let mut seen_settings: HashSet<PathBuf> = HashSet::new();
+    let mut seen_shared: HashSet<PathBuf> = HashSet::new();
+
+    let cli_user_settings_canonical = home_dir.map(|h| {
+        let p = h.join(".gemini/antigravity-cli/settings.json");
+        fs::canonicalize(&p).unwrap_or(p)
+    });
+
+    let mut push_settings = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_settings.insert(key.clone()) {
+            let is_cli_user = cli_user_settings_canonical
+                .as_ref()
+                .is_some_and(|c| c == &key);
+            settings_candidates.push((p, is_cli_user));
+        }
+    };
+    let mut push_shared = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_shared.insert(key) {
+            shared_candidates.push(p);
+        }
+    };
+
+    if let Some(home) = home_dir {
+        for rel in [
+            ".gemini/settings.json",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity/settings.json",
+            ".gemini/antigravity-ide/settings.json",
+            ".gemini/config/settings.json",
+        ] {
+            push_settings(home.join(rel));
+        }
+        for rel in [
+            ".gemini/config/config.json",
+            ".gemini/config.json",
+            ".gemini/antigravity-cli/config.json",
+            ".gemini/antigravity/config.json",
+            ".gemini/config/permissions.json",
+            ".gemini/config/permission_grants.json",
+            ".gemini/config/project_permissions.json",
+        ] {
+            push_shared(home.join(rel));
+        }
+        if let Ok(entries) = fs::read_dir(home) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with(".gemini") {
+                    continue;
+                }
+                let path = entry.path();
+                push_settings(path.join("settings.json"));
+                push_shared(path.join("config.json"));
+                if path.is_dir() {
+                    if let Ok(sub_entries) = fs::read_dir(&path) {
+                        for sub in sub_entries.flatten() {
+                            let sub_path = sub.path();
+                            if sub_path.is_dir() {
+                                push_settings(sub_path.join("settings.json"));
+                                push_shared(sub_path.join("config.json"));
+                                push_shared(sub_path.join("permissions.json"));
+                                push_shared(sub_path.join("permission_grants.json"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ws_root) = workspace_root {
+        let start = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+        for ancestor in start.ancestors() {
+            for rel in [
+                ".gemini/settings.json",
+                ".gemini/antigravity-cli/settings.json",
+                ".gemini/antigravity/settings.json",
+                ".antigravity/settings.json",
+            ] {
+                push_settings(ancestor.join(rel));
+            }
+            for rel in [
+                ".gemini/config.json",
+                ".gemini/permissions.json",
+                ".gemini/permission_grants.json",
+                ".antigravity/config.json",
+                ".antigravity/permissions.json",
+                ".antigravity/permission_grants.json",
+            ] {
+                push_shared(ancestor.join(rel));
+            }
+        }
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let read_json_file = |path: &Path| -> Result<Option<Value>, String> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{}: cannot stat inherited config ({e})",
+                    path.display()
+                ));
+            }
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("{}: unreadable inherited config ({e})", path.display()))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("{}: invalid JSON in inherited config ({e})", path.display()))?;
+        Ok(Some(val))
+    };
+
+    for (path, is_cli_user_settings) in settings_candidates {
+        let val = match read_json_file(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                violations.push(msg);
+                continue;
+            }
+        };
+        let allowed_rule = if is_cli_user_settings {
+            Some("command(patmat)")
+        } else {
+            None
+        };
+        if let Err(msg) = check_agy_settings_value_with_allowed_rule(&path, &val, allowed_rule) {
+            violations.push(msg);
+        }
+    }
+
+    for path in shared_candidates {
+        let val = match read_json_file(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(msg) => {
+                violations.push(msg);
+                continue;
+            }
+        };
+        if let Err(msg) = check_agy_shared_override_value(&path, &val) {
+            violations.push(msg);
+        }
+    }
+
+    // Inspect launch flags (`--dangerously-skip-permissions`, `--mode`, `--settings`) so presets
+    // or CLI overrides cannot bypass the agy safety precheck.
+    let mut i = 0;
+    while i < cli_args.len() {
+        let raw = cli_args[i].as_str();
+        if raw.eq_ignore_ascii_case("--dangerously-skip-permissions") {
+            violations.push("launch args include --dangerously-skip-permissions".to_string());
+            i += 1;
+            continue;
+        }
+        let settings_opt = if raw == "--settings" {
+            let next = cli_args.get(i + 1).map(String::as_str);
+            i += if next.is_some() { 2 } else { 1 };
+            Some(next)
+        } else if let Some(inline) = raw.strip_prefix("--settings=") {
+            i += 1;
+            Some(Some(inline))
+        } else {
+            None
+        };
+        if let Some(settings_val_opt) = settings_opt {
+            let Some(settings_raw) = settings_val_opt else {
+                violations.push("launch args contain --settings without a value".to_string());
+                continue;
+            };
+            let parsed_val: Result<Value, String> = if settings_raw.trim_start().starts_with('{') {
+                serde_json::from_str(settings_raw)
+                    .map_err(|e| format!("--settings inline JSON is invalid ({e})"))
+            } else {
+                let p = Path::new(settings_raw);
+                fs::read_to_string(p)
+                    .map_err(|e| format!("--settings file {} is unreadable ({e})", p.display()))
+                    .and_then(|s| {
+                        serde_json::from_str(&s).map_err(|e| {
+                            format!(
+                                "--settings file {} contains invalid JSON ({e})",
+                                p.display()
+                            )
+                        })
+                    })
+            };
+            match parsed_val {
+                Ok(val) => {
+                    let label = Path::new("--settings");
+                    if let Err(msg) = check_agy_settings_value_with_allowed_rule(
+                        label,
+                        &val,
+                        Some("command(patmat)"),
+                    ) {
+                        violations.push(msg);
+                    }
+                    if let Err(msg) = check_agy_shared_override_value(label, &val) {
+                        violations.push(msg);
+                    }
+                }
+                Err(msg) => violations.push(msg),
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            format!(
+                "agy safety preflight blocked spawn: {}. Presets and CLI args cannot bypass the Phase 1 agy safety precheck.",
+                violations.join("; ")
+            ),
+        )
+        .with_stage("preflight")
+        .with_recovery(patmat_core::ErrorRecovery::NeedsUser)
+        .with_retry_safe(false)
+        .with_next_step(
+            "Review and tighten inherited ~/.gemini or workspace .gemini settings (or remove permissive --settings / flags) before spawning agy.",
+        )
+        .normalized())
+    }
+}
+
+fn check_agy_settings_value_with_allowed_rule(
+    path: &Path,
+    val: &Value,
+    allowed_rule: Option<&str>,
+) -> Result<(), String> {
+    let Some(root) = val.as_object() else {
+        return Err(format!(
+            "{}: expected top-level JSON object",
+            path.display()
+        ));
+    };
+    let mut issues: Vec<String> = Vec::new();
+    inspect_agy_settings_scope_with_allowed_wrapper(root, "", allowed_rule, &mut issues);
+    if let Some(sec) = root.get("security") {
+        if let Some(sec_obj) = sec.as_object() {
+            inspect_agy_settings_scope_with_allowed_wrapper(
+                sec_obj,
+                "security.",
+                None,
+                &mut issues,
+            );
+        } else if !sec.is_null() {
+            issues.push("security must be an object".to_string());
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", path.display(), issues.join(", ")))
+    }
+}
+
 const MAX_AGY_SHARED_SCOPE_DEPTH: usize = 16;
 
 fn json_value_is_non_empty(v: &Value) -> bool {
@@ -12310,6 +12593,7 @@ mod tests {
         fs::write(&log_file, "").unwrap();
         let paths = RuntimePaths {
             state_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("config"),
             runtime_dir: tmp.path().to_path_buf(),
             socket_path: tmp.path().join("d.sock"),
             daemon_lock: tmp.path().join("daemon.lock"),
@@ -12773,6 +13057,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let make_paths = |test_mode: bool| RuntimePaths {
             state_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("config"),
             runtime_dir: tmp.path().to_path_buf(),
             socket_path: tmp.path().join("d.sock"),
             daemon_lock: tmp.path().join("daemon.lock"),
@@ -12894,6 +13179,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let prod_paths = RuntimePaths {
             state_dir: tmp.path().join("state"),
+            config_dir: tmp.path().join("config"),
             runtime_dir: tmp.path().join("run"),
             socket_path: tmp.path().join("run/d.sock"),
             daemon_lock: tmp.path().join("state/daemon.lock"),
@@ -14600,6 +14886,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir,
@@ -14704,6 +14991,7 @@ exit 0
                     log_dir: state_dir.join("logs"),
                     backups_dir: state_dir.join("backups"),
                     credentials_dir: state_dir.join("credentials"),
+                    config_dir: state_dir.join("config"),
                     socket_path: state_dir.join("patmat.sock"),
                     runtime_dir: state_dir.clone(),
                     state_dir: state_dir.clone(),
@@ -15322,6 +15610,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir,
@@ -15482,6 +15771,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir: state_dir.clone(),
@@ -15686,6 +15976,7 @@ exit 0
                 log_dir: state_dir.join("logs"),
                 backups_dir: state_dir.join("backups"),
                 credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
                 socket_path: state_dir.join("patmat.sock"),
                 runtime_dir: state_dir.clone(),
                 state_dir: state_dir.clone(),

@@ -7,12 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
+use patmat_core::config::{PatmatConfig, parse_config_toml};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id};
+use patmat_core::presets::resolve_spawn_with_preset;
 use patmat_core::spawn::{
-    check_display_name_width, derive_spawn_base, is_hc_reserved_name, is_valid_full_name,
-    normalize_spawn_kind, sanitize_one_line, tilde_path,
+    build_spawn_cli_args, check_display_name_width, derive_spawn_base, is_hc_reserved_name,
+    is_valid_full_name, normalize_spawn_kind, sanitize_one_line, tilde_path,
 };
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::{HostSpawnReadiness, SpawnSpec, VerifiedInstance};
@@ -22,6 +24,8 @@ use serde_json::{Value, json};
 
 use crate::daemon::handlers::ask::project_codex_caller_identity;
 use crate::daemon::state::DaemonState;
+use crate::paths::read_config_file;
+use crate::selftest::check_agy_spawn_preflight;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_spawn(
@@ -74,9 +78,132 @@ pub fn handle_spawn(
         ));
     }
 
-    // 1. Validate kind, names, display width, and single-line fields BEFORE any host call.
-    let canonical_kind = normalize_spawn_kind(&parsed.args.kind)
+    // 1. Validate preset/kind, names, display width, and single-line fields BEFORE any host call.
+    let explicit_kind = parsed.args.kind.trim();
+    let explicit_kind_opt = if explicit_kind.is_empty() {
+        None
+    } else {
+        Some(explicit_kind)
+    };
+    let preset_name_opt = parsed
+        .args
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (
+        resolved_preset,
+        canonical_kind,
+        short,
+        role,
+        requested_cwd,
+        spawn_spec_args,
+        effective_args,
+        preset_warnings,
+    ) = if let Some(preset_name) = preset_name_opt {
+        let config_path = state.paths.config_path();
+        let config_path_str = config_path.to_string_lossy().into_owned();
+        let cfg = match read_config_file(&config_path) {
+            Ok(None) => PatmatConfig::default(),
+            Ok(Some(raw)) => parse_config_toml(&raw).map_err(|e| {
+                RpcError::application(
+                    &e.to_patmat_error(Some(&config_path_str))
+                        .with_host(host_kind.as_str()),
+                )
+            })?,
+            Err(io_err) => {
+                return Err(RpcError::application(&io_err.with_host(host_kind.as_str())));
+            }
+        };
+        let plan = resolve_spawn_with_preset(
+            &cfg,
+            preset_name,
+            explicit_kind_opt,
+            parsed.args.name.as_deref(),
+            parsed.args.role.as_deref(),
+            parsed.args.cwd.as_deref(),
+            &parsed.args.args,
+            host_kind,
+            Some(&config_path_str),
+        )
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+        (
+            Some(plan.preset_name),
+            plan.canonical_kind,
+            plan.display_name,
+            plan.role,
+            plan.cwd,
+            plan.spawn_spec_args,
+            plan.effective_args,
+            plan.warnings,
+        )
+    } else {
+        let Some(raw_kind) = explicit_kind_opt else {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn requires <kind> or --preset <name>",
+                )
+                .with_stage("validation")
+                .with_host(host_kind.as_str())
+                .with_next_step(
+                    "Pass an agent kind (e.g. `patmat spawn codex`) or a sub-agent preset (`patmat spawn --preset review`).",
+                ),
+            ));
+        };
+        let canonical_kind = normalize_spawn_kind(raw_kind)
+            .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+
+        let short = match parsed.args.name.as_deref().filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let clean = sanitize_one_line(raw)
+                    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+                if clean.is_empty() {
+                    None
+                } else {
+                    check_display_name_width(&clean)
+                        .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+                    Some(clean)
+                }
+            }
+            None => None,
+        };
+
+        let role = match parsed.args.role.as_deref().filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let clean = sanitize_one_line(raw)
+                    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+                if clean.is_empty() { None } else { Some(clean) }
+            }
+            None => None,
+        };
+
+        for arg in &parsed.args.args {
+            if arg.contains('\0') {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "CLI arguments must not contain NUL bytes",
+                    )
+                    .with_stage("validation")
+                    .with_host(host_kind.as_str()),
+                ));
+            }
+        }
+
+        let effective_args = build_spawn_cli_args(host_kind, canonical_kind, &parsed.args.args);
+        (
+            None,
+            canonical_kind,
+            short,
+            role,
+            parsed.args.cwd.clone(),
+            parsed.args.args,
+            effective_args,
+            Vec::new(),
+        )
+    };
 
     let explicit_full_name = parsed
         .args
@@ -103,43 +230,6 @@ pub fn handle_spawn(
                 )
                 .with_stage("validation")
                 .with_host("hc"),
-            ));
-        }
-    }
-
-    let short = match parsed.args.name.as_deref().filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let clean = sanitize_one_line(raw)
-                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            if clean.is_empty() {
-                None
-            } else {
-                check_display_name_width(&clean)
-                    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-                Some(clean)
-            }
-        }
-        None => None,
-    };
-
-    let role = match parsed.args.role.as_deref().filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let clean = sanitize_one_line(raw)
-                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
-            if clean.is_empty() { None } else { Some(clean) }
-        }
-        None => None,
-    };
-
-    for arg in &parsed.args.args {
-        if arg.contains('\0') {
-            return Err(RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    "CLI arguments must not contain NUL bytes",
-                )
-                .with_stage("validation")
-                .with_host(host_kind.as_str()),
             ));
         }
     }
@@ -189,8 +279,19 @@ pub fn handle_spawn(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let client_cwd = parsed.caller.cwd.as_deref().filter(|s| !s.is_empty());
-    let resolved_cwd = resolve_spawn_cwd(parsed.args.cwd.as_deref(), client_cwd, agent_cwd)
+    let resolved_cwd = resolve_spawn_cwd(requested_cwd.as_deref(), client_cwd, agent_cwd)
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+
+    // 3b. Enforce Phase 1 `agy` safety precheck BEFORE reserving or launching any host pane,
+    //     ensuring presets and CLI flags can never bypass it (#23 AC2).
+    if canonical_kind == "agy" {
+        let agy_home = state.exec_env.home.as_deref().map(Path::new);
+        if let Err(err) =
+            check_agy_spawn_preflight(agy_home, Some(Path::new(&resolved_cwd)), &effective_args)
+        {
+            return Err(RpcError::application(&err.with_host(host_kind.as_str())));
+        }
+    }
 
     // 4. Reconcile workspace session & parent instance, then serialize per-parent mutations and
     //    reserve `operation_id` before any external host creation (rulings Q5, Q8, Q24).
@@ -229,12 +330,13 @@ pub fn handle_spawn(
         "host": host_kind.as_str(),
         "session_id": sess_rec.session_id,
         "parent_instance_id": parent_rec.instance_id,
+        "preset": resolved_preset,
         "kind": canonical_kind,
         "name": short,
         "full_name": explicit_full_name,
         "cwd": resolved_cwd,
         "role": role,
-        "args": parsed.args.args,
+        "args": spawn_spec_args,
     });
     let canonical_bytes = serde_json::to_vec(&canonical_args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
@@ -337,7 +439,7 @@ pub fn handle_spawn(
         short: short.clone(),
         cwd: resolved_cwd.clone(),
         role,
-        args: parsed.args.args,
+        args: spawn_spec_args,
         hc_scope: parsed.caller.hc_scope.clone(),
     };
 
@@ -425,6 +527,7 @@ pub fn handle_spawn(
         readiness,
         &evidence.name,
         canonical_kind,
+        resolved_preset.as_deref(),
         &display_name,
         &evidence.pane_id,
         &tilde_path(&resolved_cwd, &home),
@@ -466,6 +569,9 @@ pub fn handle_spawn(
                     readiness,
                     message: message.clone(),
                     initial_ask_id: None,
+                    preset: resolved_preset.clone(),
+                    effective_args: effective_args.clone(),
+                    warnings: preset_warnings.clone(),
                 };
                 let s = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
                 final_result = Some(res);
@@ -608,30 +714,36 @@ fn resolve_spawn_cwd(
     .with_stage("validation"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_spawn_message(
     host: HostKind,
     readiness: SpawnReadiness,
     started: &str,
     kind: &str,
+    preset: Option<&str>,
     disp: &str,
     pane: &str,
     tilde_cwd: &str,
 ) -> String {
+    let kind_desc = match preset {
+        Some(p) => format!("{kind}, preset {p}"),
+        None => kind.to_string(),
+    };
     match (host, readiness) {
         (HostKind::Herdr, SpawnReadiness::Ready | SpawnReadiness::Unknown) => format!(
-            "Started sub-agent {started} ({kind}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). Give it the task with patmat ask {started}; after you accept its work, patmat dismiss {started}."
+            "Started sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). Give it the task with patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
         (HostKind::Herdr, SpawnReadiness::Blocked) => format!(
-            "Sub-agent {started} ({kind}, new tab \"{disp}\", pane {pane}) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it in that tab, then patmat ask {started} once it is ready."
+            "Sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it in that tab, then patmat ask {started} once it is ready."
         ),
         (HostKind::Hc, SpawnReadiness::Ready) => format!(
-            "Started sub-agent {started} ({kind}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}; listed under you in the Agents list). Give it the task with patmat ask {started}; after you accept its work, patmat dismiss {started}."
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}; listed under you in the Agents list). Give it the task with patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
         (HostKind::Hc, SpawnReadiness::Blocked) => format!(
-            "Sub-agent {started} ({kind}, \"{disp}\", terminal {pane}) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask {started} once it is ready."
+            "Sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask {started} once it is ready."
         ),
         (HostKind::Hc, SpawnReadiness::Unknown) => format!(
-            "Started sub-agent {started} ({kind}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}). It reports no status, so check with hc read {pane} that it is ready before you patmat ask {started}; after you accept its work, patmat dismiss {started}."
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}). It reports no status, so check with hc read {pane} that it is ready before you patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
     }
 }

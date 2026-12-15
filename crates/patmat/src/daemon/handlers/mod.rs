@@ -11,6 +11,7 @@ pub mod dismiss;
 pub mod doctor;
 pub mod get_result;
 pub mod manage;
+pub mod presets;
 pub mod reply;
 pub mod spawn;
 pub mod tell;
@@ -74,6 +75,7 @@ pub fn dispatch(
         Method::Tell => tell::handle_tell(state, client_kind, peer, req.params),
         Method::Spawn => spawn::handle_spawn(state, peer, req.params),
         Method::Dismiss => dismiss::handle_dismiss(state, peer, req.params),
+        Method::Presets => presets::handle_presets(state, client_kind, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, client_kind, peer, req.params),
         Method::ManageAuthorize => {
             manage::handle_manage_authorize(state, client_kind, ipc_conn_id, peer, req.params)
