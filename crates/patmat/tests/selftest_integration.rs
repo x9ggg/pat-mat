@@ -461,7 +461,7 @@ case "${{1:-}}" in
       start)
         mkdir -p "$(dirname "$sock_file")"
         touch "$sock_file"
-        rm -f "$state/hc_cores/${{core_key}}_pids"
+        rm -f "$state/hc_cores/${{core_key}}_pids" "$state/hc_cleanup_phase_armed"
         printf '{{"result":{{"terminals":[]}}}}\n' >"$terms_file"
         echo 0 >"$state/hc_cores/${{core_key}}_seq"
         printf '{{"core":{{"id":"%s","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n' "$core_id"
@@ -480,13 +480,19 @@ case "${{1:-}}" in
         elif [ "$st_mode" = "replaced" ]; then
           printf '{{"core":{{"id":"core-REPLACED","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n'
           exit 0
-        elif [ "$st_mode" = "fail_once" ]; then
-          cnt=$(cat "$state/hc_status_count" 2>/dev/null || echo 0)
-          cnt=$((cnt + 1))
-          echo "$cnt" >"$state/hc_status_count"
-          if [ "$cnt" -eq 1 ]; then
-            printf '{{"error":{{"kind":"unavailable","message":"transient status busy"}}}}\n' >&2
-            exit 1
+        elif [ "$st_mode" = "fail_once_cleanup" ]; then
+          if [ -f "$state/hc_cleanup_phase_armed" ]; then
+            cnt=$(cat "$state/hc_status_count" 2>/dev/null || echo 0)
+            cnt=$((cnt + 1))
+            echo "$cnt" >"$state/hc_status_count"
+            if [ "$cnt" -eq 1 ]; then
+              printf 'cleanup:fail_once\n' >>"$state/hc_status_events.log"
+              printf '{{"error":{{"kind":"unavailable","message":"transient status busy"}}}}\n' >&2
+              exit 1
+            fi
+            printf 'cleanup:ok\n' >>"$state/hc_status_events.log"
+          else
+            printf 'setup:ok\n' >>"$state/hc_status_events.log"
           fi
         fi
         printf '{{"core":{{"id":"%s","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n' "$core_id"
@@ -606,6 +612,9 @@ case "${{1:-}}" in
     ;;
   send)
     addr=$2; text=$3
+    # Scenarios only invoke `hc send` AFTER `setup_three_agents` (including launch PID backfill)
+    # completes; arm cleanup-phase fault injection now so transient status tests hit cleanup.
+    touch "$state/hc_cleanup_phase_armed"
     mode=$(cat "$state/mock_mode" 2>/dev/null || echo ok)
     printf '%s\n' "$text" >>"$state/screens/hc_${{core_key}}_${{addr}}.txt"
 
@@ -3036,10 +3045,14 @@ fn s2_p5_non_dsh_hc_cleanup_retries_transient_status_and_fails_closed_on_unknown
     sb.install_mock_client("claude", "2.1.339-mock (Claude Code)");
     let ops_log = sb.mock_state.join("hc_cleanup_ops.log");
 
-    // 1. Transient `hc server status` failure once -> recovers on retry -> all 4 resources removed!
+    // 1. Transient `hc server status` failure once during `HcSelftestEnv::cleanup` (NOT consumed
+    //    during setup backfill!) -> recovers on retry -> all 4 resources removed!
+    let status_events_log = sb.mock_state.join("hc_status_events.log");
     let _ = fs::remove_file(&ops_log);
     let _ = fs::remove_file(sb.mock_state.join("hc_status_count"));
-    fs::write(sb.mock_state.join("hc_status_mode"), "fail_once").unwrap();
+    let _ = fs::remove_file(&status_events_log);
+    let _ = fs::remove_file(sb.mock_state.join("hc_cleanup_phase_armed"));
+    fs::write(sb.mock_state.join("hc_status_mode"), "fail_once_cleanup").unwrap();
     let ok_out = sb
         .cmd(&[
             "selftest", "--host", "hc", "--client", "claude", "--yes", "--json",
@@ -3062,6 +3075,41 @@ fn s2_p5_non_dsh_hc_cleanup_retries_transient_status_and_fails_closed_on_unknown
     assert!(
         ok_doc["combinations"][0]["workspace_retained"].is_null(),
         "clean teardown without retained resources must remove workspace: {ok_doc}"
+    );
+    let status_events: Vec<String> = fs::read_to_string(&status_events_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let setup_ok_count = status_events.iter().filter(|e| *e == "setup:ok").count();
+    let fail_idx = status_events
+        .iter()
+        .position(|e| e == "cleanup:fail_once")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected transient status failure during cleanup phase, got events: {status_events:?}"
+            )
+        });
+    let cleanup_ok_after_fail = status_events[fail_idx + 1..]
+        .iter()
+        .filter(|e| *e == "cleanup:ok")
+        .count();
+    assert_eq!(
+        setup_ok_count, 3,
+        "all 3 setup backfill status checks must succeed without consuming cleanup fault: {status_events:?}"
+    );
+    assert!(
+        status_events[..fail_idx].iter().all(|e| e == "setup:ok"),
+        "cleanup:fail_once must occur strictly after setup backfill: {status_events:?}"
+    );
+    assert!(
+        cleanup_ok_after_fail >= 2,
+        "cleanup must retry & recover from transient status failure (and re-verify before stop): {status_events:?}"
+    );
+    let ops = fs::read_to_string(&ops_log).unwrap_or_default();
+    assert!(
+        ops.contains("kill ") && ops.contains("rm ") && ops.contains("server stop "),
+        "cleanup must execute kill/rm/server stop after recovering from transient status failure: {ops:?}"
     );
 
     // 2. Persistent status failure, `"unknown"` core ID, and replaced core ID -> ZERO kill/rm/stop!

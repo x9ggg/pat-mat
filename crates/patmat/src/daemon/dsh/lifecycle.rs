@@ -3724,14 +3724,107 @@ pub(crate) fn extract_hc_terminal_pid(val: &Value) -> Option<u32> {
         })
 }
 
+/// Outcome of inspecting a single `hc get --json <addr>` payload for live PID backfill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HcGetBackfillPayload {
+    /// Strict `address == expected_addr`, `state == "live"`, and a valid positive PID was extracted.
+    LivePid(u32),
+    /// Strict `address == expected_addr` and `state == "live"`, but no valid PID is present yet.
+    LiveMissingPid,
+    /// Payload rejected (missing/non-string/mismatched `address` or `state != "live"`).
+    Rejected,
+}
+
+/// Strictly validate an `hc get --json <addr>` payload for PID backfill:
+/// - Fails closed unless `"address"` is a JSON string equal to `expected_addr`.
+/// - Fails closed unless `"state"` is `"live"` strictly BEFORE extracting any PID (preventing
+///   PID-reuse races where `process_start_time_and_ppid` would inspect a recycled OS PID after
+///   `hc` reaped a `"finished"` terminal).
+/// - Extracts a valid positive PID via [`extract_hc_terminal_pid`].
+pub(crate) fn inspect_hc_get_payload_for_pid_backfill(
+    val: &Value,
+    expected_addr: &str,
+) -> HcGetBackfillPayload {
+    if val.get("address").and_then(Value::as_str) != Some(expected_addr) {
+        return HcGetBackfillPayload::Rejected;
+    }
+    if val.get("state").and_then(Value::as_str) != Some("live") {
+        return HcGetBackfillPayload::Rejected;
+    }
+    match extract_hc_terminal_pid(val) {
+        Some(pid) => HcGetBackfillPayload::LivePid(pid),
+        None => HcGetBackfillPayload::LiveMissingPid,
+    }
+}
+
+/// Outcome of verifying a single `hc get --json <addr>` response for PID backfill,
+/// bracketed by pre-`hc get` socket incarnation verification and post-`hc get` core verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HcBackfillSingleResponse {
+    /// Socket and core incarnation verified around `hc get`; `(pid, start_us)` is safe to persist.
+    Verified { pid: u32, start_us: Option<u64> },
+    /// Payload has strict matching `address` and `state == "live"` but no PID yet.
+    PendingPid,
+    /// Payload itself was rejected (missing/non-string/mismatched `address` or `state != "live"`).
+    PayloadRejected,
+    /// Pre-`hc get` socket check or post-`hc get` core identity check failed.
+    CoreOrSocketRejected,
+}
+
+/// Verify a single `hc get --json <addr>` payload for PID backfill:
+/// 1. Requires `pre_get_socket_ok` (socket incarnation verified immediately BEFORE `hc get`),
+/// 2. Requires valid `expected_core_id`,
+/// 3. Strictly validates `address == expected_addr`, `state == "live"`, and positive PID via
+///    [`inspect_hc_get_payload_for_pid_backfill`] BEFORE calling `process_start_time_and_ppid`,
+/// 4. Immediately captures kernel `process_start_time_and_ppid(pid)`,
+/// 5. Post-verifies socket incarnation and core ID via [`probe_hc_core_observation_with_runner`].
+pub(crate) fn verify_hc_get_backfill_response_with_runner<FStatus>(
+    pre_get_socket_ok: bool,
+    val: &Value,
+    expected_addr: &str,
+    endpoint: &str,
+    expected_socket_gen: Option<&str>,
+    expected_core_id: Option<&str>,
+    run_status: FStatus,
+) -> HcBackfillSingleResponse
+where
+    FStatus: FnMut(Duration) -> Result<(Option<i32>, String, String), String>,
+{
+    if !pre_get_socket_ok {
+        return HcBackfillSingleResponse::CoreOrSocketRejected;
+    }
+    let Some(expected_id) = valid_hc_core_id(expected_core_id) else {
+        return HcBackfillSingleResponse::CoreOrSocketRejected;
+    };
+    let pid = match inspect_hc_get_payload_for_pid_backfill(val, expected_addr) {
+        HcGetBackfillPayload::LivePid(pid) => pid,
+        HcGetBackfillPayload::LiveMissingPid => return HcBackfillSingleResponse::PendingPid,
+        HcGetBackfillPayload::Rejected => return HcBackfillSingleResponse::PayloadRejected,
+    };
+    let start_us = process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
+    let core_probe = probe_hc_core_observation_with_runner(
+        endpoint,
+        expected_socket_gen,
+        Some(expected_id),
+        run_status,
+    );
+    match core_probe.observation {
+        HcCoreObservation::Verified(live_id) if live_id == expected_id => {
+            HcBackfillSingleResponse::Verified { pid, start_us }
+        }
+        _ => HcBackfillSingleResponse::CoreOrSocketRejected,
+    }
+}
+
 /// Backfill `(process_pid, process_start_us)` from `hc get --json <pane_id>` when
 /// `hc run --bg --json` omits `"pid"` (real `hc 0.1.23` contract).
 ///
 /// Fails closed (returns `(None, None)`) unless:
 /// 1. `expected_core_id` is valid (non-empty, not `"unknown"`),
 /// 2. socket incarnation stays unchanged before & after probing,
-/// 3. `hc get --json <pane_id>` exits 0 with valid JSON, matching `address` (if present), and a
-///    valid positive PID (retrying briefly while `state == "live"` if `pid` is momentarily absent),
+/// 3. `hc get --json <pane_id>` exits 0 with valid JSON, strict string `address == pane_id`,
+///    `state == "live"`, and a valid positive PID (retrying briefly while `state == "live"` if
+///    `pid` is momentarily absent),
 /// 4. core identity is verified via `probe_hc_core_observation_with_runner` as
 ///    `HcCoreObservation::Verified(live_id)` matching `expected_core_id`.
 ///
@@ -3757,7 +3850,7 @@ where
     }
 
     let deadline = Instant::now() + HC_TERMINAL_PID_BACKFILL_BUDGET;
-    let mut observed: Option<(u32, Option<u64>)> = None;
+    let mut observed_val: Option<Value> = None;
 
     for attempt in 0..HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS {
         if attempt > 0 {
@@ -3780,19 +3873,17 @@ where
                 let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
                     return (None, None);
                 };
-                if let Some(got_addr) = val.get("address").and_then(Value::as_str) {
-                    if got_addr != pane_id {
+                match inspect_hc_get_payload_for_pid_backfill(&val, pane_id) {
+                    HcGetBackfillPayload::LivePid(_) => {
+                        observed_val = Some(val);
+                        break;
+                    }
+                    HcGetBackfillPayload::LiveMissingPid => {
+                        // Terminal is live with matching address; retry briefly for PID.
+                    }
+                    HcGetBackfillPayload::Rejected => {
                         return (None, None);
                     }
-                }
-                if let Some(pid) = extract_hc_terminal_pid(&val) {
-                    let start_us = process_start_time_and_ppid(pid as i32).map(|(st, _)| st);
-                    observed = Some((pid, start_us));
-                    break;
-                }
-                let is_live = val.get("state").and_then(Value::as_str) == Some("live");
-                if !is_live {
-                    return (None, None);
                 }
             }
             Ok(_) | Err(_) => {
@@ -3801,18 +3892,20 @@ where
         }
     }
 
-    let Some((pid, start_us)) = observed else {
+    let Some(val) = observed_val else {
         return (None, None);
     };
 
-    let core_probe = probe_hc_core_observation_with_runner(
+    match verify_hc_get_backfill_response_with_runner(
+        true,
+        &val,
+        pane_id,
         endpoint,
         expected_socket_gen,
         Some(expected_id),
         run_status,
-    );
-    match core_probe.observation {
-        HcCoreObservation::Verified(live_id) if live_id == expected_id => (Some(pid), start_us),
+    ) {
+        HcBackfillSingleResponse::Verified { pid, start_us } => (Some(pid), start_us),
         _ => (None, None),
     }
 }
@@ -6697,6 +6790,47 @@ records:
     }
 
     #[test]
+    fn r2_extract_hc_terminal_pid_boundary_cases() {
+        // Out-of-range / non-positive / non-integer values MUST return None.
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": 0})), None);
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": -1})), None);
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": (i32::MAX as u64) + 1})),
+            None
+        );
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": "4242"})), None);
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": null})), None);
+
+        // Inclusive valid boundaries [1, i32::MAX].
+        assert_eq!(extract_hc_terminal_pid(&json!({"pid": 1})), Some(1));
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": i32::MAX as u64})),
+            Some(i32::MAX as u32)
+        );
+
+        // Null or out-of-range top-level `/pid` falls back to `/process/pid`, `/foreground/pid`,
+        // and `/program/pid` in precedence order.
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": null, "foreground": {"pid": 4242}})),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": 0, "foreground": {"pid": 4242}})),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_hc_terminal_pid(&json!({"pid": -1, "process": {"pid": 4243}})),
+            Some(4243)
+        );
+        assert_eq!(
+            extract_hc_terminal_pid(
+                &json!({"pid": (i32::MAX as u64) + 1, "program": {"pid": 4244}})
+            ),
+            Some(4244)
+        );
+    }
+
+    #[test]
     fn r2_hc_terminal_pid_backfill_retries_live_and_fails_closed_on_core_or_socket_mismatch() {
         let my_pid = std::process::id();
         let (my_start_us, _) =
@@ -6789,14 +6923,31 @@ records:
         assert_eq!(res_missing, (None, None));
         assert_eq!(missing_calls, HC_TERMINAL_PID_BACKFILL_MAX_ATTEMPTS);
 
-        // 4. Non-live terminal without `pid`, non-zero exit, malformed JSON, or address mismatch
-        //    all fail closed immediately on attempt 1.
+        // 4. Non-live terminal (with or without `pid` — prevents PID-reuse TOCTOU), non-zero exit,
+        //    malformed JSON, and missing/non-string/mismatched `address` all fail closed
+        //    immediately on attempt 1 with ZERO `hc server status` probes.
         for (label, resp) in [
             (
                 "finished_no_pid",
                 Ok((
                     Some(0),
                     r#"{"address":"t1","state":"finished"}"#.into(),
+                    String::new(),
+                )),
+            ),
+            (
+                "finished_with_pid",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t1","state":"finished","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "missing_state_with_pid",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":"t1","pid":{my_pid}}}"#),
                     String::new(),
                 )),
             ),
@@ -6816,6 +6967,30 @@ records:
                     String::new(),
                 )),
             ),
+            (
+                "missing_addr",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "null_addr",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":null,"state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
+            (
+                "int_addr",
+                Ok((
+                    Some(0),
+                    format!(r#"{{"address":123,"state":"live","pid":{my_pid}}}"#),
+                    String::new(),
+                )),
+            ),
         ] {
             let mut calls = 0usize;
             let got = backfill_hc_terminal_process_identity_with_runner(
@@ -6832,6 +7007,20 @@ records:
             assert_eq!(got, (None, None), "case={label}");
             assert_eq!(calls, 1, "case={label} must fail closed immediately");
         }
+
+        // 4b. Single-response verification helper MUST reject when pre-`hc get` socket check
+        //     failed (`pre_get_socket_ok == false`) without probing core status or returning PID.
+        let valid_live_payload = json!({"address": "t1", "state": "live", "pid": my_pid});
+        let pre_sock_rej = verify_hc_get_backfill_response_with_runner(
+            false,
+            &valid_live_payload,
+            "t1",
+            &sock_str,
+            Some(&sock_gen),
+            Some("core-r2-1"),
+            |_| panic!("status probe must not run when pre-hc-get socket check failed"),
+        );
+        assert_eq!(pre_sock_rej, HcBackfillSingleResponse::CoreOrSocketRejected);
 
         // 5. Replaced/unknown/failing core status MUST reject the observed PID (fail closed!).
         for (label, status_resp) in [

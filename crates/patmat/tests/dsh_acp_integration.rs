@@ -5305,6 +5305,7 @@ fn s2_p5_hc_dual_layer_fail_closed_cleanup_and_auth_revocation_e2e() {
     let run_log = sb.mock_state.join("hc_run.log");
     let status_mode_file = sb.mock_state.join("hc_status_mode.txt");
     let status_count_file = sb.mock_state.join("hc_status_count.txt");
+    let status_events_log = sb.mock_state.join("hc_status_events.log");
     let run_mode_file = sb.mock_state.join("hc_run_mode.txt");
     let spawned_pids_file = sb.mock_state.join("hc_spawned_pids.log");
 
@@ -5321,12 +5322,21 @@ const opsLog = {ops_log};
 const runLog = {run_log};
 const statusModeFile = {status_mode_file};
 const statusCountFile = {status_count_file};
+const statusEventsLog = {status_events_log};
 const runModeFile = {run_mode_file};
 const spawnedPidsFile = {spawned_pids_file};
 
 function load() {{
   try {{ return JSON.parse(fs.readFileSync(dbPath, "utf8")); }}
-  catch {{ return {{ coreId: "core-s2p5-1", nextTerm: 1, terms: {{}} }}; }}
+  catch {{
+    return {{
+      coreId: "core-s2p5-1",
+      nextTerm: 1,
+      terms: {{}},
+      launchBackfillStatusDone: false,
+      cleanupPhaseArmed: false,
+    }};
+  }}
 }}
 function save(db) {{
   fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
@@ -5346,6 +5356,8 @@ if (args[0] === "--version") {{
 }}
 if (args[0] === "server" && args[1] === "start") {{
   const db = load();
+  db.launchBackfillStatusDone = false;
+  db.cleanupPhaseArmed = false;
   const xdgRun = process.env.XDG_RUNTIME_DIR || stateDir;
   const sess = process.env.HC_SESSION || "default";
   const dir = path.join(xdgRun, "herdr-core");
@@ -5358,17 +5370,29 @@ if (args[0] === "server" && args[1] === "start") {{
 if (args[0] === "server" && args[1] === "status") {{
   const db = load();
   const mode = readText(statusModeFile, "ok");
-  const prev = parseInt(readText(statusCountFile, "0"), 10) || 0;
-  const cur = prev + 1;
-  fs.writeFileSync(statusCountFile, String(cur));
-  if (mode === "fail_once") {{
-    if (cur === 1) {{
-      process.stderr.write(`{{"error":"transient_unavailable"}}\n`);
-      process.exit(1);
+  if (mode === "fail_once_cleanup") {{
+    if (db.cleanupPhaseArmed) {{
+      const prev = parseInt(readText(statusCountFile, "0"), 10) || 0;
+      const cur = prev + 1;
+      fs.writeFileSync(statusCountFile, String(cur));
+      if (cur === 1) {{
+        fs.appendFileSync(statusEventsLog, "cleanup:fail_once\n");
+        process.stderr.write(`{{"error":"transient_unavailable"}}\n`);
+        process.exit(1);
+      }}
+      fs.appendFileSync(statusEventsLog, "cleanup:ok\n");
+      process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
+      process.exit(0);
     }}
+    db.launchBackfillStatusDone = true;
+    save(db);
+    fs.appendFileSync(statusEventsLog, "setup:ok\n");
     process.stdout.write(JSON.stringify({{ core: {{ id: db.coreId }} }}) + "\n");
     process.exit(0);
   }}
+  const prev = parseInt(readText(statusCountFile, "0"), 10) || 0;
+  const cur = prev + 1;
+  fs.writeFileSync(statusCountFile, String(cur));
   if (mode === "fail") {{
     process.stderr.write(`{{"error":"core_unreachable"}}\n`);
     process.exit(1);
@@ -5447,6 +5471,13 @@ if (args[0] === "get") {{
     process.stderr.write(`{{"error":"not_found"}}\n`);
     process.exit(1);
   }}
+  // After launch backfill's `hc server status` completes, `dsh_launch` Step 4d invokes
+  // `hc get` to verify the live host terminal. Arm cleanup-phase transient status failure
+  // here so `dsh_close` (not launch backfill) observes and recovers from the transient fault.
+  if (db.launchBackfillStatusDone && !db.cleanupPhaseArmed) {{
+    db.cleanupPhaseArmed = true;
+    save(db);
+  }}
   const alive = isAlive(t.pid);
   const payload = {{
     address: t.address,
@@ -5507,6 +5538,7 @@ process.stdout.write("{{}}\n");
         run_log = serde_json::to_string(&run_log.to_string_lossy()).unwrap(),
         status_mode_file = serde_json::to_string(&status_mode_file.to_string_lossy()).unwrap(),
         status_count_file = serde_json::to_string(&status_count_file.to_string_lossy()).unwrap(),
+        status_events_log = serde_json::to_string(&status_events_log.to_string_lossy()).unwrap(),
         run_mode_file = serde_json::to_string(&run_mode_file.to_string_lossy()).unwrap(),
         spawned_pids_file = serde_json::to_string(&spawned_pids_file.to_string_lossy()).unwrap(),
     );
@@ -5740,11 +5772,13 @@ process.stdout.write("{{}}\n");
     );
 
     // 3. End-to-end `selftest --host hc --client dsh --yes --json`:
-    //    Transient `server status` failure ONCE -> recovers on retry -> normal cleanup succeeds!
+    //    Transient `server status` failure ONCE during cleanup (`dsh_close`, NOT consumed during
+    //    launch backfill!) -> recovers on retry -> normal cleanup succeeds!
     let _ = fs::remove_file(sb.mock_state.join("hc_state.json"));
     let _ = fs::remove_file(&ops_log);
     let _ = fs::remove_file(&status_count_file);
-    fs::write(&status_mode_file, "fail_once").unwrap();
+    let _ = fs::remove_file(&status_events_log);
+    fs::write(&status_mode_file, "fail_once_cleanup").unwrap();
     fs::write(&run_mode_file, "ok").unwrap();
     let rec_out = sb
         .cmd(&[
@@ -5773,6 +5807,41 @@ process.stdout.write("{{}}\n");
     assert!(
         rec_rep["combinations"][0]["workspace_retained"].is_null(),
         "clean teardown without retained resources must remove workspace: {rec_rep}"
+    );
+    let status_events: Vec<String> = fs::read_to_string(&status_events_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let setup_ok_count = status_events.iter().filter(|e| *e == "setup:ok").count();
+    let fail_idx = status_events
+        .iter()
+        .position(|e| e == "cleanup:fail_once")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected transient status failure during cleanup phase (`dsh_close`), got events: {status_events:?}"
+            )
+        });
+    let cleanup_ok_after_fail = status_events[fail_idx + 1..]
+        .iter()
+        .filter(|e| *e == "cleanup:ok")
+        .count();
+    assert_eq!(
+        setup_ok_count, 1,
+        "launch backfill status check must succeed without consuming cleanup fault: {status_events:?}"
+    );
+    assert!(
+        status_events[..fail_idx].iter().all(|e| e == "setup:ok"),
+        "cleanup:fail_once must occur strictly after launch backfill: {status_events:?}"
+    );
+    assert!(
+        cleanup_ok_after_fail >= 3,
+        "cleanup must recover on dsh_close retry and complete HcSelftestEnv::cleanup status checks: {status_events:?}"
+    );
+    let rec_ops = fs::read_to_string(&ops_log).unwrap_or_default();
+    assert!(
+        rec_ops.contains("rm ") && rec_ops.contains("server stop"),
+        "cleanup must remove terminal and stop server after transient status recovery: {rec_ops:?}"
     );
 
     // 4. End-to-end `selftest` with persistent status faults (fail / bad_json / empty_id /
