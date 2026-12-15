@@ -237,7 +237,8 @@ pub fn notify_or_enqueue_reply_if_dsh(
 ) -> Option<DshReplyNotifyResult> {
     let is_dsh = orig_inst.kind.eq_ignore_ascii_case("dsh")
         || orig_inst.incarnation_kind == "dsh_acp"
-        || state.dsh.has_binding_for(req_ws, req_pane);
+        || state.dsh.has_binding_for(req_ws, req_pane)
+        || state.dsh.is_known_dsh_instance(&orig_inst.instance_id);
     if !is_dsh {
         return None;
     }
@@ -2377,5 +2378,546 @@ mod tests {
             0,
             "expired/stale revoked runs must be evicted after retention window"
         );
+    }
+
+    #[test]
+    fn s4_post_eviction_expired_and_revoked_historical_dsh_id_masquerade_blocks_spy_adapter() {
+        use patmat_core::identity::Incarnation;
+        use patmat_host::{
+            CallerEvidence, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
+            HostResult, VerifiedInstance, WorkspaceSession,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyAdapter {
+            deliver_calls: AtomicUsize,
+        }
+        impl HostAdapter for SpyAdapter {
+            fn host_kind(&self) -> HostKind {
+                HostKind::Herdr
+            }
+            fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>> {
+                Ok(vec![])
+            }
+            fn roster(&self, _: &WorkspaceSession, _: i64) -> HostResult<Vec<HostAgent>> {
+                Ok(vec![])
+            }
+            fn inspect(&self, _: &HostAddress, _: i64) -> HostResult<HostAgent> {
+                unreachable!()
+            }
+            fn identify_caller(
+                &self,
+                _: &CallerClaims,
+                _: Option<u32>,
+                _: i64,
+            ) -> HostResult<CallerEvidence> {
+                unreachable!()
+            }
+            fn deliver(&self, _: &VerifiedInstance, _: &Envelope) -> HostResult<DeliveryEvidence> {
+                self.deliver_calls.fetch_add(1, Ordering::SeqCst);
+                Err(PatmatError::new(ErrorCode::DeliveryFailed, "spy_invoked"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: true,
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: None,
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let state = DaemonState::new("d_s4_post_evict".into(), now, paths, store, exec_env);
+        let peer = PeerCreds {
+            uid: state.paths.uid,
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        // 1. Begin two runs: one will be revoked + overflow-evicted, the other will expire + evict.
+        for rid in ["st_s4_revoked_run", "st_s4_expired_run"] {
+            handle_selftest_dsh_rpc(
+                &state,
+                ClientKind::Selftest,
+                peer,
+                -1,
+                json!({
+                    "action": "run_begin",
+                    "run_id": rid,
+                    "allowed_hosts": ["herdr"],
+                    "allowed_ops": ["dsh_audit"],
+                    "ttl_secs": 1,
+                }),
+            )
+            .unwrap();
+        }
+
+        let make_binding = |instance_id: &str, pane_id: &str| DshHostBinding {
+            host: HostKind::Herdr,
+            session_name: "dev".into(),
+            workspace_session_id: "ws_s4".into(),
+            endpoint: "/tmp/s4.sock".into(),
+            host_generation: "sock:1:1".into(),
+            pane_id: pane_id.into(),
+            instance_id: instance_id.into(),
+            acp_session_id: format!("acp-{instance_id}"),
+            wrapper_pid: std::process::id(),
+            wrapper_start_us: 100,
+            dsh_pid: std::process::id(),
+            dsh_start_us: 100,
+            full_name: format!("dsh-{instance_id}"),
+            short_label: None,
+            role: None,
+            doing: None,
+            cwd: "/tmp".into(),
+            executable: "/usr/local/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            incarnation: Incarnation {
+                kind: "dsh_acp".into(),
+                source: "dsh:acp".into(),
+                value: format!("inc-{instance_id}"),
+            },
+        };
+
+        let revoked_id = "i_s4_hist_revoked";
+        let expired_id = "i_s4_hist_expired";
+        state.dsh.record_bound_instance_for_test(
+            "st_s4_revoked_run",
+            &make_binding(revoked_id, "w1:p1"),
+        );
+        state.dsh.record_bound_instance_for_test(
+            "st_s4_expired_run",
+            &make_binding(expired_id, "w1:p2"),
+        );
+        assert_eq!(state.dsh.known_dsh_instance_count(), 2);
+
+        // 2. Revoke `st_s4_revoked_run` and churn 40 extra runs to force LRU/cap tombstone eviction.
+        let _ = state.dsh.revoke_selftest_run(&state, "st_s4_revoked_run");
+        for idx in 0..40usize {
+            let rid = format!("st_s4_churn_{idx:03}");
+            handle_selftest_dsh_rpc(
+                &state,
+                ClientKind::Selftest,
+                peer,
+                -1,
+                json!({
+                    "action": "run_begin",
+                    "run_id": rid,
+                    "allowed_hosts": ["herdr"],
+                    "allowed_ops": ["dsh_audit"],
+                    "ttl_secs": 1,
+                }),
+            )
+            .unwrap();
+            let _ = state.dsh.revoke_selftest_run(&state, &rid);
+        }
+
+        // 3. Advance time past TTL to expire & revoke `st_s4_expired_run`, then advance beyond
+        //    the 5-minute retention window to evict ALL run tombstones.
+        let after_expiry_ms = now_utc_ms() + 10_000;
+        let _ = state
+            .dsh
+            .prune_inactive_runs_at_for_test(&state, after_expiry_ms);
+        let after_retention_ms = after_expiry_ms + 10 * 60 * 1000;
+        let _ = state
+            .dsh
+            .prune_inactive_runs_at_for_test(&state, after_retention_ms);
+        assert_eq!(
+            state.dsh.tracked_run_count_for_test(),
+            0,
+            "all revoked/expired runs must be evicted"
+        );
+        assert_eq!(
+            state.dsh.known_dsh_instance_count(),
+            2,
+            "historical dsh IDs must NEVER be evicted on run revocation, expiry, or tombstone eviction"
+        );
+        assert!(state.dsh.is_known_dsh_instance(revoked_id));
+        assert!(state.dsh.is_known_dsh_instance(expired_id));
+
+        // 4. Create a fresh unrelated run to ensure post-eviction rejection is NOT misattributed to it.
+        handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "run_begin",
+                "run_id": "st_s4_unrelated_new_run",
+                "allowed_hosts": ["herdr"],
+                "allowed_ops": ["dsh_audit"],
+            }),
+        )
+        .unwrap();
+
+        let spy = SpyAdapter {
+            deliver_calls: AtomicUsize::new(0),
+        };
+        let env = Envelope {
+            marker: "m_masquerade".into(),
+            text: "attempt pane-input against masquerading historical dsh".into(),
+            seq_before: None,
+            target_label: "codex@w1:p99".into(),
+        };
+
+        // 5. Masquerade BOTH historical `dsh` IDs as ordinary `codex` instances with `pid`
+        //    incarnations on an unbound pane -> BOTH delivery gates trigger ZERO spy calls!
+        for hist_id in [revoked_id, expired_id] {
+            let masquerade_target = VerifiedInstance {
+                instance_id: hist_id.into(),
+                session: WorkspaceSession {
+                    host: HostKind::Herdr,
+                    session_name: "dev".into(),
+                    endpoint: "/tmp/s4.sock".into(),
+                    host_generation: "sock:1:1".into(),
+                },
+                pane_id: "w1:p99".into(),
+                kind: "codex".into(),
+                incarnation: Incarnation {
+                    kind: "pid".into(),
+                    source: "herdr:codex".into(),
+                    value: "99999".into(),
+                },
+            };
+            assert!(
+                !state
+                    .dsh
+                    .has_binding_for(&masquerade_target.session, &masquerade_target.pane_id)
+            );
+
+            let err_checked =
+                attempt_host_pane_delivery_checked(&state, &spy, &masquerade_target, &env)
+                    .unwrap_err();
+            assert_eq!(err_checked.code, ErrorCode::CapabilityUnverified);
+
+            let err_gate = deliver_or_host(&state, &spy, &masquerade_target, &env).unwrap_err();
+            assert_eq!(err_gate.code, ErrorCode::StaleInstance);
+        }
+
+        assert_eq!(
+            spy.deliver_calls.load(Ordering::SeqCst),
+            0,
+            "historical dsh ID masquerading as ordinary instance MUST trigger ZERO spy adapter calls"
+        );
+        let global_obs = state.dsh.observed_audit_for(None);
+        assert_eq!(global_obs.forbidden_pane_input_attempts, 2);
+        assert_eq!(global_obs.pane_input_writes, 0);
+        let unrelated_audit = state
+            .dsh
+            .delivery_audit_for_run("st_s4_unrelated_new_run")
+            .unwrap();
+        assert_eq!(unrelated_audit.forbidden_pane_input_attempts, 0);
+        assert_eq!(unrelated_audit.pane_input_writes, 0);
+    }
+
+    #[test]
+    fn s4_when_full_existing_bindings_and_ordinary_ask_reply_tell_work_and_rebuild_resets_capacity()
+    {
+        use crate::daemon::handlers::{ask, reply, tell};
+        use patmat_core::ids::{IdKind, format_id};
+        use std::os::unix::fs::PermissionsExt;
+
+        let harness = lifecycle::tests::MockHerdrDshHarness::new();
+        let state_1 = Arc::new(harness.build_daemon_state("d_s4_full_1"));
+        state_1.dsh.set_known_dsh_instances_cap_for_test(1);
+
+        let peer = PeerCreds {
+            uid: state_1.paths.uid,
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        // 1. Begin selftest run and launch ONE real `dsh` binding -> registry is now FULL (1/1).
+        let begin = handle_selftest_dsh_rpc(
+            &state_1,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "run_begin",
+                "run_id": "st_s4_full_run_1",
+                "allowed_hosts": ["herdr", "hc"],
+                "allowed_ops": ["dsh_launch", "dsh_prompt", "dsh_list", "dsh_close"],
+                "workspace_root": harness.ws_root.to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let token = begin["auth_token"].as_str().unwrap().to_string();
+
+        let launch_1 = harness.herdr_launch_request(
+            Some("st_s4_full_run_1".into()),
+            Some(token.clone()),
+            "w1:p1",
+            "dsh-live",
+        );
+        let launched = handle_selftest_dsh_rpc(
+            &state_1,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_launch",
+                "run_id": launch_1.run_id,
+                "auth_token": launch_1.auth_token,
+                "host": launch_1.host,
+                "session_name": launch_1.session_name,
+                "endpoint": launch_1.endpoint,
+                "host_generation": launch_1.host_generation,
+                "pane_id": launch_1.pane_id,
+                "full_name": launch_1.full_name,
+                "short_label": launch_1.short_label,
+                "cwd": launch_1.cwd,
+                "dsh_home": launch_1.dsh_home,
+                "isolated_home": launch_1.isolated_home,
+                "patmat_bin": launch_1.patmat_bin,
+                "dsh_bin_override": launch_1.dsh_bin_override,
+            }),
+        )
+        .unwrap();
+        let live_instance_id = launched["instance_id"].as_str().unwrap().to_string();
+        assert_eq!(state_1.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state_1.dsh.pending_dsh_reservations(), 0);
+        assert_eq!(harness.pane_run_count(), 1);
+
+        // 2. When FULL, rejected `herdr` AND `hc` launches return actionable Busy error and start
+        //    ZERO new bridge / terminal / ACP bindings!
+        let launch_2 = harness.herdr_launch_request(
+            Some("st_s4_full_run_1".into()),
+            Some(token.clone()),
+            "w1:p2",
+            "dsh-rejected-herdr",
+        );
+        let err_herdr = handle_selftest_dsh_rpc(
+            &state_1,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_launch",
+                "run_id": launch_2.run_id,
+                "auth_token": launch_2.auth_token,
+                "host": launch_2.host,
+                "session_name": launch_2.session_name,
+                "endpoint": launch_2.endpoint,
+                "host_generation": launch_2.host_generation,
+                "pane_id": launch_2.pane_id,
+                "full_name": launch_2.full_name,
+                "cwd": launch_2.cwd,
+                "dsh_home": launch_2.dsh_home,
+                "isolated_home": launch_2.isolated_home,
+                "patmat_bin": launch_2.patmat_bin,
+                "dsh_bin_override": launch_2.dsh_bin_override,
+            }),
+        )
+        .unwrap_err();
+        let err_herdr_data = err_herdr.data.unwrap();
+        assert_eq!(err_herdr_data["code"], "busy");
+        assert!(
+            err_herdr_data["message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("restart")
+        );
+
+        let hc_dsh_home = harness.ws_root.join("dsh_home_rejected_hc");
+        std::fs::create_dir_all(&hc_dsh_home).unwrap();
+        std::fs::set_permissions(&hc_dsh_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err_hc = handle_selftest_dsh_rpc(
+            &state_1,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_launch",
+                "run_id": "st_s4_full_run_1",
+                "auth_token": token,
+                "host": "hc",
+                "session_name": "hc-dev",
+                "endpoint": harness.sock_path.to_string_lossy(),
+                "host_generation": harness.sock_gen,
+                "full_name": "dsh-rejected-hc",
+                "cwd": harness.work_dir.to_string_lossy(),
+                "dsh_home": hc_dsh_home.to_string_lossy(),
+                "patmat_bin": harness.dsh_bin.to_string_lossy(),
+                "dsh_bin_override": harness.dsh_bin.to_string_lossy(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_hc.data.unwrap()["code"], "busy");
+
+        assert_eq!(
+            harness.pane_run_count(),
+            1,
+            "rejected herdr launch while full MUST start zero new bridge/terminal/ACP bindings"
+        );
+        assert_eq!(
+            harness.hc_invocation_count(),
+            0,
+            "rejected hc launch while full MUST execute zero hc host commands"
+        );
+        assert_eq!(state_1.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state_1.dsh.pending_dsh_reservations(), 0);
+
+        // 3. Existing bound `dsh` session STILL works normally while full (prompt + list).
+        let prompt_res = handle_selftest_dsh_rpc(
+            &state_1,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_prompt",
+                "run_id": "st_s4_full_run_1",
+                "auth_token": token,
+                "host": "herdr",
+                "endpoint": harness.sock_path.to_string_lossy(),
+                "pane_id": "w1:p1",
+                "prompt": "ping while full",
+                "wait_complete": true,
+                "timeout_secs": 5,
+            }),
+        )
+        .unwrap();
+        assert_eq!(prompt_res["prompt_count"].as_u64(), Some(1));
+
+        let list_res = handle_selftest_dsh_rpc(
+            &state_1,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "dsh_list",
+                "run_id": "st_s4_full_run_1",
+                "auth_token": token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(list_res["bindings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            list_res["bindings"][0]["instance_id"].as_str(),
+            Some(live_instance_id.as_str())
+        );
+
+        // 4. Ordinary `ask`, `reply`, and `tell` between ordinary non-`dsh` agents STILL work
+        //    normally while `known_dsh_instances` is FULL!
+        let alice_caller = json!({
+            "host": "herdr",
+            "pane_id": "w1:p10",
+            "socket_path": harness.sock_path.to_string_lossy(),
+        });
+        let bob_caller = json!({
+            "host": "herdr",
+            "pane_id": "w1:p11",
+            "socket_path": harness.sock_path.to_string_lossy(),
+        });
+
+        let ask_op = format_id(IdKind::Operation, crate::sys::random_16());
+        let ask_res = ask::handle_ask(
+            &state_1,
+            ClientKind::Cli,
+            peer,
+            json!({
+                "operation_id": ask_op,
+                "caller": alice_caller,
+                "args": {
+                    "to": "bob",
+                    "subject": "s4-full-check",
+                    "body": "ordinary ask while dsh blocklist is full",
+                }
+            }),
+        )
+        .unwrap();
+        let ask_id = ask_res["id"].as_str().unwrap().to_string();
+        assert_eq!(ask_res["delivery"], "delivered");
+
+        let reply_op = format_id(IdKind::Operation, crate::sys::random_16());
+        let reply_res = reply::handle_reply(
+            &state_1,
+            ClientKind::Cli,
+            peer,
+            json!({
+                "operation_id": reply_op,
+                "caller": bob_caller,
+                "args": {
+                    "re": ask_id,
+                    "body": "ordinary reply while dsh blocklist is full",
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            reply_res["reply"]["body"],
+            "ordinary reply while dsh blocklist is full"
+        );
+        assert_eq!(reply_res["notification"], "delivered");
+
+        let tell_op = format_id(IdKind::Operation, crate::sys::random_16());
+        let tell_res = tell::handle_tell(
+            &state_1,
+            ClientKind::Cli,
+            peer,
+            json!({
+                "operation_id": tell_op,
+                "caller": alice_caller,
+                "args": {
+                    "to": "bob",
+                    "body": "ordinary tell while dsh blocklist is full",
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(tell_res["delivery"], "delivered");
+        assert_eq!(state_1.dsh.known_dsh_instance_count(), 1);
+
+        // 5. Historical IDs stay retained until daemon exit; rebuilding the daemon / registry
+        //    resets capacity cleanly to zero so new launches succeed again!
+        state_1.dsh.shutdown_all(&state_1);
+        assert_eq!(
+            state_1.dsh.known_dsh_instance_count(),
+            1,
+            "shutdown_all must not evict historical IDs before daemon exit"
+        );
+        drop(state_1);
+
+        let state_2 = Arc::new(harness.build_daemon_state("d_s4_rebuilt_2"));
+        assert_eq!(
+            state_2.dsh.known_dsh_instances_cap(),
+            auth::MAX_KNOWN_DSH_INSTANCES
+        );
+        assert_eq!(state_2.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state_2.dsh.pending_dsh_reservations(), 0);
+        assert!(!state_2.dsh.is_known_dsh_instance(&live_instance_id));
+
+        state_2.dsh.set_known_dsh_instances_cap_for_test(1);
+        let relaunch = state_2
+            .dsh
+            .launch_and_bind(
+                &state_2,
+                harness.herdr_launch_request(None, None, "w1:p3", "dsh-after-restart"),
+            )
+            .unwrap();
+        assert_eq!(state_2.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state_2.dsh.pending_dsh_reservations(), 0);
+        assert!(state_2.dsh.is_known_dsh_instance(&relaunch.instance_id));
+        state_2.dsh.shutdown_all(&state_2);
     }
 }

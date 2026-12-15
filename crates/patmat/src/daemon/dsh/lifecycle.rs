@@ -46,9 +46,9 @@ use crate::daemon::dsh::acp::{
     select_deepseek_account_model_value, verify_selected_model_current_value,
 };
 pub use crate::daemon::dsh::auth::{
-    BoundInstanceGrant, DshDeliveryAudit, LaunchResourceState, ObservedInstanceAudit, SelftestOp,
-    SelftestRunBeginRequest, SelftestRunBeginResult, SelftestRunRegistry,
-    SelftestRunResourcesResult, VerifiedSelftestPeer,
+    BoundInstanceGrant, DshDeliveryAudit, KnownDshInstanceReservation, LaunchResourceState,
+    ObservedInstanceAudit, SelftestOp, SelftestRunBeginRequest, SelftestRunBeginResult,
+    SelftestRunRegistry, SelftestRunResourcesResult, VerifiedSelftestPeer,
 };
 use crate::daemon::dsh::binding::{
     BindingKey, DshHostBinding, LiveHostProbe, build_ordinary_mcp_server_spec, normalize_endpoint,
@@ -603,10 +603,59 @@ impl DshManager {
 
     #[cfg(test)]
     pub fn record_bound_instance_for_test(&self, run_id: &str, binding: &DshHostBinding) {
+        let reservation = KnownDshInstanceReservation::acquire(&self.runs, binding.host)
+            .expect("test known_dsh_instances capacity exhausted");
+        reservation.commit_bound_instance(Some(run_id), binding, None);
+    }
+
+    #[cfg(test)]
+    pub fn set_known_dsh_instances_cap_for_test(&self, cap: usize) {
         self.runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_bound_instance(run_id, binding, None);
+            .set_known_dsh_instances_cap_for_test(cap);
+    }
+
+    #[cfg(test)]
+    pub fn known_dsh_instance_count(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known_dsh_instance_count()
+    }
+
+    #[cfg(test)]
+    pub fn pending_dsh_reservations(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_dsh_reservations()
+    }
+
+    #[cfg(test)]
+    pub fn known_dsh_instances_cap(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known_dsh_instances_cap()
+    }
+
+    #[cfg(test)]
+    pub fn tracked_run_count_for_test(&self) -> usize {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_run_count()
+    }
+
+    #[cfg(test)]
+    pub fn prune_inactive_runs_at_for_test(&self, state: &DaemonState, now_ms: i64) -> usize {
+        let grants = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .collect_inactive_run_bindings(now_ms);
+        self.evict_matching_grants(state, grants)
     }
 
     pub fn begin_selftest_run(
@@ -993,38 +1042,6 @@ impl DshManager {
             None => None,
         };
 
-        // Resolve authentication mode (Codex ruling #184 §1.1 & §1.2):
-        // - `DEEPSEEK_API_KEY` ALWAYS takes priority (never silently fall back to existing auth!).
-        // - `use_existing_auth` extracts ONLY `deepseek-account-platform/default` (+ optional
-        //   `device`) into memory and provisions the zero-secret read-only Cordis
-        //   `CredentialProvider` inside `$DSH_HOME/profiles/acp/`.
-        // - Otherwise runs with zero credentials.
-        let api_key_opt = req
-            .deepseek_api_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string);
-        let (auth_mode, mut account_credentials_secret, enforce_account_model) =
-            if api_key_opt.is_some() {
-                ("api_key".to_string(), None, req.require_account_model)
-            } else if req.use_existing_auth {
-                let secret = extract_readonly_account_credentials(
-                    state.exec_env.home.as_deref(),
-                    existing_auth_source_override.as_deref(),
-                    state.paths.uid,
-                )
-                .map_err(|e| e.with_host(req.host.as_str()))?;
-                provision_readonly_credential_profile(dsh_home_path)
-                    .map_err(|e| e.with_host(req.host.as_str()))?;
-                ("existing_account_readonly".to_string(), Some(secret), true)
-            } else {
-                (
-                    "zero_credential".to_string(),
-                    None,
-                    req.require_account_model,
-                )
-            };
-
         // MF-01 / Q4: NEVER accept arbitrary `patmat_bin` from IPC in production (`!test_mode`).
         let patmat_bin = match req.patmat_bin.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => {
@@ -1078,6 +1095,88 @@ impl DshManager {
             None => resolve_dsh_binary(&state.exec_env.path)?,
         };
         validate_dsh_launch_argv(&resolved_dsh, "acp")?;
+
+        let current_exe = std::env::current_exe().map_err(|e| {
+            PatmatError::new(
+                ErrorCode::BinaryMissing,
+                format!("cannot resolve current patmat-rs binary: {e}"),
+            )
+            .with_stage("dsh")
+        })?;
+
+        let herdr_pane = if req.host == HostKind::Herdr {
+            Some(req.pane_id.clone().ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "herdr dsh launch requires an existing real pane_id",
+                )
+                .with_stage("dsh")
+                .with_host("herdr")
+            })?)
+        } else {
+            None
+        };
+        let validated_explicit_hc_core_id = if req.host == HostKind::Hc {
+            match req.hc_core_id.as_deref() {
+                Some(raw) => Some(
+                    valid_hc_core_id(Some(raw))
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            PatmatError::new(
+                                ErrorCode::IdentityUnverified,
+                                format!(
+                                    "refused hc dsh launch: invalid or unknown expected hc_core_id ({raw:?})"
+                                ),
+                            )
+                            .with_stage("dsh")
+                            .with_host("hc")
+                        })?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // S4: Atomically reserve a slot in `SelftestRunRegistry::known_dsh_instances` AFTER
+        // parameter & authorization validation and BEFORE credential provisioning, attach-socket
+        // creation, or ANY daemon-initiated host command/launch. The registry mutex is released
+        // immediately on return from `acquire` and NEVER held across host commands, attach, ACP
+        // handshake, or SQLite access; any mid-launch error automatically drops this RAII guard
+        // and restores capacity.
+        let capacity_reservation = KnownDshInstanceReservation::acquire(&self.runs, req.host)?;
+
+        // Resolve authentication mode (Codex ruling #184 §1.1 & §1.2):
+        // - `DEEPSEEK_API_KEY` ALWAYS takes priority (never silently fall back to existing auth!).
+        // - `use_existing_auth` extracts ONLY `deepseek-account-platform/default` (+ optional
+        //   `device`) into memory and provisions the zero-secret read-only Cordis
+        //   `CredentialProvider` inside `$DSH_HOME/profiles/acp/`.
+        // - Otherwise runs with zero credentials.
+        let api_key_opt = req
+            .deepseek_api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let (auth_mode, mut account_credentials_secret, enforce_account_model) =
+            if api_key_opt.is_some() {
+                ("api_key".to_string(), None, req.require_account_model)
+            } else if req.use_existing_auth {
+                let secret = extract_readonly_account_credentials(
+                    state.exec_env.home.as_deref(),
+                    existing_auth_source_override.as_deref(),
+                    state.paths.uid,
+                )
+                .map_err(|e| e.with_host(req.host.as_str()))?;
+                provision_readonly_credential_profile(dsh_home_path)
+                    .map_err(|e| e.with_host(req.host.as_str()))?;
+                ("existing_account_readonly".to_string(), Some(secret), true)
+            } else {
+                (
+                    "zero_credential".to_string(),
+                    None,
+                    req.require_account_model,
+                )
+            };
 
         let mut hc_env: Vec<(String, String)> = Vec::new();
         if let Some(ref s) = req.hc_session {
@@ -1148,13 +1247,6 @@ impl DshManager {
         }
 
         // 3. Launch `patmat-rs dsh-bridge` inside the real host terminal!
-        let current_exe = std::env::current_exe().map_err(|e| {
-            PatmatError::new(
-                ErrorCode::BinaryMissing,
-                format!("cannot resolve current patmat-rs binary: {e}"),
-            )
-            .with_stage("dsh")
-        })?;
 
         /// Ephemeral resource guard created IMMEDIATELY when `hc run --bg` succeeds (F10b).
         /// Verifies core generation + terminal + process instance before closing on any mid-launch
@@ -1237,14 +1329,7 @@ impl DshManager {
 
         let pane_id = match req.host {
             HostKind::Herdr => {
-                let pane = req.pane_id.clone().ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "herdr dsh launch requires an existing real pane_id",
-                    )
-                    .with_stage("dsh")
-                    .with_host("herdr")
-                })?;
+                let pane = herdr_pane.expect("validated herdr pane_id before reservation");
                 launch_bridge_in_herdr_pane(
                     state,
                     &req.endpoint,
@@ -1296,19 +1381,8 @@ impl DshManager {
                     .with_stage("dsh")
                     .with_host("hc"));
                 }
-                let verified_expected_core = match req.hc_core_id.as_deref() {
-                    Some(raw) => valid_hc_core_id(Some(raw))
-                        .map(str::to_string)
-                        .ok_or_else(|| {
-                            PatmatError::new(
-                                ErrorCode::IdentityUnverified,
-                                format!(
-                                    "refused hc dsh launch: invalid or unknown expected hc_core_id ({raw:?})"
-                                ),
-                            )
-                            .with_stage("dsh")
-                            .with_host("hc")
-                        })?,
+                let verified_expected_core = match validated_explicit_hc_core_id {
+                    Some(core_id) => core_id,
                     None => probe_hc_core_id_fresh(
                         state,
                         &req.endpoint,
@@ -1836,6 +1910,7 @@ impl DshManager {
             hc_env,
             owner_run_id.clone(),
             resolved_core_id.clone(),
+            capacity_reservation,
         ) {
             Ok(v) => v,
             Err(boxed) => {
@@ -1844,14 +1919,10 @@ impl DshManager {
                 return Err(err);
             }
         };
-        // F10b: Binding publish succeeded — explicitly hand off terminal cleanup responsibility
+        // F10b: Binding publish succeeded (and `capacity_reservation` was atomically converted
+        // into a permanent historical `dsh` ID + run ownership record inside
+        // `publish_bound_session_locked`) — explicitly hand off terminal cleanup responsibility
         // from the ephemeral launch guard to the published run/binding registry!
-        if let Some(ref rid) = owner_run_id {
-            self.runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_bound_instance(rid, &final_binding, resolved_core_id.clone());
-        }
         if let Some(ref mut guard) = hc_guard {
             guard.handoff_to_binding();
         }
@@ -1890,9 +1961,12 @@ impl DshManager {
         Ok(summary)
     }
 
-    /// Atomically reconcile the newly bound `dsh` instance in SQLite and insert it into
-    /// `self.sessions` while holding `state.session_reconcile_lock(&ws)` (MF-10 / rulings Q11).
-    /// Returns any replaced previous session so the caller closes it AFTER releasing the lock.
+    /// Atomically reconcile the newly bound `dsh` instance in SQLite, insert it into
+    /// `self.sessions`, and convert `capacity_reservation` into a permanent historical `dsh` ID
+    /// (plus run ownership record) while holding `state.session_reconcile_lock(&ws)`
+    /// (MF-10 / rulings Q11 / S4). Lock hierarchy: `session_reconcile_lock` -> (`state.store()`,
+    /// released) -> (`self.sessions`, released) -> (`self.runs`, released). Returns any replaced
+    /// previous session so the caller closes it AFTER releasing the lock.
     #[allow(clippy::too_many_arguments)]
     fn publish_bound_session_locked(
         &self,
@@ -1904,6 +1978,7 @@ impl DshManager {
         hc_env: Vec<(String, String)>,
         owner_run_id: Option<String>,
         core_id: Option<String>,
+        capacity_reservation: KnownDshInstanceReservation<'_>,
     ) -> PublishBoundSessionResult {
         let ws = WorkspaceSession {
             host: binding.host,
@@ -1915,9 +1990,11 @@ impl DshManager {
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let now = now_utc_ms();
-        let (workspace_session_id, instance_id) = {
+        // Keep `state.store()` strictly scoped so it is ALWAYS released BEFORE any error return
+        // (and therefore BEFORE `capacity_reservation`'s Drop acquires `self.runs`).
+        let db_res: Result<(String, String), PatmatError> = {
             let mut store = state.store();
-            let sess_rec = match store.upsert_workspace_session(
+            match store.upsert_workspace_session(
                 binding.host,
                 &binding.session_name,
                 &binding.endpoint,
@@ -1925,22 +2002,23 @@ impl DshManager {
                 now,
                 random_16,
             ) {
-                Ok(r) => r,
-                Err(e) => return Err(Box::new((acp, e))),
-            };
-            let inst_rec = match store.reconcile_instance(
-                &sess_rec.session_id,
-                &binding.pane_id,
-                "dsh",
-                &incarnation,
-                Some(&binding.full_name),
-                now,
-                random_16,
-            ) {
-                Ok(r) => r,
-                Err(e) => return Err(Box::new((acp, e))),
-            };
-            (sess_rec.session_id, inst_rec.instance_id)
+                Ok(sess_rec) => store
+                    .reconcile_instance(
+                        &sess_rec.session_id,
+                        &binding.pane_id,
+                        "dsh",
+                        &incarnation,
+                        Some(&binding.full_name),
+                        now,
+                        random_16,
+                    )
+                    .map(|inst_rec| (sess_rec.session_id, inst_rec.instance_id)),
+                Err(e) => Err(e),
+            }
+        };
+        let (workspace_session_id, instance_id) = match db_res {
+            Ok(ids) => ids,
+            Err(e) => return Err(Box::new((acp, e))),
         };
 
         binding.workspace_session_id = workspace_session_id;
@@ -1963,13 +2041,16 @@ impl DshManager {
             closed_flag: AtomicBool::new(false),
             reply_queue,
             hc_env,
-            owner_run_id,
-            core_id,
+            owner_run_id: owner_run_id.clone(),
+            core_id: core_id.clone(),
         });
         let old = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(key, managed)
         };
+        // S4: Atomically convert the reserved slot into a permanent historical `dsh` instance ID
+        // (and attach run ownership) with neither `state.store()` nor `self.sessions` held.
+        capacity_reservation.commit_bound_instance(owner_run_id.as_deref(), &published, core_id);
         Ok((published, old))
     }
 
@@ -5578,8 +5659,9 @@ fn unquote_yaml_scalar(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::daemon::dsh::auth::MAX_KNOWN_DSH_INSTANCES;
     use crate::paths::RuntimePaths;
     use patmat_host::process::HostExecEnv;
     use patmat_store::Store;
@@ -5735,6 +5817,8 @@ mod tests {
         let state_bg = Arc::clone(&state);
         let handle = thread::spawn(move || {
             started_bg.store(true, Ordering::SeqCst);
+            let reservation =
+                KnownDshInstanceReservation::acquire(&state_bg.dsh.runs, HostKind::Herdr).unwrap();
             state_bg.dsh.publish_bound_session_locked(
                 &state_bg,
                 preliminary,
@@ -5744,6 +5828,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                reservation,
             )
         });
 
@@ -5798,6 +5883,9 @@ mod tests {
             ended_at.is_none(),
             "published dsh instance must be live (ended_at IS NULL) in SQLite"
         );
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert!(state.dsh.is_known_dsh_instance(&published.instance_id));
     }
 
     #[test]
@@ -6246,5 +6334,726 @@ records:
             ),
             HcTerminalProcessMatch::MatchedAlive
         );
+    }
+
+    pub(crate) struct MockHerdrDshHarness {
+        pub tmp: tempfile::TempDir,
+        pub state_dir: PathBuf,
+        pub runtime_dir: PathBuf,
+        pub ws_root: PathBuf,
+        pub work_dir: PathBuf,
+        pub mock_state: PathBuf,
+        pub herdr_bin: PathBuf,
+        pub hc_bin: PathBuf,
+        pub dsh_bin: PathBuf,
+        pub sock_path: PathBuf,
+        pub sock_gen: String,
+    }
+
+    impl MockHerdrDshHarness {
+        pub(crate) fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let runtime_dir = tmp.path().join("run");
+            let ws_root = tmp.path().join("iso_ws");
+            let work_dir = ws_root.join("work");
+            let bin_dir = tmp.path().join("bin");
+            let mock_state = tmp.path().join("mock_state");
+            let panes_dir = mock_state.join("panes");
+            for d in [
+                &state_dir,
+                &runtime_dir,
+                &ws_root,
+                &work_dir,
+                &bin_dir,
+                &mock_state,
+                &panes_dir,
+            ] {
+                fs::create_dir_all(d).unwrap();
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+
+            let sock_file = tmp.path().join("herdr.sock");
+            fs::write(&sock_file, b"").unwrap();
+            let sock_path = fs::canonicalize(&sock_file).unwrap();
+            let sock_gen = endpoint_generation(&sock_path.to_string_lossy());
+
+            let dsh_bin = bin_dir.join("dsh");
+            fs::write(&dsh_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&dsh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let hc_bin = bin_dir.join("hc");
+            let hc_script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                mock_state.join("hc_invocations.log").display()
+            );
+            fs::write(&hc_bin, hc_script).unwrap();
+            fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let agents_json = json!({
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p10",
+                            "name": "alice",
+                            "agent": "claude",
+                            "agent_status": "idle",
+                            "terminal_id": "term_10",
+                            "agent_session": {
+                                "agent": "claude",
+                                "source": "herdr:claude",
+                                "kind": "id",
+                                "value": "sess-alice-1"
+                            },
+                            "tokens": { "name": "alice" }
+                        },
+                        {
+                            "pane_id": "w1:p11",
+                            "name": "bob",
+                            "agent": "codex",
+                            "agent_status": "idle",
+                            "terminal_id": "term_11",
+                            "agent_session": {
+                                "agent": "codex",
+                                "source": "herdr:codex",
+                                "kind": "id",
+                                "value": "sess-bob-1"
+                            },
+                            "tokens": { "name": "bob" }
+                        }
+                    ]
+                }
+            });
+            fs::write(mock_state.join("agents.json"), agents_json.to_string()).unwrap();
+            fs::write(mock_state.join("mode.txt"), "ok").unwrap();
+
+            let herdr_bin = bin_dir.join("herdr");
+            let herdr_script = format!(
+                r#"#!/usr/bin/env python3
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path({mock_state:?})
+SOCK = {sock_str:?}
+DSH_BIN = {dsh_str:?}
+
+def safe_pane(p):
+    return p.replace(":", "_").replace("/", "_")
+
+def run_bridge(pane_id, attach_sock, token_file, mode):
+    child = None
+    sock = None
+    try:
+        if mode == "delay_handshake":
+            time.sleep(0.15)
+        tok = Path(token_file).read_text().strip()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(15.0)
+        sock.connect(attach_sock)
+        if mode == "fail_attach":
+            sock.sendall((json.dumps({{"token": "bad-token", "wrapper_pid": os.getpid()}}) + "\n").encode())
+            return
+        child = subprocess.Popen(
+            ["/bin/sleep", "30"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        pane_file = STATE / "panes" / (safe_pane(pane_id) + ".json")
+        tmp_file = STATE / "panes" / (safe_pane(pane_id) + f".{{os.getpid()}}.tmp")
+        tmp_file.write_text(json.dumps({{"wrapper_pid": os.getpid(), "dsh_pid": child.pid}}))
+        os.replace(tmp_file, pane_file)
+
+        rf = sock.makefile("r", encoding="utf-8", newline="\n")
+        wf = sock.makefile("w", encoding="utf-8", newline="\n")
+        wf.write(json.dumps({{"token": tok, "wrapper_pid": os.getpid()}}) + "\n")
+        wf.flush()
+        ack_line = rf.readline()
+        if not ack_line:
+            return
+        wf.write(json.dumps({{"dsh_pid": child.pid, "executable": DSH_BIN, "profile": "acp"}}) + "\n")
+        wf.flush()
+        bound_line = rf.readline()
+        if not bound_line:
+            return
+        sock.settimeout(30.0)
+        for line in rf:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            req_id = msg.get("id")
+            method = msg.get("method", "")
+            if method == "initialize":
+                if mode == "fail_initialize":
+                    wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "mock initialize failure"}}}}) + "\n")
+                    wf.flush()
+                    return
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "mock-dsh", "version": "0.1"}}}}}}) + "\n")
+                wf.flush()
+            elif method == "session/new":
+                if mode == "fail_session_new":
+                    wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "mock session/new failure"}}}}) + "\n")
+                    wf.flush()
+                    return
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-mock-" + pane_id}}}}) + "\n")
+                wf.flush()
+            elif method == "session/prompt":
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}}) + "\n")
+                wf.flush()
+            elif method == "session/close":
+                wf.write(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}) + "\n")
+                wf.flush()
+                return
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if child is not None:
+            try:
+                child.terminate()
+                child.wait(timeout=2.0)
+            except Exception:
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        sys.exit(1)
+    if args[0] == "__bridge__":
+        run_bridge(args[1], args[2], args[3], args[4])
+        return
+    if args[0] == "session" and len(args) >= 2 and args[1] == "list":
+        print(json.dumps({{"sessions": [{{"name": "dev", "socket_path": SOCK, "running": True, "pid": 4242}}]}}))
+        return
+    if args[0] == "agent" and len(args) >= 2 and args[1] == "list":
+        print((STATE / "agents.json").read_text())
+        return
+    if args[0] == "agent" and len(args) >= 3 and args[1] == "get":
+        pane_id = args[2]
+        agents = json.loads((STATE / "agents.json").read_text()).get("result", {{}}).get("agents", [])
+        for a in agents:
+            if a.get("pane_id") == pane_id:
+                print(json.dumps({{"result": {{"agent": a}}}}))
+                return
+        print(json.dumps({{"result": {{}}}}))
+        return
+    if args[0] == "agent" and len(args) >= 2 and args[1] == "prompt":
+        with (STATE / "agent_prompt.log").open("a") as f:
+            f.write(json.dumps(args[2:]) + "\n")
+        print(json.dumps({{"result": {{"agent_status": "working"}}}}))
+        return
+    if args[0] == "pane" and len(args) >= 4 and args[1] == "run":
+        pane_id = args[2]
+        cmd_str = args[3]
+        with (STATE / "pane_run.log").open("a") as f:
+            f.write(pane_id + "\n")
+        parts = shlex.split(cmd_str)
+        attach_sock = ""
+        token_file = ""
+        i = 0
+        while i < len(parts):
+            if parts[i] == "--attach-socket" and i + 1 < len(parts):
+                attach_sock = parts[i + 1]
+                i += 2
+            elif parts[i] == "--token-file" and i + 1 < len(parts):
+                token_file = parts[i + 1]
+                i += 2
+            else:
+                i += 1
+        mode = (STATE / "mode.txt").read_text().strip()
+        if mode == "attach_timeout":
+            return
+        subprocess.Popen(
+            [sys.executable, __file__, "__bridge__", pane_id, attach_sock, token_file, mode],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    if args[0] == "pane" and len(args) >= 4 and args[1] == "process-info" and args[2] == "--pane":
+        pane_id = args[3]
+        pane_file = STATE / "panes" / (safe_pane(pane_id) + ".json")
+        if not pane_file.exists():
+            sys.exit(1)
+        info = json.loads(pane_file.read_text())
+        print(json.dumps({{"foreground_processes": [{{"name": "patmat-rs", "pid": info["wrapper_pid"]}}, {{"name": "dsh", "pid": info["dsh_pid"]}}]}}))
+        return
+    print(json.dumps({{"result": {{"ok": True}}}}))
+
+if __name__ == "__main__":
+    main()
+"#,
+                mock_state = mock_state.to_string_lossy(),
+                sock_str = sock_path.to_string_lossy(),
+                dsh_str = dsh_bin.to_string_lossy(),
+            );
+            fs::write(&herdr_bin, herdr_script).unwrap();
+            fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            MockHerdrDshHarness {
+                tmp,
+                state_dir,
+                runtime_dir,
+                ws_root,
+                work_dir,
+                mock_state,
+                herdr_bin,
+                hc_bin,
+                dsh_bin,
+                sock_path,
+                sock_gen,
+            }
+        }
+
+        pub(crate) fn set_mode(&self, mode: &str) {
+            fs::write(self.mock_state.join("mode.txt"), mode).unwrap();
+        }
+
+        pub(crate) fn pane_run_count(&self) -> usize {
+            fs::read_to_string(self.mock_state.join("pane_run.log"))
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        pub(crate) fn hc_invocation_count(&self) -> usize {
+            fs::read_to_string(self.mock_state.join("hc_invocations.log"))
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        pub(crate) fn build_daemon_state(&self, daemon_id: &str) -> DaemonState {
+            let now = now_utc_ms();
+            let store = Store::open(&self.state_dir, now).unwrap();
+            let paths = RuntimePaths {
+                daemon_lock: self.state_dir.join("daemon.lock"),
+                spawn_lock: self.state_dir.join("spawn.lock"),
+                log_dir: self.state_dir.join("logs"),
+                backups_dir: self.state_dir.join("backups"),
+                credentials_dir: self.state_dir.join("credentials"),
+                socket_path: self.runtime_dir.join("d.sock"),
+                state_dir: self.state_dir.clone(),
+                runtime_dir: self.runtime_dir.clone(),
+                test_mode: true,
+                uid: unsafe { libc::geteuid() },
+            };
+            let exec_env = HostExecEnv {
+                path: "/usr/bin:/bin".into(),
+                home: Some(
+                    self.tmp
+                        .path()
+                        .join("real_home")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                mock_state: Some(self.mock_state.to_string_lossy().into_owned()),
+                herdr_bin: Some(self.herdr_bin.clone()),
+                hc_bin: Some(self.hc_bin.clone()),
+            };
+            DaemonState::new(daemon_id.into(), now, paths, store, exec_env)
+        }
+
+        pub(crate) fn herdr_launch_request(
+            &self,
+            run_id: Option<String>,
+            auth_token: Option<String>,
+            pane_id: &str,
+            full_name: &str,
+        ) -> DshLaunchRequest {
+            let dsh_home = self.ws_root.join(format!("dsh_home_{full_name}"));
+            let iso_home = self.ws_root.join(format!("iso_home_{full_name}"));
+            for d in [&dsh_home, &iso_home] {
+                fs::create_dir_all(d).unwrap();
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            DshLaunchRequest {
+                run_id,
+                auth_token,
+                host: HostKind::Herdr,
+                session_name: "dev".into(),
+                endpoint: self.sock_path.to_string_lossy().into_owned(),
+                host_generation: self.sock_gen.clone(),
+                pane_id: Some(pane_id.into()),
+                full_name: full_name.into(),
+                short_label: Some(full_name.into()),
+                cwd: self.work_dir.to_string_lossy().into_owned(),
+                dsh_home: dsh_home.to_string_lossy().into_owned(),
+                isolated_home: Some(iso_home.to_string_lossy().into_owned()),
+                patmat_bin: Some(self.dsh_bin.to_string_lossy().into_owned()),
+                deepseek_api_key: None,
+                use_existing_auth: false,
+                require_account_model: false,
+                existing_auth_source_override: None,
+                dsh_bin_override: Some(self.dsh_bin.to_string_lossy().into_owned()),
+                hc_session: None,
+                hc_core_id: None,
+                hc_xdg_runtime_dir: None,
+                hc_xdg_state_home: None,
+                hc_xdg_config_home: None,
+            }
+        }
+    }
+
+    #[test]
+    fn s4_known_dsh_capacity_default_concurrent_launch_and_invariant() {
+        use std::sync::Barrier;
+
+        // 1. Default cap is 4096 and fresh registry starts at 0 known + 0 pending.
+        let default_reg = SelftestRunRegistry::default();
+        assert_eq!(MAX_KNOWN_DSH_INSTANCES, 4096);
+        assert_eq!(
+            default_reg.known_dsh_instances_cap(),
+            MAX_KNOWN_DSH_INSTANCES
+        );
+        assert_eq!(default_reg.known_dsh_instance_count(), 0);
+        assert_eq!(default_reg.pending_dsh_reservations(), 0);
+
+        // 2. Registry-level concurrent race with cap = 1 across 8 threads -> exact 1 winner.
+        let reg_mutex = Arc::new(Mutex::new(
+            SelftestRunRegistry::with_known_dsh_instances_cap(1),
+        ));
+        let race_barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let rm = Arc::clone(&reg_mutex);
+            let bar = Arc::clone(&race_barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                match KnownDshInstanceReservation::acquire(&rm, HostKind::Herdr) {
+                    Ok(res) => {
+                        {
+                            let g = rm.lock().unwrap();
+                            assert!(
+                                g.known_dsh_instance_count() + g.pending_dsh_reservations()
+                                    <= g.known_dsh_instances_cap(),
+                                "invariant breached while holding reservation"
+                            );
+                            assert_eq!(g.pending_dsh_reservations(), 1);
+                        }
+                        let inc = DshHostBinding::make_incarnation(1, "acp-race", 100, 100);
+                        let binding = DshHostBinding {
+                            host: HostKind::Herdr,
+                            session_name: "dev".into(),
+                            workspace_session_id: "ws_1".into(),
+                            endpoint: "/tmp/race.sock".into(),
+                            host_generation: "sock:1:1".into(),
+                            pane_id: format!("w1:p{idx}"),
+                            instance_id: format!("i_race_{idx}"),
+                            acp_session_id: "acp-race".into(),
+                            wrapper_pid: 100,
+                            wrapper_start_us: 100,
+                            dsh_pid: 101,
+                            dsh_start_us: 101,
+                            full_name: format!("dsh-{idx}"),
+                            short_label: None,
+                            role: None,
+                            doing: None,
+                            cwd: "/tmp".into(),
+                            executable: "/usr/local/bin/dsh".into(),
+                            profile: "acp".into(),
+                            transport_gen: 1,
+                            incarnation: inc,
+                        };
+                        res.commit_bound_instance(None, &binding, None);
+                        Ok(binding.instance_id)
+                    }
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        let mut wins = Vec::new();
+        let mut rejects = Vec::new();
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(id) => wins.push(id),
+                Err(e) => rejects.push(e),
+            }
+        }
+        assert_eq!(wins.len(), 1, "cap=1 race must produce exact 1 winner");
+        assert_eq!(rejects.len(), 7);
+        for err in &rejects {
+            assert_eq!(err.code, ErrorCode::Busy);
+            assert!(err.message.to_ascii_lowercase().contains("restart"));
+            assert!(
+                err.next_step
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("restart")
+            );
+        }
+        {
+            let g = reg_mutex.lock().unwrap();
+            assert_eq!(g.known_dsh_instance_count(), 1);
+            assert_eq!(g.pending_dsh_reservations(), 0);
+            assert!(g.is_known_dsh_instance(&wins[0]));
+        }
+
+        // 2b. Cap=0 rejects immediately without underflow; already-known IDs are never double-counted.
+        let zero_reg = Mutex::new(SelftestRunRegistry::with_known_dsh_instances_cap(0));
+        assert_eq!(
+            KnownDshInstanceReservation::acquire(&zero_reg, HostKind::Hc)
+                .err()
+                .expect("cap=0 must reject")
+                .code,
+            ErrorCode::Busy
+        );
+        let dedup_reg = Mutex::new(SelftestRunRegistry::with_known_dsh_instances_cap(2));
+        let make_simple_binding = |id: &str| DshHostBinding {
+            host: HostKind::Herdr,
+            session_name: "dev".into(),
+            workspace_session_id: "ws_1".into(),
+            endpoint: "/tmp/dedup.sock".into(),
+            host_generation: "sock:1:1".into(),
+            pane_id: "w1:p1".into(),
+            instance_id: id.into(),
+            acp_session_id: "acp-dedup".into(),
+            wrapper_pid: 100,
+            wrapper_start_us: 100,
+            dsh_pid: 101,
+            dsh_start_us: 101,
+            full_name: "dsh-dedup".into(),
+            short_label: None,
+            role: None,
+            doing: None,
+            cwd: "/tmp".into(),
+            executable: "/usr/local/bin/dsh".into(),
+            profile: "acp".into(),
+            transport_gen: 1,
+            incarnation: DshHostBinding::make_incarnation(1, "acp-dedup", 101, 101),
+        };
+        KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+            .unwrap()
+            .commit_bound_instance(None, &make_simple_binding("i_dedup_1"), None);
+        KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+            .unwrap()
+            .commit_bound_instance(None, &make_simple_binding("i_dedup_1"), None);
+        {
+            let g = dedup_reg.lock().unwrap();
+            assert_eq!(
+                g.known_dsh_instance_count(),
+                1,
+                "existing known dsh ID must not be double-counted"
+            );
+            assert_eq!(g.pending_dsh_reservations(), 0);
+        }
+        // Remaining 1 slot is still available because `i_dedup_1` was only counted once.
+        KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+            .unwrap()
+            .commit_bound_instance(None, &make_simple_binding("i_dedup_2"), None);
+        assert_eq!(
+            KnownDshInstanceReservation::acquire(&dedup_reg, HostKind::Herdr)
+                .err()
+                .expect("cap=2 must now be full")
+                .code,
+            ErrorCode::Busy
+        );
+
+        // 3. Real concurrent `DshManager::launch_and_bind` with cap = 1 -> exact 1 success,
+        //    1 clean rejection, and exact 1 host `pane run` (zero bridge/terminal started for loser).
+        let harness = MockHerdrDshHarness::new();
+        harness.set_mode("delay_handshake");
+        let state = Arc::new(harness.build_daemon_state("d_s4_concurrent"));
+        state.dsh.set_known_dsh_instances_cap_for_test(1);
+
+        let req_a = harness.herdr_launch_request(None, None, "w1:p1", "dsh-a");
+        let req_b = harness.herdr_launch_request(None, None, "w1:p2", "dsh-b");
+
+        let bar = Arc::new(Barrier::new(2));
+        let st_a = Arc::clone(&state);
+        let bar_a = Arc::clone(&bar);
+        let ta = thread::spawn(move || {
+            bar_a.wait();
+            st_a.dsh.launch_and_bind(&st_a, req_a)
+        });
+        let st_b = Arc::clone(&state);
+        let bar_b = Arc::clone(&bar);
+        let tb = thread::spawn(move || {
+            bar_b.wait();
+            st_b.dsh.launch_and_bind(&st_b, req_b)
+        });
+
+        let res_a = ta.join().unwrap();
+        let res_b = tb.join().unwrap();
+
+        let (winner, loser) = match (res_a, res_b) {
+            (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+            (Ok(a), Ok(b)) => panic!("cap=1 MUST NOT allow two launches to succeed: {a:?}, {b:?}"),
+            (Err(a), Err(b)) => {
+                panic!("cap=1 MUST allow exactly one launch to succeed: {a:?}, {b:?}")
+            }
+        };
+
+        assert_eq!(loser.code, ErrorCode::Busy);
+        assert!(
+            loser.message.to_ascii_lowercase().contains("restart")
+                && loser.message.to_ascii_lowercase().contains("blocklist"),
+            "rejection error must advise restarting daemon to release historical dsh blocklist: {loser:?}"
+        );
+        assert!(
+            loser
+                .next_step
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("patmat daemon restart"),
+            "next_step must provide actionable restart guidance: {loser:?}"
+        );
+        assert_eq!(
+            harness.pane_run_count(),
+            1,
+            "rejected concurrent launch MUST start zero new bridge/terminal/ACP bindings"
+        );
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert!(state.dsh.is_known_dsh_instance(&winner.instance_id));
+
+        // 4. Subsequent sequential launch while full also fails cleanly with ZERO host calls.
+        let req_c = harness.herdr_launch_request(None, None, "w1:p3", "dsh-c");
+        let err_c = state.dsh.launch_and_bind(&state, req_c).unwrap_err();
+        assert_eq!(err_c.code, ErrorCode::Busy);
+        assert_eq!(harness.pane_run_count(), 1);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        state.dsh.shutdown_all(&state);
+    }
+
+    #[test]
+    fn s4_mid_launch_failures_attach_initialize_publish_release_reservation_completely() {
+        let harness = MockHerdrDshHarness::new();
+        let state = harness.build_daemon_state("d_s4_mid_fail");
+        state.dsh.set_known_dsh_instances_cap_for_test(1);
+
+        // 1. Mid-launch failure during attach/handshake releases reservation completely.
+        harness.set_mode("fail_attach");
+        let err_attach = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-attach"),
+            )
+            .unwrap_err();
+        assert_eq!(err_attach.code, ErrorCode::AuthDenied);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        // 2. Mid-launch failure during ACP `initialize` and `session/new` release reservation completely.
+        harness.set_mode("fail_initialize");
+        let err_init = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-init"),
+            )
+            .unwrap_err();
+        assert_ne!(err_init.code, ErrorCode::Busy);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        harness.set_mode("fail_session_new");
+        let err_snew = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-snew"),
+            )
+            .unwrap_err();
+        assert_ne!(err_snew.code, ErrorCode::Busy);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+        // 3. Mid-launch failure during SQLite publish inside `publish_bound_session_locked`
+        //    releases reservation completely (and MUST NOT deadlock with `state.store()`).
+        harness.set_mode("ok");
+        {
+            let store = state.store();
+            store
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER s4_fail_dsh_publish \
+                     BEFORE INSERT ON instances \
+                     BEGIN SELECT RAISE(ABORT, 's4_injected_publish_fail'); END;",
+                )
+                .unwrap();
+        }
+        let err_pub = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-pub"),
+            )
+            .unwrap_err();
+        assert_eq!(err_pub.code, ErrorCode::StoreFailure);
+        assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        {
+            let store = state.store();
+            store
+                .connection()
+                .execute_batch("DROP TRIGGER s4_fail_dsh_publish;")
+                .unwrap();
+        }
+
+        // 4. Under `test-support`, also verify injected `attach_timeout_ms` & `publish_binding` faults.
+        #[cfg(feature = "test-support")]
+        {
+            let fault_path = state.paths.state_dir.join("test_dsh_fault.json");
+            harness.set_mode("attach_timeout");
+            fs::write(&fault_path, r#"{"attach_timeout_ms": 80}"#).unwrap();
+            let err_to = state
+                .dsh
+                .launch_and_bind(
+                    &state,
+                    harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-timeout"),
+                )
+                .unwrap_err();
+            assert_eq!(err_to.code, ErrorCode::WaitTimeout);
+            assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+            assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+
+            harness.set_mode("ok");
+            fs::write(&fault_path, r#"{"fail_stage": "publish_binding"}"#).unwrap();
+            let err_pf = state
+                .dsh
+                .launch_and_bind(
+                    &state,
+                    harness.herdr_launch_request(None, None, "w1:p1", "dsh-fail-stage"),
+                )
+                .unwrap_err();
+            assert_eq!(err_pf.code, ErrorCode::InternalError);
+            assert_eq!(state.dsh.known_dsh_instance_count(), 0);
+            assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+            let _ = fs::remove_file(&fault_path);
+        }
+
+        // 5. Subsequent normal launch on the exact same `cap = 1` manager SUCCEEDS cleanly!
+        harness.set_mode("ok");
+        let summary = state
+            .dsh
+            .launch_and_bind(
+                &state,
+                harness.herdr_launch_request(None, None, "w1:p1", "dsh-recovered"),
+            )
+            .unwrap();
+        assert_eq!(state.dsh.known_dsh_instance_count(), 1);
+        assert_eq!(state.dsh.pending_dsh_reservations(), 0);
+        assert!(state.dsh.is_known_dsh_instance(&summary.instance_id));
+
+        state.dsh.shutdown_all(&state);
     }
 }
