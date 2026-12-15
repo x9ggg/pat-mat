@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::{CancelToken, CancellableCall, DaemonClient};
 use crate::daemon::dsh::acp::{AcpStateTransition, AcpTranscriptSnapshot};
+use crate::daemon::dsh::auth::OwnedRunResource;
 use crate::daemon::dsh::lifecycle::{
     DshCloseOutcome, DshDeliveryAudit, DshLaunchRequest, DshSessionSummary, HcCoreObservation,
     HcCoreProbeResult, HcTerminalProcessMatch, LaunchResourceState, SelftestOp,
@@ -2548,7 +2549,10 @@ fn run_combination(
         cleanup.closed_bindings += teardown.closed_bindings;
         cleanup.retained_bindings.extend(teardown.retained_bindings);
         cleanup.errors.extend(teardown.errors);
-        if let Err(e) = ws.remove(paths.uid) {
+        if !cleanup.retained.is_empty() || !cleanup.retained_bindings.is_empty() {
+            workspace_retained = Some(ws.root.to_string_lossy().into_owned());
+            let _ = write_private_json(&ws.manifest_path, &manifest);
+        } else if let Err(e) = ws.remove(paths.uid) {
             cleanup
                 .errors
                 .push(format!("failed to remove temp workspace: {e}"));
@@ -9045,7 +9049,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
         let sock_gen = socket_generation(&socket_str);
         self.core_id = Some(core_id.clone());
         self.socket_path = Some(socket_str.clone());
-        self.socket_generation = sock_gen.starts_with("sock:").then_some(sock_gen);
+        self.socket_generation = Some(sock_gen);
 
         manifest.push_and_save(
             manifest_path,
@@ -9114,7 +9118,8 @@ impl IsolatedHostEnv for HcSelftestEnv {
                 .get("pid")
                 .or_else(|| val.pointer("/process/pid"))
                 .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok());
+                .filter(|&v| v > 0 && v <= i32::MAX as u64)
+                .map(|v| v as u32);
             let process_start_us =
                 process_pid.and_then(|p| process_start_time_and_ppid(p as i32).map(|(st, _)| st));
             manifest.push_and_save(
@@ -9223,6 +9228,45 @@ impl IsolatedHostEnv for HcSelftestEnv {
     }
 
     fn cleanup(&mut self, manifest: &ResourceManifest, expected_run_id: &str) -> CleanupReport {
+        self.cleanup_inner(manifest, expected_run_id, false)
+    }
+}
+
+impl HcSelftestEnv {
+    fn cleanup_with_identity_refusals(
+        &mut self,
+        manifest: &ResourceManifest,
+        expected_run_id: &str,
+        identity_refused: &[(String, String)],
+    ) -> CleanupReport {
+        if identity_refused.is_empty() {
+            return self.cleanup_inner(manifest, expected_run_id, false);
+        }
+        // S2 + P5: Propagate daemon guard identity refusals so coordinator NEVER issues
+        // `hc kill`, `hc rm`, or `hc server stop` after daemon refused close!
+        // Always force-retain `hc_core` whenever `identity_refused` is non-empty, even if a
+        // refused `pane_id` lacks a matching `hc_terminal` entry in `manifest.resources`.
+        let mut guarded = manifest.clone();
+        for (pane_id, reason) in identity_refused {
+            if let Some(rec) = guarded
+                .resources
+                .iter_mut()
+                .find(|r| r.host == "hc" && r.kind == "hc_terminal" && r.id == *pane_id)
+            {
+                if rec.cleanup_refused.is_none() {
+                    rec.cleanup_refused = Some(reason.clone());
+                }
+            }
+        }
+        self.cleanup_inner(&guarded, expected_run_id, true)
+    }
+
+    fn cleanup_inner(
+        &mut self,
+        manifest: &ResourceManifest,
+        expected_run_id: &str,
+        force_retain_core: bool,
+    ) -> CleanupReport {
         let mut report = CleanupReport {
             created: manifest.resources.len(),
             removed: 0,
@@ -9472,7 +9516,7 @@ impl IsolatedHostEnv for HcSelftestEnv {
             if rec.kind != "hc_core" {
                 continue;
             }
-            if any_terminal_retained_or_refused {
+            if any_terminal_retained_or_refused || force_retain_core {
                 report.errors.push(format!(
                     "refused cleanup of hc_core {}: retained or refused terminal(s) still belong to this core; refusing hc server stop",
                     rec.id
@@ -10004,7 +10048,10 @@ fn run_dsh_combination(
                 cleanup.errors.push(err.clone());
             }
         }
-        if let Err(e) = ws.remove(paths.uid) {
+        if !cleanup.retained.is_empty() || !cleanup.retained_bindings.is_empty() {
+            workspace_retained = Some(ws.root.to_string_lossy().into_owned());
+            let _ = write_private_json(&ws.manifest_path, &manifest);
+        } else if let Err(e) = ws.remove(paths.uid) {
             cleanup
                 .errors
                 .push(format!("failed to remove temp workspace: {e}"));
@@ -10075,6 +10122,174 @@ impl CloseBindingError {
     fn into_message(self) -> String {
         match self {
             CloseBindingError::IdentityRefused(msg) | CloseBindingError::Other(msg) => msg,
+        }
+    }
+}
+
+/// Select the best verified `(pid, start_us)` pair from a daemon-tracked `OwnedRunResource`,
+/// preferring any pair with `start_us.is_some()` over an unverified `(Some(pid), None)` pair
+/// and never cross-pairing a PID with another process's start time.
+fn select_reconciled_process_identity(
+    terminal_pid: Option<u32>,
+    terminal_start_us: Option<u64>,
+    wrapper_pid: Option<u32>,
+    wrapper_start_us: Option<u64>,
+    dsh_pid: Option<u32>,
+    dsh_start_us: Option<u64>,
+) -> (Option<u32>, Option<u64>) {
+    if let (Some(tp), Some(ts)) = (terminal_pid, terminal_start_us) {
+        return (Some(tp), Some(ts));
+    }
+    if let (Some(wp), Some(ws)) = (wrapper_pid, wrapper_start_us) {
+        return (Some(wp), Some(ws));
+    }
+    if let (Some(dp), Some(ds)) = (dsh_pid, dsh_start_us) {
+        return (Some(dp), Some(ds));
+    }
+    if let Some(tp) = terminal_pid {
+        (Some(tp), None)
+    } else if let Some(wp) = wrapper_pid {
+        (Some(wp), None)
+    } else if let Some(dp) = dsh_pid {
+        (Some(dp), None)
+    } else {
+        (None, None)
+    }
+}
+
+/// Reconcile a `(pid, start_us)` pair onto an existing `ResourceRecord` without ever producing a
+/// mismatched `(pid_a, start_us_b)` tuple:
+/// - Preserves any already-verified `(Some(_), Some(_))` pair unchanged.
+/// - Upgrades an unverified record atomically when incoming carries a verified `(Some(p), Some(st))`.
+/// - Only fills `process_pid` from an unverified `(Some(p), None)` when both fields are `None`.
+fn merge_reconciled_process_identity(
+    existing: &mut ResourceRecord,
+    pid: Option<u32>,
+    start_us: Option<u64>,
+) -> bool {
+    if existing.process_pid.is_some() && existing.process_start_us.is_some() {
+        return false;
+    }
+    match (pid, start_us) {
+        (Some(p), Some(st)) => {
+            let changed = existing.process_pid != Some(p) || existing.process_start_us != Some(st);
+            existing.process_pid = Some(p);
+            existing.process_start_us = Some(st);
+            changed
+        }
+        (Some(p), None) => {
+            if existing.process_pid.is_none() && existing.process_start_us.is_none() {
+                existing.process_pid = Some(p);
+                true
+            } else {
+                false
+            }
+        }
+        (None, _) => false,
+    }
+}
+
+fn reconcile_owned_run_resources(
+    run_id: &str,
+    resources: Vec<OwnedRunResource>,
+    bound_panes: &mut Vec<BoundDshTracking>,
+    launch_failure_cleaned: &mut Vec<String>,
+    launch_cleanup_errors: &mut Vec<String>,
+    manifest: &mut ResourceManifest,
+    manifest_path: &Path,
+) {
+    for r in resources {
+        if r.state == LaunchResourceState::Bound {
+            if let Some(ref inst) = r.instance_id {
+                if !bound_panes
+                    .iter()
+                    .any(|x| x.endpoint == r.endpoint && x.pane_id == r.pane_id)
+                {
+                    bound_panes.push(BoundDshTracking {
+                        endpoint: r.endpoint.clone(),
+                        host_generation: r.host_generation.clone(),
+                        core_id: r.core_id.clone(),
+                        pane_id: r.pane_id.clone(),
+                        instance_id: inst.clone(),
+                    });
+                }
+            }
+        }
+        if r.host != HostKind::Hc || r.kind != "hc_terminal" {
+            continue;
+        }
+        let already_in_manifest = manifest
+            .resources
+            .iter()
+            .any(|m| m.host == "hc" && m.kind == "hc_terminal" && m.id == r.pane_id);
+        match r.state {
+            LaunchResourceState::CleanedOnLaunchFailure => {
+                if !already_in_manifest && !launch_failure_cleaned.iter().any(|p| p == &r.pane_id) {
+                    launch_failure_cleaned.push(r.pane_id);
+                }
+            }
+            LaunchResourceState::Launching
+            | LaunchResourceState::Bound
+            | LaunchResourceState::Closed
+            | LaunchResourceState::CleanupFailedRetained => {
+                let (pid, start_us) = select_reconciled_process_identity(
+                    r.terminal_pid,
+                    r.terminal_start_us,
+                    r.wrapper_pid,
+                    r.wrapper_start_us,
+                    r.dsh_pid,
+                    r.dsh_start_us,
+                );
+                let cleanup_refused = if r.state == LaunchResourceState::CleanupFailedRetained {
+                    Some(r.cleanup_error.clone().unwrap_or_else(|| {
+                        format!(
+                            "refused cleanup of hc_terminal {}: daemon mid-launch guard retained terminal",
+                            r.pane_id
+                        )
+                    }))
+                } else {
+                    None
+                };
+                if let Some(existing) = manifest
+                    .resources
+                    .iter_mut()
+                    .find(|m| m.host == "hc" && m.kind == "hc_terminal" && m.id == r.pane_id)
+                {
+                    let mut changed = merge_reconciled_process_identity(existing, pid, start_us);
+                    if existing.cleanup_refused.is_none() && cleanup_refused.is_some() {
+                        existing.cleanup_refused = cleanup_refused.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = write_private_json(manifest_path, manifest);
+                    }
+                } else {
+                    manifest.push_and_save(
+                        manifest_path,
+                        ResourceRecord {
+                            run_id: run_id.to_string(),
+                            kind: "hc_terminal".to_string(),
+                            host: "hc".to_string(),
+                            id: r.pane_id.clone(),
+                            endpoint: Some(r.endpoint.clone()),
+                            host_generation: valid_hc_core_id(r.core_id.as_deref())
+                                .map(str::to_string),
+                            instance_id: r.instance_id.clone(),
+                            process_pid: pid,
+                            process_start_us: start_us,
+                            cleanup_refused,
+                            created_at_ms: now_utc_ms(),
+                        },
+                    );
+                }
+                if r.state == LaunchResourceState::CleanupFailedRetained {
+                    if let Some(err) = r.cleanup_error {
+                        if !launch_cleanup_errors.contains(&err) {
+                            launch_cleanup_errors.push(err);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -10169,115 +10384,15 @@ impl DshSelftestEnv {
         let Ok(res) = self.run_auth.fetch_resources() else {
             return;
         };
-        for r in res.resources {
-            if r.state == LaunchResourceState::Bound {
-                if let Some(ref inst) = r.instance_id {
-                    if !self
-                        .bound_panes
-                        .iter()
-                        .any(|x| x.endpoint == r.endpoint && x.pane_id == r.pane_id)
-                    {
-                        self.bound_panes.push(BoundDshTracking {
-                            endpoint: r.endpoint.clone(),
-                            host_generation: r.host_generation.clone(),
-                            core_id: r.core_id.clone(),
-                            pane_id: r.pane_id.clone(),
-                            instance_id: inst.clone(),
-                        });
-                    }
-                }
-            }
-            if r.host != HostKind::Hc || r.kind != "hc_terminal" {
-                continue;
-            }
-            let already_in_manifest = manifest
-                .resources
-                .iter()
-                .any(|m| m.host == "hc" && m.kind == "hc_terminal" && m.id == r.pane_id);
-            match r.state {
-                LaunchResourceState::CleanedOnLaunchFailure => {
-                    if !already_in_manifest
-                        && !self.launch_failure_cleaned.iter().any(|p| p == &r.pane_id)
-                    {
-                        self.launch_failure_cleaned.push(r.pane_id);
-                    }
-                }
-                LaunchResourceState::Launching
-                | LaunchResourceState::Bound
-                | LaunchResourceState::Closed
-                | LaunchResourceState::CleanupFailedRetained => {
-                    let (pid, start_us) = if let Some(tp) = r.terminal_pid {
-                        let ts = r.terminal_start_us.or_else(|| {
-                            if r.wrapper_pid == Some(tp) {
-                                r.wrapper_start_us
-                            } else {
-                                None
-                            }
-                        });
-                        (Some(tp), ts)
-                    } else {
-                        (r.wrapper_pid, r.wrapper_start_us)
-                    };
-                    let cleanup_refused = if r.state == LaunchResourceState::CleanupFailedRetained {
-                        Some(r.cleanup_error.clone().unwrap_or_else(|| {
-                            format!(
-                                "refused cleanup of hc_terminal {}: daemon mid-launch guard retained terminal",
-                                r.pane_id
-                            )
-                        }))
-                    } else {
-                        None
-                    };
-                    if let Some(existing) = manifest
-                        .resources
-                        .iter_mut()
-                        .find(|m| m.host == "hc" && m.kind == "hc_terminal" && m.id == r.pane_id)
-                    {
-                        let mut changed = false;
-                        if existing.process_pid.is_none() && pid.is_some() {
-                            existing.process_pid = pid;
-                            changed = true;
-                        }
-                        if existing.process_start_us.is_none() && start_us.is_some() {
-                            existing.process_start_us = start_us;
-                            changed = true;
-                        }
-                        if existing.cleanup_refused.is_none() && cleanup_refused.is_some() {
-                            existing.cleanup_refused = cleanup_refused.clone();
-                            changed = true;
-                        }
-                        if changed {
-                            let _ = write_private_json(manifest_path, manifest);
-                        }
-                    } else {
-                        manifest.push_and_save(
-                            manifest_path,
-                            ResourceRecord {
-                                run_id: self.run_id.clone(),
-                                kind: "hc_terminal".to_string(),
-                                host: "hc".to_string(),
-                                id: r.pane_id.clone(),
-                                endpoint: Some(r.endpoint.clone()),
-                                host_generation: valid_hc_core_id(r.core_id.as_deref())
-                                    .map(str::to_string),
-                                instance_id: r.instance_id.clone(),
-                                process_pid: pid,
-                                process_start_us: start_us,
-                                cleanup_refused,
-                                created_at_ms: now_utc_ms(),
-                            },
-                        );
-                    }
-                    if r.state == LaunchResourceState::CleanupFailedRetained {
-                        if let Some(err) = r.cleanup_error {
-                            if !self.launch_cleanup_errors.contains(&err) {
-                                self.launch_cleanup_errors.push(err);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        reconcile_owned_run_resources(
+            &self.run_id,
+            res.resources,
+            &mut self.bound_panes,
+            &mut self.launch_failure_cleaned,
+            &mut self.launch_cleanup_errors,
+            manifest,
+            manifest_path,
+        );
     }
 
     /// Start the isolated host session/core and return `(session_name, endpoint, host_gen, precreated_panes)`.
@@ -10530,7 +10645,7 @@ impl DshSelftestEnv {
                 let host_gen = socket_generation(&socket_str);
                 hc.core_id = Some(core_id.clone());
                 hc.socket_path = Some(socket_str.clone());
-                hc.socket_generation = host_gen.starts_with("sock:").then(|| host_gen.clone());
+                hc.socket_generation = Some(host_gen.clone());
                 manifest.push_and_save(
                     manifest_path,
                     ResourceRecord {
@@ -10647,8 +10762,7 @@ impl DshSelftestEnv {
                         .and_then(|h| valid_hc_core_id(h.core_id.as_deref()))
                 })
                 .map(str::to_string);
-            let process_start_us =
-                process_start_time_and_ppid(summary.wrapper_pid as i32).map(|(st, _)| st);
+            let process_start_us = summary.wrapper_start_us;
             manifest.push_and_save(
                 manifest_path,
                 ResourceRecord {
@@ -11466,25 +11580,7 @@ impl IsolatedHostEnv for DshSelftestEnv {
         let mut report = if let Some(ref mut h) = self.herdr {
             h.cleanup(manifest, expected_run_id)
         } else if let Some(ref mut hc) = self.hc {
-            if closed.identity_refused.is_empty() {
-                hc.cleanup(manifest, expected_run_id)
-            } else {
-                // S2 + P5: Propagate daemon guard identity refusals so coordinator NEVER issues
-                // `hc kill`, `hc rm`, or `hc server stop` after daemon refused close!
-                let mut guarded = manifest.clone();
-                for (pane_id, reason) in &closed.identity_refused {
-                    if let Some(rec) = guarded
-                        .resources
-                        .iter_mut()
-                        .find(|r| r.host == "hc" && r.kind == "hc_terminal" && r.id == *pane_id)
-                    {
-                        if rec.cleanup_refused.is_none() {
-                            rec.cleanup_refused = Some(reason.clone());
-                        }
-                    }
-                }
-                hc.cleanup(&guarded, expected_run_id)
-            }
+            hc.cleanup_with_identity_refusals(manifest, expected_run_id, &closed.identity_refused)
         } else {
             CleanupReport::default()
         };
@@ -11709,11 +11805,12 @@ fn embedded_build_revision() -> String {
 }
 
 fn socket_generation(path: &str) -> String {
-    if let Ok(meta) = fs::metadata(path) {
-        format!("sock:{}:{}", meta.dev(), meta.ino())
-    } else {
-        format!("logical:{path}")
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() {
+            return format!("sock:{}:{}", meta.dev(), meta.ino());
+        }
     }
+    format!("logical:{path}")
 }
 
 fn write_private_json<T: Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
@@ -14306,6 +14403,9 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let hc_bin = tmp.path().join("mock-hc");
         let kill_rm_log = tmp.path().join("kill_rm.log");
+        let my_pid = std::process::id();
+        let (my_start_us, _) =
+            process_start_time_and_ppid(my_pid as i32).expect("current pid metadata");
         let script = format!(
             r#"#!/bin/sh
 case "$1 $2" in
@@ -14338,8 +14438,12 @@ case "$1" in
         echo '{{"address":"t_replaced","state":"live","pid":999999}}'
         exit 0
         ;;
+      t_missing_start_us)
+        echo '{{"address":"t_missing_start_us","state":"live","pid":{my_pid}}}'
+        exit 0
+        ;;
       *)
-        echo '{{"address":"unknown","state":"live","pid":12345}}'
+        echo '{{"address":"unknown","state":"live","pid":{my_pid}}}'
         exit 0
         ;;
     esac
@@ -14353,7 +14457,8 @@ esac
 echo '{{}}'
 exit 0
 "#,
-            log = kill_rm_log.display()
+            log = kill_rm_log.display(),
+            my_pid = my_pid,
         );
         fs::write(&hc_bin, script).unwrap();
         fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -14397,18 +14502,20 @@ exit 0
             run_auth: None,
         };
 
-        let mk = |id: &str, pid: Option<u32>, refused: Option<&str>| ResourceRecord {
-            run_id: run_id.to_string(),
-            kind: "hc_terminal".to_string(),
-            host: "hc".to_string(),
-            id: id.to_string(),
-            endpoint: Some("/tmp/mock.sock".to_string()),
-            host_generation: Some("core-iso-1".to_string()),
-            instance_id: None,
-            process_pid: pid,
-            process_start_us: None,
-            cleanup_refused: refused.map(str::to_string),
-            created_at_ms: 1,
+        let mk = |id: &str, pid: Option<u32>, start_us: Option<u64>, refused: Option<&str>| {
+            ResourceRecord {
+                run_id: run_id.to_string(),
+                kind: "hc_terminal".to_string(),
+                host: "hc".to_string(),
+                id: id.to_string(),
+                endpoint: Some("/tmp/mock.sock".to_string()),
+                host_generation: Some("core-iso-1".to_string()),
+                instance_id: None,
+                process_pid: pid,
+                process_start_us: start_us,
+                cleanup_refused: refused.map(str::to_string),
+                created_at_ms: 1,
+            }
         };
 
         let manifest = ResourceManifest {
@@ -14416,36 +14523,38 @@ exit 0
             resources: vec![
                 mk(
                     "t_guard_refused",
-                    Some(11111),
+                    Some(my_pid),
+                    Some(my_start_us),
                     Some("refused mid-launch cleanup: terminal process replaced"),
                 ),
-                mk("t_missing_pid", Some(22222), None),
-                mk("t_get_err", Some(33333), None),
-                mk("t_replaced", Some(44444), None),
-                mk("t_not_found", Some(55555), None),
+                mk("t_missing_pid", Some(my_pid), Some(my_start_us), None),
+                mk("t_get_err", Some(my_pid), Some(my_start_us), None),
+                mk("t_replaced", Some(my_pid), Some(my_start_us), None),
+                mk("t_missing_start_us", Some(my_pid), None, None),
+                mk("t_not_found", Some(my_pid), Some(my_start_us), None),
             ],
         };
 
         let report = env.cleanup(&manifest, run_id);
-        assert_eq!(report.created, 5);
+        assert_eq!(report.created, 6);
         assert_eq!(
             report.removed, 1,
             "only explicitly not_found terminal may count removed: {report:?}"
         );
         assert_eq!(
             report.retained.len(),
-            4,
-            "all 4 unverified/refused/replaced terminals must be retained: {report:?}"
+            5,
+            "all 5 unverified/refused/replaced/missing-start-us terminals must be retained: {report:?}"
         );
         assert_eq!(
             report.errors.len(),
-            4,
-            "all 4 retained terminals must record errors: {report:?}"
+            5,
+            "all 5 retained terminals must record errors: {report:?}"
         );
         assert_eq!(
             fs::read_to_string(&kill_rm_log).unwrap_or_default(),
             "",
-            "hc kill / hc rm MUST NEVER be invoked on refused, missing-pid, error, replaced, or not_found terminals"
+            "hc kill / hc rm MUST NEVER be invoked on refused, missing-pid, missing-start-us, error, replaced, or not_found terminals"
         );
     }
 
@@ -14607,6 +14716,10 @@ case "$1" in
         echo '{{"address":"t1","state":"live","pid":999999}}'
         exit 0
         ;;
+      get_finished)
+        echo '{{"address":"t1","state":"finished","pid":{pid}}}'
+        exit 0
+        ;;
       *)
         echo '{{"address":"t1","state":"live","pid":{pid}}}'
         exit 0
@@ -14728,6 +14841,14 @@ exit 0
         //    non-JSON `"socket not found"`, or daemon guard refused -> ZERO kill/rm/stop!
         for (label, mode, pid, start_us, refused) in [
             ("expected_pid_missing", "ok", None, None, None),
+            ("expected_start_us_missing", "ok", Some(my_pid), None, None),
+            (
+                "expected_start_us_missing_finished",
+                "get_finished",
+                Some(my_pid),
+                None,
+                None,
+            ),
             (
                 "observed_pid_missing",
                 "get_missing_pid",
@@ -14842,6 +14963,306 @@ exit 0
         assert!(
             verify_hc_cleanup_ownership(&core_rec, run_id, &HcCoreObservation::Unverified, None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn r2_reconcile_run_resources_prevents_cross_pid_corruption_and_keeps_verified_wrapper_start_us()
+     {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let manifest_path = tmp.path().join("resources.json");
+        let run_id = "st_r2_reconcile";
+
+        // 1. Existing record has unverified `(wrapper_pid=200, None)`; daemon reports
+        //    `terminal_pid=100, terminal_start_us=Some(1000)` and `wrapper_pid=200, wrapper_start_us=None`.
+        //    MUST atomically upgrade BOTH fields to `(100, Some(1000))` and NEVER produce `(200, Some(1000))`!
+        let mut manifest = ResourceManifest {
+            run_id: run_id.to_string(),
+            resources: vec![ResourceRecord {
+                run_id: run_id.to_string(),
+                kind: "hc_terminal".to_string(),
+                host: "hc".to_string(),
+                id: "t1".to_string(),
+                endpoint: Some("/tmp/c.sock".to_string()),
+                host_generation: Some("core-1".to_string()),
+                instance_id: None,
+                process_pid: Some(200),
+                process_start_us: None,
+                cleanup_refused: None,
+                created_at_ms: 1,
+            }],
+        };
+        let mut bound = Vec::new();
+        let mut cleaned = Vec::new();
+        let mut errs = Vec::new();
+        reconcile_owned_run_resources(
+            run_id,
+            vec![OwnedRunResource {
+                host: HostKind::Hc,
+                endpoint: "/tmp/c.sock".to_string(),
+                host_generation: "sock:1:1".to_string(),
+                core_id: Some("core-1".to_string()),
+                pane_id: "t1".to_string(),
+                kind: "hc_terminal".to_string(),
+                instance_id: Some("i_1".to_string()),
+                acp_session_id: None,
+                terminal_pid: Some(100),
+                terminal_start_us: Some(1000),
+                wrapper_pid: Some(200),
+                wrapper_start_us: None,
+                dsh_pid: None,
+                dsh_start_us: None,
+                state: LaunchResourceState::Bound,
+                cleanup_error: None,
+            }],
+            &mut bound,
+            &mut cleaned,
+            &mut errs,
+            &mut manifest,
+            &manifest_path,
+        );
+        assert_eq!(manifest.resources[0].process_pid, Some(100));
+        assert_eq!(manifest.resources[0].process_start_us, Some(1000));
+
+        // 2. When `terminal_start_us` is `None` but `(wrapper_pid, wrapper_start_us)` is verified,
+        //    reconcile MUST prefer `(wrapper_pid, wrapper_start_us)` instead of dropping `wrapper_start_us`!
+        reconcile_owned_run_resources(
+            run_id,
+            vec![OwnedRunResource {
+                host: HostKind::Hc,
+                endpoint: "/tmp/c.sock".to_string(),
+                host_generation: "sock:1:1".to_string(),
+                core_id: Some("core-1".to_string()),
+                pane_id: "t2".to_string(),
+                kind: "hc_terminal".to_string(),
+                instance_id: Some("i_2".to_string()),
+                acp_session_id: None,
+                terminal_pid: Some(300),
+                terminal_start_us: None,
+                wrapper_pid: Some(400),
+                wrapper_start_us: Some(4000),
+                dsh_pid: None,
+                dsh_start_us: None,
+                state: LaunchResourceState::Bound,
+                cleanup_error: None,
+            }],
+            &mut bound,
+            &mut cleaned,
+            &mut errs,
+            &mut manifest,
+            &manifest_path,
+        );
+        let t2 = manifest.resources.iter().find(|r| r.id == "t2").unwrap();
+        assert_eq!(t2.process_pid, Some(400));
+        assert_eq!(t2.process_start_us, Some(4000));
+
+        // 3. Existing record already holding a verified `(pid, start_us)` pair MUST stay unchanged
+        //    even if daemon reports a different verified `(terminal_pid, terminal_start_us)` pair.
+        reconcile_owned_run_resources(
+            run_id,
+            vec![OwnedRunResource {
+                host: HostKind::Hc,
+                endpoint: "/tmp/c.sock".to_string(),
+                host_generation: "sock:1:1".to_string(),
+                core_id: Some("core-1".to_string()),
+                pane_id: "t2".to_string(),
+                kind: "hc_terminal".to_string(),
+                instance_id: Some("i_2".to_string()),
+                acp_session_id: None,
+                terminal_pid: Some(300),
+                terminal_start_us: Some(3000),
+                wrapper_pid: Some(400),
+                wrapper_start_us: Some(4000),
+                dsh_pid: None,
+                dsh_start_us: None,
+                state: LaunchResourceState::Bound,
+                cleanup_error: None,
+            }],
+            &mut bound,
+            &mut cleaned,
+            &mut errs,
+            &mut manifest,
+            &manifest_path,
+        );
+        let t2_after = manifest.resources.iter().find(|r| r.id == "t2").unwrap();
+        assert_eq!(t2_after.process_pid, Some(400));
+        assert_eq!(t2_after.process_start_us, Some(4000));
+
+        // 4. Existing unverified record `(wrapper_pid=500, None)` updated with matching verified
+        //    `(wrapper_pid=500, Some(5000))` while `terminal_start_us` is `None`.
+        manifest.resources.push(ResourceRecord {
+            run_id: run_id.to_string(),
+            kind: "hc_terminal".to_string(),
+            host: "hc".to_string(),
+            id: "t3".to_string(),
+            endpoint: Some("/tmp/c.sock".to_string()),
+            host_generation: Some("core-1".to_string()),
+            instance_id: None,
+            process_pid: Some(500),
+            process_start_us: None,
+            cleanup_refused: None,
+            created_at_ms: 1,
+        });
+        reconcile_owned_run_resources(
+            run_id,
+            vec![OwnedRunResource {
+                host: HostKind::Hc,
+                endpoint: "/tmp/c.sock".to_string(),
+                host_generation: "sock:1:1".to_string(),
+                core_id: Some("core-1".to_string()),
+                pane_id: "t3".to_string(),
+                kind: "hc_terminal".to_string(),
+                instance_id: Some("i_3".to_string()),
+                acp_session_id: None,
+                terminal_pid: Some(600),
+                terminal_start_us: None,
+                wrapper_pid: Some(500),
+                wrapper_start_us: Some(5000),
+                dsh_pid: None,
+                dsh_start_us: None,
+                state: LaunchResourceState::Bound,
+                cleanup_error: None,
+            }],
+            &mut bound,
+            &mut cleaned,
+            &mut errs,
+            &mut manifest,
+            &manifest_path,
+        );
+        let t3 = manifest.resources.iter().find(|r| r.id == "t3").unwrap();
+        assert_eq!(t3.process_pid, Some(500));
+        assert_eq!(t3.process_start_us, Some(5000));
+        assert!(manifest_path.is_file());
+    }
+
+    #[test]
+    fn r2_socket_generation_uses_symlink_metadata_and_unmatched_identity_refused_retains_hc_core() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. `socket_generation` returns `"sock:..."` for real file, `"logical:..."` for symlink!
+        let real_sock = tmp.path().join("real.sock");
+        fs::write(&real_sock, b"s").unwrap();
+        let real_gen = socket_generation(&real_sock.to_string_lossy());
+        assert!(
+            real_gen.starts_with("sock:"),
+            "expected sock: generation for real socket, got {real_gen}"
+        );
+        let sym_sock = tmp.path().join("sym.sock");
+        std::os::unix::fs::symlink(&real_sock, &sym_sock).unwrap();
+        let sym_gen = socket_generation(&sym_sock.to_string_lossy());
+        assert!(
+            sym_gen.starts_with("logical:"),
+            "symlink MUST NOT yield sock: generation via symlink-following metadata: {sym_gen}"
+        );
+        assert!(
+            verify_socket_incarnation(&sym_sock.to_string_lossy(), Some(&sym_gen)).is_some(),
+            "non-sock generation on concrete endpoint MUST fail closed"
+        );
+
+        // 2. Unmatched `closed.identity_refused` pane_id (no matching `hc_terminal` in manifest)
+        //    MUST force-retain `hc_core` with ZERO `hc server stop` calls!
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let action_log = tmp.path().join("unmatched_refusal_actions.log");
+        let hc_bin = tmp.path().join("mock-hc-unmatched");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+  "server status")
+    echo '{{"core":{{"id":"core-iso-unmatched"}}}}'
+    exit 0
+    ;;
+  "server stop")
+    echo "server stop" >> "{log}"
+    echo '{{}}'
+    exit 0
+    ;;
+esac
+echo "$1 $2" >> "{log}"
+echo '{{}}'
+exit 0
+"#,
+            log = action_log.display()
+        );
+        fs::write(&hc_bin, script).unwrap();
+        fs::set_permissions(&hc_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run_id = "st_r2_unmatched_refusal";
+        let mut env = HcSelftestEnv {
+            run_id: run_id.to_string(),
+            session_name: "patmat-selftest-unm".to_string(),
+            hc_bin,
+            work_dir: tmp.path().to_path_buf(),
+            launch_cfg: SelftestLaunchConfig {
+                patmat_wrapper: tmp.path().join("patmat"),
+                work_dir: tmp.path().to_path_buf(),
+                claude_mcp_config: tmp.path().join("mcp.json"),
+                agy_settings_json: tmp.path().join("agy.json"),
+                grok_leader_socket: tmp.path().join("grok.sock"),
+                test_mode: true,
+            },
+            augmented_path: "/usr/bin:/bin".to_string(),
+            xdg_run: tmp.path().join("r"),
+            xdg_state: tmp.path().join("s"),
+            xdg_cfg: tmp.path().join("c"),
+            test_mode: true,
+            paths: RuntimePaths {
+                daemon_lock: state_dir.join("daemon.lock"),
+                spawn_lock: state_dir.join("spawn.lock"),
+                log_dir: state_dir.join("logs"),
+                backups_dir: state_dir.join("backups"),
+                credentials_dir: state_dir.join("credentials"),
+                socket_path: state_dir.join("patmat.sock"),
+                runtime_dir: state_dir.clone(),
+                state_dir,
+                uid: unsafe { libc::geteuid() },
+                test_mode: true,
+            },
+            socket_path: None,
+            socket_generation: None,
+            core_id: Some("core-iso-unmatched".to_string()),
+            run_auth: None,
+        };
+
+        // Manifest has ONLY `hc_core` (the refused `pane_id` `"t_missing_from_manifest"` is absent!).
+        let manifest = ResourceManifest {
+            run_id: run_id.to_string(),
+            resources: vec![ResourceRecord {
+                run_id: run_id.to_string(),
+                kind: "hc_core".to_string(),
+                host: "hc".to_string(),
+                id: "patmat-selftest-unm".to_string(),
+                endpoint: None,
+                host_generation: Some("core-iso-unmatched".to_string()),
+                instance_id: None,
+                process_pid: None,
+                process_start_us: None,
+                cleanup_refused: None,
+                created_at_ms: 1,
+            }],
+        };
+
+        let rep = env.cleanup_with_identity_refusals(
+            &manifest,
+            run_id,
+            &[(
+                "t_missing_from_manifest".to_string(),
+                "refused close on hc (t_missing_from_manifest): core generation changed"
+                    .to_string(),
+            )],
+        );
+        assert_eq!(rep.created, 1, "{rep:?}");
+        assert_eq!(rep.removed, 0, "{rep:?}");
+        assert_eq!(
+            rep.retained,
+            vec!["hc:hc_core:patmat-selftest-unm".to_string()],
+            "unmatched identity_refused MUST force-retain hc_core: {rep:?}"
+        );
+        assert!(!rep.errors.is_empty(), "{rep:?}");
+        assert_eq!(
+            fs::read_to_string(&action_log).unwrap_or_default(),
+            "",
+            "hc server stop MUST NOT be invoked when identity_refused is non-empty"
         );
     }
 }

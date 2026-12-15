@@ -734,6 +734,42 @@ pub fn validate_isolated_workspace_root(
     Ok(canon)
 }
 
+/// Verified canonical launch paths returned by [`SelftestRunRegistry::verify_launch_scope`] so
+/// `launch_and_bind` operates on the exact canonical paths validated against `workspace_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedLaunchPaths {
+    pub cwd: PathBuf,
+    pub dsh_home: PathBuf,
+    pub isolated_home: Option<PathBuf>,
+}
+
+/// Clean `.` / redundant separators, reject `..`, and normalize only macOS system symlink
+/// prefixes (`/tmp` -> `/private/tmp`, `/var` -> `/private/var`) so comparing against
+/// `fs::canonicalize()` detects any non-system symlink traversal along an existing path.
+pub(crate) fn normalize_system_prefix_path(path: &Path) -> Option<PathBuf> {
+    let mut cleaned = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::CurDir => continue,
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for (alias, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+            if let Ok(rest) = cleaned.strip_prefix(alias) {
+                return Some(if rest.as_os_str().is_empty() {
+                    PathBuf::from(real)
+                } else {
+                    Path::new(real).join(rest)
+                });
+            }
+        }
+    }
+    Some(cleaned)
+}
+
 /// Verify that `raw` is an absolute path strictly contained inside the run's verified isolated
 /// `workspace_root` (no `..` traversal, no symlink escape).
 pub fn verify_path_within_workspace(
@@ -789,6 +825,20 @@ pub fn verify_path_within_workspace(
                 )
                 .with_stage("auth")
             })?;
+            let expected = normalize_system_prefix_path(path).ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("{label} must not contain '..' path traversal"),
+                )
+                .with_stage("auth")
+            })?;
+            if canon != expected {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!("{label} must not traverse a symlink component"),
+                )
+                .with_stage("auth"));
+            }
             if !canon.starts_with(workspace_root) {
                 return Err(PatmatError::new(
                     ErrorCode::AuthDenied,
@@ -880,6 +930,20 @@ pub fn verify_path_within_workspace(
         )
         .with_stage("auth")
     })?;
+    let ancestor_expected = normalize_system_prefix_path(cur).ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("{label} must not contain '..' path traversal"),
+        )
+        .with_stage("auth")
+    })?;
+    if ancestor_canon != ancestor_expected {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("{label} must not traverse a symlink component"),
+        )
+        .with_stage("auth"));
+    }
     if !ancestor_canon.starts_with(workspace_root) {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -1201,7 +1265,7 @@ impl SelftestRunRegistry {
         isolated_home: Option<&str>,
         use_existing_auth: bool,
         now_ms: i64,
-    ) -> Result<(), PatmatError> {
+    ) -> Result<VerifiedLaunchPaths, PatmatError> {
         let Some(grant) = self.runs.get(run_id) else {
             return Err(PatmatError::new(
                 ErrorCode::AuthDenied,
@@ -1240,14 +1304,18 @@ impl SelftestRunRegistry {
             .with_host(host.as_str()));
         };
 
-        verify_path_within_workspace(ws_root, cwd, "dsh cwd", true)
+        let canon_cwd = verify_path_within_workspace(ws_root, cwd, "dsh cwd", true)
             .map_err(|e| e.with_host(host.as_str()))?;
-        verify_path_within_workspace(ws_root, dsh_home, "dsh_home", false)
+        let canon_dsh_home = verify_path_within_workspace(ws_root, dsh_home, "dsh_home", false)
             .map_err(|e| e.with_host(host.as_str()))?;
-        if let Some(ih) = isolated_home {
-            verify_path_within_workspace(ws_root, ih, "isolated_home", false)
-                .map_err(|e| e.with_host(host.as_str()))?;
-        }
+        let canon_isolated_home = if let Some(ih) = isolated_home {
+            Some(
+                verify_path_within_workspace(ws_root, ih, "isolated_home", false)
+                    .map_err(|e| e.with_host(host.as_str()))?,
+            )
+        } else {
+            None
+        };
 
         // Prevent launching on a pane already owned by a different active selftest run.
         if let Some(pane) = pane_id.filter(|s| !s.is_empty()) {
@@ -1280,7 +1348,11 @@ impl SelftestRunRegistry {
                 }
             }
         }
-        Ok(())
+        Ok(VerifiedLaunchPaths {
+            cwd: canon_cwd,
+            dsh_home: canon_dsh_home,
+            isolated_home: canon_isolated_home,
+        })
     }
 
     /// Register a host pane/resource created by the coordinator for this run (e.g. isolated herdr

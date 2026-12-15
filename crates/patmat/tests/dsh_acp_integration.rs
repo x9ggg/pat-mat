@@ -1501,25 +1501,30 @@ fn mf01_selftest_provenance_enforced_mf17_busy_reply_waits_and_mf21_isolated_hom
         assert!(r.get("error").is_none(), "launch {name} failed: {r}");
     }
 
-    // 1. MF-21: Confirm `dsh --profile acp` inherited the isolated HOME, NOT `sb.home`!
+    // 1. MF-21: Confirm `dsh --profile acp` inherited the verified canonical isolated HOME, NOT `sb.home`!
+    let canon_iso_home_a = fs::canonicalize(&iso_home_a).unwrap();
+    let canon_iso_home_r = fs::canonicalize(&iso_home_r).unwrap();
+    let canon_sb_home = fs::canonicalize(&sb.home).unwrap();
     let homes = fs::read_to_string(&home_probe_log).unwrap_or_default();
     let home_lines: Vec<&str> = homes.lines().collect();
     assert!(
         home_lines
             .iter()
-            .any(|l| *l == iso_home_a.to_string_lossy()),
-        "expected dsh-a HOME to be {}, got {home_lines:?}",
-        iso_home_a.display()
+            .any(|l| *l == canon_iso_home_a.to_string_lossy()),
+        "expected dsh-a HOME to be canonical {}, got {home_lines:?}",
+        canon_iso_home_a.display()
     );
     assert!(
         home_lines
             .iter()
-            .any(|l| *l == iso_home_r.to_string_lossy()),
-        "expected dsh-r HOME to be {}, got {home_lines:?}",
-        iso_home_r.display()
+            .any(|l| *l == canon_iso_home_r.to_string_lossy()),
+        "expected dsh-r HOME to be canonical {}, got {home_lines:?}",
+        canon_iso_home_r.display()
     );
     assert!(
-        !home_lines.iter().any(|l| *l == sb.home.to_string_lossy()),
+        !home_lines
+            .iter()
+            .any(|l| *l == sb.home.to_string_lossy() || *l == canon_sb_home.to_string_lossy()),
         "dsh must NEVER inherit user HOME when isolated_home is set: {home_lines:?}"
     );
 
@@ -4360,6 +4365,10 @@ fn f10b_mid_launch_fault_injection_ipc_drop_close_failures_and_resource_accounti
     //    and NOT kill or evict the replacement!
     let ok_launch = launch_hc("f10b-replace", &bin_path());
     assert!(ok_launch.get("error").is_none(), "ok_launch: {ok_launch}");
+    assert!(
+        ok_launch["result"]["wrapper_start_us"].as_u64().is_some(),
+        "DshSessionSummary must carry verified wrapper_start_us: {ok_launch}"
+    );
     let launched_pane = ok_launch["result"]["pane_id"].as_str().unwrap().to_string();
     let launched_inst = ok_launch["result"]["instance_id"]
         .as_str()
@@ -5079,6 +5088,65 @@ process.stdout.write("{{}}\n");
         clean["removed"].as_u64().unwrap() + retained.len() as u64,
         "F10(b) accounting created == removed + retained must hold: {clean}"
     );
+    assert_and_clean_retained_hc_workspace(&rep["combinations"][0], "f10b_replaced");
+}
+
+fn assert_and_clean_retained_hc_workspace(combo: &Value, label: &str) {
+    let ws_str = combo["workspace_retained"].as_str().unwrap_or_else(|| {
+        panic!("{label}: cleanup with retained resources MUST preserve workspace: {combo}")
+    });
+    let retained_ws = PathBuf::from(ws_str);
+    assert!(
+        retained_ws.is_dir(),
+        "{label}: retained workspace must exist at {}",
+        retained_ws.display()
+    );
+    let manifest_path = retained_ws.join("resources.json");
+    assert!(
+        manifest_path.is_file(),
+        "{label}: retained workspace must preserve resources.json at {}",
+        manifest_path.display()
+    );
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let core_ep = manifest["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "hc_core")
+        .and_then(|r| r["endpoint"].as_str())
+        .unwrap_or_else(|| panic!("{label}: resources.json missing hc_core endpoint: {manifest}"));
+    let core_sock = PathBuf::from(core_ep);
+    assert!(
+        core_sock.exists(),
+        "{label}: retained hc_core socket must NOT be unlinked: {}",
+        core_sock.display()
+    );
+    if let Some(short_dir) = core_sock
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+    {
+        assert!(
+            short_dir.is_dir(),
+            "{label}: retained ws.hc_short_dir must exist at {}",
+            short_dir.display()
+        );
+        if short_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pmst-"))
+        {
+            let _ = fs::remove_dir_all(short_dir);
+        }
+    }
+    if retained_ws
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("patmat-selftest-"))
+    {
+        let _ = fs::remove_dir_all(&retained_ws);
+    }
 }
 
 /// S2 regression: `dsh_launch` MUST reject `0755`, `0777`, non-directory, valid symlink, and
@@ -5112,16 +5180,28 @@ fn s2_isolated_dir_permissions_and_non_symlink_validation_end_to_end() {
     let dangling_link = sb.dsh_home.join("dangling_symlink");
     std::os::unix::fs::symlink(sb.dsh_home.join("missing_target"), &dangling_link).unwrap();
 
+    let real_sub_parent = sb.dsh_home.join("real_sub_parent");
+    let existing_0700_sub = real_sub_parent.join("existing_0700_sub");
+    fs::create_dir_all(&existing_0700_sub).unwrap();
+    fs::set_permissions(&real_sub_parent, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&existing_0700_sub, Permissions::from_mode(0o700)).unwrap();
+    let sym_sub_parent = sb.dsh_home.join("sym_sub_parent");
+    std::os::unix::fs::symlink(&real_sub_parent, &sym_sub_parent).unwrap();
+    let via_sym_existing = sym_sub_parent.join("existing_0700_sub");
+    let via_sym_new = sym_sub_parent.join("existing_0700_sub").join("new_dir");
+
     let good_dsh_home = sb.dsh_home.join("valid_dsh_home");
     fs::create_dir(&good_dsh_home).unwrap();
     fs::set_permissions(&good_dsh_home, Permissions::from_mode(0o700)).unwrap();
 
-    let cases: [(&str, &std::path::Path, Option<u32>); 5] = [
+    let cases: [(&str, &std::path::Path, Option<u32>); 7] = [
         ("mode_0755", &dir_0755, Some(0o755)),
         ("mode_0777", &dir_0777, Some(0o777)),
         ("non_directory", &reg_file, None),
         ("valid_symlink", &valid_link, None),
         ("dangling_symlink", &dangling_link, None),
+        ("intermediate_symlink_existing", &via_sym_existing, None),
+        ("intermediate_symlink_new", &via_sym_new, None),
     ];
 
     for (label, bad_path, expected_unchanged_mode) in cases {
@@ -5147,6 +5227,12 @@ fn s2_isolated_dir_permissions_and_non_symlink_validation_end_to_end() {
             r_dsh.get("error").is_some(),
             "dsh_home={label} MUST be rejected: {r_dsh}"
         );
+        if label.starts_with("intermediate_symlink") {
+            assert_eq!(
+                r_dsh["error"]["data"]["code"], "auth_denied",
+                "dsh_home={label} MUST fail with auth_denied: {r_dsh}"
+            );
+        }
 
         // 2. Reject as `isolated_home`.
         let r_iso = sb.rpc(
@@ -5171,6 +5257,12 @@ fn s2_isolated_dir_permissions_and_non_symlink_validation_end_to_end() {
             r_iso.get("error").is_some(),
             "isolated_home={label} MUST be rejected: {r_iso}"
         );
+        if label.starts_with("intermediate_symlink") {
+            assert_eq!(
+                r_iso["error"]["data"]["code"], "auth_denied",
+                "isolated_home={label} MUST fail with auth_denied: {r_iso}"
+            );
+        }
 
         // Existing loose directory permissions MUST NOT be auto-chmodded.
         if let Some(orig_mode) = expected_unchanged_mode {
@@ -5182,7 +5274,11 @@ fn s2_isolated_dir_permissions_and_non_symlink_validation_end_to_end() {
         }
     }
 
-    // Confirm zero ACP bindings were created.
+    // Confirm zero ACP bindings were created and intermediate symlink never created `new_dir`.
+    assert!(
+        !existing_0700_sub.join("new_dir").exists(),
+        "intermediate symlink rejection must NEVER create new_dir beneath target"
+    );
     let list = sb.rpc("selftest", "selftest", json!({ "action": "dsh_list" }));
     assert_eq!(list["result"]["bindings"].as_array().unwrap().len(), 0);
 }
@@ -5558,6 +5654,10 @@ process.stdout.write("{{}}\n");
         }),
     );
     assert!(ok_launch.get("error").is_none(), "ok_launch: {ok_launch}");
+    assert!(
+        ok_launch["result"]["wrapper_start_us"].as_u64().is_some(),
+        "DshSessionSummary must carry verified wrapper_start_us: {ok_launch}"
+    );
     let sock_endpoint = ok_launch["result"]["endpoint"]
         .as_str()
         .unwrap()
@@ -5656,6 +5756,10 @@ process.stdout.write("{{}}\n");
     assert_eq!(rec_clean["removed"], 2);
     assert_eq!(rec_clean["retained"].as_array().unwrap().len(), 0);
     assert_eq!(rec_clean["errors"].as_array().unwrap().len(), 0);
+    assert!(
+        rec_rep["combinations"][0]["workspace_retained"].is_null(),
+        "clean teardown without retained resources must remove workspace: {rec_rep}"
+    );
 
     // 4. End-to-end `selftest` with persistent status faults (fail / bad_json / empty_id /
     //    unknown_id / timeout) AND core replaced with identical PID:
@@ -5746,6 +5850,7 @@ process.stdout.write("{{}}\n");
             "case={label}: hc_core must be retained (no server stop!): {clean}"
         );
         assert!(!errors.is_empty(), "case={label}: errors must be recorded");
+        assert_and_clean_retained_hc_workspace(combo, label);
 
         // Verify physical post-teardown process state:
         // - For live bound `dsh` cases (`run_mode == "ok"`): `run_end` (`revoke_selftest_run`) MUST
