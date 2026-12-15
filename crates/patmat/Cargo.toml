@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-test-support = []
+test-support = ["patmat-store/test-support"]
 
 [dependencies]
 getrandom.workspace = true

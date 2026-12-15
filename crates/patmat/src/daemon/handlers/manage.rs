@@ -874,26 +874,40 @@ pub fn handle_manage_pair(
     let cred_path = prepared.target_path().to_path_buf();
     #[cfg(feature = "test-support")]
     let inject_commit_fault = prepared.should_inject_commit_fault();
-    #[cfg(not(feature = "test-support"))]
-    let inject_commit_fault = false;
 
     // F7 Phase 2: Short SQLite transaction coordinated with atomic file rename publish.
     // Publish failure rolls back SQLite; commit failure restores the previous credential file.
     let prep_cell = RefCell::new(prepared);
     let (_client_rec, disconnected) = {
         let mut store = state.store();
-        if inject_commit_fault {
-            store.upsert_management_client_coordinated_with_commit_fault(
-                &parsed.args.client_id,
-                "desktop",
-                display_name,
-                &origin_json,
-                &cred_hash,
-                now,
-                || prep_cell.borrow_mut().publish(),
-                || prep_cell.borrow_mut().restore_previous(),
-            )
-        } else {
+        #[cfg(feature = "test-support")]
+        {
+            if inject_commit_fault {
+                store.upsert_management_client_coordinated_with_commit_fault(
+                    &parsed.args.client_id,
+                    "desktop",
+                    display_name,
+                    &origin_json,
+                    &cred_hash,
+                    now,
+                    || prep_cell.borrow_mut().publish(),
+                    || prep_cell.borrow_mut().restore_previous(),
+                )
+            } else {
+                store.upsert_management_client_coordinated(
+                    &parsed.args.client_id,
+                    "desktop",
+                    display_name,
+                    &origin_json,
+                    &cred_hash,
+                    now,
+                    || prep_cell.borrow_mut().publish(),
+                    || prep_cell.borrow_mut().restore_previous(),
+                )
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
             store.upsert_management_client_coordinated(
                 &parsed.args.client_id,
                 "desktop",
@@ -1040,33 +1054,40 @@ pub fn handle_manage_revoke(
         .map_err(|e| RpcError::application(&e))?;
     #[cfg(feature = "test-support")]
     let inject_commit_fault = removal.should_inject_commit_fault();
-    #[cfg(not(feature = "test-support"))]
-    let inject_commit_fault = false;
     let rem_cell = RefCell::new(removal);
 
     let now = now_utc_ms();
     let (revoked_at, disconnected_connections, credential_removed) = {
         let mut store = state.store();
-        if inject_commit_fault {
-            store
-                .revoke_management_client_coordinated_with_commit_fault(
+        #[cfg(feature = "test-support")]
+        {
+            if inject_commit_fault {
+                store.revoke_management_client_coordinated_with_commit_fault(
                     &parsed.args.client_id,
                     now,
                     || rem_cell.borrow_mut().stage_remove(),
                     || rem_cell.borrow_mut().restore(),
                 )
-                .map_err(|e| RpcError::application(&e))?
-        } else {
-            store
-                .revoke_management_client_coordinated(
+            } else {
+                store.revoke_management_client_coordinated(
                     &parsed.args.client_id,
                     now,
                     || rem_cell.borrow_mut().stage_remove(),
                     || rem_cell.borrow_mut().restore(),
                 )
-                .map_err(|e| RpcError::application(&e))?
+            }
         }
-    };
+        #[cfg(not(feature = "test-support"))]
+        {
+            store.revoke_management_client_coordinated(
+                &parsed.args.client_id,
+                now,
+                || rem_cell.borrow_mut().stage_remove(),
+                || rem_cell.borrow_mut().restore(),
+            )
+        }
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
     rem_cell.into_inner().finish_committed();
     drop(_client_guard);

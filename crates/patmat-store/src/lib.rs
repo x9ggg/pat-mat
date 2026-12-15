@@ -2703,12 +2703,14 @@ impl Store {
             now_ms,
             publish_file,
             restore_file,
+            #[cfg(any(test, feature = "test-support"))]
             false,
         )
     }
 
     /// Test-only fault-injection entry point that triggers a real SQLite deferred-FK `COMMIT`
     /// failure AFTER `publish_file` succeeds, exercising real WAL rollback + `restore_file` (F7).
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_management_client_coordinated_with_commit_fault(
@@ -2746,7 +2748,7 @@ impl Store {
         now_ms: i64,
         publish_file: impl FnOnce() -> Result<(), PatmatError>,
         restore_file: impl FnOnce(),
-        inject_commit_fault: bool,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
     ) -> Result<(ManagementClientRecord, usize), PatmatError> {
         let mut restore_file = Some(restore_file);
         let tx = self
@@ -2800,6 +2802,7 @@ impl Store {
         // fails, dropping `tx` rolls back the SQLite updates automatically.
         publish_file()?;
 
+        #[cfg(any(test, feature = "test-support"))]
         if inject_commit_fault {
             if let Err(e) = tx.execute_batch(
                 "PRAGMA defer_foreign_keys = ON;
@@ -2978,12 +2981,14 @@ impl Store {
             now_ms,
             stage_remove_file,
             restore_file,
+            #[cfg(any(test, feature = "test-support"))]
             false,
         )
     }
 
     /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
     /// during revocation after `stage_remove_file` succeeds (F7).
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn revoke_management_client_coordinated_with_commit_fault(
         &mut self,
@@ -3007,7 +3012,7 @@ impl Store {
         now_ms: i64,
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
-        inject_commit_fault: bool,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
     ) -> Result<(i64, usize, bool), PatmatError> {
         let mut restore_file = Some(restore_file);
         let tx = self
@@ -3062,6 +3067,7 @@ impl Store {
 
         let credential_removed = stage_remove_file()?;
 
+        #[cfg(any(test, feature = "test-support"))]
         if inject_commit_fault {
             if let Err(e) = tx.execute_batch(
                 "PRAGMA defer_foreign_keys = ON;
