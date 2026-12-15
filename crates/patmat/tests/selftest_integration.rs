@@ -461,6 +461,7 @@ case "${{1:-}}" in
       start)
         mkdir -p "$(dirname "$sock_file")"
         touch "$sock_file"
+        rm -f "$state/hc_cores/${{core_key}}_pids"
         printf '{{"result":{{"terminals":[]}}}}\n' >"$terms_file"
         echo 0 >"$state/hc_cores/${{core_key}}_seq"
         printf '{{"core":{{"id":"%s","name":"mock"}},"pid":9999,"version":"0.1.23-mock"}}\n' "$core_id"
@@ -492,6 +493,15 @@ case "${{1:-}}" in
         ;;
       stop)
         printf 'server stop %s\n' "$core_key" >>"$state/hc_cleanup_ops.log"
+        if [ -f "$state/hc_cores/${{core_key}}_pids" ]; then
+          while IFS= read -r tpid; do
+            if [ -n "$tpid" ]; then
+              kill -KILL "$tpid" 2>/dev/null || true
+              printf '%s\n' "$tpid" >>"$state/hc_reaped_pids.log"
+            fi
+          done <"$state/hc_cores/${{core_key}}_pids"
+          rm -f "$state/hc_cores/${{core_key}}_pids"
+        fi
         rm -f "$sock_file" "$terms_file" "$state/hc_cores/${{core_key}}_seq"
         printf '{{"stopped":true}}\n'
         ;;
@@ -514,7 +524,10 @@ case "${{1:-}}" in
     n=$((n + 1))
     echo "$n" >"$state/hc_cores/${{core_key}}_seq"
     addr="t${{n}}"
-    pid=$((40000 + n))
+    sleep 120 </dev/null >/dev/null 2>&1 &
+    pid=$!
+    printf '%s\n' "$pid" >>"$state/hc_term_pids.log"
+    printf '%s\n' "$pid" >>"$state/hc_cores/${{core_key}}_pids"
     tmp=$(mktemp)
     jq --arg a "$addr" --arg n "$name" --arg c "$cwd" --argjson p "$pid" \
       '.result.terminals += [{{"address":$a,"name":$n,"state":"live","reported":true,"turn":1,"pid":$p,"created_ms":1700000000000,"cwd":$c,"foreground":{{"name":"codex","pid":$p,"cwd":$c}},"status":{{"app":"codex","state":"idle"}},"labels":{{"patmat.name":$n}}}}]' \
@@ -550,6 +563,11 @@ case "${{1:-}}" in
   kill)
     addr=$2
     printf 'kill %s\n' "$addr" >>"$state/hc_cleanup_ops.log"
+    tpid=$(jq -r --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0].pid // empty' "$terms_file" 2>/dev/null || true)
+    if [ -n "$tpid" ]; then
+      kill -TERM "$tpid" 2>/dev/null || true
+      printf '%s\n' "$tpid" >>"$state/hc_reaped_pids.log"
+    fi
     tmp=$(mktemp)
     jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "finished" else . end)' "$terms_file" >"$tmp"
     mv "$tmp" "$terms_file"
@@ -681,11 +699,89 @@ esac
             thread::sleep(Duration::from_millis(40));
         }
     }
+    fn reap_mock_hc_pids(&self) {
+        let reaped: std::collections::HashSet<i32> =
+            fs::read_to_string(self.mock_state.join("hc_reaped_pids.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse::<i32>().ok())
+                .collect();
+        if let Ok(raw) = fs::read_to_string(self.mock_state.join("hc_term_pids.log")) {
+            for line in raw.lines() {
+                if let Ok(pid) = line.trim().parse::<i32>() {
+                    if pid > 0 && !reaped.contains(&pid) {
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for SelftestSandbox {
     fn drop(&mut self) {
         self.stop_daemon();
+        self.reap_mock_hc_pids();
+    }
+}
+
+fn assert_and_clean_retained_hc_workspace(combo: &Value, label: &str) {
+    let ws_str = combo["workspace_retained"].as_str().unwrap_or_else(|| {
+        panic!("{label}: cleanup with retained resources MUST preserve workspace: {combo}")
+    });
+    let retained_ws = PathBuf::from(ws_str);
+    assert!(
+        retained_ws.is_dir(),
+        "{label}: retained workspace must exist at {}",
+        retained_ws.display()
+    );
+    let manifest_path = retained_ws.join("resources.json");
+    assert!(
+        manifest_path.is_file(),
+        "{label}: retained workspace must preserve resources.json at {}",
+        manifest_path.display()
+    );
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let core_ep = manifest["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "hc_core")
+        .and_then(|r| r["endpoint"].as_str())
+        .unwrap_or_else(|| panic!("{label}: resources.json missing hc_core endpoint: {manifest}"));
+    let core_sock = PathBuf::from(core_ep);
+    assert!(
+        core_sock.exists(),
+        "{label}: retained hc_core socket must NOT be unlinked: {}",
+        core_sock.display()
+    );
+    if let Some(short_dir) = core_sock
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        assert!(
+            short_dir.is_dir(),
+            "{label}: retained ws.hc_short_dir must exist at {}",
+            short_dir.display()
+        );
+        if short_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("pmst-"))
+        {
+            let _ = fs::remove_dir_all(short_dir);
+        }
+    }
+    if retained_ws
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("patmat-selftest-"))
+    {
+        let _ = fs::remove_dir_all(&retained_ws);
     }
 }
 
@@ -1366,6 +1462,7 @@ fn issue_14_other_clis_transport_workspace_root_requery_and_cleanup_regressions(
     );
     assert!(!cj["cleanup"]["errors"].as_array().unwrap().is_empty());
     assert!(!cj["cleanup"]["retained"].as_array().unwrap().is_empty());
+    assert_and_clean_retained_hc_workspace(&cj["combinations"][0], "fail_hc_rm");
 }
 
 /// Regression tests for MF-21 (existing-auth gate + `--workspace-root` repo diff check) and
@@ -1493,6 +1590,7 @@ fn mf21_existing_auth_gate_repo_diff_and_mf22_forward_s3_and_unverified_cleanup_
     );
     assert_eq!(ucj["combinations"][0]["reason_code"], "cleanup_failed");
     assert!(!ucj["cleanup"]["errors"].as_array().unwrap().is_empty());
+    assert_and_clean_retained_hc_workspace(&ucj["combinations"][0], "skip_requery_and_fail_hc_rm");
 
     // 4. MF-21: `--workspace-root` inside a git repository MUST detect unexpected repo changes
     //    outside the run workspace, fail with `repo_modified`, and NEVER auto-clean the file!
@@ -2941,6 +3039,10 @@ fn s2_p5_non_dsh_hc_cleanup_retries_transient_status_and_fails_closed_on_unknown
     assert_eq!(ok_doc["cleanup"]["removed"], 4);
     assert!(ok_doc["cleanup"]["retained"].as_array().unwrap().is_empty());
     assert!(ok_doc["cleanup"]["errors"].as_array().unwrap().is_empty());
+    assert!(
+        ok_doc["combinations"][0]["workspace_retained"].is_null(),
+        "clean teardown without retained resources must remove workspace: {ok_doc}"
+    );
 
     // 2. Persistent status failure, `"unknown"` core ID, and replaced core ID -> ZERO kill/rm/stop!
     for mode in ["fail", "unknown", "replaced"] {
@@ -2982,5 +3084,6 @@ fn s2_p5_non_dsh_hc_cleanup_retries_transient_status_and_fails_closed_on_unknown
             !clean["errors"].as_array().unwrap().is_empty(),
             "mode={mode}: {clean}"
         );
+        assert_and_clean_retained_hc_workspace(&doc["combinations"][0], mode);
     }
 }

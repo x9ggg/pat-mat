@@ -45,6 +45,7 @@ use crate::daemon::dsh::acp::{
     AcpClient, AcpPromptDelivery, AcpSessionState, AcpTranscriptSnapshot, AcpTurnOutcome,
     select_deepseek_account_model_value, verify_selected_model_current_value,
 };
+use crate::daemon::dsh::auth;
 pub use crate::daemon::dsh::auth::{
     BoundInstanceGrant, DshDeliveryAudit, KnownDshInstanceReservation, LaunchResourceState,
     ObservedInstanceAudit, SelftestOp, SelftestRunBeginRequest, SelftestRunBeginResult,
@@ -330,6 +331,8 @@ pub struct DshSessionSummary {
     pub instance_id: String,
     pub acp_session_id: String,
     pub wrapper_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_start_us: Option<u64>,
     pub dsh_pid: u32,
     pub status: String,
     pub executable: String,
@@ -756,7 +759,7 @@ impl DshManager {
         &self,
         run_id: &str,
         req: &DshLaunchRequest,
-    ) -> Result<(), PatmatError> {
+    ) -> Result<auth::VerifiedLaunchPaths, PatmatError> {
         self.runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1944,6 +1947,7 @@ impl DshManager {
             instance_id: final_binding.instance_id.clone(),
             acp_session_id: final_binding.acp_session_id.clone(),
             wrapper_pid,
+            wrapper_start_us: Some(wrapper_start_us),
             dsh_pid,
             status: status_str,
             executable: final_binding.executable.clone(),
@@ -3342,15 +3346,25 @@ pub(crate) fn valid_hc_core_id(raw: Option<&str>) -> Option<&str> {
 }
 
 /// Verify a recorded `"sock:<dev>:<ino>"` endpoint generation against live filesystem metadata.
-/// Returns `Some(HcCoreProbeResult)` when the socket is missing, replaced, symlinked, or
-/// uninspectable; returns `None` when verified (or when no socket generation was recorded).
+/// Returns `Some(HcCoreProbeResult)` when a concrete socket endpoint has a non-`"sock:"`
+/// generation or when the socket is missing, replaced, symlinked, or uninspectable; returns
+/// `None` when verified (or when `endpoint` is empty/`"default"` or `expected_socket_gen` is
+/// `None`).
 pub(crate) fn verify_socket_incarnation(
     endpoint: &str,
     expected_socket_gen: Option<&str>,
 ) -> Option<HcCoreProbeResult> {
-    let expected_sock = expected_socket_gen.filter(|s| s.starts_with("sock:"))?;
     if endpoint.is_empty() || endpoint == "default" {
         return None;
+    }
+    let expected_sock = expected_socket_gen?;
+    if !expected_sock.starts_with("sock:") {
+        return Some(HcCoreProbeResult {
+            observation: HcCoreObservation::Unverified,
+            detail: Some(format!(
+                "unverified host socket generation for {endpoint} (expected sock:<dev>:<ino>, got {expected_sock:?})"
+            )),
+        });
     }
     match fs::symlink_metadata(endpoint) {
         Ok(meta) => {
@@ -3513,11 +3527,9 @@ pub(crate) fn verify_hc_terminal_process_identity(
                         }
                     }
                 } else {
-                    return if is_live {
-                        HcTerminalProcessMatch::MatchedAlive
-                    } else {
-                        HcTerminalProcessMatch::MatchedFinishedExited
-                    };
+                    unverified_err = Some(format!(
+                        "expected process start time missing for terminal pid {obs}"
+                    ));
                 }
             } else if patmat_host::process::is_process_descendant(obs as i32, exp_pid as i32)
                 || patmat_host::process::is_process_descendant(exp_pid as i32, obs as i32)
@@ -3540,7 +3552,9 @@ pub(crate) fn verify_hc_terminal_process_identity(
                         }
                     }
                 } else {
-                    return HcTerminalProcessMatch::MatchedAlive;
+                    unverified_err = Some(format!(
+                        "expected process start time missing for related pid {exp_pid}"
+                    ));
                 }
             }
         }
@@ -3836,21 +3850,92 @@ fn validate_private_non_symlink_dir_metadata(
     Ok(())
 }
 
+fn verify_no_ancestor_symlink(
+    existing: &Path,
+    requested: &Path,
+    label: &str,
+    host: HostKind,
+) -> Result<(), PatmatError> {
+    let expected = auth::normalize_system_prefix_path(existing).ok_or_else(|| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not contain '..' path traversal: {}",
+                requested.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+    let canon = fs::canonicalize(existing).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("cannot canonicalize {label} ({}): {e}", existing.display()),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str())
+    })?;
+    if canon != expected {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not be or traverse a symlink: {}",
+                requested.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    Ok(())
+}
+
 /// Create or verify a private (`0700`) non-symlink directory owned by `expected_uid`, rejecting
-/// any live or dangling symlink at the target or along non-existent ancestors, rejecting insecure
-/// permissions or wrong ownership without auto-`chmod`, and propagating all `DirBuilder::create`
-/// errors (F3 + S2).
+/// any live or dangling symlink at the target or along any ancestor (including existing
+/// intermediate symlink ancestors), rejecting insecure permissions or wrong ownership without
+/// auto-`chmod`, and propagating all `DirBuilder::create` errors (F3 + S2).
 pub(crate) fn ensure_private_non_symlink_dir(
     path: &Path,
     label: &str,
     host: HostKind,
     expected_uid: u32,
 ) -> Result<(), PatmatError> {
+    if !path.is_absolute() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{label} must be an absolute path: {}", path.display()),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+    if auth::normalize_system_prefix_path(path).is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "{label} must not contain '..' path traversal: {}",
+                path.display()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host(host.as_str()));
+    }
+
     let mut cur = path;
     loop {
         match fs::symlink_metadata(cur) {
             Ok(meta) => {
                 if cur == path {
+                    if meta.file_type().is_symlink() {
+                        return Err(PatmatError::new(
+                            ErrorCode::AuthDenied,
+                            format!(
+                                "{label} must not be or traverse a symlink: {}",
+                                path.display()
+                            ),
+                        )
+                        .with_stage("dsh")
+                        .with_host(host.as_str()));
+                    }
+                    verify_no_ancestor_symlink(cur, path, label, host)?;
                     return validate_private_non_symlink_dir_metadata(
                         path,
                         &meta,
@@ -3870,6 +3955,7 @@ pub(crate) fn ensure_private_non_symlink_dir(
                     .with_stage("dsh")
                     .with_host(host.as_str()));
                 }
+                verify_no_ancestor_symlink(cur, path, label, host)?;
                 if !meta.file_type().is_dir() {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
@@ -3930,6 +4016,7 @@ pub(crate) fn ensure_private_non_symlink_dir(
         .with_stage("dsh")
         .with_host(host.as_str())
     })?;
+    verify_no_ancestor_symlink(path, path, label, host)?;
     validate_private_non_symlink_dir_metadata(path, &post_meta, label, host, expected_uid)
 }
 
@@ -4246,7 +4333,7 @@ fn launch_bridge_in_hc_terminal(
     let terminal_pid = val
         .get("pid")
         .and_then(Value::as_u64)
-        .filter(|&p| p > 0 && p <= u32::MAX as u64)
+        .filter(|&p| p > 0 && p <= i32::MAX as u64)
         .map(|p| p as u32);
     Ok(HcLaunchedTerminal {
         pane_id,
@@ -6110,6 +6197,38 @@ records:
             ErrorCode::AuthDenied
         );
 
+        // 4b. Intermediate ancestor symlinks (`<dir>/sym/existing_0700_sub` and
+        //     `<dir>/sym/existing_0700_sub/new_dir`) MUST be rejected with `AuthDenied` and
+        //     must NEVER create directories through `sym`!
+        let real_parent = tmp.path().join("real_parent");
+        let existing_0700_sub = real_parent.join("existing_0700_sub");
+        fs::create_dir_all(&existing_0700_sub).unwrap();
+        fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&existing_0700_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_parent = tmp.path().join("sym_parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+
+        let via_sym_existing = sym_parent.join("existing_0700_sub");
+        assert_eq!(
+            ensure_private_non_symlink_dir(&via_sym_existing, "dsh_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied,
+            "existing 0700 dir behind intermediate symlink must be rejected"
+        );
+        let via_sym_new = sym_parent.join("existing_0700_sub").join("new_dir");
+        assert_eq!(
+            ensure_private_non_symlink_dir(&via_sym_new, "isolated_home", HostKind::Hc, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied,
+            "new dir beneath existing dir behind intermediate symlink must be rejected"
+        );
+        assert!(
+            !existing_0700_sub.join("new_dir").exists(),
+            "ensure_private_non_symlink_dir must NEVER create directories through an intermediate symlink"
+        );
+
         // 5. Newly created directory succeeds with 0700 mode.
         let created_dir = tmp.path().join("created").join("nested");
         ensure_private_non_symlink_dir(&created_dir, "dsh_home", HostKind::Hc, uid).unwrap();
@@ -6334,6 +6453,68 @@ records:
             ),
             HcTerminalProcessMatch::MatchedAlive
         );
+
+        // Missing expected start_us MUST fail closed (Refused) for live, finished, and descendant matches.
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[my_pid], &[(my_pid, None)], true),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("start time missing")
+        ));
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[my_pid], &[(my_pid, None)], false),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("start time missing")
+        ));
+        struct ChildReaper(std::process::Child);
+        impl Drop for ChildReaper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = ChildReaper(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep child"),
+        );
+        let child_pid = child.0.id();
+        assert!(matches!(
+            verify_hc_terminal_process_identity("t1", &[child_pid], &[(my_pid, None)], true),
+            HcTerminalProcessMatch::Refused(msg) if msg.contains("start time missing")
+        ));
+        assert_eq!(
+            verify_hc_terminal_process_identity(
+                "t1",
+                &[child_pid],
+                &[(child_pid, None), (my_pid, Some(my_start_us))],
+                true
+            ),
+            HcTerminalProcessMatch::MatchedAlive
+        );
+        drop(child);
+
+        // Concrete socket endpoints MUST fail closed when `expected_socket_gen` is non-`"sock:"`.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("concrete.sock");
+        fs::write(&sock, b"s").unwrap();
+        let sock_meta = fs::symlink_metadata(&sock).unwrap();
+        let valid_gen = format!("sock:{}:{}", sock_meta.dev(), sock_meta.ino());
+        let sock_str = sock.to_string_lossy().into_owned();
+        assert!(verify_socket_incarnation(&sock_str, Some(&valid_gen)).is_none());
+        for bad_gen in ["logical:/tmp/concrete.sock", "", "unknown", "gen-1"] {
+            let res = verify_socket_incarnation(&sock_str, Some(bad_gen))
+                .expect("non-sock generation on concrete endpoint MUST fail closed");
+            assert_eq!(
+                res.observation,
+                HcCoreObservation::Unverified,
+                "bad_gen={bad_gen:?}: {res:?}"
+            );
+        }
+        // Non-concrete endpoints (`""` or `"default"`) skip socket-file verification.
+        assert!(verify_socket_incarnation("", Some("logical:none")).is_none());
+        assert!(verify_socket_incarnation("default", Some("logical:default")).is_none());
     }
 
     pub(crate) struct MockHerdrDshHarness {

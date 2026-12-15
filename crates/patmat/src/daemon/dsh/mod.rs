@@ -785,11 +785,55 @@ pub fn handle_selftest_dsh_rpc(
                 )
                 .map_err(|e| RpcError::application(&e))?;
             // F3: Validate isolated workspace root, host scope, existing-auth permission, and
-            // cross-run pane exclusivity BEFORE entering mutation or launching any host command!
-            state
+            // cross-run pane exclusivity BEFORE entering mutation or launching any host command,
+            // and propagate the verified canonical paths onto `req` to eliminate check-to-use drift.
+            let verified_paths = state
                 .dsh
                 .verify_launch_scope_for_run(&authorized_run, &req)
                 .map_err(|e| RpcError::application(&e))?;
+            req.cwd = verified_paths
+                .cwd
+                .into_os_string()
+                .into_string()
+                .map_err(|_| {
+                    RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "verified dsh cwd is not valid UTF-8",
+                        )
+                        .with_stage("auth")
+                        .with_host(req.host.as_str()),
+                    )
+                })?;
+            req.dsh_home = verified_paths
+                .dsh_home
+                .into_os_string()
+                .into_string()
+                .map_err(|_| {
+                    RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "verified dsh_home is not valid UTF-8",
+                        )
+                        .with_stage("auth")
+                        .with_host(req.host.as_str()),
+                    )
+                })?;
+            req.isolated_home = verified_paths
+                .isolated_home
+                .map(|p| {
+                    p.into_os_string().into_string().map_err(|_| {
+                        RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "verified isolated_home is not valid UTF-8",
+                            )
+                            .with_stage("auth")
+                            .with_host(req.host.as_str()),
+                        )
+                    })
+                })
+                .transpose()?;
             req.run_id = Some(authorized_run);
             let _guard = state
                 .try_enter_mutation()
@@ -2919,5 +2963,145 @@ mod tests {
         assert_eq!(state_2.dsh.pending_dsh_reservations(), 0);
         assert!(state_2.dsh.is_known_dsh_instance(&relaunch.instance_id));
         state_2.dsh.shutdown_all(&state_2);
+    }
+
+    #[test]
+    fn r2_verify_launch_scope_returns_canonical_paths_and_rejects_intermediate_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let work = ws.join("work");
+        let real_dir = ws.join("real_dir");
+        let existing_0700_sub = real_dir.join("existing_0700_sub");
+        for d in [&ws, &work, &real_dir, &existing_0700_sub] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sym = ws.join("sym");
+        symlink(&real_dir, &sym).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+        // In-workspace intermediate symlink traversal MUST be rejected with AuthDenied.
+        let err_existing = auth::verify_path_within_workspace(
+            &canon_ws,
+            &sym.join("existing_0700_sub").to_string_lossy(),
+            "dsh_home",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_existing.code, ErrorCode::AuthDenied);
+        let err_new = auth::verify_path_within_workspace(
+            &canon_ws,
+            &sym.join("existing_0700_sub")
+                .join("new_dir")
+                .to_string_lossy(),
+            "isolated_home",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_new.code, ErrorCode::AuthDenied);
+
+        // `verify_launch_scope_for_run` MUST return canonical paths matching `canon_ws`.
+        let state_dir = tmp.path().join("state");
+        let runtime_dir = tmp.path().join("run");
+        let fake_home = tmp.path().join("real_home");
+        for d in [&state_dir, &runtime_dir, &fake_home] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let now = now_utc_ms();
+        let store = Store::open(&state_dir, now).unwrap();
+        let paths = RuntimePaths {
+            daemon_lock: state_dir.join("daemon.lock"),
+            spawn_lock: state_dir.join("spawn.lock"),
+            log_dir: state_dir.join("logs"),
+            backups_dir: state_dir.join("backups"),
+            credentials_dir: state_dir.join("credentials"),
+            socket_path: runtime_dir.join("d.sock"),
+            state_dir,
+            runtime_dir,
+            test_mode: false,
+            uid: unsafe { libc::geteuid() },
+        };
+        let exec_env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: Some(fake_home.to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let state = DaemonState::new("d_r2_canon".into(), now, paths, store, exec_env);
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+        let begin = handle_selftest_dsh_rpc(
+            &state,
+            ClientKind::Selftest,
+            peer,
+            -1,
+            json!({
+                "action": "run_begin",
+                "run_id": "st_r2_canon_paths",
+                "allowed_hosts": ["herdr"],
+                "allowed_ops": ["dsh_launch"],
+                "workspace_root": ws.to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let _token = begin["auth_token"].as_str().unwrap();
+
+        let req = lifecycle::DshLaunchRequest {
+            run_id: Some("st_r2_canon_paths".into()),
+            auth_token: None,
+            host: HostKind::Herdr,
+            session_name: "s".into(),
+            endpoint: "/tmp/s.sock".into(),
+            host_generation: "sock:1:1".into(),
+            hc_core_id: None,
+            pane_id: Some("w1:p1".into()),
+            full_name: "agent".into(),
+            short_label: None,
+            cwd: work.to_string_lossy().into_owned(),
+            dsh_home: ws
+                .join("dsh_home")
+                .join("agent")
+                .to_string_lossy()
+                .into_owned(),
+            isolated_home: Some(ws.join("home").join("agent").to_string_lossy().into_owned()),
+            patmat_bin: None,
+            deepseek_api_key: None,
+            use_existing_auth: false,
+            require_account_model: false,
+            existing_auth_source_override: None,
+            dsh_bin_override: None,
+            hc_session: None,
+            hc_xdg_runtime_dir: None,
+            hc_xdg_state_home: None,
+            hc_xdg_config_home: None,
+        };
+        let verified = state
+            .dsh
+            .verify_launch_scope_for_run("st_r2_canon_paths", &req)
+            .unwrap();
+        assert_eq!(verified.cwd, canon_ws.join("work"));
+        assert_eq!(verified.dsh_home, canon_ws.join("dsh_home").join("agent"));
+        assert_eq!(
+            verified.isolated_home,
+            Some(canon_ws.join("home").join("agent"))
+        );
+
+        let mut bad_req = req;
+        bad_req.dsh_home = sym.join("existing_0700_sub").to_string_lossy().into_owned();
+        assert_eq!(
+            state
+                .dsh
+                .verify_launch_scope_for_run("st_r2_canon_paths", &bad_req)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
     }
 }
