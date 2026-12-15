@@ -18,6 +18,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
@@ -39,6 +40,11 @@ const MAX_AUDIT_RECORDS_PER_RUN: usize = 256;
 const REVOKED_RUN_RETENTION_MS: i64 = 5 * 60 * 1000;
 /// Hard cap on retained revoked `SelftestRunGrant` tombstones in a long-lived daemon.
 const MAX_RETAINED_REVOKED_RUNS: usize = 32;
+/// Conservative hard cap on historical `dsh` instance IDs retained in memory for the lifetime
+/// of one daemon process (S4). Historical IDs are permanently retained until daemon exit (never
+/// evicted via LRU or TTL) so post-eviction pane-input blocking (F10a) remains exact without
+/// adding SQLite queries to the ordinary ask/reply/tell hot path.
+pub const MAX_KNOWN_DSH_INSTANCES: usize = 4096;
 
 /// Allowed operations that can be granted to a single authenticated selftest run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -290,18 +296,83 @@ struct SelftestRunGrant {
 
 /// In-memory daemon registry of authenticated selftest runs, per-run resource ownership, and
 /// per-run delivery audits. Never persisted across daemon restarts -> restart automatically
-/// invalidates every prior run authorization.
-#[derive(Default)]
+/// invalidates every prior run authorization and resets the bounded historical `dsh` blocklist.
 pub struct SelftestRunRegistry {
     runs: HashMap<String, SelftestRunGrant>,
     global_audit: DshDeliveryAudit,
     /// Tracks every `instance_id` ever bound as `dsh` so post-eviction pane-input attempts
-    /// against stale `dsh` instances are still recognized and audited.
+    /// against stale `dsh` instances are still recognized and audited. Permanently retained
+    /// until daemon exit (never evicted via LRU or TTL; S4).
     known_dsh_instances: HashSet<String>,
+    /// Hard cap on `known_dsh_instances.len() + pending_reservations` (S4).
+    known_dsh_instances_cap: usize,
+    /// In-flight `dsh` launches holding an atomic capacity reservation before binding publication.
+    pending_reservations: usize,
     /// Maps `instance_id -> run_id` so delivery audit records bind accurately to `run_id`.
     instance_to_run: HashMap<String, String>,
     /// Maps `BindingKey -> run_id` for active or recently launched `dsh` panes.
     binding_to_run: HashMap<BindingKey, String>,
+}
+
+impl Default for SelftestRunRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII atomic slot reservation for [`SelftestRunRegistry::known_dsh_instances`] (S4).
+///
+/// Acquired under the registry mutex BEFORE any daemon-initiated host launch operation (never
+/// holding the lock across host commands, attach, ACP handshake, or SQLite). Dropping an
+/// uncommitted reservation automatically releases the slot; [`Self::commit_bound_instance`]
+/// atomically converts the reservation into a permanent historical `dsh` instance ID while
+/// strictly maintaining `known_dsh_instances.len() + pending_reservations <= cap`.
+pub struct KnownDshInstanceReservation<'a> {
+    registry: &'a Mutex<SelftestRunRegistry>,
+    active: bool,
+}
+
+impl<'a> KnownDshInstanceReservation<'a> {
+    pub fn acquire(
+        registry: &'a Mutex<SelftestRunRegistry>,
+        host: HostKind,
+    ) -> Result<Self, PatmatError> {
+        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.try_reserve_known_dsh_slot(host)?;
+        drop(reg);
+        Ok(KnownDshInstanceReservation {
+            registry,
+            active: true,
+        })
+    }
+
+    /// Atomically convert this reserved slot into a permanent historical `dsh` instance ID and
+    /// (when `run_id` is `Some`) record run binding ownership.
+    pub fn commit_bound_instance(
+        mut self,
+        run_id: Option<&str>,
+        binding: &DshHostBinding,
+        core_id: Option<String>,
+    ) {
+        debug_assert!(self.active, "cannot commit an inactive reservation");
+        if !self.active {
+            return;
+        }
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.commit_reserved_bound_instance(run_id, binding, core_id);
+        self.active = false;
+    }
+}
+
+impl Drop for KnownDshInstanceReservation<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.release_known_dsh_slot();
+        self.active = false;
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -850,6 +921,82 @@ fn generate_auth_token() -> String {
 }
 
 impl SelftestRunRegistry {
+    pub fn new() -> Self {
+        Self::with_capacity_inner(MAX_KNOWN_DSH_INSTANCES)
+    }
+
+    fn with_capacity_inner(known_dsh_instances_cap: usize) -> Self {
+        SelftestRunRegistry {
+            runs: HashMap::new(),
+            global_audit: DshDeliveryAudit::default(),
+            known_dsh_instances: HashSet::new(),
+            known_dsh_instances_cap,
+            pending_reservations: 0,
+            instance_to_run: HashMap::new(),
+            binding_to_run: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_known_dsh_instances_cap(cap: usize) -> Self {
+        Self::with_capacity_inner(cap)
+    }
+
+    #[cfg(test)]
+    pub fn set_known_dsh_instances_cap_for_test(&mut self, cap: usize) {
+        assert!(
+            self.known_dsh_instances
+                .len()
+                .saturating_add(self.pending_reservations)
+                <= cap,
+            "cannot shrink known_dsh_instances_cap ({cap}) below current usage ({} known + {} pending)",
+            self.known_dsh_instances.len(),
+            self.pending_reservations
+        );
+        self.known_dsh_instances_cap = cap;
+    }
+
+    /// Atomically reserve one slot for an in-flight `dsh` launch under the registry mutex,
+    /// strictly enforcing `known_dsh_instances.len() + pending_reservations <= cap` (S4).
+    fn try_reserve_known_dsh_slot(&mut self, host: HostKind) -> Result<(), PatmatError> {
+        let occupied = self
+            .known_dsh_instances
+            .len()
+            .saturating_add(self.pending_reservations);
+        if occupied >= self.known_dsh_instances_cap {
+            return Err(PatmatError::new(
+                ErrorCode::Busy,
+                format!(
+                    "historical dsh instance blocklist capacity exhausted ({} historical + {} pending >= cap {}); restart the patmat daemon to release the historical dsh blocklist before launching new dsh bindings",
+                    self.known_dsh_instances.len(),
+                    self.pending_reservations,
+                    self.known_dsh_instances_cap,
+                ),
+            )
+            .with_stage("dsh")
+            .with_host(host.as_str())
+            .with_next_step(
+                "Restart the patmat daemon (patmat daemon restart) to release the historical dsh blocklist, then retry.",
+            ));
+        }
+        self.pending_reservations += 1;
+        debug_assert!(
+            self.known_dsh_instances
+                .len()
+                .saturating_add(self.pending_reservations)
+                <= self.known_dsh_instances_cap
+        );
+        Ok(())
+    }
+
+    fn release_known_dsh_slot(&mut self) {
+        debug_assert!(
+            self.pending_reservations > 0,
+            "release_known_dsh_slot called with pending_reservations == 0"
+        );
+        self.pending_reservations = self.pending_reservations.saturating_sub(1);
+    }
+
     /// Mint a short-lived selftest run authorization bound to `run_id`, verified coordinator
     /// process, allowed hosts/ops, isolated workspace root, and explicit auth permission.
     pub fn begin_run(
@@ -1347,17 +1494,48 @@ impl SelftestRunRegistry {
         }
     }
 
-    /// Promote a launching terminal to a bound `dsh` instance owned by `run_id` after atomic publish.
-    pub fn record_bound_instance(
+    /// Atomically convert a previously reserved slot into a permanent historical `dsh` instance
+    /// ID and (when `run_id` is `Some`) promote the launching terminal to a bound `dsh` instance
+    /// owned by `run_id` after binding publication.
+    fn commit_reserved_bound_instance(
+        &mut self,
+        run_id: Option<&str>,
+        binding: &DshHostBinding,
+        core_id: Option<String>,
+    ) {
+        debug_assert!(
+            self.pending_reservations > 0,
+            "commit_reserved_bound_instance called without an active reservation"
+        );
+        // Decrement pending BEFORE inserting into `known_dsh_instances` so the invariant
+        // `known_dsh_instances.len() + pending_reservations <= cap` is NEVER exceeded even
+        // transiently (and an already-known ID is never double-counted).
+        self.pending_reservations = self.pending_reservations.saturating_sub(1);
+        if !binding.instance_id.is_empty() {
+            self.known_dsh_instances.insert(binding.instance_id.clone());
+        }
+        debug_assert!(
+            self.known_dsh_instances
+                .len()
+                .saturating_add(self.pending_reservations)
+                <= self.known_dsh_instances_cap
+        );
+        if let Some(rid) = run_id {
+            self.record_run_bound_ownership(rid, binding, core_id);
+        }
+    }
+
+    fn record_run_bound_ownership(
         &mut self,
         run_id: &str,
         binding: &DshHostBinding,
         core_id: Option<String>,
     ) {
         let key = binding.key();
-        self.known_dsh_instances.insert(binding.instance_id.clone());
-        self.instance_to_run
-            .insert(binding.instance_id.clone(), run_id.to_string());
+        if !binding.instance_id.is_empty() {
+            self.instance_to_run
+                .insert(binding.instance_id.clone(), run_id.to_string());
+        }
         self.binding_to_run.insert(key.clone(), run_id.to_string());
 
         if let Some(grant) = self.runs.get_mut(run_id) {
@@ -1772,5 +1950,20 @@ impl SelftestRunRegistry {
     #[cfg(test)]
     pub(crate) fn tracked_run_count(&self) -> usize {
         self.runs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known_dsh_instance_count(&self) -> usize {
+        self.known_dsh_instances.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_dsh_reservations(&self) -> usize {
+        self.pending_reservations
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known_dsh_instances_cap(&self) -> usize {
+        self.known_dsh_instances_cap
     }
 }
