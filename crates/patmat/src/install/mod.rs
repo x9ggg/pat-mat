@@ -27,6 +27,7 @@ use serde_json::json;
 use crate::install::config::{inspect_agy_allows_patmat, parse_toml};
 use crate::install::fs_safe::{
     BackupSession, atomic_write_verified, ensure_private_install_dir, now_utc_timestamps,
+    verify_no_concurrent_change,
 };
 use crate::install::manifest::{
     AppliedStep, EntryKind, EntryOwnership, InstallManifest, ManifestEntry, RecoveryManifest,
@@ -616,6 +617,7 @@ pub fn apply_execution_plan(
                 create_mode,
                 validation_kind,
                 section_sha256,
+                section_preexisting,
                 status_message,
                 is_uninstall_removal,
             } => {
@@ -715,10 +717,18 @@ pub fn apply_execution_plan(
                     manifest.remove_entry(id);
                 } else {
                     let prev_own = manifest.find_entry(id).map(|e| e.ownership);
-                    let ownership = match prev_own {
-                        Some(EntryOwnership::Created) => EntryOwnership::Created,
-                        _ if !snapshot.existed => EntryOwnership::Created,
-                        _ => EntryOwnership::Modified,
+                    let ownership = if *section_preexisting
+                        && !matches!(
+                            prev_own,
+                            Some(EntryOwnership::Created | EntryOwnership::Modified)
+                        ) {
+                        EntryOwnership::Preexisting
+                    } else {
+                        match prev_own {
+                            Some(EntryOwnership::Created) => EntryOwnership::Created,
+                            _ if !snapshot.existed => EntryOwnership::Created,
+                            _ => EntryOwnership::Modified,
+                        }
                     };
                     manifest.upsert_entry(ManifestEntry {
                         id: id.clone(),
@@ -730,7 +740,7 @@ pub fn apply_execution_plan(
                         managed_section: managed_section.clone(),
                         content_sha256: Some(verified.new_sha256),
                         section_sha256: section_sha256.clone(),
-                        preexisting: snapshot.existed,
+                        preexisting: snapshot.existed || *section_preexisting,
                         backup_path: bak_path_opt,
                         updated_at: now_rfc,
                     });
@@ -812,29 +822,54 @@ pub fn apply_execution_plan(
                     &mut printed_patmat_command_header,
                     &mut output_lines,
                 );
-                if let Err(e) = fs::create_dir_all(mod_dir) {
-                    return Err(build_failure(
-                        env,
-                        &mode,
-                        "cards_mod:dir",
-                        Some(mod_dir),
-                        format!("failed to create {}: {e}", mod_dir.display()),
-                        &backups,
-                        &applied_steps,
-                        pending_after(),
-                        &mut manifest,
-                        is_install,
-                        output_lines,
-                    ));
+                if files.iter().any(|f| f.changed) || !mod_dir.is_dir() {
+                    if let Err(e) = fs::create_dir_all(mod_dir) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            "cards_mod:dir",
+                            Some(mod_dir),
+                            format!("failed to create {}: {e}", mod_dir.display()),
+                            &backups,
+                            &applied_steps,
+                            pending_after(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
                 }
 
                 let mut any_changed = false;
+                let mut any_skipped_user = false;
                 for file in files {
+                    if file.preserve_user_modified {
+                        any_skipped_user = true;
+                        output_lines.push(format!(
+                            "  skipped    {} was modified by user since install; left unchanged",
+                            file.snapshot.logical_path.display()
+                        ));
+                        // Leave existing manifest entry and its original digest untouched so
+                        // subsequent installs/uninstalls continue to detect and preserve local edits.
+                        continue;
+                    }
                     if !file.changed {
-                        let existing_own = manifest
-                            .find_entry(&file.id)
-                            .map(|e| e.ownership)
-                            .unwrap_or(EntryOwnership::Created);
+                        let prev = manifest.find_entry(&file.id).cloned();
+                        let (existing_own, prev_sha, prev_preexisting, prev_bak) = match prev {
+                            Some(p) => (
+                                p.ownership,
+                                p.content_sha256
+                                    .or_else(|| file.snapshot.orig_sha256.clone()),
+                                p.preexisting,
+                                p.backup_path,
+                            ),
+                            None => (
+                                EntryOwnership::Created,
+                                file.snapshot.orig_sha256.clone(),
+                                false,
+                                None,
+                            ),
+                        };
                         manifest.upsert_entry(ManifestEntry {
                             id: file.id.clone(),
                             kind: EntryKind::CopiedFile,
@@ -849,10 +884,10 @@ pub fn apply_execution_plan(
                             ),
                             ownership: existing_own,
                             managed_section: None,
-                            content_sha256: file.snapshot.orig_sha256.clone(),
+                            content_sha256: prev_sha,
                             section_sha256: None,
-                            preexisting: false,
-                            backup_path: None,
+                            preexisting: prev_preexisting,
+                            backup_path: prev_bak,
                             updated_at: now_rfc.clone(),
                         });
                         continue;
@@ -956,6 +991,12 @@ pub fn apply_execution_plan(
                         restore_hint,
                     });
 
+                    let prev_own = manifest.find_entry(&file.id).map(|e| e.ownership);
+                    let ownership = match prev_own {
+                        Some(EntryOwnership::Created) => EntryOwnership::Created,
+                        _ if !file.snapshot.existed => EntryOwnership::Created,
+                        _ => EntryOwnership::Modified,
+                    };
                     manifest.upsert_entry(ManifestEntry {
                         id: file.id.clone(),
                         kind: EntryKind::CopiedFile,
@@ -968,11 +1009,7 @@ pub fn apply_execution_plan(
                                 .to_string_lossy()
                                 .into_owned(),
                         ),
-                        ownership: if file.snapshot.existed {
-                            EntryOwnership::Modified
-                        } else {
-                            EntryOwnership::Created
-                        },
+                        ownership,
                         managed_section: None,
                         content_sha256: Some(verified.new_sha256),
                         section_sha256: None,
@@ -984,7 +1021,7 @@ pub fn apply_execution_plan(
 
                 if any_changed {
                     output_lines.push(format!("  wrote      cards mod -> {}", mod_dir.display()));
-                } else {
+                } else if !any_skipped_user {
                     output_lines.push(format!("  ready      {}", mod_dir.display()));
                 }
 
@@ -1026,65 +1063,173 @@ pub fn apply_execution_plan(
                     &mut printed_patmat_command_header,
                     &mut output_lines,
                 );
-                let all_clean = files.iter().all(|f| f.owned_and_unmodified);
-                if all_clean {
-                    // Back up mod files before removing the directory so failure recovery is possible.
-                    let mut mod_backups = Vec::new();
-                    for f in files {
-                        if f.snapshot.existed {
-                            if let Ok(rec) = backups
-                                .backup_snapshot(&f.snapshot, &format!("cards-mod-{}", f.filename))
-                            {
-                                mod_backups.push(rec);
-                            }
-                        }
+                let mut removed_any = false;
+                let mut skipped_any = false;
+                for (fidx, f) in files.iter().enumerate() {
+                    if !f.owned_and_unmodified {
+                        skipped_any = true;
+                        output_lines.push(format!(
+                            "  skipped    {} was modified by user since install; left unchanged",
+                            f.snapshot.logical_path.display()
+                        ));
+                        continue;
                     }
-                    if let Err(e) = fs::remove_dir_all(mod_dir) {
+                    let pending_with_rest = || -> Vec<String> {
+                        let mut p: Vec<String> = files[fidx + 1..]
+                            .iter()
+                            .filter(|nf| nf.owned_and_unmodified)
+                            .map(|nf| format!("remove {}", nf.snapshot.logical_path.display()))
+                            .collect();
+                        p.extend(pending_after());
+                        p
+                    };
+                    if let Err(e) = verify_no_concurrent_change(&f.snapshot) {
                         return Err(build_failure(
                             env,
                             &mode,
-                            "cards_mod:dir",
-                            Some(mod_dir),
-                            format!("failed to remove {}: {e}", mod_dir.display()),
+                            &f.id,
+                            Some(&f.snapshot.logical_path),
+                            e.to_string(),
                             &backups,
                             &applied_steps,
-                            pending_after(),
+                            pending_with_rest(),
                             &mut manifest,
                             is_install,
                             output_lines,
                         ));
                     }
-                    output_lines.push(format!("  removed    {}", mod_dir.display()));
-                    let restore = mod_backups
-                        .first()
-                        .map(|b| {
-                            format!(
-                                "mkdir -p \"{}\" && cp \"{}\" \"{}\"",
-                                mod_dir.display(),
-                                b.backup_path,
-                                b.real_target
-                            )
-                        })
-                        .unwrap_or_else(|| "rerun patmat install".to_string());
-                    applied_steps.push(AppliedStep {
-                        step: "cards_mod:dir".to_string(),
-                        action: "remove_dir".to_string(),
-                        path: mod_dir.to_string_lossy().into_owned(),
-                        real_target: None,
-                        backup_path: mod_backups.first().map(|b| b.backup_path.clone()),
-                        restore_hint: restore,
-                    });
-                    for f in files {
-                        manifest.remove_entry(&f.id);
-                    }
-                } else {
-                    for f in files {
-                        if !f.owned_and_unmodified {
-                            output_lines.push(format!(
-                                "  skipped    {} was modified by user since install; left unchanged",
-                                f.snapshot.logical_path.display()
+                    let bak_rec = match backups
+                        .backup_snapshot(&f.snapshot, &format!("cards-mod-{}", f.filename))
+                    {
+                        Ok(rec) => rec,
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                &f.id,
+                                Some(&f.snapshot.logical_path),
+                                format!("backup failed before mod removal: {e}"),
+                                &backups,
+                                &applied_steps,
+                                pending_with_rest(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
                             ));
                         }
+                    };
+                    if let Some(ref mut hook) = before_write_hook {
+                        hook(&f.snapshot.logical_path);
+                    }
+                    if let Err(e) = verify_no_concurrent_change(&f.snapshot) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &f.id,
+                            Some(&f.snapshot.logical_path),
+                            e.to_string(),
+                            &backups,
+                            &applied_steps,
+                            pending_with_rest(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                    if let Err(e) = fs::remove_file(&f.snapshot.logical_path) {
+                        return Err(build_failure(
+                            env,
+                            &mode,
+                            &f.id,
+                            Some(&f.snapshot.logical_path),
+                            format!(
+                                "failed to remove {}: {e}",
+                                f.snapshot.logical_path.display()
+                            ),
+                            &backups,
+                            &applied_steps,
+                            pending_with_rest(),
+                            &mut manifest,
+                            is_install,
+                            output_lines,
+                        ));
+                    }
+                    removed_any = true;
+                    let restore_hint = format!(
+                        "mkdir -p \"{}\" && cp \"{}\" \"{}\" && chmod {:04o} \"{}\"",
+                        mod_dir.display(),
+                        bak_rec.backup_path,
+                        f.snapshot.logical_path.display(),
+                        bak_rec.original_mode & 0o777,
+                        f.snapshot.logical_path.display()
+                    );
+                    applied_steps.push(AppliedStep {
+                        step: f.id.clone(),
+                        action: "remove_mod_file".to_string(),
+                        path: f.snapshot.logical_path.to_string_lossy().into_owned(),
+                        real_target: Some(f.snapshot.real_target.to_string_lossy().into_owned()),
+                        backup_path: Some(bak_rec.backup_path),
+                        restore_hint,
+                    });
+                    manifest.remove_entry(&f.id);
+                }
+
+                // Remove the cards mod directory ONLY when strictly empty so unrelated user files
+                // or Herdr app helper files inside mods/patmat/ are never deleted.
+                if removed_any && mod_dir.is_dir() {
+                    let is_empty = match fs::read_dir(mod_dir) {
+                        Ok(mut entries) => entries.next().is_none(),
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                "cards_mod:dir",
+                                Some(mod_dir),
+                                format!("failed to inspect {}: {e}", mod_dir.display()),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    };
+                    if is_empty {
+                        if let Err(e) = fs::remove_dir(mod_dir) {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                "cards_mod:dir",
+                                Some(mod_dir),
+                                format!("failed to remove empty dir {}: {e}", mod_dir.display()),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                        output_lines.push(format!("  removed    {}", mod_dir.display()));
+                        applied_steps.push(AppliedStep {
+                            step: "cards_mod:dir".to_string(),
+                            action: "remove_empty_dir".to_string(),
+                            path: mod_dir.to_string_lossy().into_owned(),
+                            real_target: None,
+                            backup_path: None,
+                            restore_hint: format!("mkdir -p \"{}\"", mod_dir.display()),
+                        });
+                    } else if skipped_any {
+                        output_lines.push(format!(
+                            "  cleaned    removed unmodified cards mod files from {} (kept remaining files)",
+                            mod_dir.display()
+                        ));
+                    } else {
+                        output_lines.push(format!(
+                            "  cleaned    removed owned cards mod files from {} (kept non-empty directory)",
+                            mod_dir.display()
+                        ));
                     }
                 }
             }
@@ -1498,5 +1643,96 @@ mod tests {
         let agy_after: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&real_agy).unwrap()).unwrap();
         assert_eq!(agy_after["permissions"]["allow"], json!(["command(git)"]));
+    }
+
+    #[test]
+    fn remove_cards_mod_detects_toctou_and_records_per_file_recovery_backups() {
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+
+        let p1 = plan_install(&env, false);
+        assert!(!p1.plan.has_blocking_errors());
+        apply_execution_plan(&env, p1, None).unwrap();
+
+        let mod_dir = home.join(".config/herdr-app/mods/patmat");
+        let main_js = mod_dir.join("main.js");
+        let mod_json = mod_dir.join("mod.json");
+        assert!(main_js.is_file() && mod_json.is_file());
+
+        // Inject a deterministic concurrent modification to mod.json AFTER main.js has been
+        // backed up and removed -> must abort before deleting mod.json and preserve both the
+        // concurrent edit AND per-file backup/restore info for main.js!
+        let pu = plan_uninstall(&env, false);
+        assert!(!pu.plan.has_blocking_errors());
+        let mod_json_target = mod_json.clone();
+        let mut hook = |path: &Path| {
+            if path == mod_json_target {
+                fs::write(&mod_json_target, "{\"title\":\"concurrent-edit\"}\n").unwrap();
+            }
+        };
+
+        let failure = apply_execution_plan(&env, pu, Some(&mut hook))
+            .expect_err("must abort RemoveCardsModDir on concurrent modification");
+        assert_eq!(failure.recovery.failed_step, "cards_mod:mod.json");
+        assert!(failure.recovery.error.contains("concurrent modification"));
+        // Concurrent user edit to mod.json was NOT deleted!
+        assert_eq!(
+            fs::read_to_string(&mod_json).unwrap(),
+            "{\"title\":\"concurrent-edit\"}\n"
+        );
+        // main.js removal step has its own backup_path and restore_hint!
+        let main_step = failure
+            .recovery
+            .applied_steps
+            .iter()
+            .find(|s| s.step == "cards_mod:main.js")
+            .expect("cards_mod:main.js must have its own AppliedStep");
+        let main_bak = main_step.backup_path.as_deref().unwrap();
+        assert!(Path::new(main_bak).is_file());
+        assert!(main_step.restore_hint.contains(main_bak));
+        assert!(main_step.restore_hint.contains("main.js"));
+    }
+
+    #[test]
+    fn remove_cards_mod_fails_closed_when_backup_fails() {
+        let dir = TempDir::new().unwrap();
+        let (env, home) = make_test_env(dir.path());
+
+        let p1 = plan_install(&env, false);
+        assert!(!p1.plan.has_blocking_errors());
+        apply_execution_plan(&env, p1, None).unwrap();
+
+        let mod_dir = home.join(".config/herdr-app/mods/patmat");
+        let main_js = mod_dir.join("main.js");
+        let mod_json = mod_dir.join("mod.json");
+        let main_before = fs::read_to_string(&main_js).unwrap();
+        let mod_before = fs::read_to_string(&mod_json).unwrap();
+
+        // Make install-backups a regular file (or read-only non-dir) right before uninstall apply
+        // so BackupSession::backup_snapshot fails -> RemoveCardsModDir must NOT swallow the error
+        // and must NOT delete main.js or mod.json!
+        let pu = plan_uninstall(&env, false);
+        assert!(!pu.plan.has_blocking_errors());
+
+        let backups_root = env.install_state_dir.join("backups/install");
+        if backups_root.exists() {
+            fs::remove_dir_all(&backups_root).unwrap();
+        }
+        fs::create_dir_all(backups_root.parent().unwrap()).unwrap();
+        fs::write(&backups_root, "blocker file").unwrap();
+
+        // Restrict execution to only the RemoveCardsModDir op so we test its backup error path directly.
+        let mut mod_only_plan = pu;
+        mod_only_plan
+            .ops
+            .retain(|op| matches!(op, PlannedOp::RemoveCardsModDir { .. }));
+        assert_eq!(mod_only_plan.ops.len(), 1);
+
+        let failure = apply_execution_plan(&env, mod_only_plan, None)
+            .expect_err("backup failure must abort RemoveCardsModDir");
+        assert_eq!(failure.recovery.failed_step, "cards_mod:main.js");
+        assert!(failure.recovery.error.contains("backup failed"));
+        assert_eq!(fs::read_to_string(&main_js).unwrap(), main_before);
+        assert_eq!(fs::read_to_string(&mod_json).unwrap(), mod_before);
     }
 }

@@ -66,8 +66,9 @@ EOF
   make_dummy_bin codex
   make_dummy_bin agy
 
-  mkdir -p "$MOCK_HOME/.claude" "$MOCK_HOME/.gemini/antigravity-cli" "$TEST_SANDBOX/dotfiles"
+  mkdir -p "$MOCK_HOME/.claude" "$MOCK_HOME/.codex" "$MOCK_HOME/.gemini/antigravity-cli" "$TEST_SANDBOX/dotfiles"
   printf '# Existing Claude\n' >"$MOCK_HOME/.claude/CLAUDE.md"
+  printf '[mcp_servers.patmat]\ncommand = "patmat"\nargs = ["mcp"]\n' >"$MOCK_HOME/.codex/config.toml"
   printf '{"permissions":{"allow":["command(git)"]}}\n' >"$TEST_SANDBOX/dotfiles/agy.json"
   ln -s "$TEST_SANDBOX/dotfiles/agy.json" "$MOCK_HOME/.gemini/antigravity-cli/settings.json"
 
@@ -109,6 +110,37 @@ EOF
   assert_eq "true" "$(jq -r '.ok' <<<"$un_json")"
   assert_eq "uninstall" "$(jq -r '.data.mode' <<<"$un_json")"
   assert_eq "basic" "$(jq -r '.data.preview_level' <<<"$un_json")"
+  assert_eq "true" "$(jq -r '.data.items | any(.id == "mcp:codex")' <<<"$un_json")" "unbuilt uninstall --dry-run --json must include mcp:codex"
+  assert_eq "true" "$(jq -r '.data.items | any(.id == "permission:agy" and .preserves_symlink == true)' <<<"$un_json")" "unbuilt uninstall --dry-run --json must include permission:agy"
+
+  # 4. Blocking errors in unbuilt --dry-run --json MUST emit top-level .error and error conflict!
+  local rc=0 bad_bin_json
+  bad_bin_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="/nonexistent/patmat-rs" "$checkout/scripts/patmat" install --dry-run --json) || rc=$?
+  assert_eq 1 "$rc" "invalid PATMAT_BIN must exit 1 in unbuilt --dry-run --json"
+  assert_eq "false" "$(jq -r '.ok' <<<"$bad_bin_json")"
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$bad_bin_json")"
+  assert_eq "install" "$(jq -r '.error.stage' <<<"$bad_bin_json")"
+  assert_eq "/nonexistent/patmat-rs" "$(jq -r '.error.target' <<<"$bad_bin_json")"
+  assert_eq "true" "$(jq -r '.data.conflicts | any(.kind == "invalid_patmat_bin" and .severity == "error")' <<<"$bad_bin_json")"
+
+  # Missing SKILL.md in an incomplete checkout must also emit top-level .error & missing_skill_md conflict!
+  local incomplete_checkout="$TEST_SANDBOX/incomplete-checkout"
+  mkdir -p "$incomplete_checkout/scripts"
+  cp "$REPO_ROOT/scripts/patmat" "$incomplete_checkout/scripts/patmat"
+  chmod +x "$incomplete_checkout/scripts/patmat"
+  local incomplete_real
+  incomplete_real=$(cd "$incomplete_checkout" && pwd -P)
+  rc=0
+  local missing_skill_json
+  missing_skill_json=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" "$incomplete_checkout/scripts/patmat" install --dry-run --json) || rc=$?
+  assert_eq 1 "$rc" "missing SKILL.md must exit 1 in unbuilt --dry-run --json"
+  assert_eq "false" "$(jq -r '.ok' <<<"$missing_skill_json")"
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$missing_skill_json")"
+  assert_eq "install" "$(jq -r '.error.stage' <<<"$missing_skill_json")"
+  assert_eq "$incomplete_real/SKILL.md" "$(jq -r '.error.target' <<<"$missing_skill_json")"
+  assert_eq "true" "$(jq -r '.data.conflicts | any(.kind == "missing_skill_md" and .severity == "error")' <<<"$missing_skill_json")"
 
   # Prove ZERO cargo/herdr/hc invocations, ZERO target/ dir created, ZERO HOME/checkout writes, ZERO daemon socket!
   [ ! -f "$MOCK_STATE/forbidden.log" ] || fail "forbidden command executed during --dry-run: $(cat "$MOCK_STATE/forbidden.log")"

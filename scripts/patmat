@@ -311,8 +311,23 @@ preview_basic_no_binary() {
   fi
 
   path_conflict=$(basic_scan_path_conflicts "$self")
-  if [ "$invalid_patmat_bin" = "1" ] || [ ! -f "$root/SKILL.md" ]; then
+  local missing_skill=0
+  if [ ! -f "$root/SKILL.md" ]; then
+    missing_skill=1
+  fi
+  if [ "$invalid_patmat_bin" = "1" ] || [ "$missing_skill" = "1" ]; then
     has_blocking=1
+  fi
+
+  local err_target="" err_msg="" err_next=""
+  if [ "$invalid_patmat_bin" = "1" ]; then
+    err_target="${PATMAT_BIN:-}"
+    err_msg="PATMAT_BIN (${PATMAT_BIN:-}) is missing or not executable"
+    err_next="Unset PATMAT_BIN or point it to an executable patmat-rs binary."
+  elif [ "$missing_skill" = "1" ]; then
+    err_target="$root/SKILL.md"
+    err_msg="missing SKILL.md at $root/SKILL.md"
+    err_next="Run patmat from a complete pat-mat repository checkout."
   fi
 
   if [ "$want_json" = "1" ]; then
@@ -378,24 +393,40 @@ preview_basic_no_binary() {
               --argjson pres "$([ -L "$file" ] && echo true || echo false)" \
               '. + [{id:("pointer:"+$bin), kind:"config_file", component:"pointer", action:"clean_if_owned", path:$p, target:null, preserves_symlink:$pres, permissions:"preserve", backup_planned:true, summary:"remove ## pat&mat card pointer if owned and unmodified"}]' <<<"$items_json")
           fi
+          if [ "$bin" = "codex" ] && { [ -e "$HOME/.codex/config.toml" ] || [ -L "$HOME/.codex/config.toml" ]; }; then
+            local cxcfg="$HOME/.codex/config.toml"
+            items_json=$(jq -c --arg p "$cxcfg" \
+              --argjson pres "$([ -L "$cxcfg" ] && echo true || echo false)" \
+              '. + [{id:"mcp:codex", kind:"config_file", component:"mcp", action:"clean_if_owned", path:$p, target:null, preserves_symlink:$pres, permissions:"preserve", backup_planned:true, summary:"remove [mcp_servers.patmat] if owned and unmodified"}]' <<<"$items_json")
+          fi
+          if [ "$bin" = "agy" ] && { [ -e "$HOME/.gemini/antigravity-cli/settings.json" ] || [ -L "$HOME/.gemini/antigravity-cli/settings.json" ]; }; then
+            local agyset="$HOME/.gemini/antigravity-cli/settings.json"
+            items_json=$(jq -c --arg p "$agyset" \
+              --argjson pres "$([ -L "$agyset" ] && echo true || echo false)" \
+              '. + [{id:"permission:agy", kind:"config_file", component:"permission", action:"clean_if_owned", path:$p, target:null, preserves_symlink:$pres, permissions:"preserve", backup_planned:true, summary:"remove command(patmat) allow rule if owned"}]' <<<"$items_json")
+          fi
         fi
       done <<EOF
 $(known_clis)
 EOF
-      if [ "$has_herdr" = "1" ] || [ -e "$cfg" ]; then
+      if { [ "$mode" = "install" ] && [ "$has_herdr" = "1" ]; } || [ -e "$cfg" ] || [ -L "$cfg" ]; then
         items_json=$(jq -c --arg p "$cfg" --arg mode "$mode" \
           --argjson pres "$([ -L "$cfg" ] && echo true || echo false)" \
           --argjson bak "$([ -e "$cfg" ] && echo true || echo false)" \
           '. + [{id:"sidebar:herdr", kind:"config_file", component:"cards", action:(if $mode=="install" then (if $bak then "update" else "create" end) else "clean_if_owned" end), path:$p, target:null, preserves_symlink:$pres, permissions:(if $bak then "preserve" else "0644" end), backup_planned:$bak, summary:"herdr [ui.sidebar.agents] card rows"}]' <<<"$items_json")
       fi
-      if [ -d "$app" ]; then
+      if { [ "$mode" = "install" ] && [ -d "$app" ]; } || { [ "$mode" = "uninstall" ] && [ -d "$app/mods/patmat" ]; }; then
         items_json=$(jq -c --arg p "$app/mods/patmat" --arg mode "$mode" \
           '. + [{id:"cards_mod:dir", kind:"copied_file", component:"cards", action:(if $mode=="install" then "ensure" else "remove_if_owned" end), path:$p, target:null, preserves_symlink:false, permissions:"0644", backup_planned:true, summary:"Herdr app cards mod (main.js, mod.json)"}]' <<<"$items_json")
       fi
 
       if [ "$invalid_patmat_bin" = "1" ]; then
         conflicts_json=$(jq -c --arg p "${PATMAT_BIN:-}" \
-          '. + [{component:"binary", kind:"invalid_patmat_bin", severity:"error", path:$p, message:("PATMAT_BIN (" + $p + ") is missing or not executable")}]' <<<"$conflicts_json")
+          '. + [{component:"binary", kind:"invalid_patmat_bin", severity:"error", path:$p, message:("PATMAT_BIN (" + $p + ") is missing or not executable"), next_step:"Unset PATMAT_BIN or point it to an executable patmat-rs binary."}]' <<<"$conflicts_json")
+      fi
+      if [ "$missing_skill" = "1" ]; then
+        conflicts_json=$(jq -c --arg p "$root/SKILL.md" \
+          '. + [{component:"repository", kind:"missing_skill_md", severity:"error", path:$p, message:("missing SKILL.md at " + $p), next_step:"Run patmat from a complete pat-mat repository checkout."}]' <<<"$conflicts_json")
       fi
       if [ -n "$path_conflict" ]; then
         conflicts_json=$(jq -c --arg msg "$path_conflict" \
@@ -433,6 +464,9 @@ EOF
         --arg pref "$pref" \
         --arg manifest "$manifest_path" \
         --arg backup_root "$backup_root" \
+        --arg err_target "$err_target" \
+        --arg err_msg "$err_msg" \
+        --arg err_next "$err_next" \
         --argjson items "$items_json" \
         --argjson restarts "$restarts_json" \
         --argjson conflicts "$conflicts_json" \
@@ -458,14 +492,41 @@ EOF
             incomplete_checks: $incomplete
           },
           warnings: ($incomplete | map("incomplete/" + .check + ": " + .reason))
-        }'
+        } + (if $ok then {} else {
+          error: {
+            code: "install_failed",
+            exit_code: 1,
+            stage: "install",
+            host: null,
+            target: (if $err_target == "" then null else $err_target end),
+            request_id: null,
+            operation_id: null,
+            delivery: null,
+            message: $err_msg,
+            next_step: (if $err_next == "" then null else $err_next end)
+          }
+        } end)'
     else
-      printf '{"ok":%s,"data":{"mode":"%s","dry_run":true,"preview_level":"basic","patmat_version":"%s","repo_root":"%s","pinned_ref":%s,"incomplete_checks":[{"check":"rust_binary_missing","reason":"patmat-rs not built yet; basic zero-write preview"},{"check":"strict_config_parse","reason":"full Rust config parsing skipped without compiled binary"}]}}\n' \
-        "$ok_val" \
-        "$(json_escape "$mode")" \
-        "$(json_escape "$VERSION")" \
-        "$(json_escape "$root")" \
-        "$([ -n "$pref" ] && printf '"%s"' "$(json_escape "$pref")" || printf 'null')"
+      if [ "$has_blocking" = "1" ]; then
+        printf '{"ok":false,"error":{"code":"install_failed","exit_code":1,"stage":"install","host":null,"target":"%s","request_id":null,"operation_id":null,"delivery":null,"message":"%s","next_step":"%s"},"data":{"mode":"%s","dry_run":true,"preview_level":"basic","patmat_version":"%s","repo_root":"%s","pinned_ref":%s,"conflicts":[{"component":"%s","kind":"%s","severity":"error","path":"%s","message":"%s"}],"incomplete_checks":[{"check":"rust_binary_missing","reason":"patmat-rs not built yet; basic zero-write preview"},{"check":"strict_config_parse","reason":"full Rust config parsing skipped without compiled binary"}]}}\n' \
+          "$(json_escape "$err_target")" \
+          "$(json_escape "$err_msg")" \
+          "$(json_escape "$err_next")" \
+          "$(json_escape "$mode")" \
+          "$(json_escape "$VERSION")" \
+          "$(json_escape "$root")" \
+          "$([ -n "$pref" ] && printf '"%s"' "$(json_escape "$pref")" || printf 'null')" \
+          "$([ "$invalid_patmat_bin" = "1" ] && printf 'binary' || printf 'repository')" \
+          "$([ "$invalid_patmat_bin" = "1" ] && printf 'invalid_patmat_bin' || printf 'missing_skill_md')" \
+          "$(json_escape "$err_target")" \
+          "$(json_escape "$err_msg")"
+      else
+        printf '{"ok":true,"data":{"mode":"%s","dry_run":true,"preview_level":"basic","patmat_version":"%s","repo_root":"%s","pinned_ref":%s,"conflicts":[],"incomplete_checks":[{"check":"rust_binary_missing","reason":"patmat-rs not built yet; basic zero-write preview"},{"check":"strict_config_parse","reason":"full Rust config parsing skipped without compiled binary"}]}}\n' \
+          "$(json_escape "$mode")" \
+          "$(json_escape "$VERSION")" \
+          "$(json_escape "$root")" \
+          "$([ -n "$pref" ] && printf '"%s"' "$(json_escape "$pref")" || printf 'null')"
+      fi
     fi
     return "$has_blocking"
   fi
@@ -547,12 +608,18 @@ EOF
 $(known_clis)
 EOF
 
-  if [ "$has_herdr" = "1" ] || [ -e "$cfg" ] || [ -L "$cfg" ]; then
+  if { [ "$mode" = "install" ] && [ "$has_herdr" = "1" ]; } || [ -e "$cfg" ] || [ -L "$cfg" ]; then
     attrs=$(basic_path_attrs "$cfg" "0644")
-    printf '  ensure      config_file  %s — herdr [ui.sidebar.agents] card rows [%s]\n' "$cfg" "$attrs"
+    if [ "$mode" = "install" ]; then
+      printf '  ensure      config_file  %s — herdr [ui.sidebar.agents] card rows [%s]\n' "$cfg" "$attrs"
+    else
+      printf '  clean       config_file  %s — remove default [ui.sidebar.agents] card rows if owned [%s]\n' "$cfg" "$attrs"
+    fi
   fi
-  if [ -d "$app" ]; then
+  if [ "$mode" = "install" ] && [ -d "$app" ]; then
     printf '  ensure      copied_file  %s/mods/patmat — Herdr app cards mod (main.js, mod.json) [mode=0644]\n' "$app"
+  elif [ "$mode" = "uninstall" ] && [ -d "$app/mods/patmat" ]; then
+    printf '  clean       copied_file  %s/mods/patmat — remove owned Herdr app cards mod files (main.js, mod.json)\n' "$app"
   fi
   printf '  ensure      manifest     %s — ownership manifest [mode=0600]\n' "$manifest_path"
 
@@ -565,10 +632,13 @@ EOF
   printf '  [optional] herdr: reload sidebar config when changed -> herdr server reload-config\n'
   printf '  [optional] cli_agents: restart affected CLI sessions inside herdr / Herdr.app\n'
 
-  if [ "$invalid_patmat_bin" = "1" ] || [ -n "$path_conflict" ] || [ "$ref_mismatch" = "1" ] || { [ "$mode" = "install" ] && [ "$has_herdr" = "0" ] && [ "$has_hc" = "0" ]; }; then
+  if [ "$invalid_patmat_bin" = "1" ] || [ "$missing_skill" = "1" ] || [ -n "$path_conflict" ] || [ "$ref_mismatch" = "1" ] || { [ "$mode" = "install" ] && [ "$has_herdr" = "0" ] && [ "$has_hc" = "0" ]; }; then
     printf '\nVersion & installation conflicts:\n'
     if [ "$invalid_patmat_bin" = "1" ]; then
       printf '  [error] binary/invalid_patmat_bin: PATMAT_BIN (%s) is missing or not executable\n' "${PATMAT_BIN:-}"
+    fi
+    if [ "$missing_skill" = "1" ]; then
+      printf '  [error] repository/missing_skill_md: missing SKILL.md at %s/SKILL.md\n' "$root"
     fi
     if [ -n "$path_conflict" ]; then
       printf '  [warn] path/duplicate_or_shadowed: %s\n' "$path_conflict"

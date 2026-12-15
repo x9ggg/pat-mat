@@ -790,3 +790,308 @@ fn doctor_locates_sources_versions_conflicts_and_unexpected_degradations() {
     // Verify passive --no-start never woke the daemon
     assert!(!sb.socket_path.exists());
 }
+
+#[test]
+fn user_edited_cards_mod_preserved_across_reinstall_and_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Fresh install writes mods/patmat/{main.js,mod.json} and records manifest digests.
+    let r1 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    let mod_dir = sb.home_dir.join(".config/herdr-app/mods/patmat");
+    let main_js = mod_dir.join("main.js");
+    let mod_json = mod_dir.join("mod.json");
+    let custom_js = "// user custom cards mod edit — never overwrite!\n";
+    fs::write(&main_js, custom_js).unwrap();
+
+    // 2. Re-running `patmat install --dry-run --json` must plan action="skip" with user_modified_file warning.
+    let dry = sb
+        .cmd(&["install", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_doc: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let main_item = dry_doc["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "cards_mod:main.js")
+        .unwrap();
+    assert_eq!(main_item["action"], "skip");
+    assert_eq!(main_item["backup_planned"], false);
+    assert!(
+        dry_doc["data"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["component"] == "cards_mod" && c["kind"] == "user_modified_file")
+    );
+
+    // 3. Re-running real `patmat install` MUST skip overwriting main.js and NOT refresh its manifest SHA!
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let manifest_before: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let orig_main_sha = manifest_before["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "cards_mod:main.js")
+        .unwrap()["content_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r2 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+    let r2_out = String::from_utf8_lossy(&r2.stdout);
+    assert!(
+        r2_out.contains("skipped") && r2_out.contains("main.js"),
+        "expected skipped output for user-modified main.js: {r2_out}"
+    );
+    assert_eq!(fs::read_to_string(&main_js).unwrap(), custom_js);
+
+    let manifest_after: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let after_main_sha = manifest_after["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "cards_mod:main.js")
+        .unwrap()["content_sha256"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        after_main_sha, orig_main_sha,
+        "re-install must not clobber manifest digest with user's edited hash"
+    );
+
+    // 4. Subsequent `patmat uninstall` must STILL preserve user-edited main.js while removing unmodified mod.json!
+    let un = sb.cmd(&["uninstall"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&main_js).unwrap(), custom_js);
+    assert!(
+        !mod_json.exists(),
+        "unmodified installer-owned mod.json should be cleanly removed"
+    );
+    assert!(mod_dir.is_dir(), "non-empty mod dir must be kept");
+}
+
+#[test]
+fn preexisting_codex_mcp_patched_with_env_vars_preserved_on_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // User pre-created a custom [mcp_servers.patmat] BEFORE ever running patmat install,
+    // with custom timeout and custom env var, lacking HC_* vars.
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    let codex_cfg = sb.home_dir.join(".codex/config.toml");
+    fs::write(
+        &codex_cfg,
+        r#"model = "o3"
+
+[mcp_servers.patmat]
+command = "/custom/patmat"
+args = ["mcp"]
+startup_timeout_sec = 45
+env_vars = ["CUSTOM_USER_VAR", "HERDR_ENV"]
+
+# IMPORTANT USER COMMENT FOR SANDBOX
+[sandbox_workspace_write]
+network_access = false
+"#,
+    )
+    .unwrap();
+
+    // 1. First install patches missing HC_* into env_vars, preserving user's table and recording preexisting ownership!
+    let r1 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+    let after_install = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_install.contains("startup_timeout_sec = 45"));
+    assert!(after_install.contains("CUSTOM_USER_VAR"));
+    assert!(after_install.contains("HC_TERMINAL_ID"));
+    assert!(after_install.contains("# IMPORTANT USER COMMENT FOR SANDBOX"));
+
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "mcp:codex")
+            .unwrap()["ownership"],
+        "preexisting"
+    );
+
+    // 2. Second install (idempotent) must keep ownership == "preexisting".
+    let r2 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+    let manifest2: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest2["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "mcp:codex")
+            .unwrap()["ownership"],
+        "preexisting"
+    );
+
+    // 3. Uninstall MUST NOT delete the user's pre-existing [mcp_servers.patmat] section!
+    let un = sb.cmd(&["uninstall"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    let after_uninstall = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_uninstall.contains("[mcp_servers.patmat]"));
+    assert!(after_uninstall.contains("startup_timeout_sec = 45"));
+    assert!(after_uninstall.contains("CUSTOM_USER_VAR"));
+    assert!(after_uninstall.contains("# IMPORTANT USER COMMENT FOR SANDBOX"));
+}
+
+#[test]
+fn uninstall_cards_mod_keeps_extra_files_and_blocks_on_dangling_symlink() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    let mod_dir = sb.home_dir.join(".config/herdr-app/mods/patmat");
+    let main_js = mod_dir.join("main.js");
+    let mod_json = mod_dir.join("mod.json");
+    let user_extra = mod_dir.join("user-extra.txt");
+    fs::write(&user_extra, "precious user note\n").unwrap();
+
+    // 1. Replace main.js with a dangling symlink -> uninstall MUST block with parse_errors and
+    //    leave mod_json & user-extra.txt untouched!
+    fs::remove_file(&main_js).unwrap();
+    symlink(sb._root.path().join("does-not-exist.js"), &main_js).unwrap();
+
+    let blocked = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(
+        blocked.status.code(),
+        Some(1),
+        "dangling symlink in cards mod must block uninstall"
+    );
+    let blocked_doc: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_doc["ok"], false);
+    assert!(
+        blocked_doc["data"]["parse_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().ends_with("main.js"))
+    );
+    assert!(
+        mod_json.is_file(),
+        "blocked uninstall must not delete mod.json"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_extra).unwrap(),
+        "precious user note\n"
+    );
+
+    // 2. Restore original main.js -> uninstall removes owned main.js & mod.json ONLY,
+    //    preserving user-extra.txt and keeping non-empty mod_dir!
+    fs::remove_file(&main_js).unwrap();
+    fs::copy(sb.repo_dir.join("mods/patmat/main.js"), &main_js).unwrap();
+
+    let un = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    let un_doc: Value = serde_json::from_slice(&un.stdout).unwrap();
+    assert!(!main_js.exists());
+    assert!(!mod_json.exists());
+    assert!(
+        mod_dir.is_dir(),
+        "mod_dir with user-extra.txt must not be deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_extra).unwrap(),
+        "precious user note\n"
+    );
+    // Both removed mod files must have their own distinct backup entries in applied_steps!
+    let applied = un_doc["data"]["applied_steps"].as_array().unwrap();
+    let main_step = applied
+        .iter()
+        .find(|s| s["step"] == "cards_mod:main.js")
+        .expect("main.js must have its own AppliedStep");
+    let json_step = applied
+        .iter()
+        .find(|s| s["step"] == "cards_mod:mod.json")
+        .expect("mod.json must have its own AppliedStep");
+    assert_ne!(
+        main_step["backup_path"].as_str().unwrap(),
+        json_step["backup_path"].as_str().unwrap()
+    );
+    assert!(Path::new(main_step["backup_path"].as_str().unwrap()).is_file());
+    assert!(Path::new(json_step["backup_path"].as_str().unwrap()).is_file());
+}
+
+#[test]
+fn toml_next_section_comment_and_repeated_array_tables_preserved_end_to_end() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    let codex_cfg = sb.home_dir.join(".codex/config.toml");
+    fs::write(
+        &codex_cfg,
+        r#"model = "gpt-5"
+
+[[plugins]]
+name = "alpha"
+
+[plugins.cfg]
+enabled = true
+
+[[plugins]]
+name = "beta"
+
+[plugins.cfg]
+enabled = false
+
+# IMPORTANT USER COMMENT FOR SANDBOX
+[sandbox_workspace_write]
+writable_roots = ["/tmp"]
+"#,
+    )
+    .unwrap();
+
+    // 1. Install must accept valid TOML 1.0 repeated [[plugins]] + [plugins.cfg].
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "install failed on valid repeated array-table subtables: stderr={}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let after_install = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_install.contains("[mcp_servers.patmat]"));
+    assert!(after_install.contains("[[plugins]]"));
+    assert!(after_install.contains("# IMPORTANT USER COMMENT FOR SANDBOX"));
+
+    // Place a comment right after [mcp_servers.patmat] above another section to verify uninstall
+    // keeps the next section's leading comment intact!
+    let with_trailing_section = format!(
+        "{after_install}\n# KEEP THIS COMMENT ABOVE NEXT SECTION\n[profiles.custom]\nmodel = \"o4-mini\"\n"
+    );
+    fs::write(&codex_cfg, &with_trailing_section).unwrap();
+
+    // 2. Uninstall removes [mcp_servers.patmat] cleanly while preserving the comment immediately
+    //    above [profiles.custom] and all [[plugins]] / [plugins.cfg] tables!
+    let un = sb.cmd(&["uninstall"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    let after_uninstall = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(!after_uninstall.contains("[mcp_servers.patmat]"));
+    assert!(after_uninstall.contains("# IMPORTANT USER COMMENT FOR SANDBOX"));
+    assert!(after_uninstall.contains("# KEEP THIS COMMENT ABOVE NEXT SECTION"));
+    assert!(after_uninstall.contains("[profiles.custom]"));
+    assert_eq!(after_uninstall.matches("[plugins.cfg]").count(), 2);
+}

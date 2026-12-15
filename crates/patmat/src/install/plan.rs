@@ -414,6 +414,7 @@ pub enum PlannedOp {
         create_mode: u32,
         validation_kind: ValidationKind,
         section_sha256: Option<String>,
+        section_preexisting: bool,
         status_message: String,
         is_uninstall_removal: bool,
     },
@@ -465,6 +466,7 @@ pub struct PlannedModCopy {
     pub snapshot: FileSnapshot,
     pub new_bytes: Vec<u8>,
     pub changed: bool,
+    pub preserve_user_modified: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -908,6 +910,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 create_mode: 0o644,
                                 validation_kind: ValidationKind::Utf8Markdown,
                                 section_sha256: Some(section_sha256),
+                                section_preexisting: false,
                                 status_message: format!(
                                     "  wrote      card pointer -> {}",
                                     instr_path.display()
@@ -950,6 +953,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 create_mode: 0o644,
                                 validation_kind: ValidationKind::Utf8Markdown,
                                 section_sha256: Some(section_sha256),
+                                section_preexisting: false,
                                 status_message: format!(
                                     "  updated    card pointer -> {}",
                                     instr_path.display()
@@ -1127,6 +1131,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                         create_mode: 0o644,
                                         validation_kind: ValidationKind::Toml,
                                         section_sha256: Some(section_sha256),
+                                        section_preexisting: false,
                                         status_message: format!(
                                             "  wrote      patmat MCP server -> {}",
                                             cxcfg.display()
@@ -1139,6 +1144,16 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                     section_sha256,
                                 }) => {
                                     cli_changed = true;
+                                    // Distinguish patching env_vars on a user's pre-existing
+                                    // [mcp_servers.patmat] section from upgrading an installer-owned
+                                    // section so uninstall never deletes a user's pre-existing table.
+                                    let prev_owned = existing_manifest
+                                        .as_ref()
+                                        .and_then(|m| m.find_entry(&mcp_id))
+                                        .is_some_and(|e| {
+                                            e.ownership != EntryOwnership::Preexisting
+                                        });
+                                    let section_preexisting = !prev_owned;
                                     let perm = snap
                                         .mode
                                         .map(|m| format!("preserve {}", fmt_mode(m)))
@@ -1167,6 +1182,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                         create_mode: 0o644,
                                         validation_kind: ValidationKind::Toml,
                                         section_sha256: Some(section_sha256),
+                                        section_preexisting,
                                         status_message: format!(
                                             "  updated    patmat MCP server env_vars -> {}",
                                             cxcfg.display()
@@ -1303,6 +1319,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                     create_mode: 0o600,
                                     validation_kind: ValidationKind::JsonAgy,
                                     section_sha256: Some(sha256_hex(AGY_ALLOW_RULE.as_bytes())),
+                                    section_preexisting: false,
                                     status_message: format!(
                                         "  wrote      command(patmat) allow rule -> {}",
                                         agyset.display()
@@ -1466,6 +1483,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 create_mode: 0o644,
                                 validation_kind: ValidationKind::Toml,
                                 section_sha256: Some(section_sha256),
+                                section_preexisting: false,
                                 status_message: format!(
                                     "  wrote      card rows -> {}",
                                     cfg.display()
@@ -1514,37 +1532,42 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                 Ok(snap) => {
                     let changed = !snap.existed || snap.orig_bytes != new_bytes;
                     // Check if user modified an installer-owned mod file since last install.
+                    // Consistent with card pointers, preserve subsequent user edits instead of
+                    // overwriting them or refreshing the recorded manifest digest.
                     let prev_sha = existing_manifest
                         .as_ref()
                         .and_then(|m| m.find_entry(&id))
                         .and_then(|e| e.content_sha256.as_deref());
-                    if snap.existed && changed {
-                        if let (Some(prev), Some(cur)) = (prev_sha, snap.orig_sha256.as_deref()) {
-                            if prev != cur {
-                                plan.conflicts.push(ConflictItem {
-                                    component: "cards_mod".to_string(),
-                                    kind: "user_modified_file".to_string(),
-                                    severity: "warn".to_string(),
-                                    path: Some(dst_file.to_string_lossy().into_owned()),
-                                    actual_source: Some(dst_file.to_string_lossy().into_owned()),
-                                    actual_version: None,
-                                    expected_source: Some(src_file.to_string_lossy().into_owned()),
-                                    expected_version: Some(VERSION.to_string()),
-                                    message: format!(
-                                        "{} was modified locally since install; backing up before update",
-                                        dst_file.display()
-                                    ),
-                                    next_step: Some(
-                                        "Review the timestamped backup if you want to reapply local edits.".to_string(),
-                                    ),
-                                });
-                            }
-                        }
+                    let preserve_user_modified = snap.existed
+                        && changed
+                        && prev_sha.is_some_and(|prev| snap.orig_sha256.as_deref() != Some(prev));
+                    if preserve_user_modified {
+                        plan.conflicts.push(ConflictItem {
+                            component: "cards_mod".to_string(),
+                            kind: "user_modified_file".to_string(),
+                            severity: "warn".to_string(),
+                            path: Some(dst_file.to_string_lossy().into_owned()),
+                            actual_source: Some(dst_file.to_string_lossy().into_owned()),
+                            actual_version: None,
+                            expected_source: Some(src_file.to_string_lossy().into_owned()),
+                            expected_version: Some(VERSION.to_string()),
+                            message: format!(
+                                "{} was modified locally since install; left unchanged",
+                                dst_file.display()
+                            ),
+                            next_step: Some(format!(
+                                "Review local edits in {} or remove it and rerun `patmat install` to reinstall the bundled cards mod.",
+                                dst_file.display()
+                            )),
+                        });
                     }
-                    if changed {
+                    let will_write = changed && !preserve_user_modified;
+                    if will_write {
                         cards_mod_changed = true;
                     }
-                    let action = if !changed {
+                    let action = if preserve_user_modified {
+                        "skip"
+                    } else if !changed {
                         "keep"
                     } else if snap.existed {
                         "update"
@@ -1564,8 +1587,12 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                         target: Some(src_file.to_string_lossy().into_owned()),
                         preserves_symlink: snap.is_symlink,
                         permissions: Some(perm),
-                        backup_planned: snap.existed && changed,
-                        summary: if changed {
+                        backup_planned: snap.existed && will_write,
+                        summary: if preserve_user_modified {
+                            format!(
+                                "Herdr app cards mod {fname} was modified by user since install; preserved"
+                            )
+                        } else if will_write {
                             format!("install Herdr app cards mod {fname}")
                         } else {
                             format!("Herdr app cards mod {fname} already up to date")
@@ -1576,7 +1603,8 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                         filename: fname.to_string(),
                         snapshot: snap,
                         new_bytes,
-                        changed,
+                        changed: will_write,
+                        preserve_user_modified,
                     });
                 }
                 Err(e) => {
@@ -1830,6 +1858,7 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 create_mode: 0o644,
                                 validation_kind: ValidationKind::Utf8Markdown,
                                 section_sha256: None,
+                                section_preexisting: false,
                                 status_message: format!(
                                     "  cleaned    removed card pointer from {}",
                                     instr_path.display()
@@ -1990,6 +2019,7 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                     create_mode: 0o644,
                                     validation_kind: ValidationKind::Toml,
                                     section_sha256: None,
+                                    section_preexisting: false,
                                     status_message: format!(
                                         "  cleaned    removed [mcp_servers.patmat] from {}",
                                         cxcfg.display()
@@ -2129,6 +2159,7 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                     create_mode: 0o600,
                                     validation_kind: ValidationKind::JsonAgy,
                                     section_sha256: None,
+                                    section_preexisting: false,
                                     status_message: format!(
                                         "  cleaned    removed command(patmat) allow rule from {}",
                                         agyset.display()
@@ -2249,6 +2280,7 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                             create_mode: 0o644,
                             validation_kind: ValidationKind::Toml,
                             section_sha256: None,
+                            section_preexisting: false,
                             status_message: format!(
                                 "  cleaned    removed default card rows from {}",
                                 cfg.display()
@@ -2300,63 +2332,92 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
     // 4. Herdr app cards mod
     let mut cards_mod_changed = false;
     let mod_dir = env.herdr_app_home.join("mods/patmat");
-    if mod_dir.is_dir() && mod_dir.join("mod.json").is_file() {
+    let has_mod_entry = mod_dir.is_dir()
+        && ["main.js", "mod.json"]
+            .iter()
+            .any(|fname| fs::symlink_metadata(mod_dir.join(fname)).is_ok());
+    if has_mod_entry {
         let mut removals = Vec::new();
-        let mut all_owned_unmodified = true;
         for fname in ["main.js", "mod.json"] {
             let fpath = mod_dir.join(fname);
             let id = format!("cards_mod:{fname}");
-            if let Ok(snap) = FileSnapshot::capture(&fpath) {
-                if !snap.existed {
-                    continue;
-                }
-                let owned_and_unmodified =
-                    match existing_manifest.as_ref().and_then(|m| m.find_entry(&id)) {
-                        Some(e) => {
-                            e.ownership != EntryOwnership::Preexisting
-                                && e.content_sha256.as_deref() == snap.orig_sha256.as_deref()
-                        }
-                        None => true,
-                    };
-                if !owned_and_unmodified {
-                    all_owned_unmodified = false;
-                }
-                plan.items.push(PlanItem {
-                    id: id.clone(),
-                    kind: "copied_file".to_string(),
-                    component: "cards".to_string(),
-                    action: if owned_and_unmodified {
-                        "remove"
-                    } else {
-                        "skip"
+            match FileSnapshot::capture(&fpath) {
+                Ok(snap) => {
+                    if !snap.existed {
+                        continue;
                     }
-                    .to_string(),
-                    path: fpath.to_string_lossy().into_owned(),
-                    target: None,
-                    preserves_symlink: snap.is_symlink,
-                    permissions: snap.mode.map(fmt_mode),
-                    backup_planned: owned_and_unmodified,
-                    summary: if owned_and_unmodified {
-                        format!("remove installed cards mod {fname}")
-                    } else {
-                        format!("{fname} was modified by user since install; preserved")
-                    },
-                });
-                removals.push(PlannedModRemove {
-                    id,
-                    filename: fname.to_string(),
-                    snapshot: snap,
-                    owned_and_unmodified,
-                });
+                    let owned_and_unmodified =
+                        match existing_manifest.as_ref().and_then(|m| m.find_entry(&id)) {
+                            Some(e) => {
+                                e.ownership != EntryOwnership::Preexisting
+                                    && e.content_sha256.as_deref() == snap.orig_sha256.as_deref()
+                            }
+                            None => true,
+                        };
+                    if owned_and_unmodified {
+                        cards_mod_changed = true;
+                    }
+                    plan.items.push(PlanItem {
+                        id: id.clone(),
+                        kind: "copied_file".to_string(),
+                        component: "cards".to_string(),
+                        action: if owned_and_unmodified {
+                            "remove"
+                        } else {
+                            "skip"
+                        }
+                        .to_string(),
+                        path: fpath.to_string_lossy().into_owned(),
+                        target: snap
+                            .is_symlink
+                            .then(|| snap.real_target.to_string_lossy().into_owned()),
+                        preserves_symlink: snap.is_symlink,
+                        permissions: snap.mode.map(fmt_mode),
+                        backup_planned: owned_and_unmodified,
+                        summary: if owned_and_unmodified {
+                            format!("remove installed cards mod {fname}")
+                        } else {
+                            format!("{fname} was modified by user since install; preserved")
+                        },
+                    });
+                    removals.push(PlannedModRemove {
+                        id,
+                        filename: fname.to_string(),
+                        snapshot: snap,
+                        owned_and_unmodified,
+                    });
+                }
+                Err(e) => {
+                    plan.parse_errors.push(ParseErrorItem {
+                        path: fpath.to_string_lossy().into_owned(),
+                        format: "filesystem".to_string(),
+                        reason: e.to_string(),
+                        next_step: format!(
+                            "Fix {} before rerunning patmat uninstall.",
+                            fpath.display()
+                        ),
+                    });
+                    plan.items.push(PlanItem {
+                        id,
+                        kind: "copied_file".to_string(),
+                        component: "cards".to_string(),
+                        action: "parse_error".to_string(),
+                        path: fpath.to_string_lossy().into_owned(),
+                        target: None,
+                        preserves_symlink: false,
+                        permissions: None,
+                        backup_planned: false,
+                        summary: format!("inspection failed ({e}); original preserved"),
+                    });
+                }
             }
         }
-        if all_owned_unmodified {
-            cards_mod_changed = true;
+        if !removals.is_empty() {
+            ops.push(PlannedOp::RemoveCardsModDir {
+                mod_dir,
+                files: removals,
+            });
         }
-        ops.push(PlannedOp::RemoveCardsModDir {
-            mod_dir,
-            files: removals,
-        });
     }
 
     // 5. Restart impacts

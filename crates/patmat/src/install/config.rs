@@ -4,7 +4,7 @@
 //! Pure deterministic logic: zero filesystem or environment I/O. Every edit re-parses its own
 //! output before returning so malformed TOML or JSON can never be written to disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde_json::{Map, Value};
@@ -450,19 +450,37 @@ impl<'a> TomlParser<'a> {
     }
 
     fn parse_document(&mut self) -> Result<TomlDocument, ConfigParseError> {
+        type ScopedPath = Vec<(String, usize)>;
+
+        fn qualify_parent_prefix(
+            path: &[String],
+            counts: &HashMap<ScopedPath, usize>,
+        ) -> ScopedPath {
+            let mut scoped = Vec::with_capacity(path.len());
+            for seg in path {
+                let mut probe = scoped.clone();
+                probe.push((seg.clone(), 0));
+                if let Some(&idx) = counts.get(&probe) {
+                    scoped.push((seg.clone(), idx));
+                } else {
+                    scoped.push((seg.clone(), 0));
+                }
+            }
+            scoped
+        }
+
         let mut root_entries = Vec::new();
         let mut sections: Vec<TomlSection> = Vec::new();
 
-        // Semantic uniqueness tracking:
-        // - explicit_tables: standard [a.b] headers already defined
-        // - array_tables: [[a.b]] paths
-        // - defined_keys: full dotted key paths mapped to value/table kind within current table instance
-        let mut explicit_tables: HashSet<Vec<String>> = HashSet::new();
-        let mut array_tables: HashSet<Vec<String>> = HashSet::new();
-        let mut defined_leaves: HashSet<Vec<String>> = HashSet::new();
+        // TOML 1.0 instance-scoped semantic uniqueness tracking:
+        // - explicit_tables: scoped standard [a.b] headers already defined
+        // - array_table_counts: scoped [[a.b]] paths -> current active instance index (1-based)
+        // - defined_leaves: scoped leaf key paths already assigned values
+        let mut explicit_tables: HashSet<ScopedPath> = HashSet::new();
+        let mut array_table_counts: HashMap<ScopedPath, usize> = HashMap::new();
+        let mut defined_leaves: HashSet<ScopedPath> = HashSet::new();
         let mut current_table_keys: HashSet<Vec<String>> = HashSet::new();
-        let mut current_prefix: Vec<String> = Vec::new();
-        let mut in_array_table = false;
+        let mut current_scoped_prefix: ScopedPath = Vec::new();
 
         // Strip optional UTF-8 BOM
         if self.starts_with("\u{feff}") {
@@ -477,11 +495,6 @@ impl<'a> TomlParser<'a> {
             let stmt_line_start = self.line_start_offset();
 
             if self.peek() == Some(b'[') {
-                // Close previous section span right before this header line.
-                if let Some(prev) = sections.last_mut() {
-                    prev.section_end = stmt_line_start;
-                }
-
                 let is_array = self.peek_at(1) == Some(b'[');
                 self.bump_byte();
                 if is_array {
@@ -506,37 +519,69 @@ impl<'a> TomlParser<'a> {
                 let header_end = self.pos;
 
                 if is_array {
-                    if explicit_tables.contains(&path) || defined_leaves.contains(&path) {
+                    let parent_scoped =
+                        qualify_parent_prefix(&path[..path.len() - 1], &array_table_counts);
+                    let mut array_key = parent_scoped.clone();
+                    array_key.push((path[path.len() - 1].clone(), 0));
+                    for prefix_len in 1..array_key.len() {
+                        if defined_leaves.contains(&array_key[..prefix_len]) {
+                            return Err(self.err(format!(
+                                "array table [[{}]] conflicts with existing key",
+                                path.join(".")
+                            )));
+                        }
+                    }
+                    if explicit_tables.contains(&array_key) || defined_leaves.contains(&array_key) {
                         return Err(self.err(format!(
                             "array table [[{}]] conflicts with existing table or key",
                             path.join(".")
                         )));
                     }
-                    array_tables.insert(path.clone());
-                    in_array_table = true;
+                    let next_idx = array_table_counts
+                        .entry(array_key)
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    let mut active_scoped = parent_scoped;
+                    active_scoped.push((path[path.len() - 1].clone(), *next_idx));
+                    current_scoped_prefix = active_scoped;
                 } else {
-                    if !explicit_tables.insert(path.clone()) {
-                        return Err(
-                            self.err(format!("duplicate table header [{}]", path.join(".")))
-                        );
+                    let parent_scoped =
+                        qualify_parent_prefix(&path[..path.len() - 1], &array_table_counts);
+                    let mut table_scoped = parent_scoped;
+                    table_scoped.push((path[path.len() - 1].clone(), 0));
+                    for prefix_len in 1..table_scoped.len() {
+                        if defined_leaves.contains(&table_scoped[..prefix_len]) {
+                            return Err(self.err(format!(
+                                "table [{}] conflicts with existing key",
+                                path.join(".")
+                            )));
+                        }
                     }
-                    if array_tables.contains(&path) || defined_leaves.contains(&path) {
+                    if array_table_counts.contains_key(&table_scoped)
+                        || defined_leaves.contains(&table_scoped)
+                    {
                         return Err(self.err(format!(
                             "table [{}] conflicts with existing array table or key",
                             path.join(".")
                         )));
                     }
-                    in_array_table = false;
+                    if !explicit_tables.insert(table_scoped.clone()) {
+                        return Err(
+                            self.err(format!("duplicate table header [{}]", path.join(".")))
+                        );
+                    }
+                    current_scoped_prefix = table_scoped;
                 }
 
-                current_prefix = path.clone();
                 current_table_keys.clear();
                 sections.push(TomlSection {
                     path,
                     is_array_table: is_array,
                     header_start: stmt_line_start,
                     header_end,
-                    section_end: self.bytes.len(),
+                    // Bounded strictly to the header/last assignment of this section so trailing
+                    // blank lines and comments belonging to the next section are never absorbed.
+                    section_end: header_end,
                     entries: Vec::new(),
                 });
             } else {
@@ -570,18 +615,20 @@ impl<'a> TomlParser<'a> {
                         )));
                     }
                 }
-                if !in_array_table {
-                    let mut full_key = current_prefix.clone();
-                    full_key.extend(key_path.iter().cloned());
-                    if explicit_tables.contains(&full_key) || array_tables.contains(&full_key) {
-                        return Err(self.err(format!(
-                            "key '{}' conflicts with existing table",
-                            full_key.join(".")
-                        )));
-                    }
-                    if !defined_leaves.insert(full_key.clone()) {
-                        return Err(self.err(format!("duplicate key '{}'", full_key.join("."))));
-                    }
+                let mut full_scoped = current_scoped_prefix.clone();
+                for seg in &key_path {
+                    full_scoped.push((seg.clone(), 0));
+                }
+                if explicit_tables.contains(&full_scoped)
+                    || array_table_counts.contains_key(&full_scoped)
+                {
+                    return Err(self.err(format!(
+                        "key '{}' conflicts with existing table",
+                        key_path.join(".")
+                    )));
+                }
+                if !defined_leaves.insert(full_scoped) {
+                    return Err(self.err(format!("duplicate key '{}'", key_path.join("."))));
                 }
 
                 let entry = TomlEntry {
@@ -591,15 +638,12 @@ impl<'a> TomlParser<'a> {
                     value,
                 };
                 if let Some(sec) = sections.last_mut() {
+                    sec.section_end = span_end;
                     sec.entries.push(entry);
                 } else {
                     root_entries.push(entry);
                 }
             }
-        }
-
-        if let Some(last) = sections.last_mut() {
-            last.section_end = self.bytes.len();
         }
 
         Ok(TomlDocument {
@@ -1269,18 +1313,23 @@ pub fn remove_toml_table_section(
     let mut out = String::with_capacity(src.len());
     out.push_str(&src[..cut_start]);
     let after = &src[cut_end..];
-    if !out.is_empty() && !after.is_empty() && !out.ends_with("\n\n") && !after.starts_with('\n') {
-        if !out.ends_with('\n') {
+    if after.trim().is_empty() {
+        // Nothing meaningful follows the removed section; avoid leaving trailing blank lines.
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push('\n');
     } else if out.is_empty() {
         let trimmed_after = after.trim_start_matches(['\r', '\n']);
         out.push_str(trimmed_after);
-        parse_toml(&out)?;
-        return Ok(Some(out));
+    } else {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") && !after.starts_with('\n') && !after.starts_with("\r\n") {
+            out.push('\n');
+        }
+        out.push_str(after);
     }
-    out.push_str(after);
     // Validate edited TOML before returning!
     parse_toml(&out)?;
     Ok(Some(out))
@@ -1468,16 +1517,9 @@ pub fn patch_codex_mcp_install(
         s.push_str(&existing[entry.span_end..]);
         s
     } else {
-        // Insert before trailing blank lines of the section.
-        let mut insert_at = sec.section_end;
-        while insert_at > sec.header_end && existing.as_bytes()[insert_at - 1] == b'\n' {
-            let prev = insert_at - 1;
-            if prev > sec.header_end && existing.as_bytes()[prev - 1] == b'\n' {
-                insert_at = prev;
-            } else {
-                break;
-            }
-        }
+        // `sec.section_end` ends right after this section's last entry (or header), strictly
+        // before any trailing blank lines or comments belonging to the next section.
+        let insert_at = sec.section_end;
         let mut s = String::with_capacity(existing.len() + env_line.len() + 1);
         s.push_str(&existing[..insert_at]);
         if !s.ends_with('\n') {
@@ -2280,5 +2322,127 @@ network_access = false
             patch_herdr_sidebar_uninstall(custom, Some(&section_sha256), true).unwrap(),
             TomlUninstallPatch::PreservedCustom
         );
+    }
+
+    #[test]
+    fn toml_section_bounds_preserve_following_section_comments_and_hash() {
+        let orig = r#"model = "gpt-5"
+
+[mcp_servers.patmat]
+command = "patmat"
+args = ["mcp"]
+
+# IMPORTANT USER COMMENT FOR SANDBOX
+[sandbox_workspace_write]
+writable_roots = ["/tmp"]
+"#;
+        // 1. Adding missing env_vars inserts INSIDE [mcp_servers.patmat], strictly BEFORE the
+        //    next section's leading comment!
+        let patched = patch_codex_mcp_install(Some(orig), "/bin/patmat").unwrap();
+        let CodexMcpInstallPatch::UpdatedEnvVars {
+            new_content,
+            section_sha256,
+        } = patched
+        else {
+            panic!("expected UpdatedEnvVars, got {patched:?}");
+        };
+        let env_pos = new_content.find("env_vars =").unwrap();
+        let comment_pos = new_content
+            .find("# IMPORTANT USER COMMENT FOR SANDBOX")
+            .unwrap();
+        let sandbox_pos = new_content.find("[sandbox_workspace_write]").unwrap();
+        assert!(
+            env_pos < comment_pos && comment_pos < sandbox_pos,
+            "env_vars must appear before next section's leading comment:\n{new_content}"
+        );
+
+        // 2. Editing the next section's comment must NOT change [mcp_servers.patmat]'s section_sha256!
+        let edited_comment = new_content.replace(
+            "# IMPORTANT USER COMMENT FOR SANDBOX",
+            "# USER EDITED COMMENT FOR SANDBOX",
+        );
+        let inspected = inspect_codex_mcp(&edited_comment).unwrap();
+        assert_eq!(
+            inspected.section_sha256.as_deref(),
+            Some(section_sha256.as_str()),
+            "comment above next section must not pollute [mcp_servers.patmat] digest"
+        );
+
+        // 3. Removing [mcp_servers.patmat] must preserve the comment above [sandbox_workspace_write]!
+        let removed =
+            patch_codex_mcp_uninstall(&edited_comment, Some(&section_sha256), true).unwrap();
+        let TomlUninstallPatch::Removed {
+            new_content: cleaned,
+        } = removed
+        else {
+            panic!("expected Removed, got {removed:?}");
+        };
+        assert!(!cleaned.contains("[mcp_servers.patmat]"));
+        assert!(cleaned.contains("model = \"gpt-5\""));
+        assert!(cleaned.contains("# USER EDITED COMMENT FOR SANDBOX"));
+        assert!(cleaned.contains("[sandbox_workspace_write]"));
+        assert!(cleaned.contains("writable_roots = [\"/tmp\"]"));
+    }
+
+    #[test]
+    fn toml_accepts_repeated_array_table_subtables_and_rejects_intra_instance_dups() {
+        let valid_array_subtables = r#"
+[[plugins]]
+name = "alpha"
+
+[plugins.cfg]
+enabled = true
+retries = 3
+
+[[plugins.items]]
+id = 1
+
+[[plugins.items]]
+id = 2
+
+[[plugins]]
+name = "beta"
+
+[plugins.cfg]
+enabled = false
+retries = 1
+
+[[plugins.items]]
+id = 10
+"#;
+        let doc = parse_toml(valid_array_subtables)
+            .expect("valid TOML 1.0 repeated [[plugins]] + [plugins.cfg] must parse");
+        assert_eq!(doc.sections.len(), 7);
+
+        // Patching Codex MCP into a config containing repeated array-table sub-tables must succeed.
+        let patched = patch_codex_mcp_install(Some(valid_array_subtables), "/bin/patmat")
+            .expect("patching TOML with repeated array-table subtables must succeed");
+        let CodexMcpInstallPatch::Wrote { new_content, .. } = patched else {
+            panic!("expected Wrote");
+        };
+        assert!(new_content.contains("[[plugins]]"));
+        assert!(new_content.contains("[plugins.cfg]"));
+        assert!(new_content.contains("[mcp_servers.patmat]"));
+
+        // Duplicate [plugins.cfg] within the SAME [[plugins]] instance MUST still be rejected!
+        let intra_instance_dup = r#"
+[[plugins]]
+name = "alpha"
+
+[plugins.cfg]
+enabled = true
+
+[plugins.cfg]
+retries = 2
+"#;
+        let err = parse_toml(intra_instance_dup)
+            .expect_err("duplicate subtable within the same array-table instance must fail");
+        assert!(
+            err.message.contains("duplicate table header"),
+            "unexpected error: {err}"
+        );
+
+        // Scalar key shadowing table header prefix must also be rejected!
+        assert!(parse_toml("a = 1\n[a.b]\nc = 2\n").is_err());
     }
 }
