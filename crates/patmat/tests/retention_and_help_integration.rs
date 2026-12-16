@@ -1516,3 +1516,234 @@ fn subcommand_help_double_dash_and_doctor_on_demand_troubleshooting_reference() 
     assert_eq!(Path::new(doc_field), expected_doc.as_path());
     assert!(Path::new(doc_field).is_file());
 }
+
+#[test]
+fn spec_w2_wal_incomplete_snapshot_scans_credentials_honestly_without_false_zero_or_writes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let sb = RetentionSandbox::new();
+    sb.install_mock_tools();
+    let now = now_epoch_ms();
+    let store = Store::open(&sb.state_dir, now).unwrap();
+
+    // Checkpoint an empty main DB first, then disable autocheckpoint so new writes stay in -wal.
+    store
+        .connection()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+
+    // Insert WAL-only pairing + WAL-only long-term card (NOT checkpointed into main DB pages!).
+    store
+        .connection()
+        .execute(
+            "INSERT INTO management_clients (client_id, client_type, display_name, origin_requirement, credential_hash, paired_at)
+             VALUES ('wal-desktop', 'claude_desktop', 'Claude Desktop', 'local', X'0102', ?1)",
+            [now],
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+             VALUES ('/p1', '/p1', 'codex', 'wal-card', 'dev', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+    // Populate credentials/ with valid candidate + invalid entries that MUST be ignored.
+    let creds_dir = sb.state_dir.join("credentials");
+    fs::create_dir_all(&creds_dir).unwrap();
+    fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let write_cred = |name: &str| {
+        let p = creds_dir.join(name);
+        fs::write(&p, b"secret-token-never-read\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_cred("wal-desktop.token");
+    write_cred("wal-desktop.token.tmp");
+    write_cred("wal-desktop.token.prev");
+    write_cred(".hidden.token");
+    write_cred("notes.txt");
+    fs::create_dir_all(creds_dir.join("subdir.token")).unwrap();
+    let ext_file = sb._root.path().join("external.token");
+    fs::write(&ext_file, b"symlinked-ignore\n").unwrap();
+    symlink(&ext_file, creds_dir.join("symlinked.token")).unwrap();
+
+    let db_path = sb.state_dir.join("state.sqlite3");
+    let wal_path = sb.state_dir.join("state.sqlite3-wal");
+    let shm_path = sb.state_dir.join("state.sqlite3-shm");
+    assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+    let stat_file = |p: &Path| {
+        let m = fs::symlink_metadata(p).unwrap();
+        (
+            sha256_bytes(&fs::read(p).unwrap()),
+            m.mtime(),
+            m.mtime_nsec(),
+        )
+    };
+    let before = (
+        stat_file(&db_path),
+        stat_file(&wal_path),
+        stat_file(&shm_path),
+    );
+
+    // 1. uninstall --dry-run (JSON & text) MUST surface wal-desktop candidate, report
+    //    completeness="main_database_only", NEVER emit count=0 or "no active pairings found",
+    //    and leave DB/WAL/SHM 100% untouched.
+    let dry_json_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+    assert!(dry_json_out.status.success());
+    let doc: Value = serde_json::from_slice(&dry_json_out.stdout).unwrap();
+    let left = doc["data"]["left_in_place"].as_array().unwrap();
+
+    let cards = left
+        .iter()
+        .find(|e| e["category"] == "long_term_cards")
+        .expect("missing long_term_cards entry");
+    assert_eq!(cards["completeness"], "main_database_only");
+    assert!(
+        cards.get("count").is_none() || cards["count"].is_null(),
+        "incomplete long_term_cards must NOT emit definitive count: {cards}"
+    );
+    assert!(
+        !cards["summary"].as_str().unwrap().contains("0 saved"),
+        "incomplete long_term_cards must not claim definitive 0: {cards}"
+    );
+
+    let pairings = left
+        .iter()
+        .find(|e| e["category"] == "active_management_pairings")
+        .expect("missing active_management_pairings entry");
+    assert_eq!(pairings["completeness"], "main_database_only");
+    assert_eq!(pairings["present"], true);
+    assert!(
+        pairings.get("count").is_none() || pairings["count"].is_null(),
+        "incomplete pairings must NOT emit definitive count: {pairings}"
+    );
+    let p_items: Vec<&str> = pairings["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        p_items,
+        vec!["wal-desktop (credential file present)"],
+        "must include valid credential candidate and ignore .txt/dir/symlink/.tmp/.prev/.hidden"
+    );
+
+    let dry_txt_out = sb.run(&["uninstall", "--dry-run"], &[]);
+    assert!(dry_txt_out.status.success());
+    let dry_txt = String::from_utf8_lossy(&dry_txt_out.stdout);
+    assert!(
+        !dry_txt.contains("no active pairings found"),
+        "WAL-incomplete text preview must NEVER falsely report 'no active pairings found':\n{dry_txt}"
+    );
+    assert!(dry_txt.contains("wal-desktop (credential file present)"));
+
+    // 2. --purge-data --dry-run with WAL-only candidate must not label it as confirmed active.
+    let purge_dry = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+    assert!(purge_dry.status.success());
+    let purge_doc: Value = serde_json::from_slice(&purge_dry.stdout).unwrap();
+    let state_item = purge_doc["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "personal:state")
+        .expect("purge --dry-run must include personal:state item");
+    let state_summary = state_item["summary"].as_str().unwrap();
+    assert!(
+        state_summary.contains("unverified management pairing candidate")
+            && state_summary.contains("WAL uncheckpointed"),
+        "purge summary must honestly mark WAL-only candidate unverified: {state_summary}"
+    );
+    let purge_left_pairings = purge_doc["data"]["left_in_place"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["category"] == "desktop_app_configs")
+        .expect("purge --dry-run left_in_place must still surface unverified pairings");
+    assert_eq!(purge_left_pairings["completeness"], "main_database_only");
+    assert!(
+        purge_left_pairings.get("count").is_none() || purge_left_pairings["count"].is_null(),
+        "purge left_in_place must not emit definitive count when WAL uncheckpointed: {purge_left_pairings}"
+    );
+
+    // Strictly zero writes across all dry-run inspections!
+    let after = (
+        stat_file(&db_path),
+        stat_file(&wal_path),
+        stat_file(&shm_path),
+    );
+    assert_eq!(before.0, after.0);
+    assert_eq!(before.1, after.1);
+    assert_eq!(before.2, after.2);
+
+    // 3. Checkpoint 1 pairing (`main-desktop`) + 1 card into main DB, then add a 2nd WAL-only
+    //    pairing (`wal-second`) AND deduplicate `main-desktop.token` in credentials/.
+    store
+        .connection()
+        .execute(
+            "INSERT INTO management_clients (client_id, client_type, display_name, origin_requirement, credential_hash, paired_at)
+             VALUES ('main-desktop', 'claude_desktop', 'Main App', 'local', X'0304', ?1)",
+            [now],
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    // Now add a WAL-only revocation of `wal-desktop` and a new WAL-only pairing `wal-second`.
+    store
+        .connection()
+        .execute(
+            "UPDATE management_clients SET revoked_at = ?1 WHERE client_id = 'wal-desktop'",
+            [now + 10],
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO management_clients (client_id, client_type, display_name, origin_requirement, credential_hash, paired_at)
+             VALUES ('wal-second', 'codex_desktop', 'Second App', 'local', X'0506', ?1)",
+            [now + 20],
+        )
+        .unwrap();
+    write_cred("main-desktop.token");
+    write_cred("wal-second.cred");
+
+    let dedup_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+    assert!(dedup_out.status.success());
+    let dedup_doc: Value = serde_json::from_slice(&dedup_out.stdout).unwrap();
+    let dedup_pairings = dedup_doc["data"]["left_in_place"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["category"] == "active_management_pairings")
+        .unwrap();
+    assert_eq!(dedup_pairings["completeness"], "main_database_only");
+    assert!(
+        dedup_pairings.get("count").is_none() || dedup_pairings["count"].is_null(),
+        "must not emit definitive count while WAL-only revocation/addition is uncheckpointed"
+    );
+    let dedup_items: Vec<&str> = dedup_pairings["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // main-desktop appears ONCE (confirmed in main DB, deduplicated against main-desktop.token).
+    assert_eq!(
+        dedup_items
+            .iter()
+            .filter(|s| s.starts_with("main-desktop"))
+            .count(),
+        1,
+        "main-desktop must be deduplicated between main DB and credentials/: {dedup_items:?}"
+    );
+    assert!(
+        dedup_items.contains(&"wal-second (credential file present)"),
+        "WAL-only credential candidate must still be surfaced: {dedup_items:?}"
+    );
+
+    drop(store);
+}

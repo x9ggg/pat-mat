@@ -44,10 +44,11 @@ trap cleanup_sandbox EXIT
 
 new_sandbox() {
   cleanup_sandbox
-  # Scrub inherited host/thread/MCP env so no test leaks the host shell's identity (rulings Q28).
+  # Scrub inherited host/thread/MCP/install env so no test leaks the host shell's identity or paths (rulings Q28).
   unset HERDR_ENV HERDR_PANE_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_BIN_PATH
   unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SCOPE HC_SESSION
   unset CODEX_THREAD_ID PATMAT_MCP_LOG PATMAT_CONFIG_DIR
+  unset PATMAT_INSTALL_STATE_DIR HERDR_CONFIG_PATH HERDR_APP_HOME PATMAT_HOME PATMAT_REF PATMAT_DRY_RUN PATMAT_SHIM_PATH
 
   TEST_SANDBOX=$(mktemp -d -t patmat-test.XXXXXX)
   MOCK_BIN="$TEST_SANDBOX/bin"
