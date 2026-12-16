@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use patmat_core::address::{RosterCandidate, validate_legacy_reply_target};
+use patmat_core::config::RetentionConfig;
 use patmat_core::envelope::SubjectSource;
 use patmat_core::error::{
     ErrorCode, PatmatError, validate_persisted_evidence_json, validate_persisted_outcome_json,
@@ -44,7 +45,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
 ];
 
 const DAY_MS: i64 = 86_400_000;
-/// Retention windows (rulings Q10).
+/// Safe upper bound in days (~1000 years) so `timestamp + days_to_ms(days)` never overflows `i64`.
+const MAX_RETENTION_DAYS: u64 = 365_000;
+/// Retention windows (rulings Q10; defaults match `RetentionConfig::default()`).
 pub const RETENTION_NOTICE_MS: i64 = 7 * DAY_MS;
 pub const RETENTION_TOMBSTONE_MS: i64 = 7 * DAY_MS;
 pub const RETENTION_ENDED_INSTANCE_MS: i64 = 30 * DAY_MS;
@@ -52,6 +55,11 @@ pub const RETENTION_ANSWERED_MS: i64 = 30 * DAY_MS;
 pub const RETENTION_OPEN_MS: i64 = 90 * DAY_MS;
 pub const MAX_MIGRATION_BACKUPS: usize = 2;
 pub const RETENTION_BACKUP_MS: i64 = 7 * DAY_MS;
+
+fn retention_days_to_ms(days: u64) -> i64 {
+    let clamped = days.min(MAX_RETENTION_DAYS) as i64;
+    clamped.saturating_mul(DAY_MS)
+}
 
 /// A persisted workspace session record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,12 +317,46 @@ pub struct CredentialRecoveryAnomaly {
     pub message: String,
 }
 
+/// Compact, non-sensitive summary of one saved Main Agent long-term card.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LongTermCardSummary {
+    pub full_name: String,
+    pub short: Option<String>,
+    pub kind: String,
+    pub project_root: String,
+    pub worktree_root: String,
+}
+
+/// Compact, non-sensitive summary of one active (non-revoked) management client pairing.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActiveManagementPairingSummary {
+    pub client_id: String,
+    pub display_name: String,
+    pub client_type: String,
+    pub paired_at: i64,
+}
+
+/// Strictly read-only, zero-write snapshot of personal data stored in `state.sqlite3`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersonalDataSnapshot {
+    pub db_exists: bool,
+    pub db_readable: bool,
+    pub schema_version: Option<i64>,
+    pub long_term_cards: Vec<LongTermCardSummary>,
+    pub active_management_pairings: Vec<ActiveManagementPairingSummary>,
+    pub ask_count: usize,
+    pub reply_count: usize,
+    pub notice_count: usize,
+    pub warning: Option<String>,
+}
+
 /// Dedicated SQLite database handle owned by the daemon's serialized writer.
 pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     backup_dir: PathBuf,
     schema_version: i64,
+    retention: RetentionConfig,
     credential_recovery_anomalies: Vec<CredentialRecoveryAnomaly>,
 }
 
@@ -512,6 +554,7 @@ impl Store {
             db_path,
             backup_dir,
             schema_version: target_version,
+            retention: RetentionConfig::default(),
             credential_recovery_anomalies: Vec::new(),
         };
         store.recover_interrupted_on_startup(now_ms)?;
@@ -552,12 +595,21 @@ impl Store {
             db_path,
             backup_dir,
             schema_version,
+            retention: RetentionConfig::default(),
             credential_recovery_anomalies: Vec::new(),
         })
     }
 
     pub fn schema_version(&self) -> i64 {
         self.schema_version
+    }
+
+    pub fn retention_policy(&self) -> &RetentionConfig {
+        &self.retention
+    }
+
+    pub fn set_retention_policy(&mut self, policy: RetentionConfig) {
+        self.retention = policy;
     }
 
     pub fn credential_recovery_anomalies(&self) -> &[CredentialRecoveryAnomaly] {
@@ -1957,7 +2009,8 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert notice op: {e}")))?;
 
-        let expires_at = now_ms.saturating_add(RETENTION_NOTICE_MS);
+        let notice_ms = retention_days_to_ms(self.retention.notice_days);
+        let expires_at = now_ms.saturating_add(notice_ms);
         tx.execute(
             "INSERT INTO notices (id, operation_id, from_instance_id, to_instance_id, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2326,7 +2379,8 @@ impl Store {
             SubjectSource::Explicit => "explicit",
             SubjectSource::Summary => "summary",
         };
-        let expires_at = req.now_ms.saturating_add(RETENTION_OPEN_MS);
+        let open_ms = retention_days_to_ms(self.retention.open_ask_days);
+        let expires_at = req.now_ms.saturating_add(open_ms);
         tx.execute(
             "INSERT INTO asks (
                 id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
@@ -2422,7 +2476,8 @@ impl Store {
         })?;
 
         if delivery_state == DeliveryState::Failed {
-            let failed_expires_at = now_ms.saturating_add(RETENTION_ANSWERED_MS);
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            let failed_expires_at = now_ms.saturating_add(answered_ms);
             tx.execute(
                 "UPDATE asks SET expires_at = ?1 WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
                 params![failed_expires_at, ask_id],
@@ -2771,8 +2826,9 @@ impl Store {
             req.now_ms,
         )?;
 
-        // 8. Recalculate answered ask retention (30 days from saved_at, Q10).
-        let answered_expires_at = req.now_ms.saturating_add(RETENTION_ANSWERED_MS);
+        // 8. Recalculate answered ask retention (default 30 days from saved_at, Q10 / #33).
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let answered_expires_at = req.now_ms.saturating_add(answered_ms);
         tx.execute(
             "UPDATE asks SET expires_at = ?1 WHERE id = ?2",
             params![answered_expires_at, req.ask_id],
@@ -4047,15 +4103,100 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get mgmt conn: {e}")))
     }
 
-    /// Run retention cleanup per rulings Q10. Preserves rows referenced by foreign keys.
+    /// Run retention cleanup using the default Phase 1 retention windows (7/7/30/30/90 days,
+    /// max 2 migration backups). Preserves rows referenced by foreign keys and NEVER expires
+    /// `long_term_cards`.
     pub fn run_cleanup(&mut self, now_ms: i64) -> Result<CleanupReport, PatmatError> {
+        self.run_cleanup_with_policy(now_ms, &RetentionConfig::default())
+    }
+
+    /// Run retention cleanup with an explicit [`RetentionConfig`] (Issue #33; rulings Q10).
+    ///
+    /// - Recomputes `asks.expires_at` and `notices.expires_at` from canonical creation/reply/failure
+    ///   timestamps so both shortening and lengthening configured retention windows take effect.
+    /// - Strictly exempts `long_term_cards` and active (non-revoked) `management_clients`.
+    /// - Deletes all v1 and v2 child rows in strict FK order (`PRAGMA foreign_key_check` = 0).
+    pub fn run_cleanup_with_policy(
+        &mut self,
+        now_ms: i64,
+        policy: &RetentionConfig,
+    ) -> Result<CleanupReport, PatmatError> {
+        let notice_ms = retention_days_to_ms(policy.notice_days);
+        let tombstone_ms = retention_days_to_ms(policy.tombstone_days);
+        let ended_inst_ms = retention_days_to_ms(policy.ended_instance_days);
+        let answered_ask_ms = retention_days_to_ms(policy.answered_ask_days);
+        let open_ask_ms = retention_days_to_ms(policy.open_ask_days);
+
         let mut report = CleanupReport::default();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tx: {e}")))?;
 
-        let tombstone_cutoff = now_ms - RETENTION_TOMBSTONE_MS;
+        // Reconcile persisted `expires_at` columns against the active retention policy so
+        // configured windows take effect immediately on existing asks and notices.
+        tx.execute(
+            "UPDATE asks
+             SET expires_at = (SELECT r.saved_at FROM replies r WHERE r.ask_id = asks.id) + ?1
+             WHERE EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)",
+            params![answered_ask_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("reconcile answered ask retention: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE asks
+             SET expires_at = COALESCE(
+                 (SELECT d.finished_at FROM deliveries d WHERE d.message_kind = 'ask' AND d.message_id = asks.id),
+                 created_at
+             ) + ?1
+             WHERE NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)
+               AND EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_kind = 'ask' AND d.message_id = asks.id AND d.state = 'failed'
+               )",
+            params![answered_ask_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("reconcile failed ask retention: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE asks
+             SET expires_at = created_at + ?1
+             WHERE NOT EXISTS (SELECT 1 FROM replies r WHERE r.ask_id = asks.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_kind = 'ask' AND d.message_id = asks.id AND d.state = 'failed'
+               )",
+            params![open_ask_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("reconcile open ask retention: {e}"),
+            )
+        })?;
+
+        tx.execute(
+            "UPDATE notices SET expires_at = created_at + ?1",
+            params![notice_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("reconcile notice retention: {e}"),
+            )
+        })?;
+
+        let tombstone_cutoff = now_ms.saturating_sub(tombstone_ms);
         report.expired_tombstones = tx
             .execute(
                 "DELETE FROM expired_tombstones WHERE expired_at <= ?1",
@@ -4063,7 +4204,7 @@ impl Store {
             )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup tombstones: {e}")))?;
 
-        let inst_cutoff = now_ms - RETENTION_ENDED_INSTANCE_MS;
+        let inst_cutoff = now_ms.saturating_sub(ended_inst_ms);
 
         // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
         tx.execute(
@@ -4285,7 +4426,7 @@ impl Store {
             .execute(instances_cleanup_sql, params![inst_cutoff])
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup instances: {e}")))?;
 
-        let op_cutoff = now_ms - RETENTION_NOTICE_MS;
+        let op_cutoff = now_ms.saturating_sub(tombstone_ms);
         let ops_cleanup_sql = if self.schema_version >= 2 {
             "DELETE FROM operations
              WHERE updated_at <= ?1
@@ -4343,9 +4484,189 @@ impl Store {
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup commit: {e}")))?;
 
-        report.pruned_backups = prune_backups(&self.backup_dir, now_ms);
+        self.retention = policy.clone();
+        report.pruned_backups = prune_backups_with_policy(
+            &self.backup_dir,
+            now_ms,
+            policy.max_migration_backups,
+            RETENTION_BACKUP_MS,
+        );
         Ok(report)
     }
+}
+
+/// Strictly read-only, zero-write inspection of `state.sqlite3` for `patmat uninstall` and
+/// `patmat uninstall --dry-run` `Left in place:` reporting (Issue #33 AC2).
+///
+/// Guarantees:
+/// - Never creates `state_dir`, `state.sqlite3`, `-wal`, or `-shm`.
+/// - Never follows symlinked database files.
+/// - Never reads ask/reply message bodies or management credential hashes.
+/// - Handles missing, v1, uncheckpointed-WAL, or corrupt databases gracefully without failing.
+pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot {
+    let db_path = state_dir.join("state.sqlite3");
+    let meta = match fs::symlink_metadata(&db_path) {
+        Ok(m) => m,
+        Err(_) => return PersonalDataSnapshot::default(),
+    };
+    let mut snap = PersonalDataSnapshot {
+        db_exists: true,
+        ..PersonalDataSnapshot::default()
+    };
+    if meta.file_type().is_symlink() {
+        snap.warning = Some(format!(
+            "refused to read symlinked database {}",
+            db_path.display()
+        ));
+        return snap;
+    }
+    if !meta.file_type().is_file() {
+        snap.warning = Some(format!("{} is not a regular file", db_path.display()));
+        return snap;
+    }
+
+    let wal_path = {
+        let mut s = db_path.as_os_str().to_os_string();
+        s.push("-wal");
+        PathBuf::from(s)
+    };
+    let wal_has_data = fs::symlink_metadata(&wal_path)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
+        .unwrap_or(false);
+
+    // Strictly zero-write inspection: ALWAYS open via `?mode=ro&immutable=1` so SQLite never
+    // creates or mmaps/mutates `-shm` or `-wal` (even when uncheckpointed WAL+SHM already exist).
+    if wal_has_data {
+        snap.warning = Some(
+            "uncheckpointed state.sqlite3-wal detected; counts reflect main database pages only (zero-write inspection)"
+                .to_string(),
+        );
+    }
+    let uri = sqlite_immutable_ro_uri(&db_path);
+    let conn_res = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    );
+
+    let conn = match conn_res {
+        Ok(c) => c,
+        Err(e) => {
+            snap.warning = Some(format!("could not inspect {}: {e}", db_path.display()));
+            return snap;
+        }
+    };
+    let _ = conn.pragma_update(None, "query_only", "ON");
+
+    let user_ver: Result<i64, _> = conn.pragma_query_value(None, "user_version", |row| row.get(0));
+    match user_ver {
+        Ok(v) => {
+            snap.schema_version = Some(v);
+            snap.db_readable = true;
+        }
+        Err(e) => {
+            snap.warning = Some(format!("could not read schema version: {e}"));
+            return snap;
+        }
+    }
+
+    if table_exists_ro(&conn, "long_term_cards") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT full_name, short, kind, project_root, worktree_root
+             FROM long_term_cards
+             ORDER BY full_name ASC, kind ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(LongTermCardSummary {
+                    full_name: row.get(0)?,
+                    short: row.get(1)?,
+                    kind: row.get(2)?,
+                    project_root: row.get(3)?,
+                    worktree_root: row.get(4)?,
+                })
+            }) {
+                for item in rows.flatten() {
+                    snap.long_term_cards.push(item);
+                }
+            }
+        }
+    }
+
+    if table_exists_ro(&conn, "management_clients") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT client_id, display_name, client_type, paired_at
+             FROM management_clients
+             WHERE revoked_at IS NULL
+             ORDER BY client_id ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(ActiveManagementPairingSummary {
+                    client_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    client_type: row.get(2)?,
+                    paired_at: row.get(3)?,
+                })
+            }) {
+                for item in rows.flatten() {
+                    snap.active_management_pairings.push(item);
+                }
+            }
+        }
+    }
+
+    if table_exists_ro(&conn, "asks") {
+        snap.ask_count = count_table_rows_ro(&conn, "asks");
+    }
+    if table_exists_ro(&conn, "replies") {
+        snap.reply_count = count_table_rows_ro(&conn, "replies");
+    }
+    if table_exists_ro(&conn, "notices") {
+        snap.notice_count = count_table_rows_ro(&conn, "notices");
+    }
+
+    snap
+}
+
+fn sqlite_immutable_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+fn table_exists_ro(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn count_table_rows_ro(conn: &Connection, table: &str) -> usize {
+    let sql = match table {
+        "asks" => "SELECT COUNT(*) FROM asks",
+        "replies" => "SELECT COUNT(*) FROM replies",
+        "notices" => "SELECT COUNT(*) FROM notices",
+        _ => return 0,
+    };
+    conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
 }
 
 fn load_ask_in_conn(
@@ -4598,7 +4919,12 @@ fn tighten_sidecars(db_path: &Path) {
     }
 }
 
-fn prune_backups(backup_dir: &Path, now_ms: i64) -> usize {
+fn prune_backups_with_policy(
+    backup_dir: &Path,
+    now_ms: i64,
+    max_migration_backups: usize,
+    backup_retention_ms: i64,
+) -> usize {
     let Ok(entries) = fs::read_dir(backup_dir) else {
         return 0;
     };
@@ -4622,8 +4948,8 @@ fn prune_backups(backup_dir: &Path, now_ms: i64) -> usize {
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut removed = 0usize;
     for (idx, (ts, path)) in files.into_iter().enumerate() {
-        let too_many = idx >= MAX_MIGRATION_BACKUPS;
-        let too_old = now_ms - ts > RETENTION_BACKUP_MS;
+        let too_many = idx >= max_migration_backups;
+        let too_old = now_ms.saturating_sub(ts) > backup_retention_ms;
         if (too_many || too_old) && fs::remove_file(&path).is_ok() {
             removed += 1;
         }
@@ -9280,5 +9606,614 @@ mod tests {
         assert_eq!(by_sess[0].0.child_instance_id, child.instance_id);
 
         assert_eq!(store.connection().total_changes(), before);
+    }
+
+    #[test]
+    fn run_cleanup_with_policy_honors_custom_windows_backups_and_preserves_long_term_cards_and_active_pairings()
+     {
+        let dir = TempDir::new().unwrap();
+        let t0: i64 = 1_700_000_000_000;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "dev",
+                "/tmp/dev.sock",
+                "gen-ret",
+                t0,
+                || [0x61; 16],
+            )
+            .unwrap();
+        let parent_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "parent-ret".into(),
+            source: "herdr".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &parent_inc,
+                Some("lead"),
+                t0,
+                || [0x62; 16],
+            )
+            .unwrap();
+        let child_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "child-ret".into(),
+            source: "herdr".into(),
+        };
+        let child = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &child_inc,
+                Some("worker"),
+                t0,
+                || [0x63; 16],
+            )
+            .unwrap();
+
+        // Seed 1 long-term card (MUST never expire).
+        store
+            .connection()
+            .execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/repo/a', '/repo/a', 'codex', 'keeper', 'reviewer', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+
+        // Seed 1 active management client (MUST never expire) + 1 revoked client (MUST expire).
+        let (active_client, _) = store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "claude-policy",
+                &[0xaa; 32],
+                t0,
+            )
+            .unwrap();
+        assert_eq!(active_client.client_id, "claude-desktop");
+        store
+            .upsert_management_client(
+                "codex-desktop",
+                "codex-desktop",
+                "Codex Desktop",
+                "codex-policy",
+                &[0xbb; 32],
+                t0,
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE management_clients SET revoked_at = ?1 WHERE client_id = 'codex-desktop'",
+                params![t0 + 100],
+            )
+            .unwrap();
+
+        // Seed 1 notice.
+        let op_notice = "op_71000000000000000000000000000001";
+        let notice = store
+            .admit_notice(
+                op_notice,
+                &parent.instance_id,
+                b"notice",
+                &parent.instance_id,
+                &child.instance_id,
+                "lead",
+                t0,
+                || Ok([0x71; 16]),
+            )
+            .unwrap();
+        assert!(matches!(notice, NoticeAdmission::Admitted { .. }));
+
+        // Seed 1 open ask, 1 answered ask, and 1 failed ask.
+        let open_ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_72000000000000000000000000000002",
+                    principal_id: &parent.instance_id,
+                    canonical_args: b"open",
+                    from_type: "agent",
+                    from_id: &parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "worker@w1:p2",
+                    subject: "open q",
+                    subject_source: SubjectSource::Explicit,
+                    body: "waiting",
+                    id_prefix: "lead",
+                    now_ms: t0,
+                },
+                || Ok([0x72; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted open ask"),
+        };
+
+        let answered_ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_73000000000000000000000000000003",
+                    principal_id: &parent.instance_id,
+                    canonical_args: b"ans",
+                    from_type: "agent",
+                    from_id: &parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "worker@w1:p2",
+                    subject: "ans q",
+                    subject_source: SubjectSource::Explicit,
+                    body: "please reply",
+                    id_prefix: "lead",
+                    now_ms: t0,
+                },
+                || Ok([0x73; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted answered ask"),
+        };
+        store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_74000000000000000000000000000004",
+                ask_id: &answered_ask_id,
+                canonical_args: b"rep",
+                caller_inst: &child,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "done",
+                now_ms: t0 + 1_000,
+            })
+            .unwrap();
+
+        let failed_op_id = "op_75000000000000000000000000000005";
+        let failed_ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: failed_op_id,
+                    principal_id: &parent.instance_id,
+                    canonical_args: b"fail",
+                    from_type: "agent",
+                    from_id: &parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "worker@w1:p2",
+                    subject: "fail q",
+                    subject_source: SubjectSource::Explicit,
+                    body: "blocked",
+                    id_prefix: "lead",
+                    now_ms: t0,
+                },
+                || Ok([0x75; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted failed ask"),
+        };
+        store
+            .record_ask_delivery_outcome(
+                &failed_ask_id,
+                failed_op_id,
+                DeliveryState::Failed,
+                ExecutionState::Blocked,
+                Some("blocked"),
+                "{}",
+                "failed",
+                None,
+                t0 + 1_000,
+            )
+            .unwrap();
+
+        // Seed ended instance + v2 metadata rows + tombstone + detached operation.
+        let ended_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "ended-ret".into(),
+            source: "herdr".into(),
+        };
+        let ended = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p9",
+                "codex",
+                &ended_inc,
+                Some("old-worker"),
+                t0,
+                || [0x64; 16],
+            )
+            .unwrap();
+        let ended_op_id = "op_75500000000000000000000000000055";
+        store
+            .reserve_operation(ended_op_id, &parent.instance_id, "spawn", b"ended", t0)
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO card_projections (instance_id, turn, revision, label, updated_at)
+                 VALUES (?1, 1, 1, 'old-worker', ?2)",
+                params![ended.instance_id, t0],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO after_start_states (child_instance_id, operation_id, mode, payload, state, error_code, created_at, updated_at)
+                 VALUES (?1, ?2, 'post_start_once', 'init', 'confirmed', NULL, ?3, ?3)",
+                params![ended.instance_id, ended_op_id, t0],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO spawn_reservations (reservation_id, operation_id, parent_instance_id, session_id, child_instance_id, pane_id, kind, worktree_root, is_write_task, state, created_at, updated_at, released_at)
+                 VALUES ('res_ret_1', ?1, ?2, ?3, ?4, 'w1:p9', 'codex', '/repo/a', 0, 'released', ?5, ?5, ?5)",
+                params![ended_op_id, parent.instance_id, sess.session_id, ended.instance_id, t0 + 500],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
+                 VALUES (?1, ?2, ?3, 1, 'closed', 'answered', ?4, ?4, ?4)",
+                params![answered_ask_id, child.instance_id, parent.instance_id, t0 + 1_000],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                params![t0 + 500, ended.instance_id],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO expired_tombstones (id, expired_at) VALUES ('ask_old', ?1)",
+                params![t0],
+            )
+            .unwrap();
+        store
+            .reserve_operation(
+                "op_76000000000000000000000000000006",
+                &parent.instance_id,
+                "who",
+                b"{}",
+                t0,
+            )
+            .unwrap();
+
+        // Seed 4 recent migration backup files (relative to t0 so they are within backup retention
+        // and pruned strictly by max_migration_backups = 1).
+        let backup_dir = dir.path().join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        for offset in [1000i64, 2000, 3000, 4000] {
+            let ts = t0 + offset;
+            fs::write(
+                backup_dir.join(format!("state-v1-{ts}.sqlite3")),
+                format!("backup-{ts}"),
+            )
+            .unwrap();
+        }
+
+        // Custom short policy at t0 + 6 days: notice(2d), tombstone(3d), answered/failed(4d),
+        // ended_instance(5d), open_ask(10d), max_migration_backups(1).
+        let short_policy = RetentionConfig {
+            notice_days: 2,
+            tombstone_days: 3,
+            ended_instance_days: 5,
+            answered_ask_days: 4,
+            open_ask_days: 10,
+            max_migration_backups: 1,
+            extra: Default::default(),
+        };
+        let r1 = store
+            .run_cleanup_with_policy(t0 + 6 * DAY_MS, &short_policy)
+            .unwrap();
+        assert_eq!(r1.expired_notices, 1);
+        assert_eq!(r1.expired_asks, 2, "answered + failed asks expire at 4d");
+        assert_eq!(r1.expired_tombstones, 1);
+        assert!(r1.expired_operations >= 1);
+        assert_eq!(r1.expired_instances, 1);
+        assert_eq!(r1.expired_card_projections, 1);
+        assert_eq!(r1.expired_after_start_states, 1);
+        assert_eq!(r1.expired_spawn_reservations, 1);
+        assert_eq!(r1.expired_managed_turns, 1);
+        assert_eq!(r1.expired_management_clients, 1);
+        assert_eq!(r1.pruned_backups, 3);
+
+        // Open ask must still exist (< 10d).
+        assert!(store.get_ask_record(&open_ask_id).unwrap().is_some());
+        assert!(store.get_ask_record(&answered_ask_id).unwrap().is_none());
+        assert!(store.get_ask_record(&failed_ask_id).unwrap().is_none());
+
+        // Only the newest migration backup remains.
+        let remaining_backups: Vec<String> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let expected_newest = format!("state-v1-{}.sqlite3", t0 + 4000);
+        assert_eq!(remaining_backups, vec![expected_newest]);
+
+        // Extending open_ask_days upward (120d) reconciles expires_at so open ask survives at 100d.
+        let long_policy = RetentionConfig {
+            open_ask_days: 120,
+            ..short_policy.clone()
+        };
+        let r2 = store
+            .run_cleanup_with_policy(t0 + 100 * DAY_MS, &long_policy)
+            .unwrap();
+        assert_eq!(r2.expired_asks, 0);
+        assert!(store.get_ask_record(&open_ask_id).unwrap().is_some());
+
+        // Past 120d -> open ask expires and leaves tombstone, while long_term_cards & active pairing
+        // STILL survive with 0 FK violations.
+        let r3 = store
+            .run_cleanup_with_policy(t0 + 125 * DAY_MS, &long_policy)
+            .unwrap();
+        assert_eq!(r3.expired_asks, 1);
+        assert!(store.get_ask_record(&open_ask_id).unwrap().is_none());
+        assert!(store.has_expired_tombstone(&open_ask_id).unwrap());
+
+        let ltc_count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM long_term_cards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ltc_count, 1, "long_term_cards must NEVER auto-expire");
+
+        let active_mgmt_count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM management_clients WHERE client_id = 'claude-desktop' AND revoked_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            active_mgmt_count, 1,
+            "active management pairings must NEVER auto-expire"
+        );
+
+        let fk_violations: usize = store
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0);
+    }
+
+    #[test]
+    fn inspect_personal_data_readonly_is_strictly_zero_write_and_counts_accurately() {
+        let dir = TempDir::new().unwrap();
+        // Missing DB -> clean empty snapshot and zero files created.
+        let empty = inspect_personal_data_readonly(dir.path());
+        assert!(!empty.db_exists);
+        assert!(!empty.db_readable);
+        assert!(empty.warning.is_none());
+        assert!(empty.long_term_cards.is_empty());
+        assert!(empty.active_management_pairings.is_empty());
+        assert!(!dir.path().join("state.sqlite3").exists());
+
+        // Populate DB, checkpoint, close, and verify no -wal/-shm sidecars exist.
+        let t0: i64 = 1_700_000_000_000;
+        {
+            let mut store = Store::open(dir.path(), t0).unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                     VALUES ('/p1', '/p1', 'codex', 'alpha', 'dev', ?1, ?1),
+                            ('/p2', '/p2', 'claude', 'beta', 'review', ?1, ?1)",
+                    params![t0],
+                )
+                .unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "claude-desktop",
+                    "Claude Desktop",
+                    "claude-policy",
+                    &[0x11; 32],
+                    t0,
+                )
+                .unwrap();
+            store
+                .upsert_management_client(
+                    "codex-desktop",
+                    "codex-desktop",
+                    "Codex Desktop",
+                    "codex-policy",
+                    &[0x22; 32],
+                    t0,
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE management_clients SET revoked_at = ?1 WHERE client_id = 'codex-desktop'",
+                    params![t0 + 1],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let wal = dir.path().join("state.sqlite3-wal");
+        let shm = dir.path().join("state.sqlite3-shm");
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_file(&shm);
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+
+        let snap = inspect_personal_data_readonly(dir.path());
+        assert!(snap.db_exists);
+        assert!(snap.db_readable);
+        assert!(snap.warning.is_none());
+        assert_eq!(snap.long_term_cards.len(), 2);
+        assert_eq!(snap.active_management_pairings.len(), 1);
+        assert_eq!(
+            snap.active_management_pairings[0].client_id,
+            "claude-desktop"
+        );
+        assert!(
+            !wal.exists() && !shm.exists(),
+            "readonly inspection must NEVER create -wal or -shm files"
+        );
+
+        // Corrupt DB file reports warning gracefully without mutating disk.
+        let corrupt_dir = TempDir::new().unwrap();
+        let corrupt_db = corrupt_dir.path().join("state.sqlite3");
+        fs::write(&corrupt_db, b"not-a-sqlite-file").unwrap();
+        let corrupt_snap = inspect_personal_data_readonly(corrupt_dir.path());
+        assert!(corrupt_snap.db_exists);
+        assert!(!corrupt_snap.db_readable);
+        assert!(corrupt_snap.warning.is_some());
+        assert_eq!(fs::read(&corrupt_db).unwrap(), b"not-a-sqlite-file");
+    }
+
+    #[test]
+    fn inspect_personal_data_readonly_leaves_uncheckpointed_wal_and_shm_bytes_and_mtime_untouched()
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDir::new().unwrap();
+        let t0: i64 = 1_700_000_000_000;
+        let store = Store::open(dir.path(), t0).unwrap();
+        // Checkpoint one long-term card into main DB pages first.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p1', '/p1', 'codex', 'alpha', 'dev', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        // Write another row so -wal is non-empty and -shm exists while open.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p2', '/p2', 'claude', 'beta', 'review', ?1, ?1)",
+                params![t0 + 1],
+            )
+            .unwrap();
+
+        let db_path = dir.path().join("state.sqlite3");
+        let wal_path = dir.path().join("state.sqlite3-wal");
+        let shm_path = dir.path().join("state.sqlite3-shm");
+        assert!(db_path.is_file());
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+        assert!(shm_path.is_file());
+
+        // Helper capturing (bytes, mtime_sec, mtime_nsec).
+        let stat_file = |p: &Path| {
+            let meta = fs::symlink_metadata(p).unwrap();
+            (fs::read(p).unwrap(), meta.mtime(), meta.mtime_nsec())
+        };
+
+        // 1. Live uncheckpointed WAL+SHM while daemon/store handle is open.
+        let before_live = (
+            stat_file(&db_path),
+            stat_file(&wal_path),
+            stat_file(&shm_path),
+        );
+        let snap_live = inspect_personal_data_readonly(dir.path());
+        let after_live = (
+            stat_file(&db_path),
+            stat_file(&wal_path),
+            stat_file(&shm_path),
+        );
+        assert!(snap_live.db_exists);
+        assert!(snap_live.db_readable);
+        assert_eq!(snap_live.long_term_cards.len(), 1);
+        assert!(
+            snap_live
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("uncheckpointed state.sqlite3-wal")),
+            "expected honest uncheckpointed WAL warning, got: {:?}",
+            snap_live.warning
+        );
+        assert_eq!(before_live.0, after_live.0, "state.sqlite3 must not change");
+        assert_eq!(
+            before_live.1, after_live.1,
+            "state.sqlite3-wal must not change"
+        );
+        assert_eq!(
+            before_live.2, after_live.2,
+            "state.sqlite3-shm must not change (bytes or mtime)"
+        );
+
+        // 2. Crash-leftover uncheckpointed WAL+SHM with read-only `-shm` (0444).
+        let crash_dir = TempDir::new().unwrap();
+        let crash_db = crash_dir.path().join("state.sqlite3");
+        let crash_wal = crash_dir.path().join("state.sqlite3-wal");
+        let crash_shm = crash_dir.path().join("state.sqlite3-shm");
+        fs::copy(&db_path, &crash_db).unwrap();
+        fs::copy(&wal_path, &crash_wal).unwrap();
+        fs::copy(&shm_path, &crash_shm).unwrap();
+        fs::set_permissions(&crash_shm, fs::Permissions::from_mode(0o444)).unwrap();
+        drop(store);
+
+        let before_crash = (
+            stat_file(&crash_db),
+            stat_file(&crash_wal),
+            stat_file(&crash_shm),
+        );
+        let snap_crash = inspect_personal_data_readonly(crash_dir.path());
+        let after_crash = (
+            stat_file(&crash_db),
+            stat_file(&crash_wal),
+            stat_file(&crash_shm),
+        );
+        assert!(snap_crash.db_exists);
+        assert!(snap_crash.db_readable);
+        assert!(
+            snap_crash
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("uncheckpointed state.sqlite3-wal"))
+        );
+        assert_eq!(before_crash.0, after_crash.0);
+        assert_eq!(before_crash.1, after_crash.1);
+        assert_eq!(before_crash.2, after_crash.2);
     }
 }

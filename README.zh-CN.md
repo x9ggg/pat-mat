@@ -113,6 +113,11 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
 
 完整版本溯源、CI 实跑结果、残余风险及逐项验收记录见 [第一期总验收总账](docs/verification/issue-20-phase1-acceptance.md)。
 
+## 隐私、数据保留与排障
+
+- [隐私、数据保留与费用边界（英文）](docs/privacy-and-retention.md) — `~/.config/patmat/config.toml` 的 `[retention]` 留存窗口、屏幕摘录与交互输入零落盘边界（以及与外部模型/终端日志的区别）、零费用与可能计费命令边界、默认 `patmat uninstall` 的 `Left in place:` 清单及显式 `--purge-data`。
+- [排障参考手册（英文）](docs/troubleshooting.md) — 按 `patmat doctor` 七层诊断分类的排查方法、常见运行时错误码、`--` 分隔符与 stdin 正文传递约定。
+
 ## 许可证
 
 [MIT](LICENSE)
