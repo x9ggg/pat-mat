@@ -140,6 +140,22 @@ impl Store {
         label: Option<&str>,
         now_ms: i64,
     ) -> Result<ProjectionUpdateOutcome, PatmatError> {
+        self.advance_card_projection_with_refresh(instance_id, turn, label, now_ms, None)
+    }
+
+    /// Like [`Store::advance_card_projection`], with an optional `refresh_after_ms` heartbeat
+    /// threshold for live open/blocked turns: when `(turn, label)` match the persisted row AND
+    /// `now_ms - existing.updated_at >= refresh_after_ms`, bumps `revision` and renews
+    /// `updated_at = now_ms` so long-running sub-agent progress never silently expires past
+    /// `DOING_TTL_MS` on `hc` / `mods/patmat/main.js`.
+    pub fn advance_card_projection_with_refresh(
+        &mut self,
+        instance_id: &str,
+        turn: i64,
+        label: Option<&str>,
+        now_ms: i64,
+        refresh_after_ms: Option<i64>,
+    ) -> Result<ProjectionUpdateOutcome, PatmatError> {
         if self.schema_version < 2 {
             return Err(PatmatError::new(
                 ErrorCode::SchemaTooNew,
@@ -245,9 +261,15 @@ impl Store {
                 ProjectionUpdateOutcome::Updated(rec)
             }
             Some(cur) => {
+                let needs_refresh = refresh_after_ms.is_some_and(|threshold| {
+                    threshold > 0 && now_ms.saturating_sub(cur.updated_at) >= threshold
+                });
                 if turn < cur.turn {
                     ProjectionUpdateOutcome::StaleIgnored { current: cur }
-                } else if turn == cur.turn && normalized_label == cur.label.as_deref() {
+                } else if turn == cur.turn
+                    && normalized_label == cur.label.as_deref()
+                    && !needs_refresh
+                {
                     ProjectionUpdateOutcome::Unchanged(cur)
                 } else {
                     let next = CardProjectionRecord {
@@ -627,5 +649,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn heartbeat_refresh_renews_stale_open_projection_and_stays_idempotent_within_window() {
+        let (_dir, mut store) = open_temp_store();
+        let t0 = 1_700_000_000_000_i64;
+        let half_ttl = patmat_core::DOING_TTL_MS / 2;
+        let inst = seed_live_instance(&mut store, "w1:p9", "sess-refresh", t0);
+
+        let r1 = store
+            .advance_card_projection_with_refresh(
+                &inst,
+                1,
+                Some("T1 · working"),
+                t0,
+                Some(half_ttl),
+            )
+            .unwrap();
+        assert_eq!(r1.record().revision, 1);
+        assert_eq!(r1.record().updated_at, t0);
+
+        // Within half-TTL window: strictly Unchanged (no revision churn).
+        let r_mid = store
+            .advance_card_projection_with_refresh(
+                &inst,
+                1,
+                Some("T1 · working"),
+                t0 + half_ttl - 1,
+                Some(half_ttl),
+            )
+            .unwrap();
+        assert!(matches!(r_mid, ProjectionUpdateOutcome::Unchanged(_)));
+        assert_eq!(r_mid.record().revision, 1);
+        assert_eq!(r_mid.record().updated_at, t0);
+
+        // At/past half-TTL threshold: renews timestamp and increments revision monotonically.
+        let t_renew = t0 + patmat_core::DOING_TTL_MS + 3_600_000;
+        let r2 = store
+            .advance_card_projection_with_refresh(
+                &inst,
+                1,
+                Some("T1 · working"),
+                t_renew,
+                Some(half_ttl),
+            )
+            .unwrap();
+        assert!(matches!(r2, ProjectionUpdateOutcome::Updated(_)));
+        assert_eq!(r2.record().revision, 2);
+        assert_eq!(r2.record().updated_at, t_renew);
+
+        // Immediately after renewal: back to Unchanged (zero write loop).
+        let r_after = store
+            .advance_card_projection_with_refresh(
+                &inst,
+                1,
+                Some("T1 · working"),
+                t_renew + 1_000,
+                Some(half_ttl),
+            )
+            .unwrap();
+        assert!(matches!(r_after, ProjectionUpdateOutcome::Unchanged(_)));
+        assert_eq!(r_after.record().revision, 2);
+        assert_eq!(r_after.record().updated_at, t_renew);
+
+        // Without refresh threshold (closed turns): remains Unchanged even far past DOING_TTL_MS.
+        let r_closed = store
+            .advance_card_projection_with_refresh(
+                &inst,
+                1,
+                Some("T1 · working"),
+                t_renew + patmat_core::DOING_TTL_MS + 10_000,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(r_closed, ProjectionUpdateOutcome::Unchanged(_)));
+        assert_eq!(r_closed.record().revision, 2);
     }
 }

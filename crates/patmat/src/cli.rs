@@ -1391,7 +1391,7 @@ pub(crate) fn call_peek(
     client.call_with_timeout("peek", &params, PEEK_IPC_TIMEOUT)
 }
 
-fn parse_cli_peek(args: &[String]) -> Result<(PeekArgs, bool), PatmatError> {
+fn parse_cli_peek(args: &[String]) -> Result<Option<(PeekArgs, bool)>, PatmatError> {
     let mut child: Option<String> = None;
     let mut lines: Option<usize> = None;
     let mut as_json = false;
@@ -1406,6 +1406,7 @@ fn parse_cli_peek(args: &[String]) -> Result<(PeekArgs, bool), PatmatError> {
                     i += 1;
                     continue;
                 }
+                "-h" | "--help" => return Ok(None),
                 "--json" => {
                     as_json = true;
                     i += 1;
@@ -1417,7 +1418,8 @@ fn parse_cli_peek(args: &[String]) -> Result<(PeekArgs, bool), PatmatError> {
                             ErrorCode::Usage,
                             "peek: --lines requires an integer value",
                         )
-                        .with_stage("input"));
+                        .with_stage("input")
+                        .with_next_step("Run `patmat peek --help` for usage."));
                     };
                     let parsed = raw.parse::<usize>().map_err(|_| {
                         PatmatError::new(
@@ -1454,7 +1456,8 @@ fn parse_cli_peek(args: &[String]) -> Result<(PeekArgs, bool), PatmatError> {
                         ErrorCode::Usage,
                         format!("peek: unknown argument {s}"),
                     )
-                    .with_stage("input"));
+                    .with_stage("input")
+                    .with_next_step("Run `patmat peek --help` for usage."));
                 }
                 _ => {}
             }
@@ -1464,7 +1467,8 @@ fn parse_cli_peek(args: &[String]) -> Result<(PeekArgs, bool), PatmatError> {
                 ErrorCode::Usage,
                 "usage: patmat peek <child> [--lines N] [--json]",
             )
-            .with_stage("input"));
+            .with_stage("input")
+            .with_next_step("Run `patmat peek --help` for usage."));
         }
         child = Some(arg.to_string());
         i += 1;
@@ -1474,15 +1478,20 @@ fn parse_cli_peek(args: &[String]) -> Result<(PeekArgs, bool), PatmatError> {
             ErrorCode::Usage,
             "usage: patmat peek <child> [--lines N] [--json]",
         )
-        .with_stage("input"));
+        .with_stage("input")
+        .with_next_step("Run `patmat peek --help` for usage."));
     };
-    Ok((PeekArgs { child, lines }, as_json))
+    Ok(Some((PeekArgs { child, lines }, as_json)))
 }
 
 fn run_peek(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let (spec, as_json) = match parse_cli_peek(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("peek");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
@@ -3095,7 +3104,7 @@ fn print_subcommand_help(cmd: &str) {
 usage: patmat <subcommand> [options]
 
 Subcommands:
-  me, who, find, card, ask, reply, result, tell, spawn, dismiss, presets,
+  me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets,
   manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
 
 Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
@@ -3346,6 +3355,29 @@ Examples:
 Common failures:
   exit 9 (not_parent)       Only the parent agent that spawned this sub-agent may dismiss it
   exit 11 (child_working)   Sub-agent is still working; wait for it or pass `--force`",
+
+        "peek" => "\
+usage: patmat peek <child> [--lines N] [--json] [--help]
+
+Read a bounded trailing screen preview and blocking/progress status for a sub-agent you started.
+Strictly read-only: never writes to `operations` and never persists screen text to SQLite, WAL,
+logs, or backups.
+
+Options:
+  --lines N   Number of trailing screen lines to return (default 30, range 1..=200; capped at 32 KiB)
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<child>`
+  -h, --help  Show this help message
+
+Examples:
+  patmat peek review-codex
+  patmat peek review-codex --lines 50 --json
+
+Common failures:
+  exit 2 (usage)            Missing `<child>` or `--lines` outside 1..=200
+  exit 5 (target_not_found) No live sub-agent owned by this parent matches `<child>`
+  exit 9 (not_authorized)   Only the spawning parent agent inside a host may peek its own sub-agent
+  exit 12 (daemon_capability_unsupported) Running daemon lacks `peek.progress.v1`; restart daemon",
 
         "presets" => "\
 usage: patmat presets [--scope main|sub|all] [--validate] [--json] [--help]
@@ -3928,6 +3960,8 @@ mod tests {
         assert!(parse_cli_presets(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_spawn(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_dismiss(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_peek(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_peek(&s(&["-h"])).unwrap().is_none());
         assert!(parse_cli_result(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_reply(&s(&["--help"])).unwrap().is_none());
 
@@ -3948,6 +3982,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(dismiss_after.full_name, "-sub-agent");
+
+        let (peek_after, peek_json) = parse_cli_peek(&s(&["--lines", "12", "--", "--help"]))
+            .unwrap()
+            .unwrap();
+        assert!(!peek_json);
+        assert_eq!(peek_after.child, "--help");
+        assert_eq!(peek_after.lines, Some(12));
 
         let (result_after, _) =
             parse_cli_result(&s(&["--", "web-0123456789abcdef0123456789abcdef"]))

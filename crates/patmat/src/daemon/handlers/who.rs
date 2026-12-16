@@ -522,10 +522,10 @@ pub fn handle_who(
         let Some(meta) = meta_by_pane.get(&agent.pane_id) else {
             continue;
         };
-        let Some(inst_id) = meta.instance_id.as_deref() else {
-            continue;
-        };
         if meta.is_sub_agent {
+            let Some(inst_id) = meta.instance_id.as_deref() else {
+                continue;
+            };
             if let Some(proj) = sync_subagent_progress_with_lock(
                 state,
                 adapter,
@@ -539,13 +539,19 @@ pub fn handle_who(
             ) {
                 apply_projection_tokens_to_raw(&mut agent.raw, Some(&proj));
                 progress_by_pane.insert(agent.pane_id.clone(), proj);
+            } else if has_any_progress_tokens(&agent.raw) {
+                apply_projection_tokens_to_raw(&mut agent.raw, None);
             }
         } else if has_any_progress_tokens(&agent.raw) {
+            let lock_key = meta
+                .instance_id
+                .as_deref()
+                .unwrap_or(agent.pane_id.as_str());
             scrub_stale_progress_with_lock(
                 state,
                 adapter,
                 &caller.session,
-                inst_id,
+                lock_key,
                 &agent.pane_id,
                 now,
             );

@@ -1698,3 +1698,571 @@ fn capability_fail_closed_for_peek_and_doctor_legacy_herdr_sidebar_migration() {
         .unwrap();
     assert_eq!(sb4["status"], "pass");
 }
+
+#[test]
+fn verifier_r1_regression_all_five_findings() {
+    // -------------------------------------------------------------------------
+    // R1-5 (#33 alignment): `patmat peek --help` / `-h` works passively (exit 0)
+    // and top-level `patmat help` lists `peek`.
+    // -------------------------------------------------------------------------
+    let sb_help = PeekSandbox::new();
+    for flag in &["--help", "-h"] {
+        let out = sb_help.run_no_stdin(&["peek", flag], &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "patmat peek {flag} must exit 0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("usage: patmat peek <child>"));
+        assert!(text.contains("--lines N"));
+        assert!(text.contains("never persists screen text"));
+        assert!(text.contains("Common failures:"));
+    }
+    let top_help = sb_help.run_no_stdin(&["help"], &[]);
+    assert_eq!(top_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&top_help.stdout).contains("peek"));
+
+    // -------------------------------------------------------------------------
+    // R1-1 [P0], R1-2 [P1], R1-3 [P1] on herdr:
+    //   1. Raw IPC `hello(manage_mcp | manage_cli)` + `peek` with forged parent caller claims
+    //      MUST be rejected fail-closed (`not_authorized`, exit 9, stage `auth`, 0 screen reads).
+    //   2. `me --json` immediately after child `reply` MUST reflect fresh `T1 · answered`
+    //      (never stuck at stale `T1 · working` or `T1 · blocked (approval)`).
+    //   3. `who --json` MUST scrub leftover sub-agent progress tokens even from an unverified
+    //      Main Agent pane (`meta.instance_id == None`, e.g. pre-Turn-1 `codex` without `agent_session`).
+    // -------------------------------------------------------------------------
+    let sb = PeekSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_two_peers();
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "复核子",
+            "--full-name",
+            "r1-child",
+            "--role",
+            "r1 check",
+            "--prompt",
+            "Run R1 checks",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        sp.status.code(),
+        Some(0),
+        "spawn failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_data = parse_stdout_json(&sp)["data"].clone();
+    let child_pane = sp_data["pane_id"].as_str().unwrap().to_string();
+    let ask_id = sp_data["initial_ask_id"].as_str().unwrap().to_string();
+
+    // Seed secret screen content on child pane for R1-1 canary check.
+    let mgmt_canary = "SECRET_R1_MGMT_PEEK_CANARY_DO_NOT_LEAK";
+    fs::write(
+        sb.mock_state.join(format!("screen_{child_pane}")),
+        format!("Working on {mgmt_canary}\nDo you want to run command?\n1. Yes\n2. No\n"),
+    )
+    .unwrap();
+
+    // Sync `who --mine` so `T1 · working` is persisted in `card_projections`.
+    let w1 = sb.run_no_stdin(&["who", "--mine", "--json"], &lead);
+    assert_eq!(w1.status.code(), Some(0));
+
+    // Mark child blocked on host and run legitimate parent `peek` so `T1 · blocked (approval)` is stored.
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == child_pane {
+                a["agent_status"] = json!("blocked");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let parent_peek = sb.run_no_stdin(&["peek", "r1-child", "--json"], &lead);
+    assert_eq!(parent_peek.status.code(), Some(0));
+    assert_eq!(
+        parse_stdout_json(&parent_peek)["data"]["progress"]["label"],
+        "T1 · blocked (approval)"
+    );
+
+    // R1-1 [P0]: Connect directly to daemon Unix socket as `manage_mcp` AND `manage_cli`,
+    // send `method: "peek"` with forged parent caller claims -> MUST fail closed (`not_authorized`).
+    let _ = fs::write(sb.mock_state.join("herdr.log"), "");
+    for mgmt_kind in &["manage_mcp", "manage_cli"] {
+        let stream = UnixStream::connect(&sb.socket_path).expect("connect daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+
+        let hello_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "proto": PROTO_VERSION,
+                "client_version": "0.1.0",
+                "client_kind": mgmt_kind
+            }
+        });
+        write_frame(&mut writer, &serde_json::to_vec(&hello_req).unwrap()).unwrap();
+        let hello_frame = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let hello_resp: Value = serde_json::from_slice(&hello_frame).unwrap();
+        assert!(
+            hello_resp.get("result").is_some(),
+            "hello for {mgmt_kind} failed: {hello_resp}"
+        );
+
+        let peek_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "peek",
+            "params": {
+                "caller": {
+                    "host": "herdr",
+                    "herdr_env": true,
+                    "herdr_pane_id": "w1:p1",
+                    "herdr_socket_path": null
+                },
+                "args": {
+                    "child": "r1-child",
+                    "lines": 30
+                }
+            }
+        });
+        write_frame(&mut writer, &serde_json::to_vec(&peek_req).unwrap()).unwrap();
+        let resp_frame = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_frame);
+        assert!(
+            !resp_str.contains(mgmt_canary),
+            "management client {mgmt_kind} MUST NOT receive any screen canary: {resp_str}"
+        );
+        let resp: Value = serde_json::from_slice(&resp_frame).unwrap();
+        assert!(
+            resp.get("result").is_none(),
+            "management client {mgmt_kind} peek must not succeed: {resp}"
+        );
+        assert_eq!(resp["error"]["data"]["code"], "not_authorized");
+        assert_eq!(resp["error"]["data"]["exit_code"], 9);
+        assert_eq!(resp["error"]["data"]["stage"], "auth");
+    }
+    let herdr_log_after_mgmt =
+        fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log_after_mgmt.contains("agent read"),
+        "rejected management peek must NOT invoke `herdr agent read`: {herdr_log_after_mgmt}"
+    );
+
+    // R1-2 [P1]: Child becomes idle and replies to Turn 1 -> IMMEDIATELY call `patmat me --json`
+    // (before any `who` call) and verify `progress.label` is `"T1 · answered"` (NOT stale blocked/working!).
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"] == child_pane {
+                a["agent_status"] = json!("idle");
+            }
+        }
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let child_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", child_pane.as_str())];
+    let rep = sb.run_with_stdin(&["reply", &ask_id, "--json"], &child_env, "R1 turn 1 done");
+    assert_eq!(
+        rep.status.code(),
+        Some(0),
+        "reply failed: {}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
+    let me_out = sb.run_no_stdin(&["me", "--json"], &lead);
+    assert_eq!(me_out.status.code(), Some(0));
+    let me_json = parse_stdout_json(&me_out);
+    let me_child = me_json["data"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["pane_id"] == child_pane)
+        .expect("child present in me --json");
+    assert_eq!(me_child["progress"]["turn_state"], "closed");
+    assert_eq!(me_child["progress"]["terminal_outcome"], "answered");
+    assert_eq!(me_child["progress"]["waiting_on"], "none");
+    assert_eq!(
+        me_child["progress"]["label"], "T1 · answered",
+        "me --json must compute fresh label instead of returning stale prev label: {me_child}"
+    );
+
+    // R1-3 [P1]: Add an unverified Main Agent pane (`w1:p9`, pre-Turn-1 `codex` with NO `agent_session`,
+    // so `meta.instance_id == None`) carrying leftover sub-agent progress tokens -> `who --json` MUST
+    // scrub them both from `who` output and on the host!
+    {
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        doc["result"]["agents"].as_array_mut().unwrap().push(json!({
+            "pane_id": "w1:p9",
+            "name": "fresh-codex",
+            "agent": "codex",
+            "agent_status": "idle",
+            "cwd": "/tmp/fresh-codex",
+            "terminal_id": "term_p9",
+            "state_change_seq": 1,
+            "agent_session": null,
+            "tokens": {
+                "name": "fresh-codex",
+                "short": "新主",
+                "role": "unverified main",
+                "instance_id": "i_dead_subagent",
+                "turn": "3",
+                "progress_rev": "7",
+                "progress_at": "1700000000000",
+                "progress": "T3 · working",
+                "turn_state": "active",
+                "waiting_on": "child"
+            }
+        }));
+        fs::write(
+            sb.mock_state.join("agents.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let who_after_unverified = sb.run_no_stdin(&["who", "--json"], &lead);
+    assert_eq!(who_after_unverified.status.code(), Some(0));
+    let who_arr = parse_stdout_json(&who_after_unverified);
+    let p9_in_who = who_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["pane_id"] == "w1:p9")
+        .expect("unverified codex w1:p9 present in who --json");
+    for k in &[
+        "instance_id",
+        "turn",
+        "progress_rev",
+        "progress_at",
+        "progress",
+        "turn_state",
+        "waiting_on",
+    ] {
+        assert!(
+            p9_in_who["tokens"].get(*k).is_none(),
+            "stale token {k} leaked in who --json for unverified pane w1:p9: {p9_in_who}"
+        );
+    }
+    let agents_after_scrub: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    let p9_on_host = agents_after_scrub["result"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["pane_id"] == "w1:p9")
+        .unwrap();
+    assert!(
+        p9_on_host["tokens"].get("progress").is_none()
+            && p9_on_host["tokens"].get("instance_id").is_none(),
+        "stale sub-agent progress tokens must be cleared on host for unverified pane w1:p9: {p9_on_host}"
+    );
+    assert_eq!(p9_on_host["tokens"]["short"], "新主");
+
+    // -------------------------------------------------------------------------
+    // R1-4 [P1] on hc: DOING_TTL_MS (6h) heartbeat renewal for active turns AND
+    // consistent zero-loop hiding/cleanup for expired closed turns.
+    // -------------------------------------------------------------------------
+    let sb_hc = PeekSandbox::new();
+    sb_hc.install_dummy_cli("claude");
+    sb_hc.install_mock_hc();
+    sb_hc.seed_hc_two_peers();
+    let hc_lead = [("HC_TERMINAL_ID", "t1")];
+
+    let hc_sp = sb_hc.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "长活子",
+            "--full-name",
+            "hc-ttl-child",
+            "--role",
+            "long task",
+            "--prompt",
+            "Run 7h task",
+            "--json",
+        ],
+        &hc_lead,
+    );
+    assert_eq!(
+        hc_sp.status.code(),
+        Some(0),
+        "hc spawn failed: {}",
+        String::from_utf8_lossy(&hc_sp.stderr)
+    );
+    let hc_sp_data = parse_stdout_json(&hc_sp)["data"].clone();
+    let hc_child_id = hc_sp_data["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hc_child_pane = hc_sp_data["pane_id"].as_str().unwrap().to_string();
+    let hc_ask_id = hc_sp_data["initial_ask_id"].as_str().unwrap().to_string();
+
+    // Initial `who --mine` establishes projection rev >= 1.
+    let hc_w0 = sb_hc.run_no_stdin(&["who", "--mine", "--json"], &hc_lead);
+    assert_eq!(hc_w0.status.code(), Some(0));
+    let rev_before = parse_stdout_json(&hc_w0)["data"]["matches"][0]["progress"]["revision"]
+        .as_i64()
+        .unwrap();
+
+    // Part 4a: Backdate active turn's `card_projections.updated_at` and `hc` `patmat.progress_at`
+    // to 7 hours ago (past DOING_TTL_MS).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let seven_hours_ago = now_ms - DOING_TTL_MS - 3_600_000;
+    {
+        let store = Store::open(&sb_hc.state_dir, now_ms).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE card_projections SET updated_at = ?1 WHERE instance_id = ?2",
+                rusqlite_params_i64_str(seven_hours_ago, &hc_child_id),
+            )
+            .unwrap();
+    }
+    {
+        let mut doc: Value = serde_json::from_str(
+            &fs::read_to_string(sb_hc.mock_state.join("terminals.json")).unwrap(),
+        )
+        .unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"] == hc_child_pane {
+                t["labels"]["patmat.progress_at"] = json!(seven_hours_ago.to_string());
+            }
+        }
+        fs::write(
+            sb_hc.mock_state.join("terminals.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let _ = fs::write(sb_hc.mock_state.join("hc.log"), "");
+
+    // Run `who --mine --json` 3 consecutive times!
+    let mut last_who = Value::Null;
+    for _ in 0..3 {
+        let out = sb_hc.run_no_stdin(&["who", "--mine", "--json"], &hc_lead);
+        assert_eq!(out.status.code(), Some(0));
+        last_who = parse_stdout_json(&out);
+    }
+    let hc_log_active = fs::read_to_string(sb_hc.mock_state.join("hc.log")).unwrap_or_default();
+    let label_calls_active = hc_log_active
+        .lines()
+        .filter(|l| l.starts_with(&format!("label {hc_child_pane} ")))
+        .count();
+    assert_eq!(
+        label_calls_active, 1,
+        "expired active turn must renew ONCE and then stop writing (no 3x write loop): {hc_log_active}"
+    );
+    let renewed_proj = &last_who["data"]["matches"][0]["progress"];
+    assert_eq!(renewed_proj["label"], "T1 · working");
+    assert!(
+        renewed_proj["revision"].as_i64().unwrap() > rev_before,
+        "heartbeat renewal must increment revision monotonically: {renewed_proj}"
+    );
+    assert!(
+        renewed_proj["updated_at"].as_i64().unwrap() > now_ms - 60_000,
+        "heartbeat renewal must refresh updated_at: {renewed_proj}"
+    );
+    // Verify real `mods/patmat/main.js` sees the renewed live progress on hc!
+    let main_js_path = PeekSandbox::repo_root().join("mods/patmat/main.js");
+    let terms_path = sb_hc.mock_state.join("terminals.json");
+    let node_active = Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            r#"
+const fs = require("fs");
+const src = fs.readFileSync({js_path:?}, "utf8");
+const start = src.indexOf("const SHELL_RE =");
+const end = src.indexOf("export default class PatMat");
+const helpers = new Function(src.slice(start, end) + "\nreturn {{ extractProgress }};")();
+const doc = JSON.parse(fs.readFileSync({terms_path:?}, "utf8"));
+const child = doc.result.terminals.find((t) => t.address === {child_pane:?});
+const res = helpers.extractProgress(child.labels, Date.now(), {DOING_TTL_MS});
+console.log(JSON.stringify(res));
+"#,
+            js_path = main_js_path.to_string_lossy(),
+            terms_path = terms_path.to_string_lossy(),
+            child_pane = hc_child_pane,
+        ))
+        .output()
+        .expect("run node main.js active renewal check");
+    assert!(node_active.status.success());
+    let node_active_json: Value = serde_json::from_slice(&node_active.stdout).unwrap();
+    assert_eq!(
+        node_active_json["label"], "T1 · working",
+        "renewed active sub-agent progress must stay visible in mods/patmat/main.js: {node_active_json}"
+    );
+
+    // Part 4b: Close Turn 1 (child replies and becomes idle), sync `T1 · answered`, then backdate
+    // closed turn's `card_projections.updated_at`, `managed_turns.closed_at`, and `patmat.progress_at`
+    // past DOING_TTL_MS (7h ago). Run `who --mine --json` 3 times -> AT MOST 1 clear call, 0 loops,
+    // and consistent hiding across `who --mine`, `who --json`, `me --json`, and `mods/patmat/main.js`!
+    {
+        let mut doc: Value = serde_json::from_str(
+            &fs::read_to_string(sb_hc.mock_state.join("terminals.json")).unwrap(),
+        )
+        .unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"] == hc_child_pane {
+                t["status"]["state"] = json!("idle");
+            }
+        }
+        fs::write(
+            sb_hc.mock_state.join("terminals.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let hc_child_env = [("HC_TERMINAL_ID", hc_child_pane.as_str())];
+    let hc_rep = sb_hc.run_with_stdin(&["reply", &hc_ask_id, "--json"], &hc_child_env, "done 7h");
+    assert_eq!(hc_rep.status.code(), Some(0));
+    let hc_w_closed = sb_hc.run_no_stdin(&["who", "--mine", "--json"], &hc_lead);
+    assert_eq!(hc_w_closed.status.code(), Some(0));
+    assert_eq!(
+        parse_stdout_json(&hc_w_closed)["data"]["matches"][0]["progress"]["label"],
+        "T1 · answered"
+    );
+
+    {
+        let store = Store::open(&sb_hc.state_dir, now_ms).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE card_projections SET updated_at = ?1 WHERE instance_id = ?2",
+                rusqlite_params_i64_str(seven_hours_ago, &hc_child_id),
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE managed_turns SET closed_at = ?1 WHERE child_instance_id = ?2",
+                rusqlite_params_i64_str(seven_hours_ago, &hc_child_id),
+            )
+            .unwrap();
+    }
+    {
+        let mut doc: Value = serde_json::from_str(
+            &fs::read_to_string(sb_hc.mock_state.join("terminals.json")).unwrap(),
+        )
+        .unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"] == hc_child_pane {
+                t["labels"]["patmat.progress_at"] = json!(seven_hours_ago.to_string());
+            }
+        }
+        fs::write(
+            sb_hc.mock_state.join("terminals.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+    let _ = fs::write(sb_hc.mock_state.join("hc.log"), "");
+
+    let mut last_closed_who = Value::Null;
+    for _ in 0..3 {
+        let out = sb_hc.run_no_stdin(&["who", "--mine", "--json"], &hc_lead);
+        assert_eq!(out.status.code(), Some(0));
+        last_closed_who = parse_stdout_json(&out);
+    }
+    let hc_log_closed = fs::read_to_string(sb_hc.mock_state.join("hc.log")).unwrap_or_default();
+    let label_calls_closed = hc_log_closed
+        .lines()
+        .filter(|l| l.starts_with(&format!("label {hc_child_pane} ")))
+        .count();
+    assert!(
+        label_calls_closed <= 1,
+        "expired closed turn must NEVER loop writing to hc (expected <=1 clear call, got {label_calls_closed}): {hc_log_closed}"
+    );
+    assert!(
+        last_closed_who["data"]["matches"][0]
+            .get("progress")
+            .is_none_or(Value::is_null),
+        "expired closed turn must be hidden in who --mine --json: {last_closed_who}"
+    );
+    let hc_raw_who = sb_hc.run_no_stdin(&["who", "--json"], &hc_lead);
+    assert_eq!(hc_raw_who.status.code(), Some(0));
+    let hc_raw_child = parse_stdout_json(&hc_raw_who)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["pane_id"] == hc_child_pane)
+        .unwrap()
+        .clone();
+    assert!(
+        hc_raw_child["tokens"].get("progress").is_none(),
+        "expired closed turn must not expose tokens.progress in who --json: {hc_raw_child}"
+    );
+    let hc_me_closed = sb_hc.run_no_stdin(&["me", "--json"], &hc_lead);
+    assert_eq!(hc_me_closed.status.code(), Some(0));
+    let hc_me_child = parse_stdout_json(&hc_me_closed)["data"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["pane_id"] == hc_child_pane)
+        .unwrap()
+        .clone();
+    assert!(
+        hc_me_child.get("progress").is_none_or(Value::is_null),
+        "expired closed turn must be consistently hidden in me --json: {hc_me_child}"
+    );
+    let node_closed = Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            r#"
+const fs = require("fs");
+const src = fs.readFileSync({js_path:?}, "utf8");
+const start = src.indexOf("const SHELL_RE =");
+const end = src.indexOf("export default class PatMat");
+const helpers = new Function(src.slice(start, end) + "\nreturn {{ extractProgress }};")();
+const doc = JSON.parse(fs.readFileSync({terms_path:?}, "utf8"));
+const child = doc.result.terminals.find((t) => t.address === {child_pane:?});
+const res = helpers.extractProgress(child.labels, Date.now(), {DOING_TTL_MS});
+console.log(JSON.stringify(res));
+"#,
+            js_path = main_js_path.to_string_lossy(),
+            terms_path = terms_path.to_string_lossy(),
+            child_pane = hc_child_pane,
+        ))
+        .output()
+        .expect("run node main.js closed expiry check");
+    assert!(node_closed.status.success());
+    let node_closed_json: Value = serde_json::from_slice(&node_closed.stdout).unwrap();
+    assert!(
+        node_closed_json.is_null(),
+        "expired closed turn must be hidden in mods/patmat/main.js: {node_closed_json}"
+    );
+}
+
+fn rusqlite_params_i64_str(n: i64, s: &str) -> (i64, &str) {
+    (n, s)
+}

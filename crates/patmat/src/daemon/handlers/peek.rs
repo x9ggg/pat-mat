@@ -12,7 +12,9 @@
 //! - Lock-hierarchy safe: NEVER acquires `instance_lock` while holding `session_reconcile_lock`,
 //!   and NEVER holds `store()` across any host subprocess call.
 
+use patmat_core::DOING_TTL_MS;
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::ManagedTurnState;
 use patmat_core::projection::{
     HERDR_PROGRESS_TOKEN_KEYS, PEEK_MAX_BYTES, PEEK_MAX_LINES, WaitingOn, derive_waiting_on,
     extract_peek_lines_and_blocking, format_compact_progress_label, format_peek_summary,
@@ -200,35 +202,61 @@ pub(crate) fn build_readonly_progress_info(
     let mut waiting_on = derive_waiting_on(host_status, turn_state, None);
     let computed_label =
         format_compact_progress_label(turn, turn_state, terminal_outcome, host_status, None);
+    let is_live_active =
+        turn_state.is_some_and(ManagedTurnState::is_open) || host_status == "blocked";
 
     let (eff_turn, revision, label, updated_at) = match stored_proj {
         Some(cp) => {
-            let lbl = if cp.turn == turn {
+            let (lbl, eff_updated_at) = if cp.turn == turn {
                 if let Some(prev) = cp.label.as_deref() {
                     if host_status == "blocked" && is_specific_blocked_label_for_turn(prev, turn) {
                         if let Some(wo) = waiting_on_from_preserved_blocked_label(prev) {
                             waiting_on = wo;
                         }
-                        prev.to_string()
+                        (prev.to_string(), cp.updated_at)
+                    } else if prev == computed_label {
+                        (computed_label, cp.updated_at)
                     } else {
-                        prev.to_string()
+                        let ts = latest_turn
+                            .as_ref()
+                            .and_then(|t| t.closed_at)
+                            .unwrap_or(now);
+                        (computed_label, ts)
                     }
                 } else {
-                    computed_label
+                    let ts = latest_turn
+                        .as_ref()
+                        .and_then(|t| t.closed_at)
+                        .unwrap_or(now);
+                    (computed_label, ts)
                 }
             } else {
-                computed_label
+                let ts = latest_turn
+                    .as_ref()
+                    .and_then(|t| t.closed_at)
+                    .unwrap_or(now);
+                (computed_label, ts)
             };
-            (turn.max(cp.turn), cp.revision, Some(lbl), cp.updated_at)
+            (turn.max(cp.turn), cp.revision, lbl, eff_updated_at)
         }
-        None => (turn, 0, Some(computed_label), now),
+        None => {
+            let ts = latest_turn
+                .as_ref()
+                .and_then(|t| t.closed_at)
+                .unwrap_or(now);
+            (turn, 0, computed_label, ts)
+        }
     };
+
+    if !is_live_active && updated_at.saturating_add(DOING_TTL_MS) <= now {
+        return None;
+    }
 
     Some(ProgressProjectionInfo {
         instance_id: child_instance_id.to_string(),
         turn: eff_turn,
         revision,
-        label,
+        label: Some(label),
         updated_at,
         turn_state,
         terminal_outcome,
@@ -302,54 +330,85 @@ pub(crate) fn sync_subagent_progress_under_lock(
             }
         }
 
-        let outcome =
-            match store.advance_card_projection(child_instance_id, turn, Some(&label), now) {
-                Ok(o) => o,
-                Err(_) => return None,
-            };
+        let is_live_active = turn_state.is_some_and(ManagedTurnState::is_open)
+            || host_status == "blocked"
+            || prompt_kind.is_some_and(|pk| pk != ScreenPromptKind::None);
+        let refresh_after_ms = is_live_active.then_some(DOING_TTL_MS / 2);
+
+        let outcome = match store.advance_card_projection_with_refresh(
+            child_instance_id,
+            turn,
+            Some(&label),
+            now,
+            refresh_after_ms,
+        ) {
+            Ok(o) => o,
+            Err(_) => return None,
+        };
         let rec = outcome.record().clone();
-        let info = ProgressProjectionInfo {
-            instance_id: rec.instance_id,
-            turn: rec.turn,
-            revision: rec.revision,
-            label: rec.label,
-            updated_at: rec.updated_at,
-            turn_state,
-            terminal_outcome,
-            ask_id,
-            started_at,
-            elapsed_ms,
-            waiting_on,
-        };
-        let host_stale = live_raw_opt.is_none_or(|raw| !host_tokens_match_projection(raw, &info));
-        let should_push = match outcome {
-            ProjectionUpdateOutcome::Updated(_) => true,
-            ProjectionUpdateOutcome::Unchanged(_) => host_stale,
-            ProjectionUpdateOutcome::StaleIgnored { .. } => host_stale,
-        };
-        (info, should_push)
+        let expired_closed = !is_live_active && rec.updated_at.saturating_add(DOING_TTL_MS) <= now;
+        if expired_closed {
+            // Closed/idle progress past DOING_TTL_MS: never loop re-pushing the same expired
+            // timestamp; clear any remaining host progress tokens once so herdr, hc, who, me, and
+            // mods/patmat/main.js stay consistently hidden.
+            let needs_clear = live_raw_opt.is_some_and(has_any_progress_tokens);
+            (None, needs_clear)
+        } else {
+            let info = ProgressProjectionInfo {
+                instance_id: rec.instance_id,
+                turn: rec.turn,
+                revision: rec.revision,
+                label: rec.label,
+                updated_at: rec.updated_at,
+                turn_state,
+                terminal_outcome,
+                ask_id,
+                started_at,
+                elapsed_ms,
+                waiting_on,
+            };
+            let host_stale =
+                live_raw_opt.is_none_or(|raw| !host_tokens_match_projection(raw, &info));
+            let should_push = match outcome {
+                ProjectionUpdateOutcome::Updated(_) => true,
+                ProjectionUpdateOutcome::Unchanged(_)
+                | ProjectionUpdateOutcome::StaleIgnored { .. } => host_stale,
+            };
+            (Some(info), should_push)
+        }
     };
 
-    if needs_host_write {
-        let patch = ProgressProjectionPatch {
-            instance_id: info.instance_id.clone(),
-            turn: info.turn,
-            revision: info.revision,
-            label: info.label.clone(),
-            turn_state: info.turn_state.map(|s| s.as_str().to_string()),
-            waiting_on: Some(info.waiting_on.as_str().to_string()),
-            turn_started_at: info.started_at,
-            updated_at: info.updated_at,
-            clear_only: false,
-        };
-        let addr = HostAddress {
-            session: session.clone(),
-            pane_id: pane_id.to_string(),
-        };
-        let _ = adapter.project_progress(&addr, &patch);
+    match (info, needs_host_write) {
+        (Some(info), true) => {
+            let patch = ProgressProjectionPatch {
+                instance_id: info.instance_id.clone(),
+                turn: info.turn,
+                revision: info.revision,
+                label: info.label.clone(),
+                turn_state: info.turn_state.map(|s| s.as_str().to_string()),
+                waiting_on: Some(info.waiting_on.as_str().to_string()),
+                turn_started_at: info.started_at,
+                updated_at: info.updated_at,
+                clear_only: false,
+            };
+            let addr = HostAddress {
+                session: session.clone(),
+                pane_id: pane_id.to_string(),
+            };
+            let _ = adapter.project_progress(&addr, &patch);
+            Some(info)
+        }
+        (Some(info), false) => Some(info),
+        (None, true) => {
+            let addr = HostAddress {
+                session: session.clone(),
+                pane_id: pane_id.to_string(),
+            };
+            let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+            None
+        }
+        (None, false) => None,
     }
-
-    Some(info)
 }
 
 /// Acquire `instance_locks.lock_for(child_instance_id)` and synchronize monotonic progress
@@ -457,6 +516,18 @@ pub fn handle_peek(
     peer: PeerCreds,
     params: Value,
 ) -> Result<Value, RpcError> {
+    // ADR 0006 & #28 hard boundary: management clients (CLI or desktop MCP) can NEVER peek
+    // sub-agent screens, even if they forge in-host caller claims over raw IPC.
+    if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "peek is restricted to the spawning parent agent inside a host; management clients cannot peek sub-agent screens.",
+            )
+            .with_stage("auth"),
+        ));
+    }
+
     let parsed: OrdinaryParams<PeekArgs> = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
