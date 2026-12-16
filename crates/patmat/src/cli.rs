@@ -1259,9 +1259,24 @@ pub(crate) fn call_card(
     thread_override: Option<String>,
     args: CardArgs,
 ) -> Result<CardResult, PatmatError> {
+    if args.remember && args.forget {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "card: --remember and --forget cannot be used together",
+        )
+        .with_stage("validation"));
+    }
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
     let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    if args.uses_long_term_card() {
+        let feature = if args.remember {
+            "card --remember"
+        } else {
+            "card --forget"
+        };
+        client.require_capability(capability::LONG_TERM_CARDS_V1, feature)?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -2337,6 +2352,14 @@ fn run_card(args: &[String]) -> i32 {
                 card_args.doing = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--remember" => {
+                card_args.remember = true;
+                i += 1;
+            }
+            "--forget" => {
+                card_args.forget = true;
+                i += 1;
+            }
             other => {
                 let err =
                     PatmatError::new(ErrorCode::Usage, format!("card: unknown argument {other}"));
@@ -2344,6 +2367,14 @@ fn run_card(args: &[String]) -> i32 {
                 return err.exit_code;
             }
         }
+    }
+    if card_args.remember && card_args.forget {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "card: --remember and --forget cannot be used together",
+        );
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
     }
 
     match call_card(ClientKind::Cli, None, card_args) {

@@ -2,9 +2,14 @@
 //! reconciliation, durable operation admission and retention cleanup (rulings Q8–Q11).
 
 pub mod after_start;
+pub mod cards;
 pub mod turns;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
+pub use cards::{
+    InstanceReconcileStatus, LongTermCardKey, LongTermCardMutation, LongTermCardRecord,
+    canonicalize_card_kind,
+};
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use turns::{ChildTurnCandidate, ManagedTurnRecord};
 
@@ -962,6 +967,32 @@ impl Store {
         now_ms: i64,
         new_random: impl FnOnce() -> [u8; 16],
     ) -> Result<(InstanceRecord, Vec<String>), PatmatError> {
+        let (rec, _status, archived) = self.reconcile_instance_full(
+            session_id,
+            pane_id,
+            kind,
+            incarnation,
+            current_name,
+            now_ms,
+            new_random,
+        )?;
+        Ok((rec, archived))
+    }
+
+    /// Reconcile a live agent instance returning the `InstanceRecord`, its
+    /// [`InstanceReconcileStatus`] (`Existing`/`Created`/`Replaced`), and any `ask_id`s whose open
+    /// `managed_turns` were archived as `closed(exited)` upon replacement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_instance_full(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<(InstanceRecord, InstanceReconcileStatus, Vec<String>), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -987,7 +1018,7 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select instance: {e}")))?;
 
         let mut archived_asks = Vec::new();
-        let record = match existing {
+        let (record, status) = match existing {
             Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
                 if old_kind == kind
                     && old_inc_kind == incarnation.kind
@@ -998,18 +1029,21 @@ impl Store {
                     params![current_name, now_ms, id],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update instance: {e}")))?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Existing,
+                )
             }
             Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
                 if is_herdr_codex_spawn_upgrade(
@@ -1040,18 +1074,21 @@ impl Store {
                         format!("upgrade spawn instance: {e}"),
                     )
                 })?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Existing,
+                )
             }
             Some((old_id, _, _, _, _)) => {
                 tx.execute(
@@ -1074,18 +1111,23 @@ impl Store {
                     params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert replacement instance: {e}")))?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at: now_ms,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at: now_ms,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Replaced {
+                        previous_instance_id: old_id,
+                    },
+                )
             }
             None => {
                 let id = format_id(IdKind::Instance, new_random());
@@ -1095,24 +1137,27 @@ impl Store {
                     params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert instance: {e}")))?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at: now_ms,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at: now_ms,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Created,
+                )
             }
         };
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit instance: {e}")))?;
-        Ok((record, archived_asks))
+        Ok((record, status, archived_asks))
     }
 
     /// Mark any live instances in `session_id` whose `pane_id` is not in `live_panes` as ended
@@ -5098,7 +5143,7 @@ fn restore_private_prev_to_token_at(
     })
 }
 
-fn is_herdr_codex_spawn_upgrade(
+pub(crate) fn is_herdr_codex_spawn_upgrade(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
     old_kind: &str,

@@ -10,6 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::spawn::cli_executable_candidates;
+
+/// Relative bin directory used by Kimi Code CLI's default installer (`~/.kimi-code/bin`).
+pub const KIMI_HOME_BIN_REL: &str = ".kimi-code/bin";
 
 /// Maximum simultaneous host subprocesses (rulings Q1).
 pub const MAX_HOST_SUBPROCESSES: usize = 16;
@@ -103,33 +107,17 @@ pub struct HostExecEnv {
 
 impl HostExecEnv {
     /// Resolve `herdr` and `hc` from the sanitized PATH (augmenting with standard production
-    /// directories ONLY when `augment_prod_dirs` is true; disabled in isolated test mode so a
-    /// missing mock never falls back to a real installed binary, rulings Q4 & Q28).
+    /// directories — including `~/.kimi-code/bin`, `~/.local/bin`, `/opt/homebrew/bin`,
+    /// `/usr/local/bin`, `/usr/bin`, `/bin` — ONLY when `augment_prod_dirs` is true; disabled in
+    /// isolated test mode so tests NEVER probe real user home or host directories, rulings Q4,
+    /// Q28, and Issue #25).
     pub fn resolve(
         startup_path: &str,
         home: Option<&str>,
         mock_state: Option<String>,
         augment_prod_dirs: bool,
     ) -> Self {
-        let mut dirs: Vec<String> = startup_path
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if augment_prod_dirs {
-            let mut extras: Vec<String> = Vec::new();
-            if let Some(h) = home {
-                extras.push(format!("{h}/.local/bin"));
-            }
-            for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-                extras.push(d.to_string());
-            }
-            for e in extras {
-                if !dirs.iter().any(|d| d == &e) {
-                    dirs.push(e);
-                }
-            }
-        }
+        let dirs = build_search_dirs(startup_path, home, augment_prod_dirs);
         let full_path = dirs.join(":");
         let herdr_bin = find_in_dirs(&dirs, "herdr");
         let hc_bin = find_in_dirs(&dirs, "hc");
@@ -142,7 +130,7 @@ impl HostExecEnv {
         }
     }
 
-    /// Look up an executable binary by name along this sanitized PATH (respects `test_mode`
+    /// Look up an executable binary by exact name along this sanitized PATH (respects `test_mode`
     /// isolation because `self.path` omits production directories in test mode).
     pub fn find_binary(&self, name: &str) -> Option<PathBuf> {
         let dirs: Vec<String> = self
@@ -153,16 +141,89 @@ impl HostExecEnv {
             .collect();
         find_in_dirs(&dirs, name)
     }
+
+    /// Look up a coding-agent CLI executable along this sanitized PATH using directory-first
+    /// precedence and canonical-before-alias order (for Kimi: `kimi`, `kimi-code`, `kimi-cli`).
+    /// Strictly respects `test_mode` isolation because `self.path` contains only sandbox dirs in
+    /// isolated tests and includes `~/.kimi-code/bin`, `~/.local/bin`, `/opt/homebrew/bin` only in
+    /// production mode.
+    pub fn find_cli_binary(&self, kind: &str) -> Option<PathBuf> {
+        let dirs: Vec<String> = self
+            .path
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        resolve_cli_binary_in_dirs(&dirs, kind)
+    }
+}
+
+/// Build the ordered list of executable lookup directories: `startup_path` first, followed by
+/// standard production directories (`~/.kimi-code/bin`, `~/.local/bin`, `/opt/homebrew/bin`,
+/// `/usr/local/bin`, `/usr/bin`, `/bin`) ONLY when `augment_prod_dirs == true`.
+pub fn build_search_dirs(
+    startup_path: &str,
+    home: Option<&str>,
+    augment_prod_dirs: bool,
+) -> Vec<String> {
+    let mut dirs: Vec<String> = startup_path
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if augment_prod_dirs {
+        let mut extras: Vec<String> = Vec::new();
+        if let Some(h) = home
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            extras.push(format!("{h}/{KIMI_HOME_BIN_REL}"));
+            extras.push(format!("{h}/.local/bin"));
+        }
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            extras.push(d.to_string());
+        }
+        for e in extras {
+            if !dirs.iter().any(|d| d == &e) {
+                dirs.push(e);
+            }
+        }
+    }
+    dirs
+}
+
+/// Search `dirs` in directory-first, canonical-before-alias order for a CLI executable
+/// (for Kimi: `kimi`, `kimi-code`, `kimi-cli`).
+pub fn resolve_cli_binary_in_dirs(dirs: &[String], kind: &str) -> Option<PathBuf> {
+    let names = cli_executable_candidates(kind);
+    if names.is_empty() {
+        return None;
+    }
+    for dir in dirs {
+        for name in &names {
+            if let Some(found) = find_in_single_dir(dir, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_single_dir(dir: &str, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let candidate = Path::new(dir).join(name);
+    if let Ok(meta) = std::fs::metadata(&candidate) {
+        if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn find_in_dirs(dirs: &[String], name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     for dir in dirs {
-        let candidate = Path::new(dir).join(name);
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Some(candidate);
-            }
+        if let Some(found) = find_in_single_dir(dir, name) {
+            return Some(found);
         }
     }
     None
@@ -489,5 +550,128 @@ mod tests {
                 my_ppid
             );
         }
+    }
+
+    #[test]
+    fn kimi_executable_probe_covers_prod_dirs_aliases_precedence_and_test_isolation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("home");
+        let custom_path_dir = tmp.path().join("custom-bin");
+        let kimi_home_bin = fake_home.join(".kimi-code/bin");
+        let local_bin = fake_home.join(".local/bin");
+        let fake_brew_bin = tmp.path().join("homebrew-bin");
+        std::fs::create_dir_all(&custom_path_dir).unwrap();
+        std::fs::create_dir_all(&kimi_home_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&fake_brew_bin).unwrap();
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 1. Verify production search directory order includes PATH -> ~/.kimi-code/bin ->
+        //    ~/.local/bin -> /opt/homebrew/bin -> /usr/local/bin -> /usr/bin -> /bin.
+        let prod_dirs = build_search_dirs(
+            custom_path_dir.to_str().unwrap(),
+            Some(fake_home.to_str().unwrap()),
+            true,
+        );
+        let idx_path = prod_dirs
+            .iter()
+            .position(|d| d == custom_path_dir.to_str().unwrap())
+            .unwrap();
+        let idx_kimi = prod_dirs
+            .iter()
+            .position(|d| d == kimi_home_bin.to_str().unwrap())
+            .unwrap();
+        let idx_local = prod_dirs
+            .iter()
+            .position(|d| d == local_bin.to_str().unwrap())
+            .unwrap();
+        let idx_brew = prod_dirs
+            .iter()
+            .position(|d| d == "/opt/homebrew/bin")
+            .unwrap();
+        assert!(idx_path < idx_kimi && idx_kimi < idx_local && idx_local < idx_brew);
+
+        // 2. Test-mode isolation (`augment_prod_dirs == false`): MUST NOT include ~/.kimi-code/bin,
+        //    ~/.local/bin, or /opt/homebrew/bin!
+        let test_dirs = build_search_dirs(
+            custom_path_dir.to_str().unwrap(),
+            Some(fake_home.to_str().unwrap()),
+            false,
+        );
+        assert_eq!(
+            test_dirs,
+            vec![custom_path_dir.to_string_lossy().into_owned()]
+        );
+
+        // 3. Populate `~/.local/bin/kimi-cli`, non-executable `~/.kimi-code/bin/kimi`, and directory
+        //    `~/.kimi-code/bin/kimi-code` -> skips non-exec and dir, finds `~/.local/bin/kimi-cli`.
+        std::fs::write(kimi_home_bin.join("kimi"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            kimi_home_bin.join("kimi"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::create_dir_all(kimi_home_bin.join("kimi-code")).unwrap();
+        make_exec(&local_bin.join("kimi-cli"));
+
+        let prod_env = HostExecEnv::resolve(
+            custom_path_dir.to_str().unwrap(),
+            Some(fake_home.to_str().unwrap()),
+            None,
+            true,
+        );
+        assert_eq!(
+            prod_env.find_cli_binary("kimi"),
+            Some(local_bin.join("kimi-cli"))
+        );
+        assert_eq!(
+            prod_env.find_cli_binary("kimi-code"),
+            Some(local_bin.join("kimi-cli"))
+        );
+
+        // In test mode (`augment_prod_dirs = false`), even with fake_home populated, `find_cli_binary`
+        // MUST NOT peek outside `startup_path`!
+        let isolated_env = HostExecEnv::resolve(
+            custom_path_dir.to_str().unwrap(),
+            Some(fake_home.to_str().unwrap()),
+            None,
+            false,
+        );
+        assert_eq!(isolated_env.find_cli_binary("kimi"), None);
+
+        // 4. Making `~/.kimi-code/bin/kimi` executable (via symlink) takes priority over `~/.local/bin/kimi-cli`.
+        std::fs::remove_file(kimi_home_bin.join("kimi")).unwrap();
+        let target_bin = fake_brew_bin.join("kimi-real");
+        make_exec(&target_bin);
+        symlink(&target_bin, kimi_home_bin.join("kimi")).unwrap();
+        assert_eq!(
+            prod_env.find_cli_binary("kimi"),
+            Some(kimi_home_bin.join("kimi"))
+        );
+
+        // 5. Explicit PATH entry (`custom-bin/kimi-code`) takes priority over `~/.kimi-code/bin/kimi`
+        //    and works in isolated test mode too!
+        make_exec(&custom_path_dir.join("kimi-code"));
+        assert_eq!(
+            prod_env.find_cli_binary("kimi"),
+            Some(custom_path_dir.join("kimi-code"))
+        );
+        assert_eq!(
+            isolated_env.find_cli_binary("kimi"),
+            Some(custom_path_dir.join("kimi-code"))
+        );
+
+        // 6. Within the same directory, canonical `kimi` takes priority over `kimi-code` and `kimi-cli`.
+        make_exec(&custom_path_dir.join("kimi"));
+        assert_eq!(
+            isolated_env.find_cli_binary("kimi"),
+            Some(custom_path_dir.join("kimi"))
+        );
     }
 }

@@ -17,10 +17,14 @@ use patmat_proto::{
     ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoCandidateSummary, WhoMatch,
     WhoNoMatchInfo, WhoResult, rpc_code,
 };
-use patmat_store::{InstanceRecord, Store};
+use patmat_store::{InstanceReconcileStatus, InstanceRecord, LongTermCardKey, Store};
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::card::{
+    RosterRestoreCandidate, apply_long_term_cards_for_roster, effective_current_name,
+    has_patmat_card, has_stale_ephemeral_card_fields,
+};
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -223,18 +227,20 @@ pub fn handle_who(
                 .map(|inc| (pane, agent, inc))
         })
     });
-    let (agents, meta_by_pane, caller_instance_id, caller_is_sub_agent) = {
+    let (agents, meta_by_pane, caller_instance_id, caller_is_sub_agent, restore_warnings) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let snapshot = adapter
             .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let agents = dsh::augment_roster(state, &caller.session, snapshot.agents);
+        let mut agents = dsh::augment_roster(state, &caller.session, snapshot.agents);
 
         let mut inst_by_pane: HashMap<String, InstanceRecord> = HashMap::new();
+        let mut status_by_pane: HashMap<String, InstanceReconcileStatus> = HashMap::new();
         let mut active_relations = Vec::new();
         let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
+        let mut restore_candidates: Vec<RosterRestoreCandidate> = Vec::new();
 
         let mut store = state.store();
         let sess_rec_opt = match store.upsert_workspace_session(
@@ -288,7 +294,7 @@ pub fn handle_who(
             }
             for a in &agents {
                 if let Some(inc) = &a.incarnation {
-                    match store.reconcile_instance_with_archived_turns(
+                    match store.reconcile_instance_full(
                         &sess_rec.session_id,
                         &a.pane_id,
                         &a.kind,
@@ -297,9 +303,10 @@ pub fn handle_who(
                         now,
                         random_16,
                     ) {
-                        Ok((rec, mut rep_archived)) => {
+                        Ok((rec, status, mut rep_archived)) => {
                             archived_asks.append(&mut rep_archived);
                             inst_by_pane.insert(a.pane_id.clone(), rec);
+                            status_by_pane.insert(a.pane_id.clone(), status);
                         }
                         Err(e) if has_filters => return Err(RpcError::application(&e)),
                         Err(_) => {}
@@ -332,7 +339,7 @@ pub fn handle_who(
             }
             if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
                 if !agents.iter().any(|a| a.pane_id == caller_pane) {
-                    match store.reconcile_instance(
+                    match store.reconcile_instance_with_status(
                         &sess_rec.session_id,
                         caller_pane,
                         &caller_agent.kind,
@@ -341,12 +348,81 @@ pub fn handle_who(
                         now,
                         random_16,
                     ) {
-                        Ok(rec) => {
+                        Ok((rec, status)) => {
                             inst_by_pane.insert(caller_pane.to_string(), rec);
+                            status_by_pane.insert(caller_pane.to_string(), status);
                         }
                         Err(e) if has_filters => return Err(RpcError::application(&e)),
                         Err(_) => {}
                     }
+                }
+            }
+
+            // Collect eligible Main Agent long-term card restore candidates (Issue #22).
+            // Sub-agents (authoritatively verified via `spawn_relations` / `spawn_reservations`)
+            // NEVER read or restore `long_term_cards`.
+            for (idx, a) in agents.iter().enumerate() {
+                let Some(inc) = a.incarnation.as_ref() else {
+                    continue;
+                };
+                if !a.listed || !a.identity_verified || inc.kind == "dsh_acp" {
+                    continue;
+                }
+                let Some(inst) = inst_by_pane.get(&a.pane_id) else {
+                    continue;
+                };
+                let Some(status) = status_by_pane.get(&a.pane_id) else {
+                    continue;
+                };
+                let is_sub = store
+                    .is_sub_agent_instance(&inst.instance_id, &sess_rec.session_id, &a.pane_id)
+                    .unwrap_or(true);
+                if is_sub {
+                    continue;
+                }
+                let is_replaced = status.is_replaced();
+                let eligible_blank = !has_patmat_card(caller.session.host, a)
+                    && !store
+                        .has_completed_card_operation(&inst.instance_id, None)
+                        .unwrap_or(true);
+                if !is_replaced && !eligible_blank {
+                    continue;
+                }
+                let cwd = a
+                    .raw
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if caller.pane_id.as_deref() == Some(a.pane_id.as_str()) {
+                            parsed
+                                .caller
+                                .cwd
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        }
+                    });
+                let ltc = cwd
+                    .as_deref()
+                    .and_then(|c| LongTermCardKey::resolve_from_cwd(c, &a.kind).ok())
+                    .and_then(|k| store.get_long_term_card(&k).ok().flatten())
+                    .filter(|rec| status.is_new() || inst.first_seen_at >= rec.created_at);
+                if ltc.is_some()
+                    || (is_replaced
+                        && (has_stale_ephemeral_card_fields(a)
+                            || effective_current_name(caller.session.host, a).is_some()))
+                {
+                    restore_candidates.push(RosterRestoreCandidate {
+                        index: idx,
+                        instance: inst.clone(),
+                        status: status.clone(),
+                        cwd,
+                        long_term_card: ltc,
+                    });
                 }
             }
 
@@ -371,6 +447,18 @@ pub fn handle_who(
             }
         }
         drop(store);
+
+        // Apply long-term card restores & stale-card cleanup AFTER releasing SQLite lock (still
+        // serialized under `session_reconcile_lock` so concurrent renames never collide).
+        let restore_warnings = apply_long_term_cards_for_roster(
+            state,
+            adapter,
+            &caller.session,
+            &mut agents,
+            &mut inst_by_pane,
+            restore_candidates,
+            now,
+        );
 
         let mut child_to_parent: HashMap<String, String> = HashMap::new();
         for (rel, _) in active_relations {
@@ -417,6 +505,7 @@ pub fn handle_who(
             meta_by_pane,
             caller_instance_id,
             caller_is_sub_agent,
+            restore_warnings,
         )
     };
 
@@ -436,7 +525,7 @@ pub fn handle_who(
             matches: Vec::new(),
             ambiguous: false,
             no_match: None,
-            warnings: Vec::new(),
+            warnings: restore_warnings,
         }
     } else {
         let outcome = search_roster(
@@ -515,7 +604,7 @@ pub fn handle_who(
             matches,
             ambiguous: outcome.ambiguous,
             no_match,
-            warnings: Vec::new(),
+            warnings: restore_warnings,
         }
     };
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
