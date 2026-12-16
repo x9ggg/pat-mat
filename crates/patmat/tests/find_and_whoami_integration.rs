@@ -251,9 +251,15 @@ case "${1:-}" in
         fi
         tab_for_pane=$(cat "$state/tab_for_${pane}" 2>/dev/null || echo "tab-new")
         tmp=$(mktemp)
-        jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" --arg sv "sess-${pane}-${name}" \
-          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:("term-" + $p), state_change_seq:1, agent_session:{agent:$k, kind:"id", source:("herdr:" + $k), value:$sv}, tokens:{}}]' \
-          "$state/agents.json" >"$tmp"
+        if [ "$kind" = "codex" ] && [ -f "$state/preturn_codex" ]; then
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:("term-preturn-" + $p), state_change_seq:1, agent_session:null, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        else
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_for_pane" --arg sv "sess-${pane}-${name}" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:("term-" + $p), state_change_seq:1, agent_session:{agent:$k, kind:"id", source:("herdr:" + $k), value:$sv}, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        fi
         mv "$tmp" "$state/agents.json"
         printf '{"result":{"ok":true}}\n'
         ;;
@@ -1373,4 +1379,245 @@ fn legacy_daemon_without_issue21_capabilities_fails_closed_for_me_and_filtered_w
         !methods.iter().any(|m| m == "me"),
         "me RPC must never be sent to legacy daemon lacking me.readonly.v1"
     );
+}
+
+#[test]
+fn pre_turn1_herdr_codex_ownership_pane_replacement_and_quoted_query_parity() {
+    let sb = TestSandbox::new();
+    sb.install_mock_herdr();
+    let herdr_sock = sb.mock_state.join("dev.sock");
+    fs::write(&herdr_sock, "").unwrap();
+    let sock_str = fs::canonicalize(&herdr_sock)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        json!({"sessions":[{"name":"dev","socket_path":sock_str,"running":true,"pid":8888}]})
+            .to_string(),
+    )
+    .unwrap();
+    // Enable realistic pre-turn-1 `codex` (`agent_session: null`) on `herdr agent start`.
+    fs::write(sb.mock_state.join("preturn_codex"), "1").unwrap();
+
+    let agents = json!({
+        "result": {
+            "agents": [
+                {
+                    "pane_id": "w1:p1", "name": "web", "agent": "claude", "agent_status": "idle",
+                    "cwd": "/tmp/web", "tab_id": "t1", "terminal_id": "term_1", "state_change_seq": 1,
+                    "agent_session": {"agent": "claude", "kind": "id", "value": "sess-web", "source": "herdr:claude"},
+                    "tokens": {"name": "web", "short": "前端", "role": "Web UI"}
+                },
+                {
+                    "pane_id": "w1:p2", "name": "db", "agent": "codex", "agent_status": "idle",
+                    "cwd": "/tmp/db", "tab_id": "t2", "terminal_id": "term_2", "state_change_seq": 1,
+                    "agent_session": {"agent": "codex", "kind": "id", "value": "sess-db", "source": "herdr:codex"},
+                    "tokens": {"name": "db", "short": "数据库", "role": "SQL migrations"}
+                }
+            ]
+        }
+    });
+    fs::write(sb.mock_state.join("agents.json"), agents.to_string()).unwrap();
+
+    let web_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", sock_str.as_str()),
+    ];
+    let db_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("HERDR_SOCKET_PATH", sock_str.as_str()),
+    ];
+
+    // 1. Spawn a pre-turn-1 `codex` child (`agent_session: null`) owned by `web` (`w1:p1`).
+    let sp_codex = sb.run_no_stdin(
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--name",
+            "审查",
+            "--role",
+            "review PR",
+            "--json",
+        ],
+        &web_env,
+    );
+    assert!(
+        sp_codex.status.success(),
+        "spawn pre-turn-1 codex failed: {}",
+        String::from_utf8_lossy(&sp_codex.stderr)
+    );
+    let sp_codex_doc: Value = serde_json::from_slice(&sp_codex.stdout).unwrap();
+    let codex_pane = sp_codex_doc["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let codex_inst_id = sp_codex_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Parent `who --mine --json` MUST include the pre-turn-1 `codex` child!
+    let mine = sb.run_no_stdin(&["who", "--mine", "--json"], &web_env);
+    assert!(mine.status.success());
+    let mine_doc: Value = serde_json::from_slice(&mine.stdout).unwrap();
+    let mine_matches = mine_doc["data"]["matches"].as_array().unwrap();
+    assert_eq!(mine_matches.len(), 1, "mine_doc={mine_doc}");
+    assert_eq!(mine_matches[0]["pane_id"], codex_pane);
+    assert_eq!(mine_matches[0]["agent_role"], "sub_agent");
+
+    // Peer (`db`) `who --peers --json` MUST NOT leak pre-turn-1 `codex` child as a Main Agent!
+    let db_peers = sb.run_no_stdin(&["who", "--peers", "--json"], &db_env);
+    assert!(db_peers.status.success());
+    let db_peers_doc: Value = serde_json::from_slice(&db_peers.stdout).unwrap();
+    let peer_panes: Vec<&str> = db_peers_doc["data"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["pane_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        peer_panes,
+        vec!["w1:p1"],
+        "pre-turn-1 child leaked into peers: {db_peers_doc}"
+    );
+
+    // Sub-agent (`codex_pane`) `who --peers --json` MUST enforce sub-agent isolation!
+    let codex_env = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", codex_pane.as_str()),
+        ("HERDR_SOCKET_PATH", sock_str.as_str()),
+    ];
+    let child_peers = sb.run_no_stdin(&["who", "--peers", "--json"], &codex_env);
+    assert!(child_peers.status.success());
+    let child_peers_doc: Value = serde_json::from_slice(&child_peers.stdout).unwrap();
+    assert!(
+        child_peers_doc["data"]["matches"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pre-turn-1 codex sub-agent must NOT see main peers: {child_peers_doc}"
+    );
+    assert!(
+        child_peers_doc["data"]["no_match"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("sub-agent")
+    );
+
+    // Sub-agent (`codex_pane`) `me --json` MUST return its instance_id, `sub_agent`, and parent!
+    let child_me = sb.run_no_stdin(&["me", "--json"], &codex_env);
+    assert!(child_me.status.success());
+    let child_me_doc: Value = serde_json::from_slice(&child_me.stdout).unwrap();
+    assert_eq!(child_me_doc["data"]["instance_id"], codex_inst_id);
+    assert_eq!(child_me_doc["data"]["agent_role"], "sub_agent");
+    assert_eq!(child_me_doc["data"]["parent"]["pane_id"], "w1:p1");
+
+    // Parent `me --json` MUST list `codex_pane` in `children`!
+    let parent_me = sb.run_no_stdin(&["me", "--json"], &web_env);
+    assert!(parent_me.status.success());
+    let parent_me_doc: Value = serde_json::from_slice(&parent_me.stdout).unwrap();
+    let parent_children: Vec<&str> = parent_me_doc["data"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["pane_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(parent_children, vec![codex_pane.as_str()]);
+
+    // 2. Pane replacement (MUST-FIX #2): spawn a verified `claude` child, then replace its pane
+    //    with an unrelated pre-turn `codex` (`term_99_replaced`, `agent_session: null`).
+    //    Parent `me --json` MUST NOT include the replaced pane in `children`!
+    let sp_claude = sb.run_no_stdin(
+        &[
+            "spawn", "claude", "--cwd", "/tmp", "--name", "助手", "--role", "helper", "--json",
+        ],
+        &web_env,
+    );
+    assert!(sp_claude.status.success());
+    let claude_pane =
+        serde_json::from_slice::<Value>(&sp_claude.stdout).unwrap()["data"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let mut roster_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for entry in roster_doc["result"]["agents"].as_array_mut().unwrap() {
+        if entry["pane_id"] == claude_pane {
+            *entry = json!({
+                "pane_id": claude_pane,
+                "name": "unrelated-codex",
+                "agent": "codex",
+                "agent_status": "idle",
+                "cwd": "/tmp/other",
+                "tab_id": "tab-replaced",
+                "terminal_id": "term_99_replaced",
+                "state_change_seq": 9,
+                "agent_session": null,
+                "tokens": {"name": "unrelated-codex"}
+            });
+        }
+    }
+    fs::write(sb.mock_state.join("agents.json"), roster_doc.to_string()).unwrap();
+
+    let parent_me2 = sb.run_no_stdin(&["me", "--json"], &web_env);
+    assert!(parent_me2.status.success());
+    let parent_me2_doc: Value = serde_json::from_slice(&parent_me2.stdout).unwrap();
+    let parent_children2: Vec<&str> = parent_me2_doc["data"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["pane_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        parent_children2,
+        vec![codex_pane.as_str()],
+        "replaced claude pane MUST NOT appear in parent me.children: {parent_me2_doc}"
+    );
+
+    // 3. CLI vs MCP quoted multi-keyword query parity (MUST-FIX #3):
+    //    `patmat find "数据库 codex"`, `patmat who "数据库 codex"`, and MCP `who{query:"数据库 codex"}`
+    //    MUST all match `db` (`w1:p2`), while `patmat find "SQL migrations"` keeps `exact`!
+    let cli_find_q = sb.run_no_stdin(&["find", "数据库 codex", "--peers", "--json"], &web_env);
+    assert!(cli_find_q.status.success());
+    let cfq_doc: Value = serde_json::from_slice(&cli_find_q.stdout).unwrap();
+    assert_eq!(cfq_doc["data"]["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(cfq_doc["data"]["matches"][0]["pane_id"], "w1:p2");
+
+    let cli_who_q = sb.run_no_stdin(&["who", "数据库 codex", "--peers", "--json"], &web_env);
+    assert!(cli_who_q.status.success());
+    let cwq_doc: Value = serde_json::from_slice(&cli_who_q.stdout).unwrap();
+    assert_eq!(cwq_doc["data"]["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(cwq_doc["data"]["matches"][0]["pane_id"], "w1:p2");
+
+    let mcp_q = sb.mcp_call(
+        &web_env,
+        "who",
+        json!({"query": "数据库 codex", "peers": true}),
+    );
+    assert_eq!(mcp_q["result"]["isError"], false);
+    assert_eq!(
+        mcp_q["result"]["structuredContent"]["data"]["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        mcp_q["result"]["structuredContent"]["data"]["matches"][0]["pane_id"],
+        "w1:p2"
+    );
+
+    let cli_exact_phrase =
+        sb.run_no_stdin(&["find", "SQL migrations", "--peers", "--json"], &web_env);
+    assert!(cli_exact_phrase.status.success());
+    let cep_doc: Value = serde_json::from_slice(&cli_exact_phrase.stdout).unwrap();
+    assert_eq!(cep_doc["data"]["matches"][0]["pane_id"], "w1:p2");
+    assert_eq!(cep_doc["data"]["matches"][0]["match_kind"], "exact");
 }

@@ -8,17 +8,101 @@
 
 use patmat_core::config::CardRequirementMode;
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::roster::{evaluate_card_completeness, format_missing_card_hint};
+use patmat_host::HostAgent;
+use patmat_host::herdr::{
+    HERDR_SPAWN_TERMINAL_KIND, HERDR_SPAWN_TERMINAL_SOURCE, herdr_codex_spawn_terminal_incarnation,
+};
 use patmat_proto::{
     ClientKind, MeArgs, MeCardInfo, MeChildSummary, MeParentInfo, MeResult, OrdinaryParams,
     RpcError, SessionSummary, rpc_code,
 };
+use patmat_store::InstanceRecord;
 use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms};
+
+/// Strict live-agent-to-SQLite-instance identity match (mirrors `dismiss.rs` MF-04):
+///
+/// - Requires `live.listed`, exact `pane_id`, and exact `kind`.
+/// - Requires exact verified incarnation match, EXCEPT when `host == Herdr`, `inst.kind == "codex"`,
+///   and `inst.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND` (pre-turn-1 spawned `codex` placeholder),
+///   in which case ONLY the matching `terminal_id` pre-turn-1 `codex` or its exact turn-1
+///   `herdr:codex` upgrade (`v1:<terminal_id>:<uuid>`) is accepted.
+/// - Replaced panes (different kind, different `terminal_id`, different session UUID, or unlisted
+///   panes) NEVER match.
+pub(crate) fn live_agent_matches_instance(
+    host: HostKind,
+    live: &HostAgent,
+    inst: &InstanceRecord,
+) -> bool {
+    if !live.listed || live.pane_id != inst.pane_id || live.kind != inst.kind {
+        return false;
+    }
+    if live.identity_verified
+        && live.incarnation.as_ref().is_some_and(|inc| {
+            inc.kind == inst.incarnation_kind && inc.value == inst.incarnation_value
+        })
+    {
+        return true;
+    }
+    if host == HostKind::Herdr
+        && inst.kind == "codex"
+        && inst.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND
+        && !inst.incarnation_value.is_empty()
+    {
+        let still_same_spawn_terminal = herdr_codex_spawn_terminal_incarnation(live)
+            .is_some_and(|p| p.kind == inst.incarnation_kind && p.value == inst.incarnation_value);
+        let upgraded_first_session = live.identity_verified
+            && live.incarnation.as_ref().is_some_and(|inc| {
+                inc.kind == "host_session"
+                    && inc.source == "herdr:codex"
+                    && inc
+                        .value
+                        .strip_prefix(&format!("v1:{}:", inst.incarnation_value))
+                        .is_some_and(|uuid| !uuid.is_empty())
+            });
+        return still_same_spawn_terminal || upgraded_first_session;
+    }
+    false
+}
+
+/// Extract the read-only pre-turn-1 `herdr:spawn_terminal` placeholder incarnation corresponding to
+/// a verified turn-1 `herdr:codex` session (`v1:<terminal_id>:<uuid>`), so strictly read-only `me`
+/// still recognizes a child whose turn-1 session arrived before any `who`/`ask`/`dismiss` upgraded
+/// its SQLite row in place.
+fn herdr_codex_turn1_spawn_terminal_fallback(
+    host: HostKind,
+    agent: &HostAgent,
+    inc: &Incarnation,
+) -> Option<Incarnation> {
+    if host != HostKind::Herdr
+        || agent.kind != "codex"
+        || inc.kind != "host_session"
+        || inc.source != "herdr:codex"
+    {
+        return None;
+    }
+    let tid = agent
+        .raw
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let prefix = format!("v1:{tid}:");
+    let uuid = inc.value.strip_prefix(&prefix)?;
+    if uuid.is_empty() {
+        return None;
+    }
+    Some(Incarnation {
+        kind: HERDR_SPAWN_TERMINAL_KIND.into(),
+        value: tid.to_string(),
+        source: HERDR_SPAWN_TERMINAL_SOURCE.into(),
+    })
+}
 
 pub fn handle_me(
     state: &DaemonState,
@@ -75,10 +159,10 @@ pub fn handle_me(
     };
 
     // 2. Strictly read-only SQLite lookups (`&Store`, SELECT-only, ZERO writes).
-    let (instance_id, parent_info, db_children) = {
+    let (instance_id, parent_info, parent_rec, db_children) = {
         let store = state.store();
         let live_inst = if let Some(inc) = caller_agent.incarnation.as_ref() {
-            store
+            match store
                 .find_live_instance_readonly(
                     caller.session.host,
                     &caller.session.endpoint,
@@ -88,6 +172,44 @@ pub fn handle_me(
                     inc,
                 )
                 .map_err(|e| RpcError::application(&e))?
+            {
+                Some(found) => Some(found),
+                None => {
+                    if let Some(fallback_inc) = herdr_codex_turn1_spawn_terminal_fallback(
+                        caller.session.host,
+                        &caller_agent,
+                        inc,
+                    ) {
+                        store
+                            .find_live_instance_readonly(
+                                caller.session.host,
+                                &caller.session.endpoint,
+                                &caller.session.host_generation,
+                                &caller_pane,
+                                &caller_agent.kind,
+                                &fallback_inc,
+                            )
+                            .map_err(|e| RpcError::application(&e))?
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else if caller.session.host == HostKind::Herdr {
+            if let Some(placeholder) = herdr_codex_spawn_terminal_incarnation(&caller_agent) {
+                store
+                    .find_live_instance_readonly(
+                        caller.session.host,
+                        &caller.session.endpoint,
+                        &caller.session.host_generation,
+                        &caller_pane,
+                        &caller_agent.kind,
+                        &placeholder,
+                    )
+                    .map_err(|e| RpcError::application(&e))?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -96,42 +218,45 @@ pub fn handle_me(
             let parent_rel = store
                 .get_active_spawn_relation(&inst.instance_id)
                 .map_err(|e| RpcError::application(&e))?;
-            let parent_info = if let Some(rel) = parent_rel {
-                let parent_rec = store
+            let (parent_info, parent_rec) = if let Some(rel) = parent_rel {
+                let p_rec = store
                     .get_instance(&rel.parent_instance_id)
                     .map_err(|e| RpcError::application(&e))?;
-                let (pane_id, address) = match parent_rec {
+                let (pane_id, address) = match p_rec.as_ref() {
                     Some(p) => {
                         let addr = match p.current_name.as_deref().filter(|s| !s.is_empty()) {
                             Some(n) => format!("{n}@{}", p.pane_id),
                             None => p.pane_id.clone(),
                         };
-                        (Some(p.pane_id), Some(addr))
+                        (Some(p.pane_id.clone()), Some(addr))
                     }
                     None => (None, None),
                 };
-                Some(MeParentInfo {
-                    instance_id: rel.parent_instance_id,
-                    pane_id,
-                    address,
-                })
+                (
+                    Some(MeParentInfo {
+                        instance_id: rel.parent_instance_id,
+                        pane_id,
+                        address,
+                    }),
+                    p_rec,
+                )
             } else {
-                None
+                (None, None)
             };
 
             let db_children = store
                 .list_active_child_relations_for_parent(&inst.instance_id)
                 .map_err(|e| RpcError::application(&e))?;
 
-            (Some(inst.instance_id), parent_info, db_children)
+            (Some(inst.instance_id), parent_info, parent_rec, db_children)
         } else {
-            (None, None, Vec::new())
+            (None, None, None, Vec::new())
         }
     };
 
-    // 3. Cross-check active children against a read-only live roster snapshot (only when children
-    //    or parent exist) so exited children are omitted and live status/names stay accurate,
-    //    still with ZERO SQLite or host writes.
+    // 3. Cross-check active children & parent against a read-only live roster snapshot (only when
+    //    children or parent exist) verifying exact kind + incarnation so exited or replaced panes
+    //    are never misreported, still with ZERO SQLite or host writes.
     let (parent_info, children) = if parent_info.is_some() || !db_children.is_empty() {
         let live_roster = adapter
             .roster(&caller.session, now)
@@ -139,11 +264,14 @@ pub fn handle_me(
             .unwrap_or_default();
 
         let refreshed_parent = parent_info.map(|mut p| {
-            if let Some(pane) = p.pane_id.as_deref() {
-                if let Some(live_p) = live_roster.iter().find(|a| a.pane_id == pane) {
+            if let Some(p_rec) = parent_rec.as_ref() {
+                if let Some(live_p) = live_roster
+                    .iter()
+                    .find(|a| live_agent_matches_instance(caller.session.host, a, p_rec))
+                {
                     let addr = match live_p.name.as_deref().filter(|s| !s.is_empty()) {
-                        Some(n) => format!("{n}@{pane}"),
-                        None => pane.to_string(),
+                        Some(n) => format!("{n}@{}", live_p.pane_id),
+                        None => live_p.pane_id.clone(),
                     };
                     p.address = Some(addr);
                 }
@@ -153,13 +281,9 @@ pub fn handle_me(
 
         let mut children = Vec::new();
         for (_rel, child_inst) in db_children {
-            let live = live_roster.iter().find(|a| {
-                a.pane_id == child_inst.pane_id
-                    && a.incarnation.as_ref().is_none_or(|inc| {
-                        inc.kind == child_inst.incarnation_kind
-                            && inc.value == child_inst.incarnation_value
-                    })
-            });
+            let live = live_roster
+                .iter()
+                .find(|a| live_agent_matches_instance(caller.session.host, a, &child_inst));
             if let Some(live_child) = live {
                 let full_name = live_child
                     .name
@@ -565,5 +689,410 @@ esac
             !log.contains("rename") && !log.contains("report-metadata"),
             "me MUST NOT mutate host card/name: {log}"
         );
+    }
+
+    #[test]
+    fn me_handles_pre_turn1_codex_turn1_upgrade_and_rejects_replaced_child_and_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let mock_state = tmp.path().join("mock");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+
+        let sock_path = tmp.path().join("herdr.sock");
+        fs::write(&sock_path, "").unwrap();
+        let canon_sock = fs::canonicalize(&sock_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let initial_agents = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1",
+                        "name": "coord",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "cwd": "/tmp/app",
+                        "terminal_id": "term_1",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-parent"},
+                        "tokens": {"name": "coord", "short": "主控", "role": "coordinator"}
+                    },
+                    {
+                        "pane_id": "w1:p2",
+                        "name": "review-claude",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "cwd": "/tmp/app",
+                        "terminal_id": "term_2",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-child-claude"},
+                        "tokens": {"name": "review-claude", "short": "审查", "role": "code review"}
+                    },
+                    {
+                        "pane_id": "w1:p81",
+                        "name": "coord-codex",
+                        "agent": "codex",
+                        "agent_status": "idle",
+                        "cwd": "/tmp/app",
+                        "terminal_id": "term_preturn_1",
+                        "agent_session": null,
+                        "tokens": {"name": "coord-codex", "short": "码农", "role": "codex worker"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), initial_agents.to_string()).unwrap();
+
+        let herdr_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+case "${{1:-}}" in
+  session)
+    if [ "${{2:-}}" = list ]; then
+      printf '{{"sessions":[{{"name":"dev","socket_path":"{sock}","running":true,"pid":4242}}]}}\n'
+    fi
+    ;;
+  agent)
+    if [ "${{2:-}}" = list ]; then
+      cat "$state/agents.json"
+    fi
+    ;;
+esac
+"#,
+            sock = canon_sock
+        );
+        let herdr_bin = bin_dir.join("herdr");
+        fs::write(&herdr_bin, herdr_script).unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = make_state(tmp.path(), &bin_dir, &mock_state);
+        let now = now_utc_ms();
+        let adapter = state.adapter(HostKind::Herdr);
+        let init_caller = adapter
+            .identify_caller(
+                &CallerClaims {
+                    host: Some(HostKind::Herdr),
+                    pane_id: Some("w1:p1".into()),
+                    socket_path: Some(canon_sock.clone()),
+                    ..CallerClaims::default()
+                },
+                Some(std::process::id()),
+                now,
+            )
+            .unwrap();
+        let init_roster = adapter.roster(&init_caller.session, now).unwrap();
+        let p_inc = init_roster
+            .iter()
+            .find(|a| a.pane_id == "w1:p1")
+            .and_then(|a| a.incarnation.clone())
+            .unwrap();
+        let claude_child_inc = init_roster
+            .iter()
+            .find(|a| a.pane_id == "w1:p2")
+            .and_then(|a| a.incarnation.clone())
+            .unwrap();
+        let codex_placeholder = init_roster
+            .iter()
+            .find(|a| a.pane_id == "w1:p81")
+            .and_then(herdr_codex_spawn_terminal_incarnation)
+            .expect("pre-turn-1 codex placeholder");
+
+        let (parent_id, claude_child_id, codex_child_id) = {
+            let mut store = state.store();
+            let sess = store
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    &init_caller.session.session_name,
+                    &init_caller.session.endpoint,
+                    &init_caller.session.host_generation,
+                    now,
+                    || [0x21; 16],
+                )
+                .unwrap();
+            let p_rec = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "claude",
+                    &p_inc,
+                    Some("coord"),
+                    now,
+                    || [0x22; 16],
+                )
+                .unwrap();
+            let op1 = "op_21212121212121212121212121212121";
+            store
+                .reserve_operation(op1, &p_rec.instance_id, "spawn", b"{}", now)
+                .unwrap();
+            let (c1, _) = store
+                .commit_spawn_child(
+                    &p_rec.instance_id,
+                    &sess.session_id,
+                    "w1:p2",
+                    "claude",
+                    &claude_child_inc,
+                    Some("review-claude"),
+                    op1,
+                    Some("tab-2"),
+                    now,
+                    || [0x23; 16],
+                    |_| "{}".into(),
+                )
+                .unwrap();
+            let op2 = "op_22222222222222222222222222222222";
+            store
+                .reserve_operation(op2, &p_rec.instance_id, "spawn", b"{}", now)
+                .unwrap();
+            let (c2, _) = store
+                .commit_spawn_child(
+                    &p_rec.instance_id,
+                    &sess.session_id,
+                    "w1:p81",
+                    "codex",
+                    &codex_placeholder,
+                    Some("coord-codex"),
+                    op2,
+                    Some("tab-81"),
+                    now,
+                    || [0x24; 16],
+                    |_| "{}".into(),
+                )
+                .unwrap();
+
+            // Enforce strict read-only SQLite for ALL `me` calls below!
+            store
+                .connection()
+                .execute_batch("PRAGMA query_only = ON;")
+                .unwrap();
+            (p_rec.instance_id, c1.instance_id, c2.instance_id)
+        };
+
+        let changes_before = state.store().connection().total_changes();
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        // 1. Pre-turn-1 `codex` child calls `me`: recognized as sub_agent with parent `w1:p1`!
+        let preturn_me: MeResult = serde_json::from_value(
+            handle_me(
+                &state,
+                ClientKind::Cli,
+                peer,
+                serde_json::to_value(OrdinaryParams {
+                    operation_id: None,
+                    caller: CallerClaims {
+                        host: Some(HostKind::Herdr),
+                        pane_id: Some("w1:p81".into()),
+                        socket_path: Some(canon_sock.clone()),
+                        ..CallerClaims::default()
+                    },
+                    args: MeArgs {},
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            preturn_me.instance_id.as_deref(),
+            Some(codex_child_id.as_str())
+        );
+        assert_eq!(preturn_me.agent_role, "sub_agent");
+        assert_eq!(
+            preturn_me.parent.as_ref().map(|p| p.instance_id.as_str()),
+            Some(parent_id.as_str())
+        );
+
+        // 2. Parent calls `me`: sees BOTH `w1:p2` (claude) and `w1:p81` (pre-turn-1 codex).
+        let parent_me: MeResult = serde_json::from_value(
+            handle_me(
+                &state,
+                ClientKind::Cli,
+                peer,
+                serde_json::to_value(OrdinaryParams {
+                    operation_id: None,
+                    caller: CallerClaims {
+                        host: Some(HostKind::Herdr),
+                        pane_id: Some("w1:p1".into()),
+                        socket_path: Some(canon_sock.clone()),
+                        ..CallerClaims::default()
+                    },
+                    args: MeArgs {},
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let child_ids: Vec<&str> = parent_me
+            .children
+            .iter()
+            .map(|c| c.instance_id.as_str())
+            .collect();
+        assert_eq!(
+            child_ids,
+            vec![claude_child_id.as_str(), codex_child_id.as_str()]
+        );
+
+        // 3. Turn-1 session arrives on `w1:p81` (`v1:term_preturn_1:uuid-turn1`) WITHOUT any DB write:
+        //    strictly read-only `me` still recognizes BOTH child and parent!
+        let upgraded_agents = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "coord", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_1",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-parent"},
+                        "tokens": {"name": "coord", "short": "主控", "role": "coordinator"}
+                    },
+                    {
+                        "pane_id": "w1:p81", "name": "coord-codex", "agent": "codex", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_preturn_1",
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "uuid-turn1"},
+                        "tokens": {"name": "coord-codex", "short": "码农", "role": "codex worker"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), upgraded_agents.to_string()).unwrap();
+        let upgraded_child_me: MeResult = serde_json::from_value(
+            handle_me(
+                &state,
+                ClientKind::Cli,
+                peer,
+                serde_json::to_value(OrdinaryParams {
+                    operation_id: None,
+                    caller: CallerClaims {
+                        host: Some(HostKind::Herdr),
+                        pane_id: Some("w1:p81".into()),
+                        socket_path: Some(canon_sock.clone()),
+                        thread_id: Some("uuid-turn1".into()),
+                        ..CallerClaims::default()
+                    },
+                    args: MeArgs {},
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            upgraded_child_me.instance_id.as_deref(),
+            Some(codex_child_id.as_str())
+        );
+        assert_eq!(upgraded_child_me.agent_role, "sub_agent");
+
+        // 4. Pane replacement (MUST-FIX #2):
+        //    - `w1:p2` (claude child) replaced by unrelated pre-turn `codex` (`term_99_replaced`)
+        //    - `w1:p81` (codex child `term_preturn_1`) replaced by unrelated pre-turn `codex` (`term_88_replaced`)
+        //    Parent `me` MUST report ZERO children!
+        let replaced_children = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "coord", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_1",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-parent"},
+                        "tokens": {"name": "coord", "short": "主控", "role": "coordinator"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "unrelated-codex", "agent": "codex", "agent_status": "idle",
+                        "cwd": "/tmp/other", "terminal_id": "term_99_replaced", "agent_session": null,
+                        "tokens": {"name": "unrelated-codex"}
+                    },
+                    {
+                        "pane_id": "w1:p81", "name": "other-codex", "agent": "codex", "agent_status": "idle",
+                        "cwd": "/tmp/other", "terminal_id": "term_88_replaced", "agent_session": null,
+                        "tokens": {"name": "other-codex"}
+                    }
+                ]
+            }
+        });
+        fs::write(
+            mock_state.join("agents.json"),
+            replaced_children.to_string(),
+        )
+        .unwrap();
+        let parent_after_replace: MeResult = serde_json::from_value(
+            handle_me(
+                &state,
+                ClientKind::Cli,
+                peer,
+                serde_json::to_value(OrdinaryParams {
+                    operation_id: None,
+                    caller: CallerClaims {
+                        host: Some(HostKind::Herdr),
+                        pane_id: Some("w1:p1".into()),
+                        socket_path: Some(canon_sock.clone()),
+                        ..CallerClaims::default()
+                    },
+                    args: MeArgs {},
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            parent_after_replace.children.is_empty(),
+            "replaced child panes MUST NOT be reported in parent me.children: {:?}",
+            parent_after_replace.children
+        );
+
+        // 5. Replaced parent pane (`w1:p1` now runs unrelated `grok` named `hijacker`):
+        //    child `w1:p2` calling `me` MUST NOT refresh `parent.address` to `hijacker@w1:p1`!
+        let replaced_parent = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "hijacker", "agent": "grok", "agent_status": "idle",
+                        "cwd": "/tmp/other", "terminal_id": "term_hijack",
+                        "agent_session": {"agent": "grok", "source": "herdr:grok", "kind": "id", "value": "sess-hijack"},
+                        "tokens": {"name": "hijacker"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "review-claude", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_2",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-child-claude"},
+                        "tokens": {"name": "review-claude", "short": "审查", "role": "code review"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), replaced_parent.to_string()).unwrap();
+        let child_after_parent_replace: MeResult = serde_json::from_value(
+            handle_me(
+                &state,
+                ClientKind::Cli,
+                peer,
+                serde_json::to_value(OrdinaryParams {
+                    operation_id: None,
+                    caller: CallerClaims {
+                        host: Some(HostKind::Herdr),
+                        pane_id: Some("w1:p2".into()),
+                        socket_path: Some(canon_sock),
+                        ..CallerClaims::default()
+                    },
+                    args: MeArgs {},
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            child_after_parent_replace
+                .parent
+                .as_ref()
+                .and_then(|p| p.address.as_deref()),
+            Some("coord@w1:p1"),
+            "replaced parent pane MUST NOT overwrite parent.address with hijacker name"
+        );
+
+        assert_eq!(state.store().connection().total_changes(), changes_before);
     }
 }

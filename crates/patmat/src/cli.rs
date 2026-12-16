@@ -361,7 +361,9 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
                 format!("{cmd_name}: query terms must be non-empty"),
             ));
         }
-        query.push(arg.clone());
+        for token in arg.split_whitespace() {
+            query.push(token.to_string());
+        }
     }
 
     if peers && mine {

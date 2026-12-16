@@ -193,7 +193,9 @@ pub fn handle_who(
                 .with_stage("input"),
             ));
         }
-        normalized_query.push(trimmed.to_string());
+        for token in trimmed.split_whitespace() {
+            normalized_query.push(token.to_string());
+        }
     }
     let scope = parsed.args.scope;
     let has_filters = !normalized_query.is_empty() || scope != RosterScope::All;
@@ -235,7 +237,7 @@ pub fn handle_who(
         let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
 
         let mut store = state.store();
-        if let Ok(sess_rec) = store.upsert_workspace_session(
+        let sess_rec_opt = match store.upsert_workspace_session(
             caller.session.host,
             &caller.session.session_name,
             &caller.session.endpoint,
@@ -243,6 +245,11 @@ pub fn handle_who(
             now,
             random_16,
         ) {
+            Ok(rec) => Some(rec),
+            Err(e) if has_filters => return Err(RpcError::application(&e)),
+            Err(_) => None,
+        };
+        if let Some(sess_rec) = sess_rec_opt {
             let preserved_panes = collect_preserved_live_panes(
                 &store,
                 caller.session.host,
@@ -266,10 +273,16 @@ pub fn handle_who(
                     live_panes.push(caller_pane);
                 }
             }
-            let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+            if let Err(e) =
+                store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now)
+            {
+                if has_filters {
+                    return Err(RpcError::application(&e));
+                }
+            }
             for a in &agents {
                 if let Some(inc) = &a.incarnation {
-                    if let Ok(rec) = store.reconcile_instance(
+                    match store.reconcile_instance(
                         &sess_rec.session_id,
                         &a.pane_id,
                         &a.kind,
@@ -278,13 +291,38 @@ pub fn handle_who(
                         now,
                         random_16,
                     ) {
-                        inst_by_pane.insert(a.pane_id.clone(), rec);
+                        Ok(rec) => {
+                            inst_by_pane.insert(a.pane_id.clone(), rec);
+                        }
+                        Err(e) if has_filters => return Err(RpcError::application(&e)),
+                        Err(_) => {}
+                    }
+                } else if caller.session.host == HostKind::Herdr {
+                    // Pre-turn-1 spawned `codex` child (`host_terminal` / `agent_session: null`):
+                    // bind it to its existing authoritative SQLite instance so `--mine`, `--peers`,
+                    // and sub-agent isolation stay accurate before turn 1 completes.
+                    if let Some(placeholder) = herdr_codex_spawn_terminal_incarnation(a) {
+                        match store.find_live_instance_readonly(
+                            caller.session.host,
+                            &caller.session.endpoint,
+                            &caller.session.host_generation,
+                            &a.pane_id,
+                            &a.kind,
+                            &placeholder,
+                        ) {
+                            Ok(Some(rec)) => {
+                                inst_by_pane.insert(a.pane_id.clone(), rec);
+                            }
+                            Ok(None) => {}
+                            Err(e) if has_filters => return Err(RpcError::application(&e)),
+                            Err(_) => {}
+                        }
                     }
                 }
             }
             if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
                 if !agents.iter().any(|a| a.pane_id == caller_pane) {
-                    if let Ok(rec) = store.reconcile_instance(
+                    match store.reconcile_instance(
                         &sess_rec.session_id,
                         caller_pane,
                         &caller_agent.kind,
@@ -293,28 +331,33 @@ pub fn handle_who(
                         now,
                         random_16,
                     ) {
-                        inst_by_pane.insert(caller_pane.to_string(), rec);
+                        Ok(rec) => {
+                            inst_by_pane.insert(caller_pane.to_string(), rec);
+                        }
+                        Err(e) if has_filters => return Err(RpcError::application(&e)),
+                        Err(_) => {}
                     }
                 }
             }
 
             if has_filters {
-                if let Ok(rels) = store.list_active_spawn_relations_in_session(&sess_rec.session_id)
-                {
-                    for (rel, _) in &rels {
-                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
-                            (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
-                        }) {
-                            parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
-                        } else if let Ok(Some(parent_rec)) =
-                            store.get_instance(&rel.parent_instance_id)
-                        {
-                            parent_pane_by_inst
-                                .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
-                        }
+                let rels = store
+                    .list_active_spawn_relations_in_session(&sess_rec.session_id)
+                    .map_err(|e| RpcError::application(&e))?;
+                for (rel, _) in &rels {
+                    if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                        (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
+                    }) {
+                        parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
+                    } else if let Some(parent_rec) = store
+                        .get_instance(&rel.parent_instance_id)
+                        .map_err(|e| RpcError::application(&e))?
+                    {
+                        parent_pane_by_inst
+                            .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
                     }
-                    active_relations = rels;
                 }
+                active_relations = rels;
             }
         }
         drop(store);
@@ -1348,5 +1391,119 @@ esac
                 }
             }
         }
+    }
+
+    #[test]
+    fn filtered_who_peers_and_mine_fail_closed_on_sqlite_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let mock_state = tmp.path().join("mock");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+
+        let sock_path = tmp.path().join("herdr.sock");
+        fs::write(&sock_path, "").unwrap();
+        let canon_sock = fs::canonicalize(&sock_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let agents = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "parent", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_1",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p1"},
+                        "tokens": {"name": "parent", "short": "主控", "role": "coordinator"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": "peer", "agent": "codex", "agent_status": "idle",
+                        "cwd": "/tmp/db", "terminal_id": "term_2",
+                        "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sess-p2"},
+                        "tokens": {"name": "peer", "short": "同事", "role": "db"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "child", "agent": "claude", "agent_status": "idle",
+                        "cwd": "/tmp/app", "terminal_id": "term_3",
+                        "agent_session": {"agent": "claude", "source": "herdr:claude", "kind": "id", "value": "sess-p3"},
+                        "tokens": {"name": "child", "short": "子代理", "role": "worker"}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), agents.to_string()).unwrap();
+
+        let herdr_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+case "${{1:-}}" in
+  session)
+    if [ "${{2:-}}" = list ]; then
+      printf '{{"sessions":[{{"name":"dev","socket_path":"{sock}","running":true,"pid":4242}}]}}\n'
+    fi
+    ;;
+  agent)
+    if [ "${{2:-}}" = list ]; then
+      cat "$state/agents.json"
+    fi
+    ;;
+esac
+"#,
+            sock = canon_sock
+        );
+        let herdr_bin = bin_dir.join("herdr");
+        fs::write(&herdr_bin, herdr_script).unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = make_state(tmp.path(), &bin_dir, &mock_state);
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        let call_who_peers = |pane: &str| {
+            let params = serde_json::to_value(OrdinaryParams {
+                operation_id: None,
+                caller: CallerClaims {
+                    host: Some(HostKind::Herdr),
+                    pane_id: Some(pane.to_string()),
+                    socket_path: Some(canon_sock.clone()),
+                    ..CallerClaims::default()
+                },
+                args: WhoArgs {
+                    query: Vec::new(),
+                    scope: RosterScope::Peers,
+                },
+            })
+            .unwrap();
+            handle_who(&state, ClientKind::Cli, peer, params)
+        };
+
+        // Case 1: SQLite refuses writes (`PRAGMA query_only = ON`) -> `upsert_workspace_session` fails,
+        // `who --peers` MUST fail closed with `StoreFailure` instead of treating caller as main!
+        state
+            .store()
+            .connection()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+        let err1 =
+            call_who_peers("w1:p3").expect_err("who --peers must fail closed on write error");
+        let perr1: PatmatError = serde_json::from_value(err1.data.unwrap()).unwrap();
+        assert_eq!(perr1.code, ErrorCode::StoreFailure);
+
+        // Case 2: Re-enable writes, drop `spawn_relations` so `list_active_spawn_relations_in_session`
+        // fails -> sub-agent `who --peers` MUST fail closed with `StoreFailure` (zero peer leak)!
+        state
+            .store()
+            .connection()
+            .execute_batch("PRAGMA query_only = OFF; DROP TABLE spawn_relations;")
+            .unwrap();
+        let err2 = call_who_peers("w1:p3")
+            .expect_err("who --peers must fail closed when spawn_relations query fails");
+        let perr2: PatmatError = serde_json::from_value(err2.data.unwrap()).unwrap();
+        assert_eq!(perr2.code, ErrorCode::StoreFailure);
     }
 }
