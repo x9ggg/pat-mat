@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use patmat_core::VERSION;
 use patmat_core::doctor::{
     CheckStatus, CompatStatus, DoctorCheck, DoctorLayer, DoctorReport, LoginStatus,
-    evaluate_component_version,
+    TROUBLESHOOTING_DOC_REL, evaluate_component_version,
 };
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, select_entry};
@@ -217,11 +217,34 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     // `check_daemon_version` inside the `version` layer block before `daemon` checks.
     checks.sort_by_key(|c| c.layer);
 
+    let needs_troubleshooting = checks.iter().any(|c| {
+        matches!(
+            c.status,
+            CheckStatus::Fail | CheckStatus::Warn | CheckStatus::Unknown
+        )
+    });
+    let troubleshooting_doc = if needs_troubleshooting {
+        Some(resolve_troubleshooting_doc_path(repo_root.as_deref()))
+    } else {
+        None
+    };
+
     DoctorReport {
         may_start_daemon: !opts.no_start,
         may_start_host: !opts.no_start,
         checks,
+        troubleshooting_doc,
     }
+}
+
+fn resolve_troubleshooting_doc_path(repo_root: Option<&Path>) -> String {
+    if let Some(root) = repo_root {
+        let candidate = root.join(TROUBLESHOOTING_DOC_REL);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    TROUBLESHOOTING_DOC_REL.to_string()
 }
 
 #[allow(clippy::too_many_arguments)]

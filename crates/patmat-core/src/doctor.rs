@@ -863,12 +863,19 @@ impl DoctorCheck {
     }
 }
 
+/// Relative repository path to the on-demand troubleshooting reference document (Issue #33).
+pub const TROUBLESHOOTING_DOC_REL: &str = "docs/troubleshooting.md";
+
 /// Complete layered `doctor` diagnostic report (rulings Q26).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub may_start_daemon: bool,
     pub may_start_host: bool,
     pub checks: Vec<DoctorCheck>,
+    /// On-demand reference path to the troubleshooting guide, populated ONLY when one or more
+    /// checks failed, warned, or reported unknown (Issue #33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub troubleshooting_doc: Option<String>,
 }
 
 impl DoctorReport {
@@ -1005,6 +1012,10 @@ impl DoctorReport {
             }
         }
 
+        if let Some(doc) = &self.troubleshooting_doc {
+            lines.push(format!("Troubleshooting reference: {doc}"));
+        }
+
         lines.join("\n")
     }
 }
@@ -1050,16 +1061,19 @@ mod tests {
                     "Running outside a host.",
                 ),
             ],
+            troubleshooting_doc: Some(TROUBLESHOOTING_DOC_REL.to_string()),
         };
         assert!(!report.has_failures());
         assert_eq!(report.exit_code(), 0);
         let env = report.to_json_envelope();
         assert_eq!(env["ok"], true);
         assert_eq!(env["warnings"].as_array().unwrap().len(), 2);
+        assert_eq!(env["data"]["troubleshooting_doc"], TROUBLESHOOTING_DOC_REL);
         let txt = report.render_text();
         assert!(txt.contains("passive check (--no-start"));
         assert!(txt.contains("ok  patmat 0.1.0"));
         assert!(txt.contains("All set."));
+        assert!(txt.contains("Troubleshooting reference: docs/troubleshooting.md"));
     }
 
     #[test]
@@ -1077,6 +1091,7 @@ mod tests {
                 .with_code("missing_pane")
                 .with_next_step("Start inside a herdr pane."),
             ],
+            troubleshooting_doc: Some(TROUBLESHOOTING_DOC_REL.to_string()),
         };
         assert!(report.has_failures());
         assert_eq!(report.exit_code(), 1);
@@ -1088,7 +1103,29 @@ mod tests {
         assert_eq!(env["error"]["host"], "herdr");
         assert_eq!(env["error"]["target"], "herdr");
         assert_eq!(env["error"]["next_step"], "Start inside a herdr pane.");
-        assert!(report.render_text().contains("may start the patmat daemon"));
+        assert_eq!(env["data"]["troubleshooting_doc"], TROUBLESHOOTING_DOC_REL);
+        let txt = report.render_text();
+        assert!(txt.contains("may start the patmat daemon"));
+        assert!(txt.contains("Troubleshooting reference: docs/troubleshooting.md"));
+    }
+
+    #[test]
+    fn clean_report_omits_troubleshooting_reference() {
+        let report = DoctorReport {
+            may_start_daemon: false,
+            may_start_host: false,
+            checks: vec![DoctorCheck::new(
+                DoctorLayer::Version,
+                "patmat",
+                CheckStatus::Pass,
+                "patmat 0.1.0",
+            )],
+            troubleshooting_doc: None,
+        };
+        let env = report.to_json_envelope();
+        assert!(env["data"].get("troubleshooting_doc").is_none());
+        let txt = report.render_text();
+        assert!(!txt.contains("Troubleshooting reference:"));
     }
 
     #[test]
@@ -1317,6 +1354,7 @@ mod tests {
                 unparseable,
                 dsh_ordinary,
             ],
+            troubleshooting_doc: None,
         };
         assert!(!report.has_failures());
         assert_eq!(report.exit_code(), 0);

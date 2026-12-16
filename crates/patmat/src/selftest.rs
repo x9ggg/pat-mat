@@ -672,110 +672,126 @@ pub fn parse_selftest_args(args: &[String]) -> Result<SelftestOptions, PatmatErr
     let mut as_json = false;
     let mut workspace_root: Option<PathBuf> = None;
 
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--host" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(ErrorCode::Usage, "--host requires a value (herdr|hc|all)")
-                        .with_stage("selftest")
-                })?;
-                host = Some(HostSelector::parse(raw).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("invalid --host value {raw:?}; expected herdr, hc, or all"),
-                    )
-                    .with_stage("selftest")
-                })?);
-                i += 2;
-            }
-            "--client" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::Usage,
-                        "--client requires a value (codex|agy|claude|grok|dsh|all)",
-                    )
-                    .with_stage("selftest")
-                })?;
-                client = Some(ClientSelector::parse(raw).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "invalid --client value {raw:?}; expected codex, agy, claude, grok, dsh, or all"
-                        ),
-                    )
-                    .with_stage("selftest")
-                })?);
-                i += 2;
-            }
-            "--yes" | "--confirm-paid" => {
-                yes = true;
-                i += 1;
-            }
-            "--allow-existing-auth" => {
-                allow_existing_auth = true;
-                i += 1;
-            }
-            "--keep-on-fail" => {
-                keep_on_fail = true;
-                i += 1;
-            }
-            "--timeout" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(ErrorCode::Usage, "--timeout requires seconds")
-                        .with_stage("selftest")
-                })?;
-                let secs: u64 = raw.parse().map_err(|_| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("invalid --timeout value {raw:?}: expected an integer"),
-                    )
-                    .with_stage("selftest")
-                })?;
-                if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs) {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds (got {secs})"
-                        ),
-                    )
-                    .with_stage("selftest"));
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                timeout_secs = secs;
-                i += 2;
-            }
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--workspace-root" => {
-                let raw = args.get(i + 1).ok_or_else(|| {
-                    PatmatError::new(
-                        ErrorCode::Usage,
-                        "--workspace-root requires an existing trusted directory path",
-                    )
-                    .with_stage("selftest")
-                })?;
-                if raw.trim().is_empty() {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "--workspace-root path cannot be empty",
-                    )
-                    .with_stage("selftest"));
+                "--host" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(ErrorCode::Usage, "--host requires a value (herdr|hc|all)")
+                            .with_stage("selftest")
+                    })?;
+                    host = Some(HostSelector::parse(raw).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("invalid --host value {raw:?}; expected herdr, hc, or all"),
+                        )
+                        .with_stage("selftest")
+                    })?);
+                    i += 2;
+                    continue;
                 }
-                workspace_root = Some(PathBuf::from(raw));
-                i += 2;
-            }
-            other => {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    format!(
-                        "selftest: unknown argument {other}. Usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json]"
-                    ),
-                )
-                .with_stage("selftest"));
+                "--client" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::Usage,
+                            "--client requires a value (codex|agy|claude|grok|dsh|all)",
+                        )
+                        .with_stage("selftest")
+                    })?;
+                    client = Some(ClientSelector::parse(raw).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "invalid --client value {raw:?}; expected codex, agy, claude, grok, dsh, or all"
+                            ),
+                        )
+                        .with_stage("selftest")
+                    })?);
+                    i += 2;
+                    continue;
+                }
+                "--yes" | "--confirm-paid" => {
+                    yes = true;
+                    i += 1;
+                    continue;
+                }
+                "--allow-existing-auth" => {
+                    allow_existing_auth = true;
+                    i += 1;
+                    continue;
+                }
+                "--keep-on-fail" => {
+                    keep_on_fail = true;
+                    i += 1;
+                    continue;
+                }
+                "--timeout" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(ErrorCode::Usage, "--timeout requires seconds")
+                            .with_stage("selftest")
+                    })?;
+                    let secs: u64 = raw.parse().map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("invalid --timeout value {raw:?}: expected an integer"),
+                        )
+                        .with_stage("selftest")
+                    })?;
+                    if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "--timeout must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} seconds (got {secs})"
+                            ),
+                        )
+                        .with_stage("selftest"));
+                    }
+                    timeout_secs = secs;
+                    i += 2;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--workspace-root" => {
+                    let raw = args.get(i + 1).ok_or_else(|| {
+                        PatmatError::new(
+                            ErrorCode::Usage,
+                            "--workspace-root requires an existing trusted directory path",
+                        )
+                        .with_stage("selftest")
+                    })?;
+                    if raw.trim().is_empty() {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "--workspace-root path cannot be empty",
+                        )
+                        .with_stage("selftest"));
+                    }
+                    workspace_root = Some(PathBuf::from(raw));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!(
+                "selftest: unknown argument {}. Usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json]",
+                args[i]
+            ),
+        )
+        .with_stage("selftest"));
     }
 
     let Some(host) = host else {
@@ -1051,13 +1067,58 @@ pub fn is_affirmative_confirmation(input: &str) -> bool {
     trimmed == "y" || trimmed == "yes"
 }
 
+fn selftest_requests_help(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => return false,
+            "-h" | "--help" => return true,
+            "--host" | "--client" | "--timeout" | "--workspace-root" => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn print_selftest_help() {
+    println!(
+        "usage: patmat selftest --host <herdr|hc|all> --client <codex|agy|claude|grok|dsh|all> [--yes|--confirm-paid] [--allow-existing-auth] [--keep-on-fail] [--timeout <30..900>] [--workspace-root <dir>] [--json] [--help]\n\n\
+         Run authorized real-client round-trip selftests in isolated temporary workspaces.\n\
+         Starts real coding-agent sessions and may incur model usage charges; explicit confirmation\n\
+         (`--yes`/`--confirm-paid` or interactive `/dev/tty`) is required before launching any model.\n\n\
+         Options:\n  \
+           --host <herdr|hc|all>                    Target workspace host(s)\n  \
+           --client <codex|agy|claude|grok|dsh|all> Target CLI client(s)\n  \
+           --yes, --confirm-paid                    Authorize paid model usage non-interactively\n  \
+           --allow-existing-auth                    Authorize reusing existing local auth profiles\n  \
+           --keep-on-fail                           Preserve temporary workspace when a check fails\n  \
+           --timeout <30..900>                      Per-scenario timeout in seconds\n  \
+           --workspace-root DIR                     Existing trusted parent directory for temp workspace\n  \
+           --json                                   Emit structured JSON report\n  \
+           --                                       End option parsing (no positional args accepted)\n  \
+           -h, --help                               Show this help message (never launches models)\n\n\
+         Common failures:\n  \
+           exit 2 (usage)                Missing --host/--client or paid-usage confirmation declined\n  \
+           exit 13 (selftest_incomplete) Client blocked, unauthenticated, or preflight safety guard tripped\n\n\
+         See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
+    );
+}
+
 /// CLI entrypoint for `patmat selftest`.
 pub fn run_selftest_cli(args: &[String]) -> i32 {
+    if selftest_requests_help(args) {
+        print_selftest_help();
+        return 0;
+    }
     let mut opts = match parse_selftest_args(args) {
         Ok(o) => o,
         Err(err) => {
             let err = err.normalized();
-            if args.iter().any(|a| a == "--json") {
+            if crate::cli::want_json_flag(args) {
                 let doc = json!({ "ok": false, "error": err });
                 println!("{}", serde_json::to_string(&doc).unwrap_or_default());
             }
