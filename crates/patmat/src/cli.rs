@@ -21,9 +21,10 @@ use patmat_core::roster::{
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS,
     DismissArgs, DismissResult, GetResultArgs, GetResultResult, MAX_STOP_TIMEOUT_SECONDS,
-    MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PresetsParams, PresetsResult, ReplyArgs,
-    ReplyResult, RequestRecord, SpawnArgs, SpawnResult, SteerArgs, SteerResult, StopArgs,
-    StopResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
+    MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PresetsParams, PresetsResult,
+    ReleaseReservationArgs, ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord,
+    SpawnArgs, SpawnResult, SteerArgs, SteerResult, StopArgs, StopResult, TellArgs, TellResult,
+    WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -151,7 +152,36 @@ pub fn run(args: &[String]) -> i32 {
         "dsh-bridge" => crate::daemon::dsh::run_dsh_bridge_cli(&args[1..]),
         "mcp" => run_mcp(&args[1..]),
         "version" | "-v" | "-V" | "--version" => {
+            if args.len() > 1 {
+                let mut after_sep = false;
+                for arg in &args[1..] {
+                    if !after_sep {
+                        match arg.as_str() {
+                            "--" => {
+                                after_sep = true;
+                                continue;
+                            }
+                            "-h" | "--help" => {
+                                print_subcommand_help("version");
+                                return 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("version: unknown argument {arg}"),
+                    )
+                    .normalized();
+                    eprintln!("{}", err.cli_text());
+                    return err.exit_code;
+                }
+            }
             println!("patmat {VERSION}");
+            0
+        }
+        "help" | "-h" | "--help" => {
+            print_subcommand_help("patmat");
             0
         }
         other => {
@@ -196,16 +226,29 @@ pub(crate) fn fetch_me(
 fn run_me(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
+    let mut after_sep = false;
     for arg in args {
-        match arg.as_str() {
-            "--json" => as_json = true,
-            other => {
-                let err =
-                    PatmatError::new(ErrorCode::Usage, format!("me: unknown argument {other}"));
-                print_daemon_err(&err, want_json);
-                return err.exit_code;
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("me");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(ErrorCode::Usage, format!("me: unknown argument {arg}"))
+            .with_next_step("Run `patmat me --help` for usage.");
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
     }
 
     match fetch_me(ClientKind::Cli, None) {
@@ -240,6 +283,9 @@ pub(crate) fn fetch_who(
     if args.has_filters() {
         client.require_capability(capability::WHO_QUERY_V1, "who query/scope filters")?;
     }
+    if args.requires_reservations_cap() {
+        client.require_capability(capability::SPAWN_RESERVATIONS_V1, "who --orphans")?;
+    }
     let params = OrdinaryParams {
         operation_id: None,
         caller: claims,
@@ -250,14 +296,58 @@ pub(crate) fn fetch_who(
 
 pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
     let filtered = res.scope != RosterScope::All || !res.query.is_empty();
+    let rich = filtered || res.orphans_only;
     if as_json {
-        if !filtered {
+        if !rich {
             // Preserve exact Phase 1 bare-array JSON output for unfiltered `patmat who --json`.
             serde_json::to_string_pretty(&res.agents).unwrap_or_else(|_| "[]".into())
         } else {
             let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
         }
+    } else if res.orphans_only {
+        let mut lines = Vec::new();
+        if let Some(ref cap) = res.capacity {
+            lines.push(cap.summary_line());
+        }
+        if res.orphan_reservations.is_empty() {
+            lines.push("No unreleased orphan spawn reservations.".to_string());
+        } else {
+            lines.push(format!(
+                "Unreleased orphan spawn reservations ({}):",
+                res.orphan_reservations.len()
+            ));
+            for r in &res.orphan_reservations {
+                let pane = r.pane_id.as_deref().unwrap_or("(none)");
+                let wt = r.worktree_root.as_deref().unwrap_or("(unknown)");
+                let owner = if r.owned_by_caller {
+                    "yours".to_string()
+                } else if r.parent_ended {
+                    format!("other ({}, parent ended)", r.parent_instance_id)
+                } else {
+                    format!("other ({}, parent live)", r.parent_instance_id)
+                };
+                let live = match r.live_on_host {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                };
+                let task_mode = if r.is_write_task {
+                    "write"
+                } else {
+                    "read_only"
+                };
+                lines.push(format!(
+                    "  {}  |  state: {}  |  {} ({})  |  pane: {} (live: {})  |  worktree: {}  |  owner: {}",
+                    r.reservation_id, r.state, r.kind, task_mode, pane, live, wt, owner
+                ));
+            }
+            lines.push(
+                "Manual cleanup (never auto-kills terminals): inspect the host pane first, then run `patmat dismiss --reservation <reservation_id>` (add `--force` only to release quota while leaving an unverified/orphan pane untouched)."
+                    .to_string(),
+            );
+        }
+        lines.join("\n")
     } else if !filtered {
         let home = std::env::var("HOME").unwrap_or_default();
         let session_label = match res.session.host {
@@ -314,21 +404,31 @@ pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
             auto_dispatched: nm.auto_dispatched,
         });
         let session_name = res.session.name.as_deref().unwrap_or("default");
-        render_who_filtered_text(
+        let base = render_who_filtered_text(
             &entries,
             no_match.as_ref(),
             res.session.host,
             session_name,
             &home,
             !res.query.is_empty(),
-        )
+        );
+        if res.scope == RosterScope::Mine {
+            if let Some(ref cap) = res.capacity {
+                if base.is_empty() {
+                    return cap.summary_line();
+                }
+                return format!("{base}\n{}", cap.summary_line());
+            }
+        }
+        base
     }
 }
 
-fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), PatmatError> {
+fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<Option<(WhoArgs, bool)>, PatmatError> {
     let mut as_json = false;
     let mut peers = false;
     let mut mine = false;
+    let mut orphans = false;
     let mut query: Vec<String> = Vec::new();
     let mut after_sep = false;
 
@@ -338,6 +438,9 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
                 "--" => {
                     after_sep = true;
                     continue;
+                }
+                "-h" | "--help" => {
+                    return Ok(None);
                 }
                 "--json" => {
                     as_json = true;
@@ -351,11 +454,18 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
                     mine = true;
                     continue;
                 }
+                "--orphans" => {
+                    orphans = true;
+                    continue;
+                }
                 other if other.starts_with('-') => {
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
                         format!("{cmd_name}: unknown argument {other}"),
-                    ));
+                    )
+                    .with_next_step(format!(
+                        "Run `patmat {cmd_name} --help` for usage, or pass `--` before query terms starting with `-`."
+                    )));
                 }
                 _ => {}
             }
@@ -384,13 +494,24 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
     } else {
         RosterScope::All
     };
-    Ok((WhoArgs { query, scope }, as_json))
+    Ok(Some((
+        WhoArgs {
+            query,
+            scope,
+            orphans,
+        },
+        as_json,
+    )))
 }
 
 fn run_who(cmd_name: &str, args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let (who_args, as_json) = match parse_cli_who(cmd_name, args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help(cmd_name);
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
@@ -426,19 +547,33 @@ fn run_doctor_cli(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut no_start = false;
+    let mut after_sep = false;
     for arg in args {
-        match arg.as_str() {
-            "--json" => as_json = true,
-            "--no-start" => no_start = true,
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("doctor: unknown argument {other}"),
-                );
-                print_daemon_err(&err, want_json);
-                return err.exit_code;
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("doctor");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                "--no-start" => {
+                    no_start = true;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(ErrorCode::Usage, format!("doctor: unknown argument {arg}"))
+            .with_next_step("Run `patmat doctor --help` for usage.");
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
     }
 
     // MF-20 / Q26: In non-JSON active mode, print the service-startup notice BEFORE starting
@@ -484,71 +619,89 @@ pub(crate) fn call_presets(
     client.call("presets", &params)
 }
 
-fn parse_cli_presets(args: &[String]) -> Result<(PresetScopeFilter, bool, bool), PatmatError> {
+fn parse_cli_presets(
+    args: &[String],
+) -> Result<Option<(PresetScopeFilter, bool, bool)>, PatmatError> {
     let mut scope: Option<PresetScopeFilter> = None;
     let mut validate = false;
     let mut as_json = false;
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
         let cur = args[i].as_str();
-        if cur == "--json" {
-            as_json = true;
-            i += 1;
-        } else if cur == "--validate" {
-            validate = true;
-            i += 1;
-        } else if cur == "--scope" {
-            let val = need_nonempty_val("--scope", args.get(i + 1))?;
-            if scope.is_some() {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    "presets: duplicate --scope option",
-                ));
+        if !after_sep {
+            if cur == "--" {
+                after_sep = true;
+                i += 1;
+                continue;
+            } else if cur == "-h" || cur == "--help" {
+                return Ok(None);
+            } else if cur == "--json" {
+                as_json = true;
+                i += 1;
+                continue;
+            } else if cur == "--validate" {
+                validate = true;
+                i += 1;
+                continue;
+            } else if cur == "--scope" {
+                let val = need_nonempty_val("--scope", args.get(i + 1))?;
+                if scope.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "presets: duplicate --scope option",
+                    ));
+                }
+                let Some(parsed) = PresetScopeFilter::parse(&val) else {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("presets: invalid --scope '{val}' (expected main, sub, or all)"),
+                    )
+                    .with_stage("input"));
+                };
+                scope = Some(parsed);
+                i += 2;
+                continue;
+            } else if let Some(val) = cur.strip_prefix("--scope=") {
+                if val.is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--scope needs a value"));
+                }
+                if scope.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "presets: duplicate --scope option",
+                    ));
+                }
+                let Some(parsed) = PresetScopeFilter::parse(val) else {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("presets: invalid --scope '{val}' (expected main, sub, or all)"),
+                    )
+                    .with_stage("input"));
+                };
+                scope = Some(parsed);
+                i += 1;
+                continue;
             }
-            let Some(parsed) = PresetScopeFilter::parse(&val) else {
-                return Err(PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("presets: invalid --scope '{val}' (expected main, sub, or all)"),
-                )
-                .with_stage("input"));
-            };
-            scope = Some(parsed);
-            i += 2;
-        } else if let Some(val) = cur.strip_prefix("--scope=") {
-            if val.is_empty() {
-                return Err(PatmatError::new(ErrorCode::Usage, "--scope needs a value"));
-            }
-            if scope.is_some() {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    "presets: duplicate --scope option",
-                ));
-            }
-            let Some(parsed) = PresetScopeFilter::parse(val) else {
-                return Err(PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("presets: invalid --scope '{val}' (expected main, sub, or all)"),
-                )
-                .with_stage("input"));
-            };
-            scope = Some(parsed);
-            i += 1;
-        } else {
-            return Err(PatmatError::new(
-                ErrorCode::Usage,
-                format!(
-                    "presets: unknown argument {cur} (usage: patmat presets [--scope main|sub|all] [--validate] [--json])"
-                ),
-            ));
         }
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!(
+                "presets: unknown argument {cur} (usage: patmat presets [--scope main|sub|all] [--validate] [--json])"
+            ),
+        ));
     }
-    Ok((scope.unwrap_or_default(), validate, as_json))
+    Ok(Some((scope.unwrap_or_default(), validate, as_json)))
 }
 
 fn run_presets(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let (scope, validate, as_json) = match parse_cli_presets(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("presets");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
@@ -717,6 +870,46 @@ pub(crate) fn call_stop(
         .map_err(|e| attach_uncertain_op_id(e, &op_id))
 }
 
+pub(crate) fn call_release_reservation(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: ReleaseReservationArgs,
+) -> Result<ReleaseReservationResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(
+        capability::SPAWN_RESERVATIONS_V1,
+        "dismiss --reservation (manual orphan cleanup)",
+    )?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("release_reservation", &params, DISMISS_IPC_TIMEOUT)
+        .map_err(|err| {
+            if err.code == ErrorCode::IpcError {
+                PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!(
+                        "Lost connection to patmat daemon during release_reservation (operation_id={op_id}): {}",
+                        err.message
+                    ),
+                )
+                .with_stage("ipc")
+                .with_operation_id(&op_id)
+                .with_next_step(
+                    "Run patmat who --orphans to check whether the reservation was released before retrying.",
+                )
+            } else {
+                err
+            }
+        })
+}
+
 pub(crate) fn call_dismiss(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -753,7 +946,9 @@ pub(crate) fn call_dismiss(
         })
 }
 
-fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode), PatmatError> {
+fn parse_cli_spawn(
+    args: &[String],
+) -> Result<Option<(SpawnArgs, u64, ResultOutputMode)>, PatmatError> {
     const SPAWN_USAGE: &str = "usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]";
     if args.is_empty() {
         return Err(PatmatError::new(ErrorCode::Usage, SPAWN_USAGE));
@@ -767,6 +962,9 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode)
     while i < args.len() {
         let cur = args[i].as_str();
         match cur {
+            "-h" | "--help" => {
+                return Ok(None);
+            }
             "--preset" => {
                 let val = need_nonempty_val("--preset", args.get(i + 1))?;
                 if spec.preset.is_some() {
@@ -947,7 +1145,7 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode)
         )
         .with_stage("input"));
     }
-    Ok((spec, wait_secs, mode))
+    Ok(Some((spec, wait_secs, mode)))
 }
 
 fn read_optional_spawn_stdin() -> Result<Option<String>, PatmatError> {
@@ -981,7 +1179,11 @@ fn need_nonempty_val(flag: &str, val: Option<&String>) -> Result<String, PatmatE
 fn run_spawn(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let (mut spec, wait_secs, mode) = match parse_cli_spawn(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("spawn");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
@@ -1263,9 +1465,10 @@ fn parse_positive_turn(flag: &str, raw: &str) -> Result<i64, PatmatError> {
     Ok(val)
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_cli_steer(
     args: &[String],
-) -> Result<(String, Option<i64>, Option<String>, bool), PatmatError> {
+) -> Result<Option<(String, Option<i64>, Option<String>, bool)>, PatmatError> {
     let mut child: Option<String> = None;
     let mut turn: Option<i64> = None;
     let mut inline_body: Option<String> = None;
@@ -1279,6 +1482,9 @@ fn parse_cli_steer(
                 after_sep = true;
                 i += 1;
                 continue;
+            }
+            if cur == "-h" || cur == "--help" {
+                return Ok(None);
             }
             if cur == "--json" {
                 as_json = true;
@@ -1314,7 +1520,8 @@ fn parse_cli_steer(
                 return Err(PatmatError::new(
                     ErrorCode::Usage,
                     format!("steer: unknown argument {cur}"),
-                ));
+                )
+                .with_next_step("Run `patmat steer --help` for usage."));
             }
         }
         if child.is_none() {
@@ -1325,7 +1532,8 @@ fn parse_cli_steer(
             return Err(PatmatError::new(
                 ErrorCode::Usage,
                 format!("steer: unexpected argument {cur}"),
-            ));
+            )
+            .with_next_step("Run `patmat steer --help` for usage."));
         }
         i += 1;
     }
@@ -1333,20 +1541,26 @@ fn parse_cli_steer(
         return Err(PatmatError::new(
             ErrorCode::Usage,
             "usage: patmat steer <child> [--turn N] [--json] [<text>] (or body on stdin)",
-        ));
+        )
+        .with_next_step("Run `patmat steer --help` for usage."));
     };
-    Ok((child, turn, inline_body, as_json))
+    Ok(Some((child, turn, inline_body, as_json)))
 }
 
 fn run_steer(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
-    let (child, turn, inline_body, as_json) = match parse_cli_steer(args) {
-        Ok(v) => v,
+    let parsed = match parse_cli_steer(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("steer");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
         }
     };
+    let (child, turn, inline_body, as_json) = parsed;
     let body = match inline_body {
         Some(text) => text,
         None => match read_cli_stdin_body("steer") {
@@ -1390,7 +1604,7 @@ fn run_steer(args: &[String]) -> i32 {
     }
 }
 
-fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
+fn parse_cli_stop(args: &[String]) -> Result<Option<(StopArgs, bool)>, PatmatError> {
     let mut child: Option<String> = None;
     let mut turn: Option<i64> = None;
     let mut abandon = false;
@@ -1405,6 +1619,9 @@ fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
                 after_sep = true;
                 i += 1;
                 continue;
+            }
+            if cur == "-h" || cur == "--help" {
+                return Ok(None);
             }
             if cur == "--json" {
                 as_json = true;
@@ -1474,14 +1691,16 @@ fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
                 return Err(PatmatError::new(
                     ErrorCode::Usage,
                     format!("stop: unknown argument {cur}"),
-                ));
+                )
+                .with_next_step("Run `patmat stop --help` for usage."));
             }
         }
         if child.is_some() {
             return Err(PatmatError::new(
                 ErrorCode::Usage,
                 format!("stop: unexpected argument {cur}"),
-            ));
+            )
+            .with_next_step("Run `patmat stop --help` for usage."));
         }
         child = Some(cur.to_string());
         i += 1;
@@ -1490,7 +1709,8 @@ fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
         return Err(PatmatError::new(
             ErrorCode::Usage,
             "usage: patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json]",
-        ));
+        )
+        .with_next_step("Run `patmat stop --help` for usage."));
     };
     if abandon && turn.is_none() {
         return Err(PatmatError::new(
@@ -1499,7 +1719,7 @@ fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
         )
         .with_stage("input"));
     }
-    Ok((
+    Ok(Some((
         StopArgs {
             child,
             turn,
@@ -1507,7 +1727,7 @@ fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
             timeout_seconds,
         },
         as_json,
-    ))
+    )))
 }
 
 fn parse_stop_timeout_str(raw: &str) -> Result<u64, PatmatError> {
@@ -1538,7 +1758,11 @@ fn parse_stop_timeout_str(raw: &str) -> Result<u64, PatmatError> {
 fn run_stop(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let (spec, as_json) = match parse_cli_stop(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("stop");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
@@ -1577,67 +1801,170 @@ fn run_stop(args: &[String]) -> i32 {
     }
 }
 
-fn parse_cli_dismiss(args: &[String]) -> Result<(DismissArgs, bool), PatmatError> {
+enum CliDismissTarget {
+    Child(DismissArgs),
+    Reservation(ReleaseReservationArgs),
+}
+
+fn parse_cli_dismiss(args: &[String]) -> Result<Option<(CliDismissTarget, bool)>, PatmatError> {
     let mut target: Option<String> = None;
+    let mut reservation_id: Option<String> = None;
     let mut force = false;
     let mut as_json = false;
-    for arg in args {
-        match arg.as_str() {
-            "--force" => force = true,
-            "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("dismiss: unknown argument {other}"),
-                ));
-            }
-            pos => {
-                if target.is_some() {
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_sep {
+            match arg {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => return Ok(None),
+                "--force" => {
+                    force = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--reservation" => {
+                    let val = need_nonempty_val("--reservation", args.get(i + 1))?;
+                    if reservation_id.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "dismiss: duplicate --reservation option",
+                        ));
+                    }
+                    reservation_id = Some(val);
+                    i += 2;
+                    continue;
+                }
+                _ if arg.starts_with("--reservation=") => {
+                    let val = &arg["--reservation=".len()..];
+                    if val.is_empty() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "--reservation needs a value",
+                        ));
+                    }
+                    if reservation_id.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "dismiss: duplicate --reservation option",
+                        ));
+                    }
+                    reservation_id = Some(val.to_string());
+                    i += 1;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
-                        format!("dismiss: unexpected argument {pos}"),
-                    ));
+                        format!("dismiss: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat dismiss --help` for usage."));
                 }
-                target = Some(pos.to_string());
+                _ => {}
             }
         }
+        if target.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("dismiss: unexpected argument {arg}"),
+            ));
+        }
+        target = Some(arg.to_string());
+        i += 1;
     }
-    let Some(full_name) = target.filter(|s| !s.is_empty()) else {
-        return Err(PatmatError::new(
+    match (target.filter(|s| !s.is_empty()), reservation_id) {
+        (Some(_), Some(_)) => Err(PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat dismiss <full name> [--force]",
-        ));
-    };
-    Ok((DismissArgs { full_name, force }, as_json))
+            "dismiss: cannot combine <full name> with --reservation <id>",
+        )),
+        (Some(full_name), None) => Ok(Some((
+            CliDismissTarget::Child(DismissArgs { full_name, force }),
+            as_json,
+        ))),
+        (None, Some(res_id)) => Ok(Some((
+            CliDismissTarget::Reservation(ReleaseReservationArgs {
+                reservation_id: res_id,
+                force,
+            }),
+            as_json,
+        ))),
+        (None, None) => Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat dismiss (<full name> | --reservation <id>) [--force] [--json]",
+        )),
+    }
 }
 
 fn run_dismiss(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let (spec, as_json) = match parse_cli_dismiss(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("dismiss");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
         }
     };
-    match call_dismiss(ClientKind::Cli, None, spec) {
-        Ok(res) => {
-            if as_json {
-                let doc = json!({ "ok": true, "data": res, "warnings": [] });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.message);
+    match spec {
+        CliDismissTarget::Child(dismiss_args) => {
+            match call_dismiss(ClientKind::Cli, None, dismiss_args) {
+                Ok(res) => {
+                    if as_json {
+                        let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    } else {
+                        println!("{}", res.message);
+                    }
+                    0
+                }
+                Err(err) => {
+                    let err = err.normalized();
+                    if as_json {
+                        let doc = json!({ "ok": false, "error": err });
+                        println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+                    }
+                    eprintln!("{}", err.cli_text());
+                    err.exit_code
+                }
             }
-            0
         }
-        Err(err) => {
-            let err = err.normalized();
-            if as_json {
-                let doc = json!({ "ok": false, "error": err });
-                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+        CliDismissTarget::Reservation(rel_args) => {
+            match call_release_reservation(ClientKind::Cli, None, rel_args) {
+                Ok(res) => {
+                    if as_json {
+                        let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("patmat: warning: {w}");
+                        }
+                    }
+                    0
+                }
+                Err(err) => {
+                    let err = err.normalized();
+                    if as_json {
+                        let doc = json!({ "ok": false, "error": err });
+                        println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+                    }
+                    eprintln!("{}", err.cli_text());
+                    err.exit_code
+                }
             }
-            eprintln!("{}", err.cli_text());
-            err.exit_code
         }
     }
 }
@@ -1903,75 +2230,96 @@ fn run_ask(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut subject: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--body-only" => {
-                body_only = true;
-                i += 1;
-            }
-            "-s" | "--subject" => {
-                let flag = args[i].as_str();
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                if subject.is_some() {
-                    let err = PatmatError::new(ErrorCode::Usage, "ask: duplicate --subject flag");
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+                "-h" | "--help" => {
+                    print_subcommand_help("ask");
+                    return 0;
                 }
-                subject = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--wait" | "--timeout" => {
-                let flag = args[i].as_str();
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    let err = PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
                 }
-                if wait_seconds.is_some() {
-                    let err = PatmatError::new(
-                        ErrorCode::Usage,
-                        "ask: duplicate --wait/--timeout option",
-                    );
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+                "--body-only" => {
+                    body_only = true;
+                    i += 1;
+                    continue;
                 }
-                match parse_wait_seconds_str(flag, &args[i + 1]) {
-                    Ok(secs) => wait_seconds = Some(secs),
-                    Err(err) => {
+                "-s" | "--subject" => {
+                    let flag = args[i].as_str();
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
                         print_daemon_err(&err, want_json);
                         return err.exit_code;
                     }
+                    if subject.is_some() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "ask: duplicate --subject flag");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    subject = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
                 }
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                let err =
-                    PatmatError::new(ErrorCode::Usage, format!("ask: unknown argument {other}"));
-                print_daemon_err(&err, want_json);
-                return err.exit_code;
-            }
-            other => {
-                if target.is_some() {
+                "--wait" | "--timeout" => {
+                    let flag = args[i].as_str();
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, format!("{flag} needs a value"));
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    if wait_seconds.is_some() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "ask: duplicate --wait/--timeout option",
+                        );
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    match parse_wait_seconds_str(flag, &args[i + 1]) {
+                        Ok(secs) => wait_seconds = Some(secs),
+                        Err(err) => {
+                            print_daemon_err(&err, want_json);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
-                    );
+                        format!("ask: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat ask --help` for usage.");
                     print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
-                target = Some(other.to_string());
-                i += 1;
+                _ => {}
             }
         }
+        if target.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
+            );
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+        target = Some(args[i].clone());
+        i += 1;
     }
     let mode = match ResultOutputMode::from_flags(as_json, body_only) {
         Ok(m) => m,
@@ -2137,7 +2485,9 @@ fn run_ask(args: &[String]) -> i32 {
     }
 }
 
-fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode), PatmatError> {
+fn parse_cli_result(
+    args: &[String],
+) -> Result<Option<(GetResultArgs, ResultOutputMode)>, PatmatError> {
     let mut as_json = false;
     let mut body_only = false;
     let mut id: Option<String> = None;
@@ -2145,146 +2495,163 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
     let mut child: Option<String> = None;
     let mut turn: Option<i64> = None;
     let mut wait_seconds: Option<u64> = None;
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        let cur = args[i].as_str();
-        match cur {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--body-only" => {
-                body_only = true;
-                i += 1;
-            }
-            "--operation" => {
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
+        if !after_sep {
+            let cur = args[i].as_str();
+            match cur {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => return Ok(None),
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--body-only" => {
+                    body_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--operation" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "--operation needs a value",
+                        ));
+                    }
+                    if operation_id.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "result: duplicate --operation option",
+                        ));
+                    }
+                    operation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--child" => {
+                    let val = need_nonempty_val("--child", args.get(i + 1))?;
+                    if child.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "result: duplicate --child option",
+                        ));
+                    }
+                    child = Some(val);
+                    i += 2;
+                    continue;
+                }
+                _ if cur.starts_with("--child=") => {
+                    let val = &cur["--child=".len()..];
+                    if val.is_empty() {
+                        return Err(PatmatError::new(ErrorCode::Usage, "--child needs a value"));
+                    }
+                    if child.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "result: duplicate --child option",
+                        ));
+                    }
+                    child = Some(val.to_string());
+                    i += 1;
+                    continue;
+                }
+                "--turn" => {
+                    let val = need_nonempty_val("--turn", args.get(i + 1))?;
+                    if turn.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "result: duplicate --turn option",
+                        ));
+                    }
+                    let parsed_turn: i64 = val.parse().map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("--turn must be a positive integer >= 1: {val}"),
+                        )
+                        .with_stage("input")
+                    })?;
+                    if parsed_turn <= 0 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "--turn must be >= 1",
+                        )
+                        .with_stage("input"));
+                    }
+                    turn = Some(parsed_turn);
+                    i += 2;
+                    continue;
+                }
+                _ if cur.starts_with("--turn=") => {
+                    let val = &cur["--turn=".len()..];
+                    if val.is_empty() {
+                        return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
+                    }
+                    if turn.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "result: duplicate --turn option",
+                        ));
+                    }
+                    let parsed_turn: i64 = val.parse().map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("--turn must be a positive integer >= 1: {val}"),
+                        )
+                        .with_stage("input")
+                    })?;
+                    if parsed_turn <= 0 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "--turn must be >= 1",
+                        )
+                        .with_stage("input"));
+                    }
+                    turn = Some(parsed_turn);
+                    i += 1;
+                    continue;
+                }
+                "--wait" | "--timeout" => {
+                    let flag = args[i].as_str();
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("{flag} needs a value"),
+                        ));
+                    }
+                    if wait_seconds.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "result: duplicate --wait/--timeout option",
+                        ));
+                    }
+                    wait_seconds = Some(parse_wait_seconds_str(flag, &args[i + 1])?);
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
-                        "--operation needs a value",
-                    ));
-                }
-                if operation_id.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        "result: duplicate --operation option",
-                    ));
-                }
-                operation_id = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--child" => {
-                let val = need_nonempty_val("--child", args.get(i + 1))?;
-                if child.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        "result: duplicate --child option",
-                    ));
-                }
-                child = Some(val);
-                i += 2;
-            }
-            _ if cur.starts_with("--child=") => {
-                let val = &cur["--child=".len()..];
-                if val.is_empty() {
-                    return Err(PatmatError::new(ErrorCode::Usage, "--child needs a value"));
-                }
-                if child.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        "result: duplicate --child option",
-                    ));
-                }
-                child = Some(val.to_string());
-                i += 1;
-            }
-            "--turn" => {
-                let val = need_nonempty_val("--turn", args.get(i + 1))?;
-                if turn.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        "result: duplicate --turn option",
-                    ));
-                }
-                let parsed_turn: i64 = val.parse().map_err(|_| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("--turn must be a positive integer >= 1: {val}"),
+                        format!("result: unknown argument {other}"),
                     )
-                    .with_stage("input")
-                })?;
-                if parsed_turn <= 0 {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "--turn must be >= 1",
-                    )
-                    .with_stage("input"));
+                    .with_next_step("Run `patmat result --help` for usage."));
                 }
-                turn = Some(parsed_turn);
-                i += 2;
-            }
-            _ if cur.starts_with("--turn=") => {
-                let val = &cur["--turn=".len()..];
-                if val.is_empty() {
-                    return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
-                }
-                if turn.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        "result: duplicate --turn option",
-                    ));
-                }
-                let parsed_turn: i64 = val.parse().map_err(|_| {
-                    PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("--turn must be a positive integer >= 1: {val}"),
-                    )
-                    .with_stage("input")
-                })?;
-                if parsed_turn <= 0 {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "--turn must be >= 1",
-                    )
-                    .with_stage("input"));
-                }
-                turn = Some(parsed_turn);
-                i += 1;
-            }
-            "--wait" | "--timeout" => {
-                let flag = args[i].as_str();
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        format!("{flag} needs a value"),
-                    ));
-                }
-                if wait_seconds.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        "result: duplicate --wait/--timeout option",
-                    ));
-                }
-                wait_seconds = Some(parse_wait_seconds_str(flag, &args[i + 1])?);
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("result: unknown argument {other}"),
-                ));
-            }
-            pos => {
-                if id.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        format!("result: unexpected argument {pos}"),
-                    ));
-                }
-                id = Some(pos.to_string());
-                i += 1;
+                _ => {}
             }
         }
+        if id.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("result: unexpected argument {}", args[i]),
+            ));
+        }
+        id = Some(args[i].clone());
+        i += 1;
     }
 
     let mode = ResultOutputMode::from_flags(as_json, body_only)?;
@@ -2332,7 +2699,7 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
         }
     }
 
-    Ok((
+    Ok(Some((
         GetResultArgs {
             id,
             operation_id,
@@ -2341,13 +2708,17 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
             wait_seconds: wait_seconds.unwrap_or(0),
         },
         mode,
-    ))
+    )))
 }
 
 fn run_result(args: &[String]) -> i32 {
     let want_json_hint = want_json_flag(args);
     let (req, mode) = match parse_cli_result(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("result");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json_hint);
             return err.exit_code;
@@ -2492,31 +2863,48 @@ fn run_mcp(args: &[String]) -> i32 {
 
     let mut manage = false;
     let mut client_id: Option<String> = None;
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--manage" => {
-                manage = true;
-                i += 1;
-            }
-            "--client" => {
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    let err = PatmatError::new(ErrorCode::Usage, "mcp: --client needs a client id")
-                        .normalized();
-                    eprintln!("{}", err.cli_text());
-                    return err.exit_code;
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                client_id = Some(args[i + 1].clone());
-                i += 2;
-            }
-            other => {
-                let err =
-                    PatmatError::new(ErrorCode::Usage, format!("mcp: unknown argument {other}"))
-                        .normalized();
-                eprintln!("{}", err.cli_text());
-                return err.exit_code;
+                "-h" | "--help" => {
+                    print_subcommand_help("mcp");
+                    return 0;
+                }
+                "--manage" => {
+                    manage = true;
+                    i += 1;
+                    continue;
+                }
+                "--client" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err =
+                            PatmatError::new(ErrorCode::Usage, "mcp: --client needs a client id")
+                                .normalized();
+                        eprintln!("{}", err.cli_text());
+                        return err.exit_code;
+                    }
+                    client_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("mcp: unknown argument {}", args[i]),
+        )
+        .with_next_step("Run `patmat mcp --help` for usage.")
+        .normalized();
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
     }
 
     if !manage {
@@ -2540,56 +2928,70 @@ fn run_mcp(args: &[String]) -> i32 {
     run_mcp_stdio(McpMode::Management { client_id })
 }
 
+type ParsedCliReply = (Option<String>, String, bool, bool);
+
 /// Parse all three Q15 CLI reply forms:
 /// - `patmat reply <id> [--refuse] [--json]`
 /// - `patmat reply --re <id> [--refuse] [--json]`
 /// - `patmat reply <target> --re <id> [--refuse] [--json]`
-fn parse_cli_reply(args: &[String]) -> Result<(Option<String>, String, bool, bool), PatmatError> {
+fn parse_cli_reply(args: &[String]) -> Result<Option<ParsedCliReply>, PatmatError> {
     let mut as_json = false;
     let mut refuse = false;
     let mut re_opt: Option<String> = None;
     let mut positional: Option<String> = None;
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--refuse" => {
-                refuse = true;
-                i += 1;
-            }
-            "--re" => {
-                if re_opt.is_some() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => return Ok(None),
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--refuse" => {
+                    refuse = true;
+                    i += 1;
+                    continue;
+                }
+                "--re" => {
+                    if re_opt.is_some() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "reply: duplicate --re option",
+                        ));
+                    }
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        return Err(PatmatError::new(ErrorCode::Usage, "--re needs a value"));
+                    }
+                    re_opt = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     return Err(PatmatError::new(
                         ErrorCode::Usage,
-                        "reply: duplicate --re option",
-                    ));
+                        format!("reply: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat reply --help` for usage."));
                 }
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    return Err(PatmatError::new(ErrorCode::Usage, "--re needs a value"));
-                }
-                re_opt = Some(args[i + 1].clone());
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("reply: unknown argument {other}"),
-                ));
-            }
-            pos => {
-                if positional.is_some() {
-                    return Err(PatmatError::new(
-                        ErrorCode::Usage,
-                        format!("reply: unexpected argument {pos}"),
-                    ));
-                }
-                positional = Some(pos.to_string());
-                i += 1;
+                _ => {}
             }
         }
+        if positional.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("reply: unexpected argument {}", args[i]),
+            ));
+        }
+        positional = Some(args[i].clone());
+        i += 1;
     }
 
     let (to, re) = match (positional, re_opt) {
@@ -2605,13 +3007,17 @@ fn parse_cli_reply(args: &[String]) -> Result<(Option<String>, String, bool, boo
     };
 
     validate_opaque_id(&re)?;
-    Ok((to, re, refuse, as_json))
+    Ok(Some((to, re, refuse, as_json)))
 }
 
 fn run_reply(args: &[String]) -> i32 {
     let want_json_hint = want_json_flag(args);
     let (to, re, refuse, as_json) = match parse_cli_reply(args) {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("reply");
+            return 0;
+        }
         Err(err) => {
             print_daemon_err(&err, want_json_hint);
             return err.exit_code;
@@ -2696,65 +3102,88 @@ fn run_card(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut card_args = CardArgs::default();
+    let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => {
-                as_json = true;
-                i += 1;
-            }
-            "--full-name" => {
-                if i + 1 >= args.len() || args[i + 1].is_empty() {
-                    let err = PatmatError::new(ErrorCode::Usage, "--full-name needs a value");
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
-                card_args.full_name = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--name" | "--short" => {
-                if i + 1 >= args.len() {
-                    let err =
-                        PatmatError::new(ErrorCode::Usage, format!("{} needs a value", args[i]));
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+                "-h" | "--help" => {
+                    print_subcommand_help("card");
+                    return 0;
                 }
-                card_args.name = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--role" => {
-                if i + 1 >= args.len() {
-                    let err = PatmatError::new(ErrorCode::Usage, "--role needs a value");
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
                 }
-                card_args.role = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--doing" => {
-                if i + 1 >= args.len() {
-                    let err = PatmatError::new(ErrorCode::Usage, "--doing needs a value");
-                    print_daemon_err(&err, want_json);
-                    return err.exit_code;
+                "--full-name" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--full-name needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    card_args.full_name = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
                 }
-                card_args.doing = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--remember" => {
-                card_args.remember = true;
-                i += 1;
-            }
-            "--forget" => {
-                card_args.forget = true;
-                i += 1;
-            }
-            other => {
-                let err =
-                    PatmatError::new(ErrorCode::Usage, format!("card: unknown argument {other}"));
-                print_daemon_err(&err, want_json);
-                return err.exit_code;
+                "--name" | "--short" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("{} needs a value", args[i]),
+                        );
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    card_args.name = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--role" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--role needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    card_args.role = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--doing" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--doing needs a value");
+                        print_daemon_err(&err, want_json);
+                        return err.exit_code;
+                    }
+                    card_args.doing = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--remember" => {
+                    card_args.remember = true;
+                    i += 1;
+                    continue;
+                }
+                "--forget" => {
+                    card_args.forget = true;
+                    i += 1;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("card: unknown argument {}", args[i]),
+        )
+        .with_next_step("Run `patmat card --help` for usage.");
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
     }
     if card_args.remember && card_args.forget {
         let err = PatmatError::new(
@@ -2789,27 +3218,43 @@ fn run_tell(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
     let mut target: Option<String> = None;
+    let mut after_sep = false;
     for arg in args {
-        match arg.as_str() {
-            "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                let err =
-                    PatmatError::new(ErrorCode::Usage, format!("tell: unknown argument {other}"));
-                print_daemon_err(&err, want_json);
-                return err.exit_code;
-            }
-            other => {
-                if target.is_some() {
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("tell");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        "usage: patmat tell <target> [--json] <<'EOF' ...",
-                    );
+                        format!("tell: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat tell --help` for usage.");
                     print_daemon_err(&err, want_json);
                     return err.exit_code;
                 }
-                target = Some(other.to_string());
+                _ => {}
             }
         }
+        if target.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat tell <target> [--json] <<'EOF' ...",
+            );
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+        target = Some(arg.to_string());
     }
     let Some(to) = target else {
         let err = PatmatError::new(
@@ -2820,24 +3265,9 @@ fn run_tell(args: &[String]) -> i32 {
         return err.exit_code;
     };
 
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
-        let err = PatmatError::new(
-            ErrorCode::Usage,
-            "The body goes on stdin: patmat tell ... <<'EOF', then the body on the following lines, ending with EOF",
-        );
-        print_daemon_err(&err, as_json);
-        return err.exit_code;
-    }
-    let mut raw_bytes = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut raw_bytes) {
-        let err = PatmatError::new(ErrorCode::InvalidBody, format!("failed to read stdin: {e}"));
-        print_daemon_err(&err, as_json);
-        return err.exit_code;
-    }
-    let body = match String::from_utf8(raw_bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            let err = PatmatError::new(ErrorCode::InvalidBody, "message body must be valid UTF-8");
+    let body = match read_cli_stdin_body("tell") {
+        Ok(b) => b,
+        Err(err) => {
             print_daemon_err(&err, as_json);
             return err.exit_code;
         }
@@ -2874,13 +3304,42 @@ fn run_daemon(args: &[String]) -> i32 {
     }
 
     match args[0].as_str() {
-        "run" => match daemon::run_foreground() {
-            Ok(()) => 0,
-            Err(err) => {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("daemon");
+            0
+        }
+        "run" => {
+            let mut after_sep = false;
+            for a in &args[1..] {
+                if !after_sep {
+                    match a.as_str() {
+                        "--" => {
+                            after_sep = true;
+                            continue;
+                        }
+                        "-h" | "--help" => {
+                            print_subcommand_help("daemon run");
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+                let err = PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("daemon run: unexpected argument {a}"),
+                )
+                .normalized();
                 eprintln!("{}", err.cli_text());
-                err.exit_code
+                return err.exit_code;
             }
-        },
+            match daemon::run_foreground() {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("{}", err.cli_text());
+                    err.exit_code
+                }
+            }
+        }
         "status" => run_daemon_status(&args[1..]),
         "stop" => run_daemon_stop(&args[1..]),
         "restart" => run_daemon_restart(&args[1..]),
@@ -2888,7 +3347,8 @@ fn run_daemon(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!("daemon: unknown subcommand {other} (expected run, status, stop, restart)"),
-            );
+            )
+            .with_next_step("Run `patmat daemon --help` for usage.");
             eprintln!("{}", err.cli_text());
             err.exit_code
         }
@@ -2898,18 +3358,31 @@ fn run_daemon(args: &[String]) -> i32 {
 fn run_daemon_status(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
+    let mut after_sep = false;
     for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            other => {
-                let err = PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("daemon status: unknown argument {other}"),
-                );
-                print_daemon_err(&err, want_json);
-                return err.exit_code;
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon status");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("daemon status: unknown argument {a}"),
+        );
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
     }
 
     let paths = match RuntimePaths::resolve() {
@@ -2950,10 +3423,24 @@ fn run_daemon_status(args: &[String]) -> i32 {
 }
 
 fn run_daemon_stop(args: &[String]) -> i32 {
-    if !args.is_empty() {
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon stop");
+                    return 0;
+                }
+                _ => {}
+            }
+        }
         let err = PatmatError::new(
             ErrorCode::Usage,
-            format!("daemon stop: unexpected argument {}", args[0]),
+            format!("daemon stop: unexpected argument {a}"),
         );
         eprintln!("{}", err.cli_text());
         return err.exit_code;
@@ -2995,10 +3482,24 @@ fn run_daemon_stop(args: &[String]) -> i32 {
 }
 
 fn run_daemon_restart(args: &[String]) -> i32 {
-    if !args.is_empty() {
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon restart");
+                    return 0;
+                }
+                _ => {}
+            }
+        }
         let err = PatmatError::new(
             ErrorCode::Usage,
-            format!("daemon restart: unexpected argument {}", args[0]),
+            format!("daemon restart: unexpected argument {a}"),
         );
         eprintln!("{}", err.cli_text());
         return err.exit_code;
@@ -3047,6 +3548,436 @@ fn print_daemon_err(err: &PatmatError, as_json: bool) {
         println!("{}", serde_json::to_string(&doc).unwrap_or_default());
     }
     eprintln!("{}", err.cli_text());
+}
+
+fn print_subcommand_help(cmd: &str) {
+    let text = match cmd {
+        "patmat" => "\
+usage: patmat <subcommand> [options]
+
+Subcommands:
+  me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss,
+  presets, manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
+
+Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
+Message bodies (`ask`, `reply`, `tell`) read UTF-8 text from stdin via quoted heredoc (`<<'EOF'`).
+Docs: docs/privacy-and-retention.md | docs/troubleshooting.md",
+
+        "me" => "\
+usage: patmat me [--json] [--help]
+
+Inspect your own identity, card, workspace session, and sub-agents (strictly read-only;
+never writes to SQLite).
+
+Options:
+  --json      Emit structured JSON output
+  --          End option parsing (no positional arguments accepted)
+  -h, --help  Show this help message
+
+Examples:
+  patmat me
+  patmat me --json
+
+Common failures:
+  exit 3 (not_in_host)      Run outside herdr or the Herdr app (`hc`)
+  exit 4 (daemon_unavailable) Daemon socket unreachable; run `patmat doctor`",
+
+        "who" | "find" => "\
+usage: patmat who [QUERY...] [--peers | --mine] [--orphans] [--json] [--help]
+       patmat find [QUERY...] [--peers | --mine] [--json] [--help]
+
+List online agents in the current workspace session or search by name, responsibility,
+directory, or current task. `find` is an alias for `who`.
+
+Options:
+  --peers     Limit results to peer Main Agents (mutually exclusive with --mine)
+  --mine      Limit results to your own sub-agents (mutually exclusive with --peers)
+  --orphans   List unreleased orphan/attention spawn reservations and current sub-agent capacity
+  --json      Emit structured JSON output (unfiltered `who --json` preserves bare JSON array)
+  --          End option parsing; remaining tokens are query terms (allows terms starting with `-`)
+  -h, --help  Show this help message
+
+Examples:
+  patmat who
+  patmat who --orphans
+  patmat find auth --peers
+  patmat find -- -v2
+
+Common failures:
+  exit 2 (usage)            Combined `--peers` and `--mine`, or empty query term
+  exit 3 (not_in_host)      Run outside herdr or the Herdr app (`hc`)",
+
+        "card" => "\
+usage: patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT] [--remember | --forget] [--json] [--help]
+
+Post or update your own card in the current workspace session.
+Main Agents may pass `--remember` to save a long-term card (keyed by project, worktree, and CLI;
+never auto-expired, never stores `doing`, `instance_id`, or open requests) or `--forget` to remove it.
+
+Options:
+  --name, --short NAME  Short display label for the user (<= 12 display columns)
+  --full-name N         Agent address used between peers (alphanumeric, `-`, `_`)
+  --role TEXT           Long-term responsibility summary
+  --doing TEXT          Current ephemeral task (`--doing \"\"` clears it)
+  --remember            Save name + role as a Main Agent long-term card (forbidden for sub-agents)
+  --forget              Remove this location's saved Main Agent long-term card
+  --json                Emit structured JSON output
+  --                    End option parsing (no positional arguments accepted)
+  -h, --help            Show this help message
+
+Examples:
+  patmat card --name \"认证\" --role \"login & OAuth\" --doing \"fixing timeout\"
+  patmat card --name \"认证\" --role \"login & OAuth\" --remember
+  patmat card --doing \"\"
+
+Common failures:
+  exit 2 (invalid_argument) Display name exceeds 12 columns, or `--remember` + `--forget` combined
+  exit 9 (not_authorized)   Sub-agents cannot read, write, or forget long-term cards",
+
+        "ask" => "\
+usage: patmat ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
+  <UTF-8 message body>
+EOF
+
+Send a question or work delegation to `<target>` and print its persistent request ID.
+Async by default; pass `--wait SECONDS` (0..=3600) to wait for a reply.
+
+Stdin body specification:
+  The message body MUST be provided on non-TTY stdin as valid UTF-8 (never as a CLI argument).
+  Prefer a single-quoted heredoc (`<<'EOF'`) so the shell does not expand `$` or backticks.
+  Include goal, context, boundary (read-only vs edits), and expected return.
+
+Options:
+  -s, --subject TEXT    Explicit single-line subject (otherwise derived from first line)
+  --wait, --timeout S   Wait up to S seconds (0..=3600) for a reply
+  --body-only           With `--wait S` (S > 0), print ONLY the reply body to stdout (mutually exclusive with --json)
+  --json                Emit structured JSON output (mutually exclusive with --body-only)
+  --                    End option parsing; next argument is `<target>` even if it starts with `-`
+  -h, --help            Show this help message (does not read stdin)
+
+Examples:
+  patmat ask db -s \"check orders_v2 index\" <<'EOF'
+  Goal & context: confirm index (user_id, created_at) on orders_v2.
+  Boundary: read-only. Return: index definition and migration path.
+  EOF
+  patmat ask db --wait 60 --body-only <<'EOF'
+  Return only the schema version number.
+  EOF
+
+Common failures:
+  exit 2 (usage)            Stdin is a TTY, or `--body-only` combined with `--json` / missing `--wait`
+  exit 5 (ambiguous_target) Multiple peers share the name; disambiguate with `name@pane`
+  exit 6 (blocked)          Target is blocked on an interactive prompt (retry_safe=true after unblocking)
+  exit 7 (delivery_unknown) Delivery receipt lost (retry_safe=false; check `patmat result <id>` before resending)
+  exit 8 (wait_timeout)     Wait timed out (retry_safe=false; ask stays open — poll `patmat result <id>`)",
+
+        "reply" => "\
+usage: patmat reply <id> [--refuse] [--json] [--help] <<'EOF'
+  <UTF-8 reply body>
+EOF
+       patmat reply [<target>] --re <id> [--refuse] [--json] <<'EOF'
+
+Send the final answer (or refusal with `--refuse`) to an open ask `<id>`.
+
+Stdin body specification:
+  The reply body MUST be non-empty valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
+
+Options:
+  --re ID     Explicit request ID (for legacy `patmat reply <target> --re <id>` form)
+  --refuse    Mark this final reply as a refusal rather than an answer
+  --json      Emit structured JSON output
+  --          End option parsing; remaining positional argument is `<id>` or `<target>`
+  -h, --help  Show this help message (does not read stdin)
+
+Examples:
+  patmat reply web-0123456789abcdef0123456789abcdef <<'EOF'
+  Index exists in migrations/0012.sql: (user_id, created_at).
+  EOF
+  patmat reply web-0123456789abcdef0123456789abcdef --refuse <<'EOF'
+  Out of scope for my repo; ask the infra peer instead.
+  EOF
+
+Common failures:
+  exit 2 (usage)            Stdin is a TTY or body is empty
+  exit 5 (unknown_id)       Request ID not found (or `request_expired` if past retention window)
+  exit 9 (not_recipient)    Caller is not the original recipient instance (`stale_instance` if restarted)
+  exit 11 (already_answered) A final reply was already committed for this request",
+
+        "result" => "\
+usage: patmat result <id> [--wait SECONDS] [--body-only | --json] [--help]
+       patmat result --operation <operation_id> [--wait SECONDS] [--body-only | --json] [--help]
+       patmat result --child <name|instance_id> [--turn N] [--wait SECONDS] [--body-only | --json] [--help]
+
+Query the durable status, delivery evidence, and reply for an ask by `<id>`, `--operation <op_id>`,
+or managed sub-agent turn (`--child <name|instance_id> [--turn N]`).
+
+Options:
+  --operation OP_ID     Look up by `op_<hex>` operation ID instead of ask `<id>`
+  --child TARGET        Look up a managed sub-agent turn by child full name or `instance_id`
+  --turn N              With `--child`, select a specific turn number (N >= 1; default latest)
+  --wait, --timeout S   Wait up to S seconds (0..=3600) if no reply has arrived yet
+  --body-only           Print ONLY the reply body to stdout; diagnostics go to stderr (exit 14 if no reply)
+  --json                Emit structured JSON output (mutually exclusive with --body-only)
+  --                    End option parsing; next argument is `<id>`
+  -h, --help            Show this help message
+
+Examples:
+  patmat result web-0123456789abcdef0123456789abcdef
+  patmat result web-0123456789abcdef0123456789abcdef --wait 30 --body-only
+  patmat result --operation op_0123456789abcdef0123456789abcdef --json
+  patmat result --child review-codex --turn 1 --wait 60
+
+Common failures:
+  exit 2 (usage)            Combined multiple selectors, `--turn` without `--child`, or `--body-only` + `--json`
+  exit 5 (request_expired)  Ask expired past the configured retention window (tombstoned)
+  exit 8 (wait_timeout)     No reply arrived within `--wait SECONDS`
+  exit 14 (no_reply)        With `--body-only`, ask has not received a reply yet",
+
+        "tell" => "\
+usage: patmat tell <target> [--json] [--help] <<'EOF'
+  <UTF-8 notice body>
+EOF
+
+Send a one-way notice to `<target>` without expecting a reply.
+
+Stdin body specification:
+  The notice body MUST be valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
+
+Options:
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<target>` even if it starts with `-`
+  -h, --help  Show this help message (does not read stdin)
+
+Examples:
+  patmat tell db <<'EOF'
+  Migration 0014 deployed to staging; no reply needed.
+  EOF
+
+Common failures:
+  exit 2 (usage)            Stdin is a TTY or missing `<target>`
+  exit 5 (target_not_found) No live peer matches `<target>`
+  exit 6 (blocked)          Target is blocked on an interactive prompt",
+
+        "spawn" => "\
+usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
+
+Start another supported coding CLI as a sub-agent (directly by `<kind>` or via a named sub-agent
+preset from `~/.config/patmat/config.toml`). Pass `--prompt TEXT` or pipe non-empty UTF-8 stdin
+(`<<'EOF'`) to deliver Turn 1 immediately after startup (interactive TTY defaults to start-only).
+Arguments after `--` are passed straight to the CLI.
+
+Options:
+  --preset NAME         Sub-agent preset name (e.g. built-in `review`, `implement`, or custom)
+  --name, --short NAME  Short display label for the sub-agent (<= 12 display columns)
+  --full-name N         Explicit address name for the sub-agent
+  --cwd DIR             Working directory for the sub-agent
+  --role TEXT           Responsibility summary shown on the sub-agent's card
+  --prompt TEXT         Initial Turn 1 prompt to deliver after startup (alternative: pipe UTF-8 stdin)
+  -s, --subject TEXT    Explicit single-line subject for the initial Turn 1 prompt
+  --no-prompt           Start only without reading stdin or sending an initial prompt
+  --wait, --timeout S   Wait up to S seconds for Turn 1 reply (requires an initial prompt)
+  --body-only           With `--wait S` (S > 0), print ONLY the reply body to stdout
+  --json                Emit structured JSON output
+  --                    End patmat options; all following args are forwarded verbatim to the spawned CLI
+  -h, --help            Show this help message (only before `--`; after `--` it passes to the CLI)
+
+Examples:
+  patmat spawn codex --cwd /path/to/repo --role \"PR review\"
+  patmat spawn --preset review --cwd /path/to/repo --prompt \"Review HEAD~1\" --wait 60
+  patmat spawn codex --cwd /path/to/repo -- --model gpt-5.4-mini
+
+Common failures:
+  exit 2 (invalid_argument) Unknown preset, duplicate preset, `--no-prompt` + `--prompt`/`--wait`, or `--` override violating read-only preset
+  exit 6 (target_gone)      Child CLI exited immediately after starting (zero screen text persisted)
+  exit 12 (client_unsupported) Ordinary `spawn dsh` is disabled; use `patmat selftest --client dsh`",
+
+        "steer" => "\
+usage: patmat steer <child> [--turn N] [--json] [--help] [<text>]
+       patmat steer <child> [--turn N] [--json] <<'EOF'
+  <UTF-8 supplementary guidance>
+EOF
+
+Send supplementary guidance to a sub-agent you started during its currently open
+managed turn (`active` or `awaiting_reply`), continuing the exact same `ask_id` and `turn`.
+
+Options:
+  --turn N    Require the target open turn to equal N (N >= 1; fails closed on mismatch)
+  --json      Emit structured JSON output (`steer_status`: injected | queued | unsupported | unknown)
+  --          End option parsing; remaining arguments are `<child>` and optional `<text>`
+  -h, --help  Show this help message (does not read stdin)
+
+Examples:
+  patmat steer review-codex \"Also check lock ordering in stop.rs\"
+  patmat steer review-codex --turn 1 <<'EOF'
+  Focus on edge cases and keep the diff minimal.
+  EOF
+
+Common failures:
+  exit 2 (usage / message_too_large) Missing `<child>`/body or rendered body > 98,304B
+  exit 6 (blocked)                   Child is blocked on a user confirmation prompt (`retry_safe=true`)
+  exit 7 (delivery_unknown)          Delivery could not be confirmed (`retry_safe=false`; do not auto-retry)
+  exit 9 (not_parent)                Only the direct parent agent that spawned `<child>` may steer it
+  exit 11 (operation_conflict)       Turn is closed/stopping or `--turn N` does not match; use `patmat ask <child>`
+  exit 12 (host_unsupported)         Host or CLI does not support mid-turn steer while working",
+
+        "stop" => "\
+usage: patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json] [--help]
+
+Interrupt your own sub-agent's currently running managed turn (`active` -> `stopping` ->
+`closed(interrupted)`) while preserving the child's session for subsequent turns.
+
+Options:
+  --turn N           Target a specific turn number (N >= 1; prevents interrupting turn N+1)
+  --abandon          Explicitly close `--turn N` as `closed(abandoned)` (requires `--turn N`)
+  --timeout SECONDS  Maximum seconds to wait for stop confirmation (1..=30; default 5)
+  --json             Emit structured JSON output (`stop_status`: interrupted | abandoned | exited | already_closed | unknown)
+  --                 End option parsing; next argument is `<child>`
+  -h, --help         Show this help message
+
+Examples:
+  patmat stop review-codex
+  patmat stop review-codex --turn 1 --timeout 10
+  patmat stop review-codex --turn 1 --abandon
+
+Common failures:
+  exit 2 (invalid_argument)   `--abandon` without `--turn N`, or `--timeout` outside 1..=30
+  exit 7 (operation_unknown)  Child did not confirm stop within `--timeout`; turn remains in `stopping`
+  exit 9 (not_parent)         Only the direct parent agent that spawned `<child>` may stop it
+  exit 11 (operation_conflict) Turn already closed (`answered`/`refused`/etc.), idle in `awaiting_reply`, or stale `--turn`",
+
+        "dismiss" => "\
+usage: patmat dismiss (<full name> | --reservation ID) [--force] [--json] [--help]
+
+Close a sub-agent that you started, or manually release an unreleased orphan spawn reservation
+(never auto-kills or closes unknown terminals). By default refuses to close a working sub-agent.
+
+Options:
+  --reservation ID  Manually release an unreleased orphan/attention spawn reservation (never kills host terminal)
+  --force           Close the sub-agent even if working, or release an orphan reservation while its terminal is still present
+  --json            Emit structured JSON output
+  --                End option parsing; next argument is `<full name>`
+  -h, --help        Show this help message
+
+Examples:
+  patmat dismiss review-codex
+  patmat dismiss review-codex --force
+  patmat dismiss --reservation res_0123456789abcdef0123456789abcdef
+
+Common failures:
+  exit 9 (not_parent)       Only the parent agent that spawned this sub-agent may dismiss it
+  exit 11 (child_working)   Sub-agent is still working; wait for it or pass `--force`",
+
+        "presets" => "\
+usage: patmat presets [--scope main|sub|all] [--validate] [--json] [--help]
+
+List and validate Main Agent and sub-agent launch presets defined in `~/.config/patmat/config.toml`
+(strictly read-only; never creates or modifies `config.toml`).
+
+Options:
+  --scope main|sub|all  Filter presets by scope (default: all)
+  --validate            Validate config syntax, schema, and preset safety baselines
+  --json                Emit structured JSON output
+  --                    End option parsing (no positional arguments accepted)
+  -h, --help            Show this help message
+
+Examples:
+  patmat presets
+  patmat presets --scope sub --validate --json
+
+Common failures:
+  exit 2 (invalid_argument) Syntax error, duplicate preset, or read-only conflict in `config.toml`
+                            (original file is always preserved untouched)
+  exit 12 (client_unsupported) Preset targets `dsh` which is disabled for ordinary spawning",
+
+        "doctor" => "\
+usage: patmat doctor [--no-start] [--json] [--help]
+
+Run layered diagnostics across 7 layers: install, version, daemon, host, identity, login,
+and management. Never invokes paid models or grants management authority.
+
+Options:
+  --no-start  Passive inspection only (never starts the daemon or wakes host services)
+  --json      Emit structured JSON output (same schema as MCP `doctor` tool)
+  --          End option parsing (no positional arguments accepted)
+  -h, --help  Show this help message
+
+Examples:
+  patmat doctor --no-start
+  patmat doctor --json
+
+Common failures:
+  exit 1 (doctor_failed)  One or more `!!` checks failed; see `docs/troubleshooting.md`
+  exit 4 (binary_missing) `patmat-rs` binary not built; run `patmat install`
+
+Troubleshooting reference: docs/troubleshooting.md",
+
+        "mcp" => "\
+usage: patmat mcp [--help]
+       patmat mcp --manage --client <client-id> [--help]
+
+Serve pat&mat collaboration tools over stdio JSON-RPC 2.0 MCP.
+- Ordinary mode (`patmat mcp`): exposes in-host collaboration tools inside herdr / Herdr app;
+  outside a host it fails closed with 0 tools (`tools/list -> []`).
+- Management mode (`--manage --client <client-id>`): exposes strictly 3 desktop management tools
+  (`list_agents`, `ask_agent`, `get_result`) only to paired macOS Desktop apps with verified
+  launcher provenance.
+
+Options:
+  --manage             Run the desktop management MCP server (`patmat-manage`)
+  --client CLIENT_ID   Paired desktop client ID (requires `--manage`)
+  --                   End option parsing (no positional arguments accepted)
+  -h, --help           Show this help message
+
+Common failures:
+  exit 2 (usage)       `--client` passed without `--manage`, or `--manage` missing `--client`
+  exit 9 (auth_denied) Management client not paired, revoked, or launcher provenance unverified",
+
+        "daemon" => "\
+usage: patmat daemon <run | status [--json] | stop | restart> [--help]
+
+Manage the resident per-user pat&mat daemon (`~/.local/state/patmat/`).
+
+Subcommands:
+  run      Run the daemon in the foreground (holds `daemon.lock`, runs startup cleanup)
+  status   Check whether the daemon is running (never auto-starts)
+  stop     Gracefully drain and stop the running daemon (never auto-starts)
+  restart  Stop any running daemon and start a fresh one
+
+Common failures:
+  exit 4 (daemon_unavailable) Daemon is not running (`status`/`stop`) or lock is already held (`run`)
+  exit 10 (schema_too_new)    Database was created by a newer patmat version",
+
+        "daemon run" => "\
+usage: patmat daemon run [--help]
+
+Run the patmat daemon in the foreground for debugging or service supervision.
+Fails with exit 4 (`daemon_unavailable`) if another daemon already holds `daemon.lock`.",
+
+        "daemon status" => "\
+usage: patmat daemon status [--json] [--help]
+
+Inspect the running patmat daemon without auto-starting it.
+Fails with exit 4 (`daemon_unavailable`) if the daemon is stopped.",
+
+        "daemon stop" => "\
+usage: patmat daemon stop [--help]
+
+Gracefully drain active mutations and stop the running patmat daemon (never auto-starts).
+Required before running `patmat uninstall --purge-data`.",
+
+        "daemon restart" => "\
+usage: patmat daemon restart [--help]
+
+Gracefully stop any running patmat daemon and start a fresh instance using the current binary.",
+
+        "version" => "\
+usage: patmat version [--help]
+
+Print the patmat version. Aliases: `patmat --version`, `patmat -V`, `patmat -v`.",
+
+        _ => "Run `patmat help` for usage.",
+    };
+    println!("{text}");
 }
 
 #[cfg(test)]
@@ -3206,7 +4137,9 @@ mod tests {
 
         // `result --body-only` works; `--body-only --json` fails with exit 2.
         let (req, mode) =
-            parse_cli_result(&s(&["web-0123456789abcdef0123456789abcdef", "--body-only"])).unwrap();
+            parse_cli_result(&s(&["web-0123456789abcdef0123456789abcdef", "--body-only"]))
+                .unwrap()
+                .unwrap();
         assert_eq!(mode, ResultOutputMode::BodyOnly);
         assert_eq!(req.wait_seconds, 0);
 
@@ -3242,6 +4175,7 @@ mod tests {
             "--model",
             "x",
         ]))
+        .unwrap()
         .unwrap();
         assert_eq!(spec.kind, "codex");
         assert_eq!(wait, 45);
@@ -3394,14 +4328,15 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
         // `presets` flag combinations
-        let (sc, val, js) = parse_cli_presets(&s(&[])).unwrap();
+        let (sc, val, js) = parse_cli_presets(&s(&[])).unwrap().unwrap();
         assert_eq!((sc, val, js), (PresetScopeFilter::All, false, false));
 
-        let (sc, val, js) =
-            parse_cli_presets(&s(&["--scope", "sub", "--validate", "--json"])).unwrap();
+        let (sc, val, js) = parse_cli_presets(&s(&["--scope", "sub", "--validate", "--json"]))
+            .unwrap()
+            .unwrap();
         assert_eq!((sc, val, js), (PresetScopeFilter::Sub, true, true));
 
-        let (sc, _, _) = parse_cli_presets(&s(&["--scope=main"])).unwrap();
+        let (sc, _, _) = parse_cli_presets(&s(&["--scope=main"])).unwrap().unwrap();
         assert_eq!(sc, PresetScopeFilter::Main);
 
         assert_eq!(
@@ -3418,13 +4353,16 @@ mod tests {
         );
 
         // `spawn --preset` works without `<kind>`, with `<kind>` before/after `--preset`, and with `--`
-        let (spec, _, _) = parse_cli_spawn(&s(&["--preset", "review", "--", "-m", "o3"])).unwrap();
+        let (spec, _, _) = parse_cli_spawn(&s(&["--preset", "review", "--", "-m", "o3"]))
+            .unwrap()
+            .unwrap();
         assert_eq!(spec.kind, "");
         assert_eq!(spec.preset.as_deref(), Some("review"));
         assert_eq!(spec.args, vec!["-m", "o3"]);
 
-        let (spec, _, _) =
-            parse_cli_spawn(&s(&["claude", "--preset=review", "--role", "audit"])).unwrap();
+        let (spec, _, _) = parse_cli_spawn(&s(&["claude", "--preset=review", "--role", "audit"]))
+            .unwrap()
+            .unwrap();
         assert_eq!(spec.kind, "claude");
         assert_eq!(spec.preset.as_deref(), Some("review"));
         assert_eq!(spec.role.as_deref(), Some("audit"));
@@ -3450,6 +4388,7 @@ mod tests {
             "--wait",
             "15",
         ]))
+        .unwrap()
         .unwrap();
         assert_eq!(spec.prompt.as_deref(), Some("audit code"));
         assert_eq!(spec.subject.as_deref(), Some("Audit"));
@@ -3470,8 +4409,9 @@ mod tests {
             ErrorCode::Usage
         );
 
-        let (res_args, _) =
-            parse_cli_result(&s(&["--child", "reviewer", "--turn", "2", "--json"])).unwrap();
+        let (res_args, _) = parse_cli_result(&s(&["--child", "reviewer", "--turn", "2", "--json"]))
+            .unwrap()
+            .unwrap();
         assert_eq!(res_args.child.as_deref(), Some("reviewer"));
         assert_eq!(res_args.turn, Some(2));
         assert!(res_args.requires_managed_turns_cap());
@@ -3494,6 +4434,74 @@ mod tests {
             ]))
             .unwrap_err()
             .code,
+            ErrorCode::Usage
+        );
+    }
+
+    #[test]
+    fn subcommand_help_and_double_dash_separator_boundaries() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // `--help` / `-h` before `--` returns Ok(None) (help requested)
+        assert!(parse_cli_who("who", &s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_who("find", &s(&["-h"])).unwrap().is_none());
+        assert!(parse_cli_presets(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_spawn(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_dismiss(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_result(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_reply(&s(&["--help"])).unwrap().is_none());
+
+        // `--` stops option parsing so `--help` after `--` is NOT treated as a help flag!
+        let (who_after, as_json) = parse_cli_who("who", &s(&["--", "--help", "-x"]))
+            .unwrap()
+            .unwrap();
+        assert!(!as_json);
+        assert_eq!(who_after.query, vec!["--help", "-x"]);
+
+        let (spawn_after, _, _) = parse_cli_spawn(&s(&["codex", "--", "--help"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(spawn_after.kind, "codex");
+        assert_eq!(spawn_after.args, vec!["--help"]);
+
+        let (dismiss_after, _) = parse_cli_dismiss(&s(&["--", "-sub-agent"]))
+            .unwrap()
+            .unwrap();
+        match dismiss_after {
+            CliDismissTarget::Child(d) => assert_eq!(d.full_name, "-sub-agent"),
+            CliDismissTarget::Reservation(_) => panic!("expected child dismiss target"),
+        }
+        let (dismiss_res, _) = parse_cli_dismiss(&s(&["--reservation", "res_abc", "--force"]))
+            .unwrap()
+            .unwrap();
+        match dismiss_res {
+            CliDismissTarget::Reservation(r) => {
+                assert_eq!(r.reservation_id, "res_abc");
+                assert!(r.force);
+            }
+            CliDismissTarget::Child(_) => panic!("expected reservation dismiss target"),
+        }
+
+        let (result_after, _) =
+            parse_cli_result(&s(&["--", "web-0123456789abcdef0123456789abcdef"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            result_after.id.as_deref(),
+            Some("web-0123456789abcdef0123456789abcdef")
+        );
+
+        let (to, re, refuse, _) =
+            parse_cli_reply(&s(&["--", "web-0123456789abcdef0123456789abcdef"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(to, None);
+        assert_eq!(re, "web-0123456789abcdef0123456789abcdef");
+        assert!(!refuse);
+
+        // `presets --` rejects unexpected positional after `--`
+        assert_eq!(
+            parse_cli_presets(&s(&["--", "--help"])).unwrap_err().code,
             ErrorCode::Usage
         );
     }

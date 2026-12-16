@@ -256,6 +256,7 @@ impl InstalledCliMap {
 pub struct SpawnPresetPlan {
     pub preset_name: String,
     pub canonical_kind: &'static str,
+    pub permission: PermissionPolicy,
     pub display_name: Option<String>,
     pub role: Option<String>,
     pub cwd: Option<String>,
@@ -1072,6 +1073,7 @@ pub fn resolve_spawn_with_preset(
     Ok(SpawnPresetPlan {
         preset_name: preset.name.clone(),
         canonical_kind,
+        permission: preset.permission,
         display_name,
         role,
         cwd,

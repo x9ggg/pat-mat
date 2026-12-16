@@ -56,6 +56,14 @@ impl TurnsSandbox {
         fs::create_dir_all(&mock_state).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // Pre-#31 managed-turns tests spawn >4 sub-agents from one parent without dismissing;
+        // raise isolated sandbox limits here (default 4/10 is verified in
+        // `concurrency_worktree_integration`).
+        fs::write(
+            config_dir.join("config.toml"),
+            "[concurrency]\nmax_per_parent = 12\nmax_global = 20\n",
+        )
+        .unwrap();
 
         let sock_main = home_dir.join("herdr-main.sock");
         fs::write(&sock_main, "").unwrap();
@@ -735,7 +743,11 @@ fn ac2_three_stage_spawn_initial_prompt_no_prompt_prefix_98k_and_failures() {
     // Seed a preset with `first_prompt_prefix` in the isolated PATMAT_CONFIG_DIR.
     fs::write(
         sb.config_dir.join("config.toml"),
-        r#"[presets.audit]
+        r#"[concurrency]
+max_per_parent = 12
+max_global = 20
+
+[presets.audit]
 scope = "sub"
 kind = "claude"
 role = "auditor"
@@ -1989,6 +2001,10 @@ fn verifier_r1_stage3_op_wait_q14_blocked_prefix_retry_and_working_reactivation(
     fs::write(
         sb.config_dir.join("config.toml"),
         r#"
+[concurrency]
+max_per_parent = 12
+max_global = 20
+
 [presets.audit]
 scope = "sub"
 kind = "claude"

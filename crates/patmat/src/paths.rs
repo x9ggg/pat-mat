@@ -554,6 +554,35 @@ fn validate_test_config_dir(
     Ok(dir)
 }
 
+/// Return `true` when `raw` points to (or inside) the real OS user's `~/.config/patmat` or
+/// `~/.local/state/patmat` derived from `getpwuid(effective_uid())`. Used by `PATMAT_TEST_MODE=1`
+/// isolation guards (including `uninstall --purge-data`) so tests can never read or delete real
+/// user configuration or runtime state.
+#[cfg(feature = "test-support")]
+pub(crate) fn is_real_user_patmat_path(raw: &Path) -> bool {
+    let uid = effective_uid();
+    let Ok(prod_config) = production_config_dir(uid) else {
+        return true;
+    };
+    let Ok(prod_state) = production_state_dir(uid) else {
+        return true;
+    };
+    let dir = normalize_tmp_path(raw);
+    let canon_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let canon_prod_cfg =
+        fs::canonicalize(&prod_config).unwrap_or_else(|_| prod_config.to_path_buf());
+    let canon_prod_state =
+        fs::canonicalize(&prod_state).unwrap_or_else(|_| prod_state.to_path_buf());
+    dir == prod_config
+        || dir.starts_with(&prod_config)
+        || canon_dir == canon_prod_cfg
+        || canon_dir.starts_with(&canon_prod_cfg)
+        || dir == prod_state
+        || dir.starts_with(&prod_state)
+        || canon_dir == canon_prod_state
+        || canon_dir.starts_with(&canon_prod_state)
+}
+
 /// Resolve production `~/.config/patmat` from the effective UID's passwd entry (falling back
 /// to `$HOME` only if passwd lookup is unavailable). Strictly separated from `~/.local/state/patmat`.
 fn production_config_dir(uid: u32) -> Result<PathBuf, PatmatError> {

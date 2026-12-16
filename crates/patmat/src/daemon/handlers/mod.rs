@@ -15,6 +15,7 @@ pub mod manage;
 pub mod me;
 pub mod presets;
 pub mod reply;
+pub mod reservations;
 pub mod spawn;
 pub mod steer;
 pub mod stop;
@@ -82,6 +83,9 @@ pub fn dispatch(
         Method::Steer => steer::handle_steer(state, peer, req.params),
         Method::Stop => stop::handle_stop(state, peer, req.params),
         Method::Dismiss => dismiss::handle_dismiss(state, peer, req.params),
+        Method::ReleaseReservation => {
+            reservations::handle_release_reservation(state, peer, req.params)
+        }
         Method::Presets => presets::handle_presets(state, client_kind, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, client_kind, peer, req.params),
         Method::ManageAuthorize => {

@@ -13,8 +13,9 @@ pub mod fs_safe;
 pub mod manifest;
 pub mod plan;
 
-use std::fs;
-use std::os::unix::fs::symlink;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -33,31 +34,52 @@ use crate::install::manifest::{
     AppliedStep, EntryKind, EntryOwnership, InstallManifest, ManifestEntry, RecoveryManifest,
 };
 use crate::install::plan::{
-    ExecutionPlan, InstallEnv, PlannedOp, ValidationKind, plan_install, plan_uninstall,
+    ExecutionPlan, InstallEnv, LeftInPlaceEntry, PlannedOp, ValidationKind,
+    build_purged_left_in_place, inspect_personal_data_for_uninstall, plan_install,
+    plan_uninstall_with_options, render_left_in_place_lines,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct InstallCliArgs {
     dry_run: bool,
     as_json: bool,
+    purge_data: bool,
     help: bool,
 }
 
 fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, PatmatError> {
     let mut parsed = InstallCliArgs::default();
+    let mut after_sep = false;
     for arg in args {
-        match arg.as_str() {
-            "--dry-run" => parsed.dry_run = true,
-            "--json" => parsed.as_json = true,
-            "-h" | "--help" => parsed.help = true,
-            other => {
-                return Err(PatmatError::new(
-                    ErrorCode::Usage,
-                    format!("{cmd}: unknown argument {other}"),
-                )
-                .with_next_step(format!("Run `patmat {cmd} --help` for supported options.")));
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "--dry-run" => {
+                    parsed.dry_run = true;
+                    continue;
+                }
+                "--json" => {
+                    parsed.as_json = true;
+                    continue;
+                }
+                "--purge-data" if cmd == "uninstall" => {
+                    parsed.purge_data = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    parsed.help = true;
+                    continue;
+                }
+                _ => {}
             }
         }
+        return Err(
+            PatmatError::new(ErrorCode::Usage, format!("{cmd}: unknown argument {arg}"))
+                .with_next_step(format!("Run `patmat {cmd} --help` for supported options.")),
+        );
     }
     Ok(parsed)
 }
@@ -66,30 +88,56 @@ fn print_install_help(cmd: &str) {
     if cmd == "install" {
         println!(
             "usage: patmat install [--dry-run] [--json] [--help]\n\n\
-             Install pat&mat symlinks, card pointers, Codex MCP entry, Antigravity allow rule,\n\
-             herdr sidebar rows, and Herdr app cards mod.\n\n\
+             Install or upgrade pat&mat symlinks, card pointers, Codex MCP entry, Antigravity allow\n\
+             rule, herdr sidebar rows, and Herdr app cards mod.\n\
+             Upgrades preserve ~/.config/patmat/config.toml (custom presets & retention), long-term\n\
+             cards, and unexpired history.\n\n\
              Options:\n  \
                --dry-run   Zero-write preview of files, links, permissions, restarts, and conflicts\n  \
                --json      Emit structured JSON output\n  \
+               --          End option parsing (no positional arguments accepted)\n  \
                -h, --help  Show this help message\n\n\
              Environment:\n  \
-               PATMAT_REF  Optional git tag, branch, or commit pin recorded in the ownership manifest"
+               PATMAT_REF  Optional git tag, branch, or commit pin recorded in the ownership manifest\n\n\
+             Common failures:\n  \
+               exit 1 (install_failed)  Malformed TOML/JSON/UTF-8 target config (original preserved untouched)\n  \
+               exit 2 (usage)           Unknown flag or unexpected positional argument\n\n\
+             See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
         );
     } else {
         println!(
-            "usage: patmat uninstall [--dry-run] [--json] [--help]\n\n\
-             Remove symlinks, card pointers, MCP entry, allow rule, default sidebar rows,\n\
-             and cards mod owned by patmat install while preserving user edits and backups.\n\n\
+            "usage: patmat uninstall [--dry-run] [--purge-data] [--json] [--help]\n\n\
+             Remove symlinks, card pointers, MCP entry, allow rule, default sidebar rows, and cards\n\
+             mod still owned by patmat install while preserving user edits and backups.\n\n\
+             By default, uninstall deletes ZERO personal data and prints a `Left in place:` summary\n\
+             listing ~/.config/patmat/ (presets), long-term cards, ~/.local/state/patmat/ (history,\n\
+             logs, backups), and active management pairings.\n\n\
              Options:\n  \
-               --dry-run   Zero-write preview of planned removals, preserved edits, and conflicts\n  \
-               --json      Emit structured JSON output\n  \
-               -h, --help  Show this help message"
+               --dry-run     Zero-write preview of planned removals, preserved edits, and `Left in place:`\n  \
+               --purge-data  Explicitly remove patmat personal data (~/.config/patmat/ and\n                \
+                             ~/.local/state/patmat/, including long-term cards, history, logs, backups,\n                \
+                             and management pairing credentials). Stop the daemon first (`patmat daemon stop`).\n                \
+                             Combine with `--dry-run` to preview before deleting.\n  \
+               --json        Emit structured JSON output\n  \
+               --            End option parsing (no positional arguments accepted)\n  \
+               -h, --help    Show this help message\n\n\
+             Examples:\n  \
+               patmat uninstall --dry-run\n  \
+               patmat uninstall\n  \
+               patmat uninstall --purge-data --dry-run\n  \
+               patmat daemon stop && patmat uninstall --purge-data\n\n\
+             Common failures:\n  \
+               exit 1 (install_failed)  Corrupt target config, concurrent edit, or running daemon on --purge-data\n  \
+               exit 2 (usage)           Unknown flag or unexpected positional argument\n\n\
+             See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
         );
     }
 }
 
 fn want_json_flag(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--json")
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json")
 }
 
 fn print_cli_error(err: &PatmatError, as_json: bool) {
@@ -136,7 +184,7 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
     let exec_plan = if mode == "install" {
         plan_install(&env, parsed.dry_run)
     } else {
-        plan_uninstall(&env, parsed.dry_run)
+        plan_uninstall_with_options(&env, parsed.dry_run, parsed.purge_data)
     };
 
     if parsed.dry_run {
@@ -185,19 +233,38 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
     match apply_execution_plan(&env, exec_plan, None) {
         Ok(res) => {
             if parsed.as_json {
-                let doc = json!({
-                    "ok": true,
-                    "data": {
-                        "mode": mode,
-                        "dry_run": false,
-                        "backup_dir": res.backup_dir,
-                        "backups": res.backups,
-                        "manifest_path": res.manifest_path,
-                        "applied_steps": res.applied_steps,
-                        "plan": res.plan,
-                    },
-                    "warnings": res.warnings,
-                });
+                let doc = if mode == "uninstall" {
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "mode": mode,
+                            "dry_run": false,
+                            "purge_data": parsed.purge_data,
+                            "purged_paths": res.purged_paths,
+                            "left_in_place": res.left_in_place,
+                            "backup_dir": res.backup_dir,
+                            "backups": res.backups,
+                            "manifest_path": res.manifest_path,
+                            "applied_steps": res.applied_steps,
+                            "plan": res.plan,
+                        },
+                        "warnings": res.warnings,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "mode": mode,
+                            "dry_run": false,
+                            "backup_dir": res.backup_dir,
+                            "backups": res.backups,
+                            "manifest_path": res.manifest_path,
+                            "applied_steps": res.applied_steps,
+                            "plan": res.plan,
+                        },
+                        "warnings": res.warnings,
+                    })
+                };
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 for line in &res.output_lines {
@@ -249,6 +316,8 @@ pub struct ApplySuccess {
     pub backups: Vec<crate::install::fs_safe::BackupRecord>,
     pub manifest_path: Option<String>,
     pub applied_steps: Vec<AppliedStep>,
+    pub purged_paths: Vec<String>,
+    pub left_in_place: Vec<LeftInPlaceEntry>,
     pub plan: crate::install::plan::OperationPlan,
     pub warnings: Vec<String>,
 }
@@ -267,14 +336,17 @@ type BeforeWriteHook<'a> = Option<&'a mut dyn FnMut(&Path)>;
 /// structured [`RecoveryManifest`] generation on mid-flight failure.
 pub fn apply_execution_plan(
     env: &InstallEnv,
-    exec_plan: ExecutionPlan,
+    mut exec_plan: ExecutionPlan,
     mut before_write_hook: BeforeWriteHook<'_>,
 ) -> Result<ApplySuccess, Box<ApplyFailure>> {
     let mode = exec_plan.plan.mode.clone();
     let is_install = mode == "install";
+    let purge_data = exec_plan.plan.purge_data;
     let mut backups = BackupSession::new(env.install_state_dir.clone());
     let mut applied_steps: Vec<AppliedStep> = Vec::new();
     let mut output_lines: Vec<String> = Vec::new();
+    let mut purged_paths: Vec<String> = Vec::new();
+    let mut purged_active_pairings: Vec<String> = Vec::new();
 
     let mut manifest = match exec_plan.existing_manifest {
         Some(mut m) => {
@@ -303,6 +375,27 @@ pub fn apply_execution_plan(
         ),
     };
     let manifest_existed_before = InstallManifest::manifest_path(&env.install_state_dir).is_file();
+
+    // Pre-flight guard for `--purge-data`: fail closed BEFORE touching any file or link if the
+    // daemon is currently running or if a test-mode purge targets real user directories.
+    if purge_data {
+        if let Err((failed_step, failed_path, reason)) = verify_purge_preconditions(env) {
+            let pending_all: Vec<String> = exec_plan.ops.iter().map(describe_op).collect();
+            return Err(build_failure(
+                env,
+                &mode,
+                failed_step,
+                failed_path.as_deref(),
+                reason,
+                &backups,
+                &applied_steps,
+                pending_all,
+                &mut manifest,
+                is_install,
+                output_lines,
+            ));
+        }
+    }
 
     let mut herdr_integration_status_cache: Option<String> = None;
     let mut current_header: Option<String> = None;
@@ -1233,6 +1326,95 @@ pub fn apply_execution_plan(
                     }
                 }
             }
+            PlannedOp::PurgePersonalData {
+                config_dir,
+                state_dir,
+                install_state_dir,
+                active_pairings,
+            } => {
+                ensure_header(
+                    &Some("personal data".to_string()),
+                    &mut current_header,
+                    &mut printed_patmat_command_header,
+                    &mut output_lines,
+                );
+                // Re-verify live daemon lock right before removing state_dir to minimize TOCTOU.
+                if let Err((failed_step, failed_path, reason)) = verify_purge_preconditions(env) {
+                    return Err(build_failure(
+                        env,
+                        &mode,
+                        failed_step,
+                        failed_path.as_deref(),
+                        reason,
+                        &backups,
+                        &applied_steps,
+                        pending_after(),
+                        &mut manifest,
+                        is_install,
+                        output_lines,
+                    ));
+                }
+                purged_active_pairings = active_pairings.clone();
+
+                let mut targets: Vec<(&str, &Path)> = vec![
+                    ("personal:config", config_dir.as_path()),
+                    ("personal:state", state_dir.as_path()),
+                ];
+                if install_state_dir != state_dir {
+                    targets.push(("personal:install_state", install_state_dir.as_path()));
+                }
+
+                for (step_id, target_path) in targets {
+                    match remove_personal_path_safely(target_path) {
+                        Ok(Some(was_symlink)) => {
+                            let path_str = target_path.to_string_lossy().into_owned();
+                            purged_paths.push(path_str.clone());
+                            if was_symlink {
+                                output_lines.push(format!(
+                                    "  unlinked   {path_str} (symlink removed; dotfiles target preserved)"
+                                ));
+                            } else {
+                                output_lines.push(format!("  purged     {path_str}"));
+                            }
+                            applied_steps.push(AppliedStep {
+                                step: step_id.to_string(),
+                                action: if was_symlink {
+                                    "unlink_personal_symlink".to_string()
+                                } else {
+                                    "purge_personal_data".to_string()
+                                },
+                                path: path_str,
+                                real_target: None,
+                                backup_path: None,
+                                restore_hint:
+                                    "personal data was explicitly purged via --purge-data"
+                                        .to_string(),
+                            });
+                        }
+                        Ok(None) => {
+                            output_lines.push(format!(
+                                "  absent     {} (nothing to purge)",
+                                target_path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(build_failure(
+                                env,
+                                &mode,
+                                step_id,
+                                Some(target_path),
+                                format!("failed to purge {}: {e}", target_path.display()),
+                                &backups,
+                                &applied_steps,
+                                pending_after(),
+                                &mut manifest,
+                                is_install,
+                                output_lines,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let _ = total_ops;
     }
@@ -1256,7 +1438,7 @@ pub fn apply_execution_plan(
         );
     }
 
-    // Persist ownership manifest cleanly.
+    // Persist ownership manifest cleanly (skip if `--purge-data` intentionally removed state_dir).
     let manifest_path = if is_install {
         match manifest.save_atomic(&env.install_state_dir) {
             Ok(p) => Some(p.to_string_lossy().into_owned()),
@@ -1276,6 +1458,8 @@ pub fn apply_execution_plan(
                 ));
             }
         }
+    } else if purge_data {
+        None
     } else if manifest_existed_before {
         let mpath = InstallManifest::manifest_path(&env.install_state_dir);
         if manifest.entries.is_empty() {
@@ -1291,12 +1475,26 @@ pub fn apply_execution_plan(
         None
     };
 
-    if let Some(bdir) = backups.run_dir() {
+    let final_backup_dir = if purge_data {
+        None
+    } else {
+        backups.run_dir().map(|p| p.to_string_lossy().into_owned())
+    };
+    if let Some(ref bdir) = final_backup_dir {
         output_lines.push(format!(
-            "backups:\n  saved      {} (non-overwritable timestamped backups)",
-            bdir.display()
+            "backups:\n  saved      {bdir} (non-overwritable timestamped backups)"
         ));
     }
+
+    let left_in_place = if is_install {
+        Vec::new()
+    } else if purge_data {
+        build_purged_left_in_place(env, &purged_active_pairings)
+    } else {
+        // Re-read strictly read-only after apply so newly created install backups are reflected.
+        inspect_personal_data_for_uninstall(env).entries
+    };
+    exec_plan.plan.left_in_place = left_in_place.clone();
 
     if is_install {
         output_lines.push(String::new());
@@ -1306,22 +1504,143 @@ pub fn apply_execution_plan(
         );
     } else {
         output_lines.push(String::new());
-        output_lines.push(format!(
-            "Done. The repository at {} was left intact; remove it manually if you no longer need it.",
-            env.repo_root.display()
-        ));
+        output_lines.extend(render_left_in_place_lines(&left_in_place, purge_data));
+        output_lines.push(String::new());
+        if purge_data {
+            output_lines.push(format!(
+                "Done. Personal patmat data was purged; the repository at {} was left intact.",
+                env.repo_root.display()
+            ));
+        } else {
+            output_lines.push(format!(
+                "Done. Personal data above was left untouched; the repository at {} was left intact.",
+                env.repo_root.display()
+            ));
+        }
     }
 
     let warnings = exec_plan.plan.warnings();
     Ok(ApplySuccess {
         output_lines,
-        backup_dir: backups.run_dir().map(|p| p.to_string_lossy().into_owned()),
+        backup_dir: final_backup_dir,
         backups: backups.records().to_vec(),
         manifest_path,
         applied_steps,
+        purged_paths,
+        left_in_place,
         plan: exec_plan.plan,
         warnings,
     })
+}
+
+/// Fail-closed pre-flight guard before purging personal data via `--purge-data`.
+fn verify_purge_preconditions(
+    env: &InstallEnv,
+) -> Result<(), (&'static str, Option<std::path::PathBuf>, String)> {
+    #[cfg(feature = "test-support")]
+    if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+        for (step, path) in [
+            ("personal:config", env.patmat_config_dir.as_path()),
+            ("personal:state", env.patmat_state_dir.as_path()),
+            ("personal:install_state", env.install_state_dir.as_path()),
+        ] {
+            if crate::paths::is_real_user_patmat_path(path) {
+                return Err((
+                    step,
+                    Some(path.to_path_buf()),
+                    format!(
+                        "PATMAT_TEST_MODE=1 refuses to purge real user patmat directory {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let lock_path = env.patmat_state_dir.join("daemon.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                "personal:daemon_lock",
+                Some(lock_path),
+                format!(
+                    "cannot inspect daemon.lock ({e}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    "daemon.lock is a symlink or non-regular file; refusing `patmat uninstall --purge-data` fail-closed"
+                        .to_string(),
+                ));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .map_err(|e| {
+                    (
+                        "personal:daemon_lock",
+                        Some(lock_path.clone()),
+                        format!(
+                            "cannot open daemon.lock to verify daemon is stopped ({e}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                        ),
+                    )
+                })?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err((
+                        "personal:daemon_running",
+                        Some(lock_path),
+                        "patmat daemon is currently running; stop it with `patmat daemon stop` before running `patmat uninstall --purge-data`"
+                            .to_string(),
+                    ));
+                }
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    format!(
+                        "cannot lock daemon.lock to verify daemon is stopped ({err}); refusing `patmat uninstall --purge-data` fail-closed"
+                    ),
+                ));
+            }
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove a personal data path safely without ever following symlinks to external dotfiles targets.
+/// Returns `Ok(None)` when absent, `Ok(Some(true))` when a symlink was unlinked, or
+/// `Ok(Some(false))` when a regular file or directory tree was removed.
+fn remove_personal_path_safely(path: &Path) -> Result<Option<bool>, std::io::Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(path)?;
+        return Ok(Some(true));
+    }
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)?;
+        return Ok(Some(false));
+    }
+    fs::remove_file(path)?;
+    Ok(Some(false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1358,9 +1677,14 @@ fn build_failure(
         pending_steps,
     };
 
+    // Only persist `recovery-manifest.json` when disk side effects actually occurred (a backup
+    // directory exists or at least one step was applied). Pre-flight rejections before any write
+    // MUST remain strictly zero-write and never create `install_state_dir` or recovery files.
     if let Some(dir) = backups.run_dir() {
         let _ = recovery.save_to_dir(dir);
-    } else if ensure_private_install_dir(&env.install_state_dir).is_ok() {
+    } else if !applied_steps.is_empty()
+        && ensure_private_install_dir(&env.install_state_dir).is_ok()
+    {
         let _ = recovery.save_to_dir(&env.install_state_dir);
     }
 
@@ -1411,6 +1735,15 @@ fn describe_op(op: &PlannedOp) -> String {
         }
         PlannedOp::RecordNoop { id, path, .. } => format!("{id} (noop {})", path.display()),
         PlannedOp::PrintNote { message, .. } => format!("note ({})", message.trim()),
+        PlannedOp::PurgePersonalData {
+            config_dir,
+            state_dir,
+            ..
+        } => format!(
+            "personal_data (purge {}, {})",
+            config_dir.display(),
+            state_dir.display()
+        ),
     }
 }
 
@@ -1436,6 +1769,7 @@ fn run_path_cmd(env: &InstallEnv, prog: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::plan::plan_uninstall;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -1494,6 +1828,8 @@ mod tests {
             herdr_config_path: home.join(".config/herdr/config.toml"),
             herdr_app_home: home.join(".config/herdr-app"),
             install_state_dir: home.join(".local/state/patmat"),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: home.join(".local/state/patmat"),
             pinned_ref: Some("v0.1.0".to_string()),
             has_herdr: true,
             has_hc: false,

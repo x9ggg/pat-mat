@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::card::load_patmat_config_or_warn;
+use crate::daemon::handlers::reservations::{to_capacity_summary, to_reservation_summary};
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms};
 
@@ -158,8 +159,11 @@ pub fn handle_me(
         ));
     };
 
+    // Never block `me` even in strict card mode or on malformed config.
+    let (cfg, cfg_warn) = load_patmat_config_or_warn(&state.paths);
+
     // 2. Strictly read-only SQLite lookups (`&Store`, SELECT-only, ZERO writes).
-    let (instance_id, parent_info, parent_rec, db_children) = {
+    let (instance_id, session_id_opt, parent_info, parent_rec, db_children, capacity, raw_orphans) = {
         let store = state.store();
         let live_inst = if let Some(inc) = caller_agent.incarnation.as_ref() {
             match store
@@ -214,6 +218,17 @@ pub fn handle_me(
             None
         };
 
+        let cap = store
+            .get_spawn_capacity(
+                live_inst.as_ref().map(|i| i.instance_id.as_str()),
+                &cfg.concurrency,
+            )
+            .ok()
+            .map(|s| to_capacity_summary(&s));
+        let orphans = store
+            .list_unreleased_reservations(None, true)
+            .unwrap_or_default();
+
         if let Some(inst) = live_inst {
             let parent_rel = store
                 .get_active_spawn_relation(&inst.instance_id)
@@ -248,66 +263,94 @@ pub fn handle_me(
                 .list_active_child_relations_for_parent(&inst.instance_id)
                 .map_err(|e| RpcError::application(&e))?;
 
-            (Some(inst.instance_id), parent_info, parent_rec, db_children)
+            (
+                Some(inst.instance_id),
+                Some(inst.session_id),
+                parent_info,
+                parent_rec,
+                db_children,
+                cap,
+                orphans,
+            )
         } else {
-            (None, None, None, Vec::new())
+            (None, None, None, None, Vec::new(), cap, orphans)
         }
     };
 
-    // 3. Cross-check active children & parent against a read-only live roster snapshot (only when
-    //    children or parent exist) verifying exact kind + incarnation so exited or replaced panes
-    //    are never misreported, still with ZERO SQLite or host writes.
-    let (parent_info, children) = if parent_info.is_some() || !db_children.is_empty() {
-        let live_roster = adapter
-            .roster(&caller.session, now)
-            .map(|r| dsh::augment_roster(state, &caller.session, r))
-            .unwrap_or_default();
+    // 3. Cross-check active children, parent, & unreleased orphans against a read-only live roster
+    //    snapshot (including `transient_live`) verifying exact kind + incarnation so exited or
+    //    replaced panes are never misreported, still with ZERO SQLite or host writes.
+    let (parent_info, children, live_roster_opt, transient_live_opt) =
+        if parent_info.is_some() || !db_children.is_empty() || !raw_orphans.is_empty() {
+            match adapter.roster_snapshot(&caller.session, now) {
+                Ok(snap) => {
+                    let live_roster = dsh::augment_roster(state, &caller.session, snap.agents);
+                    let refreshed_parent = parent_info.map(|mut p| {
+                        if let Some(p_rec) = parent_rec.as_ref() {
+                            if let Some(live_p) = live_roster.iter().find(|a| {
+                                live_agent_matches_instance(caller.session.host, a, p_rec)
+                            }) {
+                                let addr = match live_p.name.as_deref().filter(|s| !s.is_empty()) {
+                                    Some(n) => format!("{n}@{}", live_p.pane_id),
+                                    None => live_p.pane_id.clone(),
+                                };
+                                p.address = Some(addr);
+                            }
+                        }
+                        p
+                    });
 
-        let refreshed_parent = parent_info.map(|mut p| {
-            if let Some(p_rec) = parent_rec.as_ref() {
-                if let Some(live_p) = live_roster
-                    .iter()
-                    .find(|a| live_agent_matches_instance(caller.session.host, a, p_rec))
-                {
-                    let addr = match live_p.name.as_deref().filter(|s| !s.is_empty()) {
-                        Some(n) => format!("{n}@{}", live_p.pane_id),
-                        None => live_p.pane_id.clone(),
-                    };
-                    p.address = Some(addr);
+                    let mut children = Vec::new();
+                    for (_rel, child_inst) in db_children {
+                        let live = live_roster.iter().find(|a| {
+                            live_agent_matches_instance(caller.session.host, a, &child_inst)
+                        });
+                        if let Some(live_child) = live {
+                            let full_name = live_child
+                                .name
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .or(child_inst.current_name.clone());
+                            let address = match full_name.as_deref() {
+                                Some(n) => format!("{n}@{}", live_child.pane_id),
+                                None => live_child.pane_id.clone(),
+                            };
+                            children.push(MeChildSummary {
+                                instance_id: child_inst.instance_id,
+                                pane_id: live_child.pane_id.clone(),
+                                full_name,
+                                address,
+                                kind: live_child.kind.clone(),
+                                status: live_child.status.clone(),
+                            });
+                        }
+                    }
+                    (
+                        refreshed_parent,
+                        children,
+                        Some(live_roster),
+                        Some(snap.transient_live),
+                    )
                 }
+                Err(_) => (parent_info, Vec::new(), None, None),
             }
-            p
-        });
+        } else {
+            (parent_info, Vec::new(), None, None)
+        };
 
-        let mut children = Vec::new();
-        for (_rel, child_inst) in db_children {
-            let live = live_roster
-                .iter()
-                .find(|a| live_agent_matches_instance(caller.session.host, a, &child_inst));
-            if let Some(live_child) = live {
-                let full_name = live_child
-                    .name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or(child_inst.current_name.clone());
-                let address = match full_name.as_deref() {
-                    Some(n) => format!("{n}@{}", live_child.pane_id),
-                    None => live_child.pane_id.clone(),
-                };
-                children.push(MeChildSummary {
-                    instance_id: child_inst.instance_id,
-                    pane_id: live_child.pane_id.clone(),
-                    full_name,
-                    address,
-                    kind: live_child.kind.clone(),
-                    status: live_child.status.clone(),
-                });
-            }
-        }
-        (refreshed_parent, children)
-    } else {
-        (parent_info, Vec::new())
-    };
+    let orphan_reservations = raw_orphans
+        .iter()
+        .map(|(rec, parent_ended)| {
+            to_reservation_summary(
+                rec,
+                *parent_ended,
+                instance_id.as_deref(),
+                session_id_opt.as_deref(),
+                live_roster_opt.as_deref(),
+                transient_live_opt.as_deref(),
+            )
+        })
+        .collect();
 
     let card_eval = evaluate_card_completeness(&caller_agent.raw);
     let full_name = caller_agent
@@ -334,14 +377,13 @@ pub fn handle_me(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         });
-    let agent_role = if parent_info.is_some() {
+    let is_sub_agent = parent_info.is_some();
+    let agent_role = if is_sub_agent {
         "sub_agent".to_string()
     } else {
         "main".to_string()
     };
 
-    // Never block `me` even in strict card mode or on malformed config.
-    let (cfg, cfg_warn) = load_patmat_config_or_warn(&state.paths);
     let mut warnings = Vec::new();
     if let Some(w) = cfg_warn {
         warnings.push(w);
@@ -381,6 +423,12 @@ pub fn handle_me(
             missing_fields: card_eval.missing_fields,
         },
         agent: caller_agent.raw,
+        capacity: if is_sub_agent { None } else { capacity },
+        orphan_reservations: if is_sub_agent {
+            Vec::new()
+        } else {
+            orphan_reservations
+        },
         warnings,
     };
 

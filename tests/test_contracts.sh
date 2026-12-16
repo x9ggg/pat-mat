@@ -99,7 +99,8 @@ test_mcp_schema_and_runtime_contract_sync() {
   jq -e '
     length == 13 and
     any(.[]; .name == "me" and (.inputSchema.properties | length == 0)) and
-    any(.[]; .name == "who" and .inputSchema.properties.query.type == "string" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.peers.type == "boolean" and .inputSchema.properties.mine.type == "boolean") and
+    any(.[]; .name == "who" and .inputSchema.properties.query.type == "string" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.peers.type == "boolean" and .inputSchema.properties.mine.type == "boolean" and .inputSchema.properties.orphans.type == "boolean") and
+    any(.[]; .name == "dismiss" and .inputSchema.properties.reservation_id.type == "string") and
     any(.[]; .name == "card" and .inputSchema.properties.remember.type == "boolean" and .inputSchema.properties.forget.type == "boolean") and
     any(.[]; .name == "doctor" and .inputSchema.properties.no_start.type == "boolean") and
     any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer") and
