@@ -8,10 +8,14 @@
 use patmat_core::address::{
     auto_name_candidates_with_rule, validate_display_name, validate_full_name_for_host,
 };
+use patmat_core::config::{CardRequirementMode, PatmatConfig, parse_config_toml};
 use patmat_core::envelope::sanitize_single_line;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id};
+use patmat_core::roster::{
+    card_incomplete_error, evaluate_card_completeness, format_missing_card_hint,
+};
 use patmat_host::{CardPatch, VerifiedInstance};
 use patmat_proto::{
     CardArgs, CardResult, ClientKind, OrdinaryParams, RpcError, SessionSummary, rpc_code,
@@ -21,8 +25,63 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::state::DaemonState;
-use crate::naming_config::load_naming_card_config_or_warn;
+use crate::paths::{RuntimePaths, read_config_file};
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
+
+/// Load and strictly validate `~/.config/patmat/config.toml` (or the isolated test config path
+/// under `PATMAT_TEST_MODE=1`) via `#23`'s unified `paths::read_config_file` and
+/// `patmat_core::config::parse_config_toml`.
+pub fn load_patmat_config(paths: &RuntimePaths) -> Result<PatmatConfig, PatmatError> {
+    let cfg_path = paths.config_path();
+    let cfg_path_str = cfg_path.to_string_lossy().into_owned();
+    let Some(raw) = read_config_file(&cfg_path)? else {
+        return Ok(PatmatConfig::default());
+    };
+    parse_config_toml(&raw).map_err(|e| e.to_patmat_error(Some(&cfg_path_str)))
+}
+
+/// Non-blocking config loader for commands that MUST NEVER fail due to config errors
+/// (`card`, `me`, `who`, `reply`, `dismiss`).
+pub fn load_patmat_config_or_warn(paths: &RuntimePaths) -> (PatmatConfig, Option<String>) {
+    match load_patmat_config(paths) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (PatmatConfig::default(), Some(err.message)),
+    }
+}
+
+/// Evaluate `[card]` completeness policy before admitting a new collaboration action
+/// (`ask`, `tell`, or `spawn`).
+///
+/// - `CardRequirementMode::Warn` (default): never blocks; returns a hint warning when `name` or
+///   `role` is missing.
+/// - `CardRequirementMode::Strict`: fails closed with `ErrorCode::CardIncomplete` (exit 11)
+///   before any host delivery/spawn or SQLite admission.
+/// - `CardRequirementMode::Off`: returns no warnings and does not block.
+///
+/// NEVER invoked by `reply`, `me`, `who`, `find`, `card`, `result`, `doctor`, or `dismiss`.
+pub fn evaluate_collab_card_policy(
+    paths: &RuntimePaths,
+    caller_agent_raw: &Value,
+    action: &str,
+    host: &str,
+) -> Result<(PatmatConfig, Vec<String>), PatmatError> {
+    let cfg = load_patmat_config(paths)?;
+    let card = evaluate_card_completeness(caller_agent_raw);
+    if card.complete {
+        return Ok((cfg, Vec::new()));
+    }
+    match cfg.card.require_on_collaborate {
+        CardRequirementMode::Strict => Err(card_incomplete_error(&card, action, host)),
+        CardRequirementMode::Warn => {
+            let mut warnings = Vec::new();
+            if let Some(hint) = format_missing_card_hint(&card) {
+                warnings.push(hint);
+            }
+            Ok((cfg, warnings))
+        }
+        CardRequirementMode::Off => Ok((cfg, Vec::new())),
+    }
+}
 
 pub fn handle_card(
     state: &DaemonState,
@@ -232,7 +291,7 @@ pub fn handle_card(
 
     // 7. Execute HostAdapter::update_card (NO SQLite transaction held).
     //    `card` MUST NEVER be blocked by config errors or strict card mode (#21 AC3).
-    let (naming_cfg, cfg_warn) = load_naming_card_config_or_warn(&state.paths);
+    let (cfg, cfg_warn) = load_patmat_config_or_warn(&state.paths);
     let home = std::env::var("HOME").ok();
     let agent_cwd = live_agent
         .raw
@@ -250,7 +309,7 @@ pub fn handle_card(
             agent_cwd,
             home.as_deref(),
             &live_agent.kind,
-            naming_cfg.default_full_name,
+            cfg.naming.default_full_name,
         ),
         codex_thread_id: if host_kind == HostKind::Herdr {
             parsed.caller.thread_id.clone()

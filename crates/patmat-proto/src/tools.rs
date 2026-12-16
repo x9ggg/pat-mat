@@ -29,7 +29,7 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools (#6 baseline 7 tools + #12 `doctor` + #9 `get_result` + #21 `me`).
+/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets` = 11 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -212,16 +212,21 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "spawn",
-            "description": "Start another CLI as a sub-agent; assign its task with ask afterwards.",
+            "description": "Start another CLI as a sub-agent (directly via kind or using a named sub-agent preset); assign its task with ask afterwards.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["kind"],
                 "properties": {
                     "kind": {
                         "type": "string",
                         "enum": kinds,
-                        "description": "Coding agent CLI to start."
+                        "description": "Coding agent CLI to start (required unless preset provides a default kind; overrides preset kind when both are given)."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Named sub-agent preset (built-in: review, implement; or user preset from ~/.config/patmat/config.toml)."
                     },
                     "name": {
                         "type": "string",
@@ -245,7 +250,7 @@ pub fn ordinary_mcp_tools() -> Value {
                     "args": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Extra CLI flags (e.g. model choice)."
+                        "description": "Extra CLI flags (e.g. model choice; merged after preset flags and checked against the preset safety baseline)."
                     }
                 }
             }
@@ -279,6 +284,27 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Passive inspection: do not start the daemon or wake host services."
+                    }
+                }
+            }
+        },
+        {
+            "name": "list_presets",
+            "description": "List and validate Main Agent and sub-agent launch presets from ~/.config/patmat/config.toml, showing purpose, permissions, cost hint, expanded args, sources, and allowed/installed/verified status.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["main", "sub", "all"],
+                        "default": "all",
+                        "description": "Filter presets by scope: main, sub, or all."
+                    },
+                    "validate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Validate ~/.config/patmat/config.toml and report duplicate, type, or safety baseline errors."
                     }
                 }
             }
@@ -367,10 +393,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_tools_include_me_doctor_get_result_and_exclude_dsh() {
+    fn ordinary_tools_include_me_list_presets_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 11);
         let me = arr.iter().find(|t| t["name"] == "me").unwrap();
         assert_eq!(me["inputSchema"]["additionalProperties"], false);
         assert_eq!(me["inputSchema"]["properties"], json!({}));
@@ -382,6 +408,16 @@ mod tests {
         );
         assert_eq!(who["inputSchema"]["properties"]["peers"]["type"], "boolean");
         assert_eq!(who["inputSchema"]["properties"]["mine"]["type"], "boolean");
+        let list_presets = arr.iter().find(|t| t["name"] == "list_presets").unwrap();
+        assert_eq!(list_presets["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            list_presets["inputSchema"]["properties"]["scope"]["enum"],
+            json!(["main", "sub", "all"])
+        );
+        assert_eq!(
+            list_presets["inputSchema"]["properties"]["validate"]["type"],
+            "boolean"
+        );
         let doctor = arr.iter().find(|t| t["name"] == "doctor").unwrap();
         assert_eq!(doctor["inputSchema"]["additionalProperties"], false);
         assert_eq!(
@@ -412,6 +448,14 @@ mod tests {
             3600
         );
         let spawn = arr.iter().find(|t| t["name"] == "spawn").unwrap();
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["preset"]["type"],
+            "string"
+        );
+        assert!(
+            spawn["inputSchema"].get("required").is_none(),
+            "spawn kind is optional when preset is provided"
+        );
         let kinds: Vec<&str> = spawn["inputSchema"]["properties"]["kind"]["enum"]
             .as_array()
             .unwrap()

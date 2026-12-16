@@ -26,9 +26,9 @@ use crate::daemon::dsh;
 use crate::daemon::handlers::ask::{
     classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
 };
+use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
-use crate::naming_config::load_naming_card_config_or_warn;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_reply(
@@ -144,7 +144,7 @@ pub fn handle_reply(
             .is_some()
     };
     if !op_already_recorded {
-        let (naming_cfg, _) = load_naming_card_config_or_warn(&state.paths);
+        let (cfg, _) = load_patmat_config_or_warn(&state.paths);
         caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
@@ -154,7 +154,7 @@ pub fn handle_reply(
             &caller_inc,
             &parsed.caller,
             now,
-            naming_cfg.default_full_name,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
     }

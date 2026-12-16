@@ -45,6 +45,7 @@ struct TestSandbox {
     home_dir: PathBuf,
     mock_state: PathBuf,
     state_dir: PathBuf,
+    config_dir: PathBuf,
     socket_path: PathBuf,
 }
 
@@ -61,10 +62,12 @@ impl TestSandbox {
         let home_dir = root.path().join("home");
         let mock_state = root.path().join("mock-state");
         let state_dir = root.path().join("daemon-state");
+        let config_dir = root.path().join("config");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&home_dir).unwrap();
         fs::create_dir_all(&mock_state).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         let socket_path = sock_dir.path().join("d.sock");
@@ -75,6 +78,7 @@ impl TestSandbox {
             home_dir,
             mock_state,
             state_dir,
+            config_dir,
             socket_path,
         }
     }
@@ -110,6 +114,7 @@ impl TestSandbox {
         c.env("MOCK_STATE", &self.mock_state);
         c.env("PATMAT_TEST_MODE", "1");
         c.env("PATMAT_STATE_DIR", &self.state_dir);
+        c.env("PATMAT_CONFIG_DIR", &self.config_dir);
         c.env("PATMAT_SOCKET", &self.socket_path);
         c
     }
@@ -168,13 +173,13 @@ impl TestSandbox {
     }
 
     fn write_config(&self, toml: &str) {
-        let cfg = self.home_dir.join(".config/patmat/config.toml");
+        let cfg = self.config_dir.join("config.toml");
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         fs::write(&cfg, toml).unwrap();
     }
 
     fn remove_config(&self) {
-        let cfg = self.home_dir.join(".config/patmat/config.toml");
+        let cfg = self.config_dir.join("config.toml");
         let _ = fs::remove_file(cfg);
     }
 
@@ -1137,7 +1142,7 @@ fn missing_card_hint_default_and_strict_mode_never_blocks_protected_commands() {
     );
     let urgent_ask_id = incoming_doc["data"]["id"].as_str().unwrap().to_string();
 
-    // 2. Enable strict mode (`[card] strict = true`):
+    // 2. Enable strict mode via `[card] strict = true`, then verify `[card] require_on_collaborate = "strict"` too:
     sb.write_config("[card]\nstrict = true\n");
     let deliv_before = fs::read_to_string(sb.mock_state.join("deliveries"))
         .unwrap_or_default()
@@ -1152,6 +1157,15 @@ fn missing_card_hint_default_and_strict_mode_never_blocks_protected_commands() {
     assert_eq!(sa_doc["error"]["code"], "card_incomplete");
     assert_eq!(sa_doc["error"]["recovery"], "needs_user");
     assert_eq!(sa_doc["error"]["retry_safe"], true);
+
+    // Unified `#23` key `require_on_collaborate = "strict"` enforces the exact same block.
+    sb.write_config("[card]\nrequire_on_collaborate = \"strict\"\n");
+    let strict_req = sb.run_with_stdin(&["ask", "peer", "--json"], &caller_env, "blocked ask 2");
+    assert_eq!(strict_req.status.code(), Some(11));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&strict_req.stdout).unwrap()["error"]["code"],
+        "card_incomplete"
+    );
 
     let strict_tell = sb.run_with_stdin(&["tell", "peer", "--json"], &caller_env, "blocked tell");
     assert_eq!(strict_tell.status.code(), Some(11));

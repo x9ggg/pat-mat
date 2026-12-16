@@ -4,6 +4,7 @@
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
 pub mod address;
+pub mod config;
 pub mod doctor;
 pub mod envelope;
 pub mod error;
@@ -11,14 +12,16 @@ pub mod evidence;
 pub mod host;
 pub mod identity;
 pub mod ids;
-pub mod naming_config;
+pub mod presets;
 pub mod roster;
 pub mod screen;
 pub mod spawn;
 
+pub use config::{
+    CardConfig, CardRequirementMode, DefaultFullNameRule, NamingConfig, PatmatConfig,
+};
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 pub use host::HostCapabilities;
-pub use naming_config::{DefaultFullNameRule, MissingCardPolicy, NamingCardConfig};
 pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.

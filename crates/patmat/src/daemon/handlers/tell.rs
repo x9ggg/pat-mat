@@ -24,9 +24,9 @@ use crate::daemon::dsh;
 use crate::daemon::handlers::ask::{
     classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
 };
+use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
-use crate::naming_config::evaluate_collab_card_policy;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_tell(
@@ -138,7 +138,7 @@ pub fn handle_tell(
             .is_some()
     };
     let card_warnings = if !op_already_recorded {
-        let (naming_cfg, warnings) = evaluate_collab_card_policy(
+        let (cfg, warnings) = evaluate_collab_card_policy(
             &state.paths,
             &caller_agent.raw,
             "tell",
@@ -154,7 +154,7 @@ pub fn handle_tell(
             &caller_inc,
             &parsed.caller,
             now,
-            naming_cfg.default_full_name,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
         warnings

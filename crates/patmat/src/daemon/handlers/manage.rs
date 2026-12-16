@@ -2668,6 +2668,7 @@ mod tests {
         std::fs::create_dir_all(&state_dir).unwrap();
         let paths = crate::paths::RuntimePaths {
             state_dir: state_dir.clone(),
+            config_dir: state_dir.join("config"),
             backups_dir: state_dir.join("backups"),
             log_dir: state_dir.join("logs"),
             credentials_dir: state_dir.join("credentials"),

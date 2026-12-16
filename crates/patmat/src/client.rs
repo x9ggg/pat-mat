@@ -478,11 +478,9 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> Result<(), PatmatError> {
         cmd.env("PATMAT_TEST_MODE", "1");
         cmd.env("PATMAT_STATE_DIR", &paths.state_dir);
         cmd.env("PATMAT_SOCKET", &paths.socket_path);
+        cmd.env("PATMAT_CONFIG_DIR", &paths.config_dir);
         if let Ok(ms) = std::env::var("MOCK_STATE") {
             cmd.env("MOCK_STATE", ms);
-        }
-        if let Ok(cfg_dir) = std::env::var("PATMAT_CONFIG_DIR") {
-            cmd.env("PATMAT_CONFIG_DIR", cfg_dir);
         }
     }
 

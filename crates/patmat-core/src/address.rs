@@ -1,9 +1,9 @@
 //! Target addressing, disambiguation, card name validation, and auto-name derivation (rulings Q13).
 
+use crate::config::DefaultFullNameRule;
 use crate::error::{ErrorCode, PatmatError};
 use crate::identity::{HostKind, recognize_agent_name};
 use crate::ids::{IdKind, is_id};
-use crate::naming_config::DefaultFullNameRule;
 
 /// Allowed Phase 1 desktop management client IDs and their display names (rulings Q22).
 pub const DESKTOP_CLIENTS: &[(&str, &str)] = &[

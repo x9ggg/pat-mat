@@ -21,8 +21,8 @@ use patmat_store::{InstanceRecord, OperationReservation};
 use serde_json::{Value, json};
 
 use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
+use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::state::DaemonState;
-use crate::naming_config::load_naming_card_config_or_warn;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_dismiss(
@@ -196,7 +196,7 @@ pub fn handle_dismiss(
         let caller_lock = state.instance_locks.lock_for(&caller_rec.instance_id);
         let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev_name = caller_agent.name.clone();
-        let (naming_cfg, _) = load_naming_card_config_or_warn(&state.paths);
+        let (cfg, _) = load_patmat_config_or_warn(&state.paths);
         caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
@@ -206,7 +206,7 @@ pub fn handle_dismiss(
             &caller_incarnation,
             &parsed.caller,
             now,
-            naming_cfg.default_full_name,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
         if caller_agent.name != prev_name {

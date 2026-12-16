@@ -20,10 +20,10 @@ stop_sandbox_daemon() {
   if [ -n "${PATMAT_SOCKET:-}" ] && [ -S "$PATMAT_SOCKET" ] && [ -n "${PATMAT_BIN:-}" ] && [ -x "$PATMAT_BIN" ]; then
     # Verify this daemon runs in our isolated test namespace before stopping it (rulings Q28).
     local st=""
-    st=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+    st=$(PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" PATMAT_CONFIG_DIR="${PATMAT_CONFIG_DIR:-}" \
       "$PATMAT_BIN" daemon status --json 2>/dev/null || true)
     if [ -n "$st" ] && jq -e --arg sock "$PATMAT_SOCKET" '.ok == true and .data.test_mode == true and .data.socket == $sock' <<<"$st" >/dev/null 2>&1; then
-      PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" \
+      PATMAT_TEST_MODE=1 PATMAT_STATE_DIR="$PATMAT_STATE_DIR" PATMAT_SOCKET="$PATMAT_SOCKET" PATMAT_CONFIG_DIR="${PATMAT_CONFIG_DIR:-}" \
         "$PATMAT_BIN" daemon stop >/dev/null 2>&1 || true
     fi
   fi
@@ -54,13 +54,14 @@ new_sandbox() {
   MOCK_HOME="$TEST_SANDBOX/home"
   MOCK_STATE="$TEST_SANDBOX/state"
   PATMAT_STATE_DIR="$TEST_SANDBOX/daemon-state"
+  PATMAT_CONFIG_DIR="$TEST_SANDBOX/config"
   TEST_SOCK_DIR=$(mktemp -d /private/tmp/pmtest-XXXXXX)
   chmod 700 "$TEST_SOCK_DIR"
   PATMAT_SOCKET="$TEST_SOCK_DIR/d.sock"
   PATMAT_TEST_MODE=1
-  export PATMAT_TEST_MODE PATMAT_STATE_DIR PATMAT_SOCKET
-  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE" "$PATMAT_STATE_DIR"
-  chmod 700 "$PATMAT_STATE_DIR"
+  export PATMAT_TEST_MODE PATMAT_STATE_DIR PATMAT_SOCKET PATMAT_CONFIG_DIR
+  mkdir -p "$MOCK_BIN" "$MOCK_HOME" "$MOCK_STATE" "$PATMAT_STATE_DIR" "$PATMAT_CONFIG_DIR"
+  chmod 700 "$PATMAT_STATE_DIR" "$PATMAT_CONFIG_DIR"
 }
 
 fail() {

@@ -28,10 +28,12 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat result <id> [--wait SECONDS] [--json]
                                           query an ask's status and reply (or --operation <op_id>)
   patmat tell <target>                    one-way notice; body on stdin
-  patmat spawn <kind> [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]
-                                          start another CLI as a sub-agent: on herdr in a new tab labelled with
+  patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [-- CLI args...]
+                                          start another CLI as a sub-agent (directly or via a named sub-agent preset): on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
   patmat dismiss <full name> [--force]    close a sub-agent you started
+  patmat presets [--scope main|sub|all] [--validate] [--json]
+                                          list and validate Main Agent and sub-agent launch presets (~/.config/patmat/config.toml)
   patmat manage <who|ask|result|pair|connections|revoke>
                                           explicit cross-session management CLI (works in plain terminals and inside Herdr)
   patmat install [--dry-run] [--json]     install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
@@ -202,6 +204,13 @@ cmd_dismiss() {
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" dismiss "$@"
+}
+
+cmd_presets() {
+  # Phase 2 #23: list and validate launch presets via the resident Rust daemon.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" presets "$@"
 }
 
 cmd_manage() {
@@ -851,6 +860,7 @@ main() {
     tell) cmd_tell "$@" ;;
     spawn) cmd_spawn "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
+    presets) cmd_presets "$@" ;;
     manage) cmd_manage "$@" ;;
     mcp) cmd_mcp "$@" ;;
     install) cmd_install "$@" ;;

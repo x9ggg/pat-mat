@@ -8,7 +8,6 @@ mod doctor;
 mod install;
 mod manage;
 mod mcp;
-mod naming_config;
 mod paths;
 mod selftest;
 mod sys;

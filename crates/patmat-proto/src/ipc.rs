@@ -1,8 +1,10 @@
 //! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
+use patmat_core::config::ConfigValidationIssue;
 use patmat_core::envelope::SubjectSource;
 use patmat_core::identity::{CallerClaims, HostKind};
+use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,7 @@ pub enum Method {
     GetResult,
     Spawn,
     Dismiss,
+    Presets,
     Doctor,
     DaemonStatus,
     DaemonStop,
@@ -64,6 +67,7 @@ impl Method {
         Method::GetResult,
         Method::Spawn,
         Method::Dismiss,
+        Method::Presets,
         Method::Doctor,
         Method::DaemonStatus,
         Method::DaemonStop,
@@ -89,6 +93,7 @@ impl Method {
             Method::GetResult => "get_result",
             Method::Spawn => "spawn",
             Method::Dismiss => "dismiss",
+            Method::Presets => "presets",
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
             Method::DaemonStop => "daemon_stop",
@@ -258,6 +263,8 @@ pub mod capability {
     pub const WHO_QUERY_V1: &str = "who.query.v1";
     /// Optional `[naming]` (`project-cli`) and `[card]` missing-card hint/strict policy (#21).
     pub const NAMING_CARD_POLICY: &str = "card.policy.v1";
+    /// Daemon supports `presets` listing/validation and `spawn --preset <name>` (#23).
+    pub const PRESETS_V1: &str = "presets.v1";
     /// Reserved capability for Phase 2 `#27` (`spawn` with initial prompt & `initial_ask_id`).
     /// Not advertised until `#27` lands; clients requiring `spawn --wait` fail closed until then.
     pub const SPAWN_INITIAL_PROMPT: &str = "spawn.initial_prompt.v1";
@@ -272,6 +279,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::ME_READONLY,
     capability::WHO_QUERY_V1,
     capability::NAMING_CARD_POLICY,
+    capability::PRESETS_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -911,11 +919,16 @@ pub struct DaemonStatusResult {
     pub capabilities: Vec<String>,
 }
 
-/// Arguments for the `spawn` RPC method (rulings Q24, Q25).
+/// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnArgs {
+    /// Explicit CLI kind; optional when `preset` supplies a default CLI kind.
+    #[serde(default)]
     pub kind: String,
+    /// Optional named sub-agent preset (`presets.v1`, #23). Omitted when `None` for Phase 1 compat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -956,8 +969,48 @@ pub struct SpawnResult {
     /// Optional initial ask ID when the daemon supports `spawn.initial_prompt.v1` (#27).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_ask_id: Option<String>,
+    /// Preset name applied during spawn, if `--preset` was used (#23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Final expanded CLI arguments passed to the spawned agent binary (#23).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_args: Vec<String>,
+    /// Non-blocking launch warnings (e.g. missing card hint, elevated custom preset, or CLI without native read-only flag).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Parameters for IPC `presets` listing and config validation (Phase 2 #23).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresetsParams {
+    /// Optional caller claims when running inside a host; `None` in an ordinary terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerClaims>,
+    #[serde(default)]
+    pub scope: PresetScopeFilter,
+    #[serde(default)]
+    pub validate: bool,
+}
+
+/// Result returned by the `presets` IPC method (Phase 2 #23).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetsResult {
+    pub config_path: String,
+    pub config_exists: bool,
+    pub valid: bool,
+    pub scope: PresetScopeFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_host: Option<HostKind>,
+    pub presets: Vec<PresetView>,
+    pub clients: Vec<PresetClientStatus>,
+    #[serde(default)]
+    pub issues: Vec<ConfigValidationIssue>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Structured error when `valid == false` (accompanies `issues` while preserving config file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
 }
 
 /// Arguments for the `dismiss` RPC method (rulings Q24).
@@ -1393,7 +1446,30 @@ mod tests {
         };
         assert!(populated.supports(capability::STRUCTURED_ERROR_RECOVERY));
         assert!(populated.supports(capability::HOST_ERROR_PARITY));
+        assert!(populated.supports(capability::PRESETS_V1));
         assert!(!populated.supports(capability::SPAWN_INITIAL_PROMPT));
+
+        // Legacy daemon without `presets.v1` must fail closed on presets / spawn --preset.
+        let presets_err = legacy
+            .require_capability(capability::PRESETS_V1, "spawn --preset")
+            .unwrap_err();
+        assert_eq!(presets_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(presets_err.exit_code, 12);
+
+        // Plain Phase 1 SpawnArgs omits `preset` on the wire so old daemons still accept it.
+        let plain_spawn = SpawnArgs {
+            kind: "codex".into(),
+            ..SpawnArgs::default()
+        };
+        assert!(
+            serde_json::to_value(&plain_spawn)
+                .unwrap()
+                .get("preset")
+                .is_none()
+        );
+
+        // PresetsParams rejects unknown fields.
+        assert!(serde_json::from_str::<PresetsParams>(r#"{"scope":"sub","extra":1}"#).is_err());
         let encoded = serde_json::to_string(&populated).unwrap();
         let roundtrip: HelloResult = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtrip, populated);

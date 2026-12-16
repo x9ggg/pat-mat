@@ -24,9 +24,10 @@ use std::time::{Duration, Instant};
 
 use patmat::desktop::{ConversationKey, profile_for_client};
 use patmat_core::VERSION;
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
+use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
@@ -36,8 +37,8 @@ use patmat_proto::{
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_ask, call_card, call_dismiss, call_get_result, call_reply, call_spawn, call_tell,
-    durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
+    call_ask, call_card, call_dismiss, call_get_result, call_presets, call_reply, call_spawn,
+    call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
     format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
@@ -71,6 +72,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "spawn",
     "dismiss",
     "doctor",
+    "list_presets",
 ];
 
 /// Known Phase 1 management tools matching `patmat_proto::management_mcp_tools()` 1-to-1 (Q23).
@@ -731,15 +733,27 @@ enum ParsedManagementTool {
 
 enum ParsedTool {
     Me,
-    Who { as_json: bool, args: WhoArgs },
+    Who {
+        as_json: bool,
+        args: WhoArgs,
+    },
     Card(CardArgs),
-    Ask { args: AskArgs, wait_seconds: u64 },
+    Ask {
+        args: AskArgs,
+        wait_seconds: u64,
+    },
     Reply(ReplyArgs),
     GetResult(GetResultArgs),
     Tell(TellArgs),
     Spawn(SpawnArgs),
     Dismiss(DismissArgs),
-    Doctor { no_start: bool },
+    Doctor {
+        no_start: bool,
+    },
+    ListPresets {
+        scope: PresetScopeFilter,
+        validate: bool,
+    },
 }
 
 fn extract_codex_thread_id(params: &Map<String, Value>) -> Option<String> {
@@ -1422,7 +1436,8 @@ fn parse_tool_arguments(
             Ok(ParsedTool::Tell(TellArgs { to, body }))
         }
         "spawn" => {
-            const ALLOWED: &[&str] = &["kind", "name", "full_name", "cwd", "role", "args"];
+            const ALLOWED: &[&str] =
+                &["kind", "preset", "name", "full_name", "cwd", "role", "args"];
             for k in map.keys() {
                 if !ALLOWED.contains(&k.as_str()) {
                     return Err(PatmatError::new(
@@ -1432,16 +1447,6 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             }
-            let kind = match map.get("kind").and_then(Value::as_str) {
-                Some(s) if !s.is_empty() => s.to_string(),
-                _ => {
-                    return Err(PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        "spawn requires a non-empty string \"kind\"",
-                    )
-                    .with_stage("mcp"));
-                }
-            };
             let opt_str = |key: &str| -> Result<Option<String>, PatmatError> {
                 match map.get(key) {
                     None | Some(Value::Null) => Ok(None),
@@ -1454,6 +1459,16 @@ fn parse_tool_arguments(
                     .with_stage("mcp")),
                 }
             };
+            let kind_opt = opt_str("kind")?;
+            let preset = opt_str("preset")?;
+            if kind_opt.is_none() && preset.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn requires a non-empty string \"kind\" or \"preset\"",
+                )
+                .with_stage("mcp"));
+            }
+            let kind = kind_opt.unwrap_or_default();
             let name = opt_str("name")?;
             let full_name = opt_str("full_name")?;
             let cwd = opt_str("cwd")?;
@@ -1484,6 +1499,7 @@ fn parse_tool_arguments(
             };
             Ok(ParsedTool::Spawn(SpawnArgs {
                 kind,
+                preset,
                 name,
                 full_name,
                 cwd,
@@ -1550,6 +1566,55 @@ fn parse_tool_arguments(
                 }
             }
             Ok(ParsedTool::Doctor { no_start })
+        }
+        "list_presets" => {
+            let mut scope = PresetScopeFilter::All;
+            let mut validate = false;
+            for (k, v) in map {
+                match k.as_str() {
+                    "scope" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let Some(parsed) = PresetScopeFilter::parse(&s) else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!(
+                                        "list_presets: invalid scope '{s}' (expected main, sub, or all)"
+                                    ),
+                                )
+                                .with_stage("mcp"));
+                            };
+                            scope = parsed;
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "list_presets: scope must be a string (main, sub, or all)",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "validate" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => validate = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "list_presets: validate must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("list_presets: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            Ok(ParsedTool::ListPresets { scope, validate })
         }
         _ => Err(PatmatError::new(
             ErrorCode::InvalidArgument,
@@ -1886,6 +1951,43 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 operation_id: None,
             }
         }
+        ParsedTool::ListPresets { scope, validate } => {
+            match call_presets(ClientKind::Mcp, call.thread_override, scope, validate) {
+                Ok(res) => {
+                    let text = render_presets_text(
+                        &res.config_path,
+                        res.config_exists,
+                        res.valid,
+                        res.scope,
+                        res.active_host,
+                        &res.presets,
+                        &res.clients,
+                        &res.issues,
+                        validate,
+                    );
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    if res.valid {
+                        ToolOutcome::ok(text, data, res.warnings)
+                    } else {
+                        let err = res
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| {
+                                PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("Invalid config {}", res.config_path),
+                                )
+                                .with_stage("config")
+                                .with_recovery(ErrorRecovery::NeedsUser)
+                                .with_retry_safe(false)
+                            })
+                            .normalized();
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
     }
 }
 
@@ -2030,5 +2132,36 @@ mod tests {
             }
             _ => panic!("expected ParsedTool::Card"),
         }
+    }
+
+    #[test]
+    fn list_presets_and_spawn_preset_argument_validation() {
+        // Default `list_presets` succeeds with scope=all, validate=false
+        let Ok(ParsedTool::ListPresets { scope, validate }) =
+            parse_tool_arguments("list_presets", Map::new())
+        else {
+            panic!("expected ParsedTool::ListPresets");
+        };
+        assert_eq!(scope, PresetScopeFilter::All);
+        assert!(!validate);
+
+        // Invalid scope & unknown arg rejected
+        let mut bad_scope = Map::new();
+        bad_scope.insert("scope".into(), json!("invalid"));
+        assert!(parse_tool_arguments("list_presets", bad_scope).is_err());
+
+        let mut bad_key = Map::new();
+        bad_key.insert("unknown".into(), json!(true));
+        assert!(parse_tool_arguments("list_presets", bad_key).is_err());
+
+        // `spawn` accepts `preset` without `kind`, and rejects neither `kind` nor `preset`
+        assert!(parse_tool_arguments("spawn", Map::new()).is_err());
+        let mut preset_only = Map::new();
+        preset_only.insert("preset".into(), json!("review"));
+        let Ok(ParsedTool::Spawn(spawn_args)) = parse_tool_arguments("spawn", preset_only) else {
+            panic!("expected ParsedTool::Spawn");
+        };
+        assert_eq!(spawn_args.kind, "");
+        assert_eq!(spawn_args.preset.as_deref(), Some("review"));
     }
 }

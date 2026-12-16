@@ -6,8 +6,8 @@
 //! - ZERO host mutations (never updates cards, renames panes, or projects Codex `sid`).
 //! - NEVER blocked by `[card]` strict mode or config errors.
 
+use patmat_core::config::CardRequirementMode;
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::naming_config::MissingCardPolicy;
 use patmat_core::roster::{evaluate_card_completeness, format_missing_card_hint};
 use patmat_proto::{
     ClientKind, MeArgs, MeCardInfo, MeChildSummary, MeParentInfo, MeResult, OrdinaryParams,
@@ -16,8 +16,8 @@ use patmat_proto::{
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::state::DaemonState;
-use crate::naming_config::load_naming_card_config_or_warn;
 use crate::sys::{PeerCreds, now_utc_ms};
 
 pub fn handle_me(
@@ -217,12 +217,12 @@ pub fn handle_me(
     };
 
     // Never block `me` even in strict card mode or on malformed config.
-    let (cfg, cfg_warn) = load_naming_card_config_or_warn(&state.paths);
+    let (cfg, cfg_warn) = load_patmat_config_or_warn(&state.paths);
     let mut warnings = Vec::new();
     if let Some(w) = cfg_warn {
         warnings.push(w);
     }
-    if cfg.missing_card_policy != MissingCardPolicy::Off {
+    if cfg.card.require_on_collaborate != CardRequirementMode::Off {
         if let Some(hint) = format_missing_card_hint(&card_eval) {
             warnings.push(hint);
         }
@@ -293,6 +293,7 @@ mod tests {
             backups_dir: state_dir.join("backups"),
             credentials_dir: state_dir.join("credentials"),
             socket_path: runtime_dir.join("d.sock"),
+            config_dir: state_dir.join("config"),
             state_dir,
             runtime_dir,
             test_mode: true,

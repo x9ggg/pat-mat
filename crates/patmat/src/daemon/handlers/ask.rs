@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use patmat_core::address::{
     RosterCandidate, TargetQuery, auto_name_candidates_with_rule, parse_target, resolve_target,
 };
+use patmat_core::config::DefaultFullNameRule;
 use patmat_core::envelope::{
     derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
 };
@@ -17,7 +18,6 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, ExecutionState};
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
-use patmat_core::naming_config::DefaultFullNameRule;
 use patmat_host::{
     CardPatch, Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
 };
@@ -29,9 +29,9 @@ use patmat_store::{AskAdmission, InstanceRecord, NewAskParams, OperationReservat
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
-use crate::naming_config::evaluate_collab_card_policy;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 /// Extract the verified native `herdr:codex` session UUID when present on a raw `herdr` agent JSON.
@@ -396,7 +396,7 @@ pub fn handle_ask(
             .is_some()
     };
     let card_warnings = if !op_already_recorded {
-        let (naming_cfg, warnings) =
+        let (cfg, warnings) =
             evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "ask", host_kind.as_str())
                 .map_err(|e| RpcError::application(&e))?;
         caller_agent = project_codex_caller_identity_with_rule(
@@ -408,7 +408,7 @@ pub fn handle_ask(
             &caller_inc,
             &parsed.caller,
             now,
-            naming_cfg.default_full_name,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
         warnings
