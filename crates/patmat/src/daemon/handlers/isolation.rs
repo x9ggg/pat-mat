@@ -77,6 +77,16 @@ pub fn ensure_can_ask(
             .with_host(host.as_str())
             .with_target(target_label));
         }
+    } else if store.has_unreleased_subagent_reservation_for_instance(target_instance_id)? {
+        return Err(PatmatError::new(
+            ErrorCode::NotAuthorized,
+            format!(
+                "target {target_label} is an unbound sub-agent reservation (single-layer isolation); inspect with `patmat who --orphans` and resolve before dispatching ask requests."
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host.as_str())
+        .with_target(target_label));
     }
     Ok(())
 }
@@ -122,6 +132,16 @@ pub fn ensure_can_tell(
             .with_host(host.as_str())
             .with_target(target_label));
         }
+    } else if store.has_unreleased_subagent_reservation_for_instance(target_instance_id)? {
+        return Err(PatmatError::new(
+            ErrorCode::NotAuthorized,
+            format!(
+                "target {target_label} is an unbound sub-agent reservation (single-layer isolation); inspect with `patmat who --orphans` and resolve before sending tell notices."
+            ),
+        )
+        .with_stage("auth")
+        .with_host(host.as_str())
+        .with_target(target_label));
     }
     Ok(())
 }
@@ -134,7 +154,9 @@ pub fn ensure_manage_can_ask_agent(
     target_label: &str,
     host: HostKind,
 ) -> Result<(), PatmatError> {
-    if store.get_spawn_relation_any(target_instance_id)?.is_some() {
+    if store.get_spawn_relation_any(target_instance_id)?.is_some()
+        || store.has_unreleased_subagent_reservation_for_instance(target_instance_id)?
+    {
         return Err(PatmatError::new(
             ErrorCode::NotAuthorized,
             format!(

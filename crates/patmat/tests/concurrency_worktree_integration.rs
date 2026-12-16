@@ -1951,6 +1951,89 @@ fn verifier_r1_all_six_findings_e2e() {
     let srj: Value = serde_json::from_slice(&self_rel.stdout).unwrap();
     assert_eq!(srj["error"]["code"], "not_authorized");
 
+    // Inbound ADR 0006 isolation (R2): peer `bob` (`w1:p2`) MUST NOT `ask` or `tell` unbound
+    // `persist_failed` child `w1:p88`, and `manage ask` MUST NOT bypass parent to message `w1:p88`.
+    let run_stdin = |pane: Option<&str>, args: &[&str], body: &str| -> Output {
+        let mut c = sb.cmd(args);
+        if let Some(p) = pane {
+            c.env("HERDR_ENV", "1").env("HERDR_PANE_ID", p);
+        }
+        let mut child = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let peer_ask = run_stdin(
+        Some("w1:p2"),
+        &["ask", "w1:p88", "--json"],
+        "peer ask probe",
+    );
+    assert_eq!(
+        peer_ask.status.code(),
+        Some(9),
+        "peer `ask` to unbound persist_failed child MUST fail exit 9: stdout={} stderr={}",
+        String::from_utf8_lossy(&peer_ask.stdout),
+        String::from_utf8_lossy(&peer_ask.stderr)
+    );
+    let paj: Value = serde_json::from_slice(&peer_ask.stdout).unwrap();
+    assert_eq!(paj["error"]["code"], "not_authorized");
+
+    let peer_tell = run_stdin(
+        Some("w1:p2"),
+        &["tell", "w1:p88", "--json"],
+        "peer tell probe",
+    );
+    assert_eq!(
+        peer_tell.status.code(),
+        Some(9),
+        "peer `tell` to unbound persist_failed child MUST fail exit 9: stdout={} stderr={}",
+        String::from_utf8_lossy(&peer_tell.stdout),
+        String::from_utf8_lossy(&peer_tell.stderr)
+    );
+    let ptj: Value = serde_json::from_slice(&peer_tell.stdout).unwrap();
+    assert_eq!(ptj["error"]["code"], "not_authorized");
+
+    fs::write(
+        sb.state_dir.join("test_auth_policy.json"),
+        r#"{"mode":"approve"}"#,
+    )
+    .unwrap();
+    let mgr_ask = run_stdin(
+        None,
+        &["manage", "ask", "w1:p88", "--json"],
+        "manage ask probe",
+    );
+    assert_eq!(
+        mgr_ask.status.code(),
+        Some(9),
+        "`manage ask` to unbound persist_failed child MUST fail exit 9: stdout={} stderr={}",
+        String::from_utf8_lossy(&mgr_ask.stdout),
+        String::from_utf8_lossy(&mgr_ask.stderr)
+    );
+    let maj: Value = serde_json::from_slice(&mgr_ask.stdout).unwrap();
+    assert_eq!(maj["error"]["code"], "not_authorized");
+    assert!(
+        maj["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sub-agent"),
+        "manage ask must fail on ADR 0006 sub-agent isolation: {maj}"
+    );
+    let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log.contains("agent tell w1:p88") && !herdr_log.contains("send-keys w1:p88"),
+        "blocked inbound ask/tell/manage must NEVER deliver to w1:p88: {herdr_log}"
+    );
+
     // Parent manually releases `pf_res_id` with `--force` (pane is live -> 0 host closes).
     let closes_before_pf = sb.count_lines("close.log");
     let parent_rel = sb.run_as(
