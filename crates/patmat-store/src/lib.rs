@@ -599,6 +599,11 @@ impl Store {
         })?;
         if self.schema_version >= 2 {
             // Phase 2 #24: recover interrupted after_start actions without ever resending.
+            // - `sending -> unknown` for ALL modes (crash mid-dispatch must never re-send).
+            // - `pending -> failed` ONLY for `post_start_once` (which runs during `spawn`) or
+            //   already-ended child instances. Live children legitimately keep `first_prompt_prefix`
+            //   in `pending` across normal daemon restart/upgrade until their first `ask` atomically
+            //   consumes it once.
             tx.execute(
                 "UPDATE after_start_states
                  SET state = 'unknown', error_code = COALESCE(error_code, 'interrupted_during_after_start'), updated_at = ?1
@@ -614,7 +619,11 @@ impl Store {
             tx.execute(
                 "UPDATE after_start_states
                  SET state = 'failed', error_code = COALESCE(error_code, 'interrupted_before_after_start'), updated_at = ?1
-                 WHERE state = 'pending'",
+                 WHERE state = 'pending'
+                   AND (
+                       mode = 'post_start_once'
+                       OR child_instance_id IN (SELECT instance_id FROM instances WHERE ended_at IS NOT NULL)
+                   )",
                 params![now_ms],
             )
             .map_err(|e| {
@@ -8541,7 +8550,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let t0 = 1_700_000_000_000i64;
-        let (sess_id, parent_id, child1_id, child2_id, res_op_id) = {
+        let (sess_id, parent_id, child1_id, child2_id, child3_id, child4_id, res_op_id) = {
             let mut store = Store::open(dir.path(), t0).unwrap();
             let sess = store
                 .upsert_workspace_session(HostKind::Herdr, "s", "/tmp/s.sock", "g1", t0, || {
@@ -8624,7 +8633,7 @@ mod tests {
                     .unwrap()
             );
 
-            // Child 2: confirmed post_start_once + in-flight spawn_reservation + long_term_card.
+            // Child 2: confirmed post_start_once + sending first_prompt_prefix (interrupted mid-ask!).
             let op2 = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             store
                 .reserve_operation(op2, &parent.instance_id, "spawn", b"c2", t0)
@@ -8643,10 +8652,16 @@ mod tests {
                     Some("c2"),
                     op2,
                     None,
-                    &[NewAfterStartSeed {
-                        mode: AfterStartMode::PostStartOnce,
-                        payload: "init".into(),
-                    }],
+                    &[
+                        NewAfterStartSeed {
+                            mode: AfterStartMode::PostStartOnce,
+                            payload: "init".into(),
+                        },
+                        NewAfterStartSeed {
+                            mode: AfterStartMode::FirstPromptPrefix,
+                            payload: "mid-ask-prefix".into(),
+                        },
+                    ],
                     t0,
                     || [24u8; 16],
                     |_| r#"{"ok":true}"#.into(),
@@ -8672,6 +8687,80 @@ mod tests {
                     )
                     .unwrap()
             );
+            assert!(
+                store
+                    .claim_after_start_sending(
+                        &c2.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        t0 + 3
+                    )
+                    .unwrap()
+            );
+
+            // Child 3 (live): pending post_start_once -> MUST recover to failed!
+            let op3 = "op_33333333333333333333333333333333";
+            store
+                .reserve_operation(op3, &parent.instance_id, "spawn", b"c3", t0)
+                .unwrap();
+            let (c3, _) = store
+                .commit_spawn_child_with_after_start(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p4",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:tc3:uc3".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("c3"),
+                    op3,
+                    None,
+                    &[NewAfterStartSeed {
+                        mode: AfterStartMode::PostStartOnce,
+                        payload: "never-dispatched".into(),
+                    }],
+                    t0,
+                    || [26u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+
+            // Child 4 (ended): pending first_prompt_prefix -> MUST recover to failed!
+            let op4 = "op_44444444444444444444444444444444";
+            store
+                .reserve_operation(op4, &parent.instance_id, "spawn", b"c4", t0)
+                .unwrap();
+            let (c4, _) = store
+                .commit_spawn_child_with_after_start(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p5",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:tc4:uc4".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("c4"),
+                    op4,
+                    None,
+                    &[NewAfterStartSeed {
+                        mode: AfterStartMode::FirstPromptPrefix,
+                        payload: "ended-child-prefix".into(),
+                    }],
+                    t0,
+                    || [27u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                    params![t0 + 5, c4.instance_id],
+                )
+                .unwrap();
 
             let op_res = "op_cccccccccccccccccccccccccccccccc";
             store
@@ -8707,12 +8796,18 @@ mod tests {
                 parent.instance_id,
                 c1.instance_id,
                 c2.instance_id,
+                c3.instance_id,
+                c4.instance_id,
                 op_res.to_string(),
             )
         };
 
-        // Reopen -> startup recovery MUST turn sending->unknown, pending->failed, creating->orphan,
-        // while keeping confirmed untouched!
+        // Reopen -> startup recovery MUST:
+        // - turn sending->unknown for BOTH post_start_once & first_prompt_prefix;
+        // - turn pending->failed for post_start_once (live c3) and ended-child first_prompt_prefix (c4);
+        // - PRESERVE live child's unused pending first_prompt_prefix (c1) so normal daemon restarts
+        //   never drop role context / first-prompt prefixes before the first ask;
+        // - keep confirmed (c2 post_start_once) untouched and mark creating reservation orphan!
         let mut store = Store::open(dir.path(), t0 + 1_000).unwrap();
         let c1_post = store
             .get_after_start_state(&child1_id, AfterStartMode::PostStartOnce)
@@ -8728,17 +8823,44 @@ mod tests {
             .get_after_start_state(&child1_id, AfterStartMode::FirstPromptPrefix)
             .unwrap()
             .unwrap();
-        assert_eq!(c1_pref.state, AfterStartState::Failed);
         assert_eq!(
-            c1_pref.error_code.as_deref(),
-            Some("interrupted_before_after_start")
+            c1_pref.state,
+            AfterStartState::Pending,
+            "live child's unused first_prompt_prefix must survive normal daemon restart"
         );
         assert!(
             store
                 .get_pending_first_prompt_prefix(&child1_id)
                 .unwrap()
-                .is_none(),
-            "recovered pending prefix must not re-fire on next ask"
+                .is_some(),
+            "live child's pending first_prompt_prefix must remain available for first ask"
+        );
+        // Once consumed by first ask, it MUST NEVER re-fire!
+        assert!(
+            store
+                .claim_after_start_sending(
+                    &child1_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    t0 + 1_010
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_after_start_state(
+                    &child1_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    AfterStartState::Confirmed,
+                    None,
+                    t0 + 1_020,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child1_id)
+                .unwrap()
+                .is_none()
         );
 
         let c2_post = store
@@ -8746,6 +8868,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c2_post.state, AfterStartState::Confirmed);
+        let c2_pref = store
+            .get_after_start_state(&child2_id, AfterStartMode::FirstPromptPrefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c2_pref.state,
+            AfterStartState::Unknown,
+            "in-flight first_prompt_prefix (sending) must become unknown and never re-send"
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child2_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let c3_post = store
+            .get_after_start_state(&child3_id, AfterStartMode::PostStartOnce)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c3_post.state, AfterStartState::Failed);
+        assert_eq!(
+            c3_post.error_code.as_deref(),
+            Some("interrupted_before_after_start")
+        );
+
+        let c4_pref = store
+            .get_after_start_state(&child4_id, AfterStartMode::FirstPromptPrefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c4_pref.state, AfterStartState::Failed);
+        assert_eq!(
+            c4_pref.error_code.as_deref(),
+            Some("interrupted_before_after_start")
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child4_id)
+                .unwrap()
+                .is_none()
+        );
 
         let res_state: String = store
             .connection()
@@ -8809,8 +8972,8 @@ mod tests {
         store
             .connection()
             .execute(
-                "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id = ?2",
-                params![t0 + 1_300, child1_id],
+                "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id IN (?2, ?3)",
+                params![t0 + 1_300, child1_id, child4_id],
             )
             .unwrap();
         store
@@ -8825,10 +8988,10 @@ mod tests {
         let report = store.run_cleanup(far_future).unwrap();
         assert_eq!(report.expired_managed_turns, 1);
         assert_eq!(report.expired_asks, 1);
-        assert_eq!(report.expired_after_start_states, 2);
+        assert_eq!(report.expired_after_start_states, 3);
         assert_eq!(report.expired_card_projections, 1);
         assert_eq!(report.expired_spawn_reservations, 1);
-        assert_eq!(report.expired_instances, 1);
+        assert_eq!(report.expired_instances, 2);
 
         let fk_violations: usize = store
             .connection()

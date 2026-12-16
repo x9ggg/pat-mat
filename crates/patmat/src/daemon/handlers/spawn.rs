@@ -16,9 +16,9 @@ use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id};
 use patmat_core::presets::resolve_spawn_with_preset;
 use patmat_core::readiness::{
-    StartupIdentityStage, UserInstructionProbe, build_subagent_context_text,
+    StartupIdentityStage, StartupObservation, UserInstructionProbe, build_subagent_context_text,
     codex_config_defines_developer_instructions, combine_first_prompt_prefixes,
-    plan_context_injection, validate_after_start_payload,
+    evaluate_startup_readiness, plan_context_injection, validate_after_start_payload,
 };
 use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_core::spawn::{
@@ -112,7 +112,7 @@ pub fn handle_spawn(
         role,
         requested_cwd,
         spawn_spec_args,
-        effective_args,
+        mut effective_args,
         preset_after_start,
         mut preset_warnings,
     ) = if let Some(preset_name) = preset_name_opt {
@@ -466,6 +466,9 @@ pub fn handle_spawn(
         user_probe,
         &subagent_context,
     );
+    // Merge actual native context-injection flags into `SpawnResult.effective_args` so it matches
+    // the exact final CLI arguments passed to the spawned agent binary (#24 MUST-FIX #6).
+    effective_args.extend(context_plan.cli_args.iter().cloned());
 
     let preset_post_start: Option<String> = match preset_after_start.as_ref() {
         Some(cfg) if cfg.mode == AfterStartMode::PostStartOnce => Some(
@@ -879,13 +882,15 @@ pub fn handle_spawn(
                     }
 
                     // Q14 Stage 3b: if `post_start_once` ran on a clean pre-turn-1 `herdr` `codex`
-                    // child, poll for its verified `herdr:codex` `agent_session` and upgrade in place!
+                    // child, poll for its verified `herdr:codex` `agent_session`, upgrade in place,
+                    // and re-evaluate real readiness via `read_screen` + brief idle confirmation +
+                    // `evaluate_startup_readiness` (NEVER blindly mark `Ready`!).
                     if host_kind == HostKind::Herdr
                         && canonical_kind == "codex"
                         && identity_stage == StartupIdentityStage::CreatedIdentityPending
                         && as_state != AfterStartState::Failed
                     {
-                        if let Ok(Some(upgraded)) = adapter
+                        if let Ok(Some(mut upgraded)) = adapter
                             .await_herdr_codex_first_session(&child_addr, &child_incarnation.value)
                         {
                             if let Some(ref new_inc) = upgraded.incarnation {
@@ -903,19 +908,98 @@ pub fn handle_spawn(
                                     random_16,
                                 );
                             }
-                            if upgraded.status == "blocked" {
-                                readiness = SpawnReadiness::Blocked;
-                                identity_stage = StartupIdentityStage::IdentityVerifiedNotReady;
-                            } else if upgraded.status == "working" {
-                                readiness = SpawnReadiness::Working;
-                                identity_stage = StartupIdentityStage::IdentityVerifiedNotReady;
-                                result.background_working = Some(true);
-                            } else {
-                                readiness = SpawnReadiness::Ready;
-                                identity_stage = StartupIdentityStage::IdentityVerifiedInputSafe;
+
+                            let mut screen_assessment = adapter
+                                .read_screen(&child_addr, 40)
+                                .ok()
+                                .map(|snap| snap.assess_for_host());
+                            let mut brief_idle_confirmed = false;
+                            let upgraded_idle =
+                                upgraded.status == "idle" || upgraded.status == "done";
+                            if upgraded_idle
+                                && screen_assessment.is_some_and(|s| s.safe_to_submit())
+                            {
+                                let seq1 =
+                                    upgraded.raw.get("state_change_seq").and_then(Value::as_i64);
+                                let tid1 = upgraded
+                                    .raw
+                                    .get("terminal_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                let brief_delay = if state.paths.test_mode {
+                                    Duration::from_millis(20)
+                                } else {
+                                    Duration::from_millis(250)
+                                };
+                                std::thread::sleep(brief_delay);
+                                match adapter.inspect(&child_addr, now_utc_ms()) {
+                                    Ok(agent2) => {
+                                        let assess2 = adapter
+                                            .read_screen(&child_addr, 40)
+                                            .ok()
+                                            .map(|snap| snap.assess_for_host());
+                                        let seq2 = agent2
+                                            .raw
+                                            .get("state_change_seq")
+                                            .and_then(Value::as_i64);
+                                        let tid2 = agent2
+                                            .raw
+                                            .get("terminal_id")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string);
+                                        let same_inc = agent2.incarnation == upgraded.incarnation;
+                                        let status2_idle =
+                                            agent2.status == "idle" || agent2.status == "done";
+                                        let stable = same_inc
+                                            && agent2.listed
+                                            && agent2.identity_verified
+                                            && status2_idle
+                                            && seq2 == seq1
+                                            && tid2 == tid1
+                                            && assess2.is_some_and(|s| s.safe_to_submit());
+                                        upgraded = agent2;
+                                        screen_assessment = assess2;
+                                        brief_idle_confirmed = stable;
+                                    }
+                                    Err(e) if e.code == ErrorCode::TargetNotFound => {
+                                        upgraded.listed = false;
+                                        upgraded.identity_verified = false;
+                                        upgraded.status = "unknown".to_string();
+                                        screen_assessment = None;
+                                        brief_idle_confirmed = false;
+                                    }
+                                    Err(_) => {
+                                        brief_idle_confirmed = false;
+                                    }
+                                }
                             }
+
+                            let upgraded_verified = upgraded.listed
+                                && upgraded.identity_verified
+                                && upgraded.incarnation.is_some();
+                            let decision = evaluate_startup_readiness(&StartupObservation {
+                                identity_verified: upgraded_verified,
+                                clean_pre_turn1_pending: !upgraded_verified
+                                    && herdr_codex_spawn_terminal_incarnation(&upgraded).is_some(),
+                                host_reported: true,
+                                host_status: upgraded.status.clone(),
+                                host_launch_blocked: false,
+                                screen: screen_assessment,
+                                brief_idle_confirmed,
+                                update_dialog_skipped: evidence.update_dialog_skipped,
+                            });
+                            readiness =
+                                map_spawn_readiness(HostSpawnReadiness::from(decision.readiness));
+                            identity_stage = decision.identity_stage;
                             result.readiness = readiness;
                             result.identity_stage = Some(identity_stage);
+                            result.input_state = Some(decision.input_state);
+                            result.blocking_prompt = decision.blocking_prompt;
+                            result.background_working = if decision.background_working {
+                                Some(true)
+                            } else {
+                                None
+                            };
                             result.message = format_spawn_message(
                                 host_kind,
                                 readiness,

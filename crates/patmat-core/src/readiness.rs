@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::{toml_contains_any_key, toml_key_path_has_any_segment};
 use crate::doctor::{
     BaselineEvidence, compare_versions, lookup_tested_version_baseline, parse_version,
 };
@@ -14,7 +15,7 @@ use crate::envelope::{
     MAX_BODY_BYTES, MAX_RENDERED_MESSAGE_BYTES, normalize_body, sanitize_single_line,
 };
 use crate::error::{ErrorCode, PatmatError};
-use crate::identity::{is_shell_name, recognize_agent_name};
+use crate::identity::{is_shell_name, normalize_process_name, recognize_agent_name};
 use crate::screen::{
     InputState, ScreenAssessment, ScreenPromptKind, assess_screen, strip_ansi_to_plain_lines,
 };
@@ -139,179 +140,20 @@ impl UserInstructionProbe {
     }
 }
 
-/// Inspect raw `~/.codex/config.toml` text to determine whether the user already configures
-/// `developer_instructions` or `developer_instructions_file` (top-level or in any profile).
+const CODEX_DEV_INSTR_KEYS: &[&str] = &["developer_instructions", "developer_instructions_file"];
+
+/// Inspect raw `~/.codex/config.toml` text using the workspace strict TOML 1.0 parser to
+/// determine whether the user already configures `developer_instructions` or
+/// `developer_instructions_file` (top-level, in any profile, inline table, quoted dotted key, or
+/// nested array table).
 ///
 /// Returns:
-/// - `Some(true)` when any `developer_instructions` / `developer_instructions_file` assignment is
+/// - `Some(true)` when any `developer_instructions` / `developer_instructions_file` key is
 ///   present (must NOT overwrite with `-c developer_instructions=...`).
 /// - `Some(false)` when parsed cleanly with no such key.
-/// - `None` on malformed/unclosed quotes or ambiguous syntax (fail closed -> degrade safely).
+/// - `None` on malformed/unsupported syntax (fail closed -> degrade safely).
 pub fn codex_config_defines_developer_instructions(raw_toml: &str) -> Option<bool> {
-    let mut in_multiline_basic = false;
-    let mut in_multiline_literal = false;
-    let mut bracket_depth: i32 = 0;
-    let mut brace_depth: i32 = 0;
-
-    for raw_line in raw_toml.lines() {
-        let mut line = raw_line;
-        if in_multiline_basic {
-            if let Some(end) = line.find("\"\"\"") {
-                in_multiline_basic = false;
-                line = &line[(end + 3)..];
-            } else {
-                continue;
-            }
-        }
-        if in_multiline_literal {
-            if let Some(end) = line.find("'''") {
-                in_multiline_literal = false;
-                line = &line[(end + 3)..];
-            } else {
-                continue;
-            }
-        }
-        let cleaned = strip_toml_comment_and_update_delims(
-            line,
-            &mut in_multiline_basic,
-            &mut in_multiline_literal,
-            &mut bracket_depth,
-            &mut brace_depth,
-        )?;
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Only inspect key=value assignments at top level of a table (not inside multiline arrays).
-        if bracket_depth == 0 && brace_depth == 0 && !trimmed.starts_with('[') {
-            // If we just closed a multiline array/brace on this line (e.g. `]` or `}`), skip it.
-            if trimmed.starts_with(']') || trimmed.starts_with('}') || trimmed.starts_with(',') {
-                continue;
-            }
-            if let Some((lhs, _rhs)) = trimmed.split_once('=') {
-                let key = lhs.trim().trim_matches('"').trim_matches('\'');
-                let last_seg = key.rsplit('.').next().unwrap_or(key).trim();
-                if last_seg == "developer_instructions" || last_seg == "developer_instructions_file"
-                {
-                    return Some(true);
-                }
-            } else {
-                return None;
-            }
-        } else if let Some((lhs, _rhs)) = trimmed.split_once('=') {
-            // Line started a multiline array/inline-table assignment (`key = [` or `key = {`).
-            let key = lhs.trim().trim_matches('"').trim_matches('\'');
-            let last_seg = key.rsplit('.').next().unwrap_or(key).trim();
-            if last_seg == "developer_instructions" || last_seg == "developer_instructions_file" {
-                return Some(true);
-            }
-        }
-    }
-    if in_multiline_basic || in_multiline_literal || bracket_depth != 0 || brace_depth != 0 {
-        return None;
-    }
-    Some(false)
-}
-
-fn strip_toml_comment_and_update_delims<'a>(
-    line: &'a str,
-    in_multiline_basic: &mut bool,
-    in_multiline_literal: &mut bool,
-    bracket_depth: &mut i32,
-    brace_depth: &mut i32,
-) -> Option<&'a str> {
-    let bytes = line.as_bytes();
-    let mut in_basic = false;
-    let mut in_literal = false;
-    let mut escaped = false;
-    let mut i = 0;
-    let mut comment_at = bytes.len();
-    let is_table_header =
-        *bracket_depth == 0 && *brace_depth == 0 && line.trim_start().starts_with('[');
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if *in_multiline_basic {
-            if bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                *in_multiline_basic = false;
-                i += 3;
-            } else if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if *in_multiline_literal {
-            if bytes.get(i..i + 3) == Some(b"'''") {
-                *in_multiline_literal = false;
-                i += 3;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_basic {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_basic = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_literal {
-            if b == b'\'' {
-                in_literal = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            comment_at = i;
-            break;
-        }
-        if b == b'"' {
-            if bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                *in_multiline_basic = true;
-                i += 3;
-                continue;
-            }
-            in_basic = true;
-        } else if b == b'\'' {
-            if bytes.get(i..i + 3) == Some(b"'''") {
-                *in_multiline_literal = true;
-                i += 3;
-                continue;
-            }
-            in_literal = true;
-        } else if !is_table_header {
-            match b {
-                b'[' => *bracket_depth += 1,
-                b']' => {
-                    *bracket_depth -= 1;
-                    if *bracket_depth < 0 {
-                        return None;
-                    }
-                }
-                b'{' => *brace_depth += 1,
-                b'}' => {
-                    *brace_depth -= 1;
-                    if *brace_depth < 0 {
-                        return None;
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    if in_basic || in_literal {
-        return None;
-    }
-    Some(&line[..comment_at])
+    toml_contains_any_key(raw_toml, CODEX_DEV_INSTR_KEYS)
 }
 
 /// Format a concise, deterministic, single-line sub-agent collaboration context string.
@@ -476,41 +318,63 @@ fn has_claude_system_prompt_flag(args: &[String]) -> bool {
 
 fn has_codex_developer_instructions_arg(args: &[String]) -> bool {
     let is_dev_instr = |val: &str| {
-        let trimmed = val.trim().to_ascii_lowercase();
-        trimmed.starts_with("developer_instructions=")
-            || trimmed.starts_with("developer_instructions =")
-            || trimmed.starts_with("developer_instructions_file=")
-            || trimmed.starts_with("developer_instructions_file =")
-            || trimmed.contains(".developer_instructions=")
-            || trimmed.contains(".developer_instructions =")
+        let Some((lhs, _rhs)) = val.split_once('=') else {
+            return false;
+        };
+        toml_key_path_has_any_segment(lhs, CODEX_DEV_INSTR_KEYS)
+            .unwrap_or_else(|| lhs.to_ascii_lowercase().contains("developer_instructions"))
     };
-    for (idx, a) in args.iter().enumerate() {
-        let lower = a.to_ascii_lowercase();
-        if (lower == "-c" || lower == "--config")
-            && args.get(idx + 1).is_some_and(|v| is_dev_instr(v))
-        {
-            return true;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
         }
-        if let Some(v) = lower
-            .strip_prefix("-c=")
-            .or_else(|| lower.strip_prefix("--config="))
-        {
+        let lower = a.to_ascii_lowercase();
+        if a == "-c" || lower == "--config" {
+            if args.get(i + 1).is_some_and(|v| is_dev_instr(v)) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("-c=").or_else(|| {
+            if lower.starts_with("--config=") {
+                Some(&a["--config=".len()..])
+            } else {
+                None
+            }
+        }) {
             if is_dev_instr(v) {
                 return true;
             }
+        } else if a.starts_with("-c") && !a.starts_with("--") && a.len() > 2 {
+            // Clap natively accepts attached short-flag form `-c<key=value>` (exact lowercase `-c`;
+            // uppercase `-C` is `--cd` and MUST NOT be matched).
+            if is_dev_instr(&a[2..]) {
+                return true;
+            }
         }
+        i += 1;
     }
     false
 }
 
 fn has_codex_profile_arg(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    for a in args {
+        if a == "--" {
+            break;
+        }
         let lower = a.to_ascii_lowercase();
-        lower == "-p"
+        if a == "-p"
+            || (a.starts_with("-p") && !a.starts_with("--"))
             || lower == "--profile"
             || lower.starts_with("--profile=")
-            || lower.starts_with("-p=")
-    })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_grok_rules_flag(args: &[String]) -> bool {
@@ -657,13 +521,32 @@ pub fn plan_codex_update_skip(
         "log in",
         "login",
         "api key",
+        "请登录",
+        "授权登录",
         "trust",
         "folder",
+        "信任此目录",
+        "信任该目录",
+        "信任此文件夹",
         "hook",
         "allow once",
+        "allow for this session",
         "allow always",
+        "yes, allow",
+        "do you want to run",
+        "do you want to proceed",
+        "would you like to run",
+        "would you like to make the following edits",
         "approve",
+        "awaiting approval",
+        "requesting approval",
         "permission",
+        "[y/n]",
+        "(y/n)",
+        "[y/n/a]",
+        "允许本次",
+        "允许此会话",
+        "确认执行",
     ] {
         if combined_lower.contains(forbidden) {
             return CodexUpdateSkipPlan::KeepBlocked {
@@ -961,12 +844,110 @@ pub enum PaneBusyDecision {
     CannotVerify,
 }
 
+fn token_matches_agent(raw: &str, target_kind: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let target_norm = target_kind.to_ascii_lowercase();
+    if recognize_agent_name(trimmed).is_some() || normalize_process_name(trimmed) == target_norm {
+        return true;
+    }
+    for tok in trimmed.split_whitespace() {
+        if recognize_agent_name(tok).is_some() || normalize_process_name(tok) == target_norm {
+            return true;
+        }
+    }
+    false
+}
+
+fn inspect_foreground_process_entry(entry: &Value, target_kind: &str) -> PaneBusyDecision {
+    let Some(obj) = entry.as_object() else {
+        return PaneBusyDecision::CannotVerify;
+    };
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let argv0 = obj
+        .get("argv0")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cmdline = obj
+        .get("cmdline")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let argv_strs: Vec<&str> = obj
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for candidate in name
+        .into_iter()
+        .chain(argv0)
+        .chain(cmdline)
+        .chain(argv_strs.iter().copied())
+    {
+        if token_matches_agent(candidate, target_kind) {
+            return PaneBusyDecision::AgentAlreadyPresent;
+        }
+    }
+
+    // If a shell is executing `-c <cmd>`, it is not positively sitting idle at an interactive shell.
+    if argv_strs.contains(&"-c") || cmdline.is_some_and(|c| c.split_whitespace().any(|t| t == "-c"))
+    {
+        return PaneBusyDecision::CannotVerify;
+    }
+
+    let primary = name
+        .or(argv0)
+        .or_else(|| argv_strs.first().copied())
+        .or_else(|| cmdline.and_then(|c| c.split_whitespace().next()));
+    let Some(primary_name) = primary else {
+        return PaneBusyDecision::CannotVerify;
+    };
+    if !is_shell_name(primary_name) {
+        return PaneBusyDecision::CannotVerify;
+    }
+    if let Some(a0) = argv0 {
+        if !is_shell_name(a0) {
+            return PaneBusyDecision::CannotVerify;
+        }
+    }
+    if let Some(first_arg) = argv_strs.first() {
+        if !is_shell_name(first_arg) {
+            return PaneBusyDecision::CannotVerify;
+        }
+    }
+    PaneBusyDecision::RetryAllowed
+}
+
 /// Prove whether a newly created `herdr` pane that returned `agent_pane_busy` has NOT yet started
 /// an agent (Issue #24 AC3: retry ONLY when provably not started!).
+///
+/// Requires ALL of:
+/// 1. `herdr agent get` confirmed `target_not_found` (never succeeded and never transport-failed).
+/// 2. `herdr pane get` confirms valid `pane_id` with NO `agent`, NO `display_agent`, NO
+///    `agent_session`, and `agent_status` absent/null or `"unknown"`.
+/// 3. Positive foreground shell evidence from `herdr pane process-info --pane <pane>`
+///    (`result.process_info.foreground_processes`, non-empty, every entry a clean shell with zero
+///    agent tokens) — or legacy/test `pane.foreground_process`/`process_name`/`foreground_command`.
+///    Missing foreground process evidence ALWAYS fails closed (`CannotVerify`).
 pub fn verify_herdr_pane_busy_can_retry(
     agent_get_not_found: bool,
     agent_get_succeeded: bool,
     pane_json: Option<&Value>,
+    process_info_json: Option<&Value>,
     target_kind: &str,
 ) -> PaneBusyDecision {
     if agent_get_succeeded {
@@ -979,16 +960,17 @@ pub fn verify_herdr_pane_busy_can_retry(
         return PaneBusyDecision::CannotVerify;
     };
     let pane = val.get("result").and_then(|r| r.get("pane")).unwrap_or(val);
-    if pane
+    let Some(pane_id) = pane
         .get("pane_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .is_none()
-    {
+    else {
         return PaneBusyDecision::CannotVerify;
-    }
+    };
 
-    // If `pane get` reports an active agent name/kind on the pane -> already started!
+    // Real `herdr 0.9.5` `PaneInfo` signals: any populated `agent`, `display_agent`,
+    // `agent_session`, or active `agent_status` (anything other than absent/null/`"unknown"`)
+    // proves an agent is already tracked on the pane!
     if pane
         .get("agent")
         .and_then(Value::as_str)
@@ -996,9 +978,68 @@ pub fn verify_herdr_pane_busy_can_retry(
     {
         return PaneBusyDecision::AgentAlreadyPresent;
     }
+    if pane
+        .get("display_agent")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return PaneBusyDecision::AgentAlreadyPresent;
+    }
+    if pane.get("agent_session").is_some_and(|v| !v.is_null()) {
+        return PaneBusyDecision::AgentAlreadyPresent;
+    }
+    if let Some(status) = pane
+        .get("agent_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !status.eq_ignore_ascii_case("unknown") {
+            return PaneBusyDecision::AgentAlreadyPresent;
+        }
+    }
 
-    // If `pane get` exposes a foreground process name, verify it is NOT the target CLI or any
-    // recognized coding agent (interactive shells / shell init helpers are still unstarted).
+    // Prefer real `herdr pane process-info --pane <pane>` foreground process evidence.
+    if let Some(pinfo_val) = process_info_json {
+        let pinfo = pinfo_val
+            .get("result")
+            .and_then(|r| r.get("process_info"))
+            .unwrap_or(pinfo_val);
+        if let Some(info_pane_id) = pinfo
+            .get("pane_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if info_pane_id != pane_id {
+                return PaneBusyDecision::CannotVerify;
+            }
+        }
+        if let Some(fg_list) = pinfo.get("foreground_processes").and_then(Value::as_array) {
+            if fg_list.is_empty() {
+                return PaneBusyDecision::CannotVerify;
+            }
+            let mut saw_unverified = false;
+            for entry in fg_list {
+                match inspect_foreground_process_entry(entry, target_kind) {
+                    PaneBusyDecision::AgentAlreadyPresent => {
+                        return PaneBusyDecision::AgentAlreadyPresent;
+                    }
+                    PaneBusyDecision::CannotVerify => {
+                        saw_unverified = true;
+                    }
+                    PaneBusyDecision::RetryAllowed => {}
+                }
+            }
+            return if saw_unverified {
+                PaneBusyDecision::CannotVerify
+            } else {
+                PaneBusyDecision::RetryAllowed
+            };
+        }
+    }
+
+    // Backward-compatible fallback for older/mock `pane get` responses that embed a foreground
+    // process string directly.
     let fg_proc = pane
         .get("foreground_process")
         .or_else(|| pane.get("process_name"))
@@ -1008,21 +1049,21 @@ pub fn verify_herdr_pane_busy_can_retry(
         .filter(|s| !s.is_empty());
 
     if let Some(proc_name) = fg_proc {
-        let first_tok = proc_name.split_whitespace().next().unwrap_or(proc_name);
-        if recognize_agent_name(proc_name).is_some()
-            || recognize_agent_name(first_tok).is_some()
-            || first_tok.eq_ignore_ascii_case(target_kind)
-        {
+        if token_matches_agent(proc_name, target_kind) {
             return PaneBusyDecision::AgentAlreadyPresent;
         }
-        if !is_shell_name(proc_name) && !is_shell_name(first_tok) {
-            // Non-shell foreground process (e.g. wrapper binary or unknown command): cannot prove
-            // the requested agent did not already start; fail closed rather than risking double-start.
+        if proc_name.split_whitespace().any(|t| t == "-c") {
             return PaneBusyDecision::CannotVerify;
         }
+        let first_tok = proc_name.split_whitespace().next().unwrap_or(proc_name);
+        if is_shell_name(proc_name) || is_shell_name(first_tok) {
+            return PaneBusyDecision::RetryAllowed;
+        }
+        return PaneBusyDecision::CannotVerify;
     }
 
-    PaneBusyDecision::RetryAllowed
+    // Fail closed: without positive foreground shell evidence, NEVER allow retry!
+    PaneBusyDecision::CannotVerify
 }
 
 #[cfg(test)]
@@ -1096,16 +1137,65 @@ mod tests {
             Some("existing_developer_instructions_arg")
         );
 
-        let codex_profile = plan_context_injection(
+        // Attached clap short-flag forms (`-c<k=v>`, `-p<profile>`), arbitrary whitespace around
+        // `=`, and quoted dotted keys MUST also degrade cleanly (#24 MUST-FIX #2).
+        for attached_or_quoted in [
+            vec!["-cdeveloper_instructions=\"USER_KEEP\"".into()],
+            vec![
+                "-c".into(),
+                "profiles.work.\"developer_instructions\" \t = \"USER_KEEP\"".into(),
+            ],
+            vec!["--config=developer_instructions_file\t=/tmp/user.md".into()],
+        ] {
+            let deg = plan_context_injection(
+                "codex",
+                &attached_or_quoted,
+                UserInstructionProbe::clean(),
+                &ctx,
+            );
+            assert_eq!(
+                deg.summary.strategy,
+                ContextInjectionStrategy::FirstPromptEnvelope,
+                "args={attached_or_quoted:?}"
+            );
+            assert_eq!(
+                deg.summary.degraded_reason.as_deref(),
+                Some("existing_developer_instructions_arg"),
+                "args={attached_or_quoted:?}"
+            );
+        }
+
+        // Uppercase `-C` (`--cd`) MUST NOT be confused with lowercase `-c` (`--config`).
+        let codex_cd_ok = plan_context_injection(
             "codex",
-            &["--profile".into(), "work".into()],
+            &["-C".into(), "/tmp/developer_instructions=foo".into()],
             UserInstructionProbe::clean(),
             &ctx,
         );
         assert_eq!(
-            codex_profile.summary.strategy,
-            ContextInjectionStrategy::FirstPromptEnvelope
+            codex_cd_ok.summary.strategy,
+            ContextInjectionStrategy::NativeFlag
         );
+
+        for prof_args in [
+            vec!["--profile".into(), "work".into()],
+            vec!["-p".into(), "work".into()],
+            vec!["-pwork".into()],
+            vec!["-p=work".into()],
+        ] {
+            let codex_profile =
+                plan_context_injection("codex", &prof_args, UserInstructionProbe::clean(), &ctx);
+            assert_eq!(
+                codex_profile.summary.strategy,
+                ContextInjectionStrategy::FirstPromptEnvelope,
+                "prof_args={prof_args:?}"
+            );
+            assert_eq!(
+                codex_profile.summary.degraded_reason.as_deref(),
+                Some("codex_profile_may_define_developer_instructions"),
+                "prof_args={prof_args:?}"
+            );
+        }
 
         let codex_user_cfg = plan_context_injection(
             "codex",
@@ -1193,6 +1283,24 @@ mod tests {
         );
         assert_eq!(
             codex_config_defines_developer_instructions(
+                "[profiles]\nwork = { model = \"o3\", developer_instructions = \"KEEP_INLINE\" }\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            codex_config_defines_developer_instructions(
+                "profiles.work.\"developer_instructions\" = \"KEEP_QUOTED\"\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            codex_config_defines_developer_instructions(
+                "profiles.work.'developer_instructions_file' = '/tmp/rules.md'\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            codex_config_defines_developer_instructions(
                 "model = \"o3\"\n[mcp_servers.patmat]\ncommand = \"patmat\"\nargs = [\n  \"mcp\",\n]\n"
             ),
             Some(false)
@@ -1245,16 +1353,20 @@ mod tests {
             }
         );
 
-        // Login, Directory Trust, Hook, Approval dialogs MUST NEVER skip!
+        // Login, Directory Trust, Hook, Approval dialogs (including a stale "Update available"
+        // banner above an active approval dialog!) MUST NEVER skip!
         for blocked_screen in [
             "Please sign in to continue.\n› 1. Login\n  2. Skip\n",
             "Do you trust the files in this folder?\n› 1. Yes, proceed\n  2. Skip\n",
             "Pre-tool hook blocked execution.\nWaiting for hook confirmation.\n",
             "Do you want to run this command?\n› 1. Allow once\n  2. Deny\n",
+            "Update available! 0.177.3 -> 0.178.0\nDo you want to run this command?\n› 1. Allow once\n  2. Skip\n",
+            "Update available! 0.177.3 -> 0.178.0\nWould you like to proceed? [y/n]\n› 1. Yes\n  2. Skip\n",
         ] {
             assert_eq!(
                 plan_codex_update_skip("codex", Some("codex-cli 0.177.3"), blocked_screen),
-                CodexUpdateSkipPlan::NotUpdateDialog
+                CodexUpdateSkipPlan::NotUpdateDialog,
+                "screen={blocked_screen:?}"
             );
         }
 
@@ -1394,31 +1506,164 @@ mod tests {
 
     #[test]
     fn herdr_pane_busy_retry_requires_proof_agent_not_started() {
+        // Real herdr 0.9.5 `PaneInfo` (NO `foreground_process` field) + `pane process-info` shell proof -> RetryAllowed!
+        let real_clean_pane = json!({
+            "result": {
+                "pane": {
+                    "pane_id": "w1:p9",
+                    "workspace_id": "w1",
+                    "agent": null,
+                    "display_agent": null,
+                    "agent_session": null,
+                    "agent_status": "unknown"
+                }
+            }
+        });
+        let real_shell_proc_info = json!({
+            "result": {
+                "process_info": {
+                    "pane_id": "w1:p9",
+                    "shell_pid": 27271,
+                    "foreground_process_group_id": 27271,
+                    "foreground_processes": [
+                        {"pid": 27271, "name": "bash", "argv0": "sh", "argv": ["-sh"], "cmdline": "-sh"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            verify_herdr_pane_busy_can_retry(
+                true,
+                false,
+                Some(&real_clean_pane),
+                Some(&real_shell_proc_info),
+                "codex"
+            ),
+            PaneBusyDecision::RetryAllowed
+        );
+
+        // Missing `process-info` on real herdr 0.9.5 `PaneInfo` (no `foreground_process`) -> MUST FAIL CLOSED!
+        assert_eq!(
+            verify_herdr_pane_busy_can_retry(true, false, Some(&real_clean_pane), None, "codex"),
+            PaneBusyDecision::CannotVerify
+        );
+
+        // Real herdr 0.9.5 `PaneInfo` with `display_agent: "codex"` or `agent_status: "working"` -> AgentAlreadyPresent!
+        let real_busy_pane = json!({
+            "result": {
+                "pane": {
+                    "pane_id": "w1:p9",
+                    "workspace_id": "w1",
+                    "agent": null,
+                    "display_agent": "codex",
+                    "agent_session": null,
+                    "agent_status": "working"
+                }
+            }
+        });
+        assert_eq!(
+            verify_herdr_pane_busy_can_retry(
+                true,
+                false,
+                Some(&real_busy_pane),
+                Some(&real_shell_proc_info),
+                "codex"
+            ),
+            PaneBusyDecision::AgentAlreadyPresent
+        );
+
+        // `process-info` showing `node /usr/local/bin/codex` -> AgentAlreadyPresent!
+        let node_codex_proc_info = json!({
+            "result": {
+                "process_info": {
+                    "pane_id": "w1:p9",
+                    "foreground_processes": [
+                        {"pid": 27299, "name": "node", "argv0": "node", "argv": ["node", "/usr/local/bin/codex"], "cmdline": "node /usr/local/bin/codex"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            verify_herdr_pane_busy_can_retry(
+                true,
+                false,
+                Some(&real_clean_pane),
+                Some(&node_codex_proc_info),
+                "codex"
+            ),
+            PaneBusyDecision::AgentAlreadyPresent
+        );
+
+        // `process-info` with empty `foreground_processes` or unknown non-shell `node` -> CannotVerify!
+        let empty_proc_info =
+            json!({"result": {"process_info": {"pane_id": "w1:p9", "foreground_processes": []}}});
+        assert_eq!(
+            verify_herdr_pane_busy_can_retry(
+                true,
+                false,
+                Some(&real_clean_pane),
+                Some(&empty_proc_info),
+                "codex"
+            ),
+            PaneBusyDecision::CannotVerify
+        );
+        let unknown_node_proc_info = json!({
+            "result": {
+                "process_info": {
+                    "pane_id": "w1:p9",
+                    "foreground_processes": [{"pid": 27300, "name": "node", "argv": ["node", "script.js"]}]
+                }
+            }
+        });
+        assert_eq!(
+            verify_herdr_pane_busy_can_retry(
+                true,
+                false,
+                Some(&real_clean_pane),
+                Some(&unknown_node_proc_info),
+                "codex"
+            ),
+            PaneBusyDecision::CannotVerify
+        );
+
+        // Legacy/fallback `pane.foreground_process` compatibility.
         let shell_pane = json!({"result":{"pane":{"pane_id":"w1:p9","workspace_id":"w1","foreground_process":"zsh"}}});
         assert_eq!(
-            verify_herdr_pane_busy_can_retry(true, false, Some(&shell_pane), "codex"),
+            verify_herdr_pane_busy_can_retry(true, false, Some(&shell_pane), None, "codex"),
             PaneBusyDecision::RetryAllowed
         );
         // Agent already found via `agent get` -> NEVER retry!
         assert_eq!(
-            verify_herdr_pane_busy_can_retry(false, true, Some(&shell_pane), "codex"),
+            verify_herdr_pane_busy_can_retry(
+                false,
+                true,
+                Some(&real_clean_pane),
+                Some(&real_shell_proc_info),
+                "codex"
+            ),
             PaneBusyDecision::AgentAlreadyPresent
         );
         // Pane already running codex -> NEVER retry!
         let codex_pane = json!({"result":{"pane":{"pane_id":"w1:p9","workspace_id":"w1","foreground_process":"codex"}}});
         assert_eq!(
-            verify_herdr_pane_busy_can_retry(true, false, Some(&codex_pane), "codex"),
+            verify_herdr_pane_busy_can_retry(true, false, Some(&codex_pane), None, "codex"),
             PaneBusyDecision::AgentAlreadyPresent
         );
         // Transport error on `agent get` (neither not_found nor succeeded) -> fail closed!
         assert_eq!(
-            verify_herdr_pane_busy_can_retry(false, false, Some(&shell_pane), "codex"),
+            verify_herdr_pane_busy_can_retry(
+                false,
+                false,
+                Some(&real_clean_pane),
+                Some(&real_shell_proc_info),
+                "codex"
+            ),
             PaneBusyDecision::CannotVerify
         );
         // Unknown non-shell process (e.g. node wrapper) -> cannot prove unstarted -> fail closed!
         let node_pane = json!({"result":{"pane":{"pane_id":"w1:p9","workspace_id":"w1","foreground_process":"node"}}});
         assert_eq!(
-            verify_herdr_pane_busy_can_retry(true, false, Some(&node_pane), "codex"),
+            verify_herdr_pane_busy_can_retry(true, false, Some(&node_pane), None, "codex"),
             PaneBusyDecision::CannotVerify
         );
     }

@@ -159,9 +159,14 @@ case "${1:-}" in
         target=$1
         if [ -f "$state/materialize_session_after_prompt" ] && [ -f "$state/prompt_seen" ]; then
           sess_uuid=$(cat "$state/materialize_session_after_prompt")
+          mat_st=""
+          if [ -f "$state/materialize_status_after_prompt" ]; then
+            mat_st=$(cat "$state/materialize_status_after_prompt")
+            rm -f "$state/materialize_status_after_prompt"
+          fi
           tmp=$(mktemp)
-          jq --arg t "$target" --arg u "$sess_uuid" \
-            '.result.agents |= map(if (.pane_id == $t or .name == $t) then .agent_session = {agent:"codex",source:"herdr:codex",kind:"id",value:$u} else . end)' \
+          jq --arg t "$target" --arg u "$sess_uuid" --arg st "$mat_st" \
+            '.result.agents |= map(if (.pane_id == $t or .name == $t) then .agent_session = {agent:"codex",source:"herdr:codex",kind:"id",value:$u} | (if $st != "" then .agent_status = $st else . end) else . end)' \
             "$state/agents.json" >"$tmp"
           mv "$tmp" "$state/agents.json"
           rm -f "$state/materialize_session_after_prompt"
@@ -198,11 +203,19 @@ case "${1:-}" in
         printf '%s\n' "$out"
         ;;
       read)
+        if [ -f "$state/read_fail_now" ]; then
+          printf '{"error":{"code":"read_failed","message":"screen read failed"}}\n' >&2
+          exit 1
+        fi
         cat "$state/screen" 2>/dev/null || true
         ;;
       send-keys)
         target=$1; shift
         printf '%s %s\n' "$target" "$*" >>"$state/send_keys.log"
+        if [ -f "$state/fail_read_after_keys" ]; then
+          : >"$state/read_fail_now"
+          rm -f "$state/fail_read_after_keys"
+        fi
         if [ -f "$state/screen_after_keys" ]; then
           cp "$state/screen_after_keys" "$state/screen"
           rm -f "$state/screen_after_keys"
@@ -306,8 +319,30 @@ case "${1:-}" in
     sub=${2:-}; shift 2
     case "$sub" in
       get)
-        fg=$(cat "$state/pane_fg_proc" 2>/dev/null || echo "zsh")
-        printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1","foreground_process":"%s"}}}\n' "$1" "$fg"
+        if [ -f "$state/pane_info_override" ]; then
+          jq -c --arg p "$1" '.result.pane.pane_id = $p' "$state/pane_info_override"
+        else
+          # Real herdr 0.9.5 `PaneInfo` schema (NO `foreground_process` field!).
+          printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1","agent":null,"display_agent":null,"agent_session":null,"agent_status":"unknown"}}}\n' "$1"
+        fi
+        ;;
+      process-info)
+        pane=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --pane) pane=$2; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ -f "$state/process_info_fail" ]; then
+          printf '{"error":{"code":"process_info_unavailable","message":"process info failed"}}\n' >&2
+          exit 1
+        fi
+        if [ -f "$state/process_info_override" ]; then
+          jq -c --arg p "$pane" '.result.process_info.pane_id = $p' "$state/process_info_override"
+        else
+          printf '{"result":{"process_info":{"pane_id":"%s","shell_pid":27271,"foreground_process_group_id":27271,"foreground_processes":[{"pid":27271,"name":"bash","argv0":"sh","argv":["-sh"],"cmdline":"-sh"}]}}}\n' "$pane"
+        fi
         ;;
       report-metadata)
         printf '{"result":{"ok":true}}\n'
@@ -655,6 +690,61 @@ after_start = { mode = "post_start_once", text = "Acknowledge initialization." }
         String::from_utf8_lossy(&ask_ok.stdout)
     );
 
+    // 2b. Stage 3b upgrade when upgraded host status is `unknown` MUST NOT blindly report `ready`
+    //     or `identity_verified_input_safe` (#24 MUST-FIX #5)!
+    let _ = fs::remove_file(sb.mock_state.join("prompt_seen"));
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_q14_3").unwrap();
+    fs::write(sb.mock_state.join("prompt_mode"), "stalled").unwrap();
+    fs::write(
+        sb.mock_state.join("materialize_session_after_prompt"),
+        "uuid-q14-unknown-status",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("materialize_status_after_prompt"),
+        "unknown",
+    )
+    .unwrap();
+    let sp2b = sb
+        .cmd(&[
+            "spawn",
+            "--preset",
+            "codex_init",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "boot-codex-unk",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(sp2b.status.success());
+    let sp2b_doc: Value = serde_json::from_slice(&sp2b.stdout).unwrap();
+    let boot_unk_id = sp2b_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        sp2b_doc["data"]["readiness"], "unknown",
+        "Stage 3b upgrade with status=unknown must NOT blindly claim ready: {sp2b_doc}"
+    );
+    assert_eq!(
+        sp2b_doc["data"]["identity_stage"],
+        "identity_verified_not_ready"
+    );
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let inst = store.get_instance(&boot_unk_id).unwrap().unwrap();
+        assert_eq!(inst.incarnation_kind, "host_session");
+        assert_eq!(
+            inst.incarnation_value,
+            "v1:term_q14_3:uuid-q14-unknown-status"
+        );
+    }
+
     // 3. Malformed `agent_session` -> `identity_unverifiable` -> fails closed with exit 9!
     fs::remove_file(sb.mock_state.join("spawn_codex_pre_turn1")).unwrap();
     fs::write(sb.mock_state.join("spawn_malformed_session"), "1").unwrap();
@@ -723,6 +813,30 @@ fn hybrid_context_injection_native_flags_degradation_and_single_delivery() {
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["data"]["context_injection"]["strategy"], "native_flag");
         assert_eq!(doc["data"]["context_injection"]["flag"], expected_flag);
+        // MUST-FIX #6: `SpawnResult.effective_args` MUST include the actual appended native flag!
+        let eff_args: Vec<&str> = doc["data"]["effective_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        match kind {
+            "claude" => assert!(
+                eff_args.contains(&"--append-system-prompt"),
+                "claude effective_args missing --append-system-prompt: {eff_args:?}"
+            ),
+            "codex" => assert!(
+                eff_args
+                    .iter()
+                    .any(|a| a.starts_with("developer_instructions=\"")),
+                "codex effective_args missing developer_instructions: {eff_args:?}"
+            ),
+            "grok" => assert!(
+                eff_args.contains(&"--rules"),
+                "grok effective_args missing --rules: {eff_args:?}"
+            ),
+            _ => {}
+        }
     }
 
     let inv_log = fs::read_to_string(sb.mock_state.join("start_invocations.jsonl")).unwrap();
@@ -864,6 +978,116 @@ fn hybrid_context_injection_native_flags_degradation_and_single_delivery() {
     assert_eq!(
         cl_doc["data"]["context_injection"]["degraded_reason"],
         "existing_system_prompt_flag"
+    );
+    assert!(
+        !cl_doc["data"]["effective_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "--append-system-prompt"),
+        "degraded claude spawn must not include --append-system-prompt in effective_args"
+    );
+
+    // 4. MUST-FIX #2: Codex attached short flags (`-c<k=v>`, `-p<profile>`) and `~/.codex/config.toml`
+    //    inline tables MUST degrade safely without overwriting user `developer_instructions`!
+    fs::write(sb.home_dir.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
+    let sp_attached_c = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "deg-codex-c",
+            "--json",
+            "--",
+            "-cdeveloper_instructions=\"USER_KEEP\"",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(sp_attached_c.status.success());
+    let ac_doc: Value = serde_json::from_slice(&sp_attached_c.stdout).unwrap();
+    assert_eq!(
+        ac_doc["data"]["context_injection"]["strategy"],
+        "first_prompt_envelope"
+    );
+    assert_eq!(
+        ac_doc["data"]["context_injection"]["degraded_reason"],
+        "existing_developer_instructions_arg"
+    );
+    let ac_eff: Vec<&str> = ac_doc["data"]["effective_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !ac_eff
+            .iter()
+            .any(|a| a.starts_with("developer_instructions=\"")),
+        "must not append a second developer_instructions: {ac_eff:?}"
+    );
+
+    let sp_attached_p = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "deg-codex-p",
+            "--json",
+            "--",
+            "-pwork",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(sp_attached_p.status.success());
+    let ap_doc: Value = serde_json::from_slice(&sp_attached_p.stdout).unwrap();
+    assert_eq!(
+        ap_doc["data"]["context_injection"]["strategy"],
+        "first_prompt_envelope"
+    );
+    assert_eq!(
+        ap_doc["data"]["context_injection"]["degraded_reason"],
+        "codex_profile_may_define_developer_instructions"
+    );
+
+    fs::write(
+        sb.home_dir.join(".codex/config.toml"),
+        "[profiles]\nwork = { model = \"o3\", developer_instructions = \"KEEP_INLINE_USER_RULES\" }\n",
+    )
+    .unwrap();
+    let sp_inline_cfg = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "deg-codex-inline",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(sp_inline_cfg.status.success());
+    let ic_doc: Value = serde_json::from_slice(&sp_inline_cfg.stdout).unwrap();
+    assert_eq!(
+        ic_doc["data"]["context_injection"]["strategy"],
+        "first_prompt_envelope"
+    );
+    assert_eq!(
+        ic_doc["data"]["context_injection"]["degraded_reason"],
+        "existing_user_codex_developer_instructions"
     );
 
     sb.stop_daemon();
@@ -1025,8 +1249,9 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
         "post_start_once MUST NOT send into a non-empty user draft"
     );
 
-    // 4. Daemon restart recovery: spawn a `big_prefix` child, stop daemon before first ask,
-    //    restart daemon -> recovered `pending -> failed`, first ask does NOT replay the prefix!
+    // 4. MUST-FIX #3 Daemon restart recovery:
+    //    (a) Live child's unused `first_prompt_prefix` MUST survive a normal daemon restart,
+    //        attach ONCE on its first `ask` (`confirmed`), and NEVER repeat on ask #2 or another restart!
     fs::write(sb.mock_state.join("screen"), CODEX_EMPTY_ANSI).unwrap();
     let sp_rec = sb
         .cmd(&[
@@ -1052,18 +1277,19 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
         .to_string();
 
     sb.stop_daemon();
-    // Restart daemon via `ask`: startup recovery transitions pending -> failed, so ask sends ONLY body!
-    let after_restart = sb.run_with_stdin(
+    // Restart daemon via first `ask`: live child's unused `first_prompt_prefix` MUST be preserved
+    // and delivered ONCE!
+    let after_restart_1 = sb.run_with_stdin(
         &["ask", "restart-child", "--json"],
         &[
             ("HERDR_ENV", "1"),
             ("HERDR_PANE_ID", "w1:p1"),
             ("CODEX_THREAD_ID", "uuid-lead"),
         ],
-        "post-restart body only",
+        "first post-restart ask",
     );
-    assert!(after_restart.status.success());
-    let last_deliv: Value = serde_json::from_str(
+    assert!(after_restart_1.status.success());
+    let first_post_deliv: Value = serde_json::from_str(
         fs::read_to_string(sb.mock_state.join("deliveries"))
             .unwrap()
             .lines()
@@ -1071,11 +1297,11 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
             .unwrap(),
     )
     .unwrap();
-    let last_text = last_deliv["text"].as_str().unwrap();
-    assert!(last_text.contains("post-restart body only"));
+    let first_post_text = first_post_deliv["text"].as_str().unwrap();
+    assert!(first_post_text.contains("first post-restart ask"));
     assert!(
-        !last_text.contains(&"P".repeat(100)),
-        "recovered prefix must NOT fire after daemon restart"
+        first_post_text.contains(&"P".repeat(100)),
+        "live child's unused first_prompt_prefix must survive normal daemon restart"
     );
     {
         let store = Store::open(&sb.state_dir, 0).unwrap();
@@ -1083,7 +1309,100 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
             .get_after_start_state(&rec_child_id, AfterStartMode::FirstPromptPrefix)
             .unwrap()
             .unwrap();
-        assert_eq!(rec.state, AfterStartState::Failed);
+        assert_eq!(rec.state, AfterStartState::Confirmed);
+    }
+
+    // Restart daemon AGAIN and send ask #2 -> prefix is already `confirmed` and MUST NOT repeat!
+    sb.stop_daemon();
+    let after_restart_2 = sb.run_with_stdin(
+        &["ask", "restart-child", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("CODEX_THREAD_ID", "uuid-lead"),
+        ],
+        "second post-restart ask",
+    );
+    assert!(after_restart_2.status.success());
+    let second_post_deliv: Value = serde_json::from_str(
+        fs::read_to_string(sb.mock_state.join("deliveries"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let second_post_text = second_post_deliv["text"].as_str().unwrap();
+    assert!(second_post_text.contains("second post-restart ask"));
+    assert!(
+        !second_post_text.contains(&"P".repeat(100)),
+        "confirmed first_prompt_prefix must NEVER repeat on ask #2 or subsequent restart"
+    );
+
+    //    (b) Crash mid-ask (`first_prompt_prefix` in `sending`) -> startup recovery marks `unknown`
+    //        and subsequent ask MUST NOT replay the prefix!
+    let sp_mid = sb
+        .cmd(&[
+            "spawn",
+            "--preset",
+            "big_prefix",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "mid-crash-child",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(sp_mid.status.success());
+    let mid_doc: Value = serde_json::from_slice(&sp_mid.stdout).unwrap();
+    let mid_child_id = mid_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.stop_daemon();
+    {
+        let mut store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .claim_after_start_sending(&mid_child_id, AfterStartMode::FirstPromptPrefix, 1_000)
+                .unwrap()
+        );
+    }
+    let after_mid_crash = sb.run_with_stdin(
+        &["ask", "mid-crash-child", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("CODEX_THREAD_ID", "uuid-lead"),
+        ],
+        "after-crash-body-only",
+    );
+    assert!(after_mid_crash.status.success());
+    let mid_deliv: Value = serde_json::from_str(
+        fs::read_to_string(sb.mock_state.join("deliveries"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let mid_text = mid_deliv["text"].as_str().unwrap();
+    assert!(mid_text.contains("after-crash-body-only"));
+    assert!(
+        !mid_text.contains(&"P".repeat(100)),
+        "in-flight sending prefix recovered to unknown must NOT re-fire after crash"
+    );
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let rec = store
+            .get_after_start_state(&mid_child_id, AfterStartMode::FirstPromptPrefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, AfterStartState::Unknown);
     }
 
     sb.stop_daemon();
@@ -1163,7 +1482,41 @@ fn verified_codex_update_skip_vs_unverified_and_strict_security_blocking_dual_ho
         "must NEVER touch DirectoryTrust after skipping Update"
     );
 
-    // 3. Login, DirectoryTrust, Hook, Approval dialogs -> ZERO keys sent, ALWAYS `blocked`!
+    // 2b. MUST-FIX #4: If post-skip `agent read` fails, MUST stay `blocked` and MUST NOT report
+    //     `update_dialog_skipped = true` or clear `launch_blocked`!
+    let _ = fs::remove_file(sb.mock_state.join("send_keys.log"));
+    fs::write(sb.mock_state.join("screen"), CODEX_UPDATE_DIALOG).unwrap();
+    fs::write(sb.mock_state.join("fail_read_after_keys"), "1").unwrap();
+    let sp_read_fail = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "codex-skip-read-fail",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(sp_read_fail.status.success());
+    let rf_doc: Value = serde_json::from_slice(&sp_read_fail.stdout).unwrap();
+    assert_eq!(
+        rf_doc["data"]["readiness"], "blocked",
+        "post-skip read failure must stay blocked: {rf_doc}"
+    );
+    assert!(
+        rf_doc["data"]["update_dialog_skipped"].is_null()
+            || rf_doc["data"]["update_dialog_skipped"] == false,
+        "post-skip read failure must NOT claim update_dialog_skipped=true: {rf_doc}"
+    );
+    let _ = fs::remove_file(sb.mock_state.join("read_fail_now"));
+
+    // 3. Login, DirectoryTrust, Hook, Approval dialogs (including a stale "Update available"
+    //    banner above an active approval dialog!) -> ZERO keys sent, ALWAYS `blocked`!
     fs::remove_file(sb.mock_state.join("start_not_ready")).unwrap();
     for (name, screen_txt, expected_kind) in [
         (
@@ -1184,6 +1537,11 @@ fn verified_codex_update_skip_vs_unverified_and_strict_security_blocking_dual_ho
         (
             "blk-approval",
             "Do you want to run this command?\n› 1. Allow once\n  2. Deny\n",
+            "approval",
+        ),
+        (
+            "blk-update-above-approval",
+            "Update available! 0.177.3 -> 0.178.0\nDo you want to run this command?\n› 1. Allow once\n  2. Skip\n",
             "approval",
         ),
     ] {
@@ -1410,9 +1768,9 @@ fn brief_idle_flip_agy_swarm_pane_busy_retry_and_zero_screen_persistence() {
     }
     fs::remove_file(sb.mock_state.join("start_exits_immediately")).unwrap();
 
-    // 4. `herdr` `agent_pane_busy` bounded retry ONLY when provably not started (shell pane + agent not_found)!
+    // 4. MUST-FIX #1: `herdr` `agent_pane_busy` bounded retry ONLY when provably not started via
+    //    real herdr 0.9.5 `pane get` (NO `foreground_process`!) + `pane process-info --pane` shell proof!
     fs::write(sb.mock_state.join("screen"), CODEX_EMPTY_ANSI).unwrap();
-    fs::write(sb.mock_state.join("pane_fg_proc"), "zsh").unwrap();
     fs::write(sb.mock_state.join("pane_busy_fail_count"), "2").unwrap();
     let _ = fs::remove_file(sb.mock_state.join("start_invocations.jsonl"));
     let _ = fs::remove_file(sb.mock_state.join("send_keys.log"));
@@ -1446,8 +1804,8 @@ fn brief_idle_flip_agy_swarm_pane_busy_retry_and_zero_screen_persistence() {
         "agent_pane_busy retry must NEVER send blind Enter or keys"
     );
 
-    // 5. `herdr` `agent_pane_busy` when an agent is ALREADY present in the pane -> 0 retries,
-    //    fails closed with `operation_unknown` (`retry_safe = false`)!
+    // 5a. `herdr` `agent_pane_busy` when an agent is ALREADY present in `agent get` -> 0 retries,
+    //     fails closed with `operation_unknown` (`retry_safe = false`)!
     let _ = fs::remove_file(sb.mock_state.join("start_invocations.jsonl"));
     fs::write(sb.mock_state.join("pane_busy_fail_count"), "3").unwrap();
     fs::write(sb.mock_state.join("pane_busy_inject_existing_agent"), "1").unwrap();
@@ -1478,6 +1836,90 @@ fn brief_idle_flip_agy_swarm_pane_busy_retry_and_zero_screen_persistence() {
         nr_starts, 1,
         "MUST NOT retry agent start when an agent is already present in the pane"
     );
+    fs::remove_file(sb.mock_state.join("pane_busy_inject_existing_agent")).unwrap();
+
+    // 5b. MUST-FIX #1: real herdr 0.9.5 `PaneInfo` with `agent: null, display_agent: "codex",
+    //     agent_status: "working"` (no `foreground_process`) -> 0 retries (`operation_unknown`)!
+    let _ = fs::remove_file(sb.mock_state.join("start_invocations.jsonl"));
+    fs::write(sb.mock_state.join("pane_busy_fail_count"), "3").unwrap();
+    fs::write(
+        sb.mock_state.join("pane_info_override"),
+        json!({
+            "result": {
+                "pane": {
+                    "pane_id": "w1:p99",
+                    "workspace_id": "ws1",
+                    "agent": null,
+                    "display_agent": "codex",
+                    "agent_session": null,
+                    "agent_status": "working"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let sp_real_busy = sb
+        .cmd(&[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "busy-display-agent",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert_eq!(sp_real_busy.status.code(), Some(7));
+    let rb_doc: Value = serde_json::from_slice(&sp_real_busy.stdout).unwrap();
+    assert_eq!(rb_doc["error"]["code"], "operation_unknown");
+    assert_eq!(rb_doc["error"]["retry_safe"], false);
+    assert_eq!(
+        fs::read_to_string(sb.mock_state.join("start_invocations.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "real herdr 0.9.5 PaneInfo with display_agent/agent_status=working must execute 0 retries"
+    );
+    fs::remove_file(sb.mock_state.join("pane_info_override")).unwrap();
+
+    // 5c. MUST-FIX #1: real herdr 0.9.5 `PaneInfo` (no `foreground_process`) + `pane process-info`
+    //     unavailable -> MUST fail closed (`CannotVerify`, 0 retries, `retry_safe = false`)!
+    let _ = fs::remove_file(sb.mock_state.join("start_invocations.jsonl"));
+    fs::write(sb.mock_state.join("pane_busy_fail_count"), "3").unwrap();
+    fs::write(sb.mock_state.join("process_info_fail"), "1").unwrap();
+    let sp_no_pinfo = sb
+        .cmd(&[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "busy-no-proc-info",
+            "--json",
+        ])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-lead")
+        .output()
+        .unwrap();
+    assert!(!sp_no_pinfo.status.success());
+    let np_doc: Value = serde_json::from_slice(&sp_no_pinfo.stdout).unwrap();
+    assert_eq!(np_doc["error"]["retry_safe"], false);
+    assert_eq!(
+        fs::read_to_string(sb.mock_state.join("start_invocations.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "missing process-info without foreground_process must fail closed with 0 retries"
+    );
+    fs::remove_file(sb.mock_state.join("process_info_fail")).unwrap();
 
     sb.stop_daemon();
 }

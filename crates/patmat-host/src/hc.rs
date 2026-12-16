@@ -944,6 +944,7 @@ impl HostAdapter for HcAdapter {
         // ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
         let mut screen_snap = self.read_screen(&child_addr, 40).ok();
         let mut update_dialog_skipped = false;
+        let mut launch_blocked = false;
         if let Some(ref snap) = screen_snap {
             if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
                 plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
@@ -977,12 +978,20 @@ impl HostAdapter for HcAdapter {
                         }
                         Err(_) => {}
                     }
-                    screen_snap = self.read_screen(&child_addr, 40).ok();
-                    let still_update = screen_snap.as_ref().is_some_and(|s| {
-                        s.assess_for_host().prompt_kind == ScreenPromptKind::Update
-                    });
-                    if !still_update {
-                        update_dialog_skipped = true;
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            if snap_after.assess_for_host().prompt_kind != ScreenPromptKind::Update
+                            {
+                                update_dialog_skipped = true;
+                            }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: cannot prove Update dialog cleared,
+                            // so keep `update_dialog_skipped = false` and stay blocked.
+                            screen_snap = None;
+                            launch_blocked = true;
+                        }
                     }
                 }
             }
@@ -1004,7 +1013,10 @@ impl HostAdapter for HcAdapter {
                 .and_then(Value::as_str),
         );
         let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
-        if initial_reported && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
+        if !launch_blocked
+            && initial_reported
+            && initial_idle
+            && screen_assessment.is_some_and(|s| s.safe_to_submit())
         {
             let turn1 = final_term.get("turn").and_then(Value::as_i64);
             let brief_delay = if self.test_mode {
@@ -1082,7 +1094,7 @@ impl HostAdapter for HcAdapter {
             clean_pre_turn1_pending: false,
             host_reported: reported,
             host_status,
-            host_launch_blocked: false,
+            host_launch_blocked: launch_blocked,
             screen: screen_assessment,
             brief_idle_confirmed,
             update_dialog_skipped,

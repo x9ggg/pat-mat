@@ -553,31 +553,8 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
         return ScreenPromptKind::Hook;
     }
 
-    // 4. Version update prompts (e.g. Codex startup update dialog).
-    if contains_any(
-        &combined,
-        &[
-            "update available",
-            "new version available",
-            "a new version of",
-            "upgrade available",
-        ],
-    ) && contains_any(
-        &combined,
-        &[
-            "skip",
-            "update now",
-            "later",
-            "press enter",
-            "1.",
-            "2.",
-            "remind me",
-        ],
-    ) {
-        return ScreenPromptKind::Update;
-    }
-
-    // 5. Command / tool / file edit approval prompts.
+    // 4. Command / tool / file edit approval prompts (MUST take precedence over Update so a
+    //    historical "Update available" banner above an active approval dialog never masks Approval!).
     if contains_any(
         &combined,
         &[
@@ -604,6 +581,30 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
         ],
     ) {
         return ScreenPromptKind::Approval;
+    }
+
+    // 5. Version update prompts (e.g. Codex startup update dialog).
+    if contains_any(
+        &combined,
+        &[
+            "update available",
+            "new version available",
+            "a new version of",
+            "upgrade available",
+        ],
+    ) && contains_any(
+        &combined,
+        &[
+            "skip",
+            "update now",
+            "later",
+            "press enter",
+            "1.",
+            "2.",
+            "remind me",
+        ],
+    ) {
+        return ScreenPromptKind::Update;
     }
 
     // 6. Generic interactive selection menu (`↑/↓` + numbered options or `Enter to select`).
@@ -1138,6 +1139,18 @@ mod tests {
         let h = assess_screen(hook);
         assert_eq!(h.prompt_kind, ScreenPromptKind::Hook);
         assert!(!h.safe_to_submit());
+
+        // Historical "Update available" banner above an active Approval dialog MUST classify as
+        // Approval (NEVER Update!), preventing auto-skip from ever touching an approval prompt.
+        let stale_update_with_approval = concat!(
+            "Update available! 0.177.3 -> 0.178.0\n",
+            "Do you want to run this command?\n",
+            "› 1. Allow once\n",
+            "  2. Skip\n"
+        );
+        let su = assess_screen(stale_update_with_approval);
+        assert_eq!(su.prompt_kind, ScreenPromptKind::Approval);
+        assert!(!su.safe_to_submit());
     }
 
     #[test]

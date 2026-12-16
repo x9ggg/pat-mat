@@ -2165,6 +2165,55 @@ fn parse_toml_tree(src: &str) -> TomlResult<TomlTable> {
     parser.parse_document()
 }
 
+/// Parse TOML 1.0 text using the workspace strict parser and recursively check whether ANY
+/// table, inline table, or nested table inside an array defines a key matching any entry in
+/// `target_keys` (ASCII case-insensitive).
+///
+/// Returns `Some(true)` when a matching key is found, `Some(false)` when parsed cleanly with no
+/// match, and `None` on parse error / unsupported syntax (callers should fail closed).
+pub(crate) fn toml_contains_any_key(src: &str, target_keys: &[&str]) -> Option<bool> {
+    let root = parse_toml_tree(src).ok()?;
+    Some(toml_table_contains_any_key(&root, target_keys))
+}
+
+/// Parse a standalone TOML dotted key path (such as the left-hand side of `codex -c <key>=<val>`,
+/// including quoted segments and arbitrary spaces/tabs) and report whether any segment matches
+/// `target_keys` (ASCII case-insensitive). Returns `None` if the key path does not parse cleanly.
+pub(crate) fn toml_key_path_has_any_segment(lhs: &str, target_keys: &[&str]) -> Option<bool> {
+    let mut parser = TomlParser::new(lhs);
+    let path = parser.parse_key_path().ok()?;
+    parser.skip_ws();
+    if !parser.eof() {
+        return None;
+    }
+    Some(
+        path.iter()
+            .any(|seg| target_keys.iter().any(|t| seg.eq_ignore_ascii_case(t))),
+    )
+}
+
+fn toml_table_contains_any_key(table: &TomlTable, target_keys: &[&str]) -> bool {
+    for (k, node) in &table.entries {
+        if target_keys.iter().any(|t| k.eq_ignore_ascii_case(t)) {
+            return true;
+        }
+        if toml_val_contains_any_key(&node.value, target_keys) {
+            return true;
+        }
+    }
+    false
+}
+
+fn toml_val_contains_any_key(val: &TomlVal, target_keys: &[&str]) -> bool {
+    match val {
+        TomlVal::Table(t) => toml_table_contains_any_key(t, target_keys),
+        TomlVal::Array(arr) => arr
+            .iter()
+            .any(|item| toml_val_contains_any_key(&item.value, target_keys)),
+        _ => false,
+    }
+}
+
 struct TomlParser<'a> {
     src: &'a str,
     bytes: &'a [u8],

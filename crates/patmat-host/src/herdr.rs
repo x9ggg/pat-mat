@@ -830,10 +830,17 @@ impl HostAdapter for HerdrAdapter {
                                 };
                             let pane_info =
                                 self.call(Some(session), &["pane", "get", &new_pane]).ok();
+                            let process_info = self
+                                .call(
+                                    Some(session),
+                                    &["pane", "process-info", "--pane", &new_pane],
+                                )
+                                .ok();
                             match verify_herdr_pane_busy_can_retry(
                                 agent_not_found,
                                 agent_succeeded,
                                 pane_info.as_ref(),
+                                process_info.as_ref(),
                                 &spec.kind,
                             ) {
                                 PaneBusyDecision::RetryAllowed
@@ -872,6 +879,9 @@ impl HostAdapter for HerdrAdapter {
                                     break;
                                 }
                                 PaneBusyDecision::CannotVerify => {
+                                    // Fail closed: we could not prove whether an agent already
+                                    // started on `new_pane`, so neither retry nor blindly close tab.
+                                    pane_has_unknown_agent = true;
                                     last_err = Some(err.with_retry_safe(false));
                                     break;
                                 }
@@ -1022,21 +1032,29 @@ impl HostAdapter for HerdrAdapter {
                         }
                         Err(_) => {}
                     }
-                    screen_snap = self.read_screen(&child_addr, 40).ok();
-                    let still_update = screen_snap.as_ref().is_some_and(|s| {
-                        s.assess_for_host().prompt_kind == ScreenPromptKind::Update
-                    });
-                    if !still_update {
-                        update_dialog_skipped = true;
-                        if launch_blocked {
-                            let still_blocked_host =
-                                child_agent.as_ref().is_some_and(|a| a.status == "blocked");
-                            let still_blocked_screen = screen_snap.as_ref().is_some_and(|s| {
-                                s.assess_for_host().prompt_kind != ScreenPromptKind::None
-                            });
-                            if !still_blocked_host && !still_blocked_screen {
-                                launch_blocked = false;
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            let assess_after = snap_after.assess_for_host();
+                            if assess_after.prompt_kind != ScreenPromptKind::Update {
+                                update_dialog_skipped = true;
+                                if launch_blocked {
+                                    let still_blocked_host =
+                                        child_agent.as_ref().is_some_and(|a| a.status == "blocked");
+                                    if !still_blocked_host
+                                        && assess_after.prompt_kind == ScreenPromptKind::None
+                                    {
+                                        launch_blocked = false;
+                                    }
+                                }
                             }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: we cannot prove the Update dialog
+                            // cleared, so NEVER report `update_dialog_skipped = true` and NEVER
+                            // clear `launch_blocked`.
+                            screen_snap = None;
+                            launch_blocked = true;
                         }
                     }
                 }
