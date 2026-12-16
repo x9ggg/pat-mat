@@ -6173,7 +6173,7 @@ fn daemon_who(paths: &RuntimePaths, claims: &CallerClaims) -> Result<WhoResult, 
     let params = OrdinaryParams {
         operation_id: None,
         caller: claims.clone(),
-        args: WhoArgs {},
+        args: WhoArgs::default(),
     };
     client.call("who", &params)
 }

@@ -1,7 +1,8 @@
 //! Target addressing, disambiguation, card name validation, and auto-name derivation (rulings Q13).
 
+use crate::config::DefaultFullNameRule;
 use crate::error::{ErrorCode, PatmatError};
-use crate::identity::HostKind;
+use crate::identity::{HostKind, recognize_agent_name};
 use crate::ids::{IdKind, is_id};
 
 /// Allowed Phase 1 desktop management client IDs and their display names (rulings Q22).
@@ -140,9 +141,12 @@ pub fn validate_display_name(short: &str) -> Result<(), PatmatError> {
     Ok(())
 }
 
-/// Squash arbitrary text into a valid agent name base (up to 28 ASCII chars); returns empty when
-/// impossible (matches `slug()` in `scripts/patmat`).
-pub fn slug(input: &str) -> String {
+/// Maximum length of a valid full name (`^[a-z][a-z0-9_-]{0,31}$`).
+pub const MAX_FULL_NAME_LEN: usize = 32;
+
+/// Squash arbitrary text into an unbounded lowercase slug matching `[a-z][a-z0-9_-]*` (empty if
+/// no ASCII letter is present).
+fn slug_unbounded(input: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in input.chars() {
@@ -155,39 +159,158 @@ pub fn slug(input: &str) -> String {
             prev_dash = true;
         }
     }
-    let trimmed = out
-        .trim_start_matches(|c: char| !c.is_ascii_lowercase())
-        .trim_end_matches('-');
-    trimmed.chars().take(28).collect()
+    out.trim_start_matches(|c: char| !c.is_ascii_lowercase())
+        .trim_end_matches('-')
+        .to_string()
+}
+
+/// Squash arbitrary text into a valid agent name base (up to 28 ASCII chars); returns empty when
+/// impossible (matches `slug()` in `scripts/patmat`).
+pub fn slug(input: &str) -> String {
+    slug_unbounded(input)
+        .chars()
+        .take(28)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string()
 }
 
 /// Candidate full names for automatic naming (`base`, `base-2` .. `base-9`, rulings Q13).
+/// Uses the Phase 1 `project` rule by default.
 pub fn auto_name_candidates(cwd: Option<&str>, home: Option<&str>, kind: &str) -> Vec<String> {
+    auto_name_candidates_with_rule(cwd, home, kind, DefaultFullNameRule::Project)
+}
+
+/// Candidate full names for automatic naming under the configured [`DefaultFullNameRule`]:
+/// - `DefaultFullNameRule::Project`: Phase 1 baseline (`<project>`, `<project>-2`..`-9`, fallback `<kind>`/`agent`).
+/// - `DefaultFullNameRule::ProjectCli`: `<project>-<cli>` (and `<project>-<cli>-2`..`-9`),
+///   truncating the project segment first so CLI and collision suffix remain intact within 32 chars.
+pub fn auto_name_candidates_with_rule(
+    cwd: Option<&str>,
+    home: Option<&str>,
+    kind: &str,
+    rule: DefaultFullNameRule,
+) -> Vec<String> {
     let cwd_trimmed = cwd.map(|c| c.trim_end_matches('/'));
     let home_trimmed = home.map(|h| h.trim_end_matches('/'));
-    let mut base = if let Some(c) = cwd_trimmed.filter(|s| !s.is_empty()) {
+    let raw_project = if let Some(c) = cwd_trimmed.filter(|s| !s.is_empty()) {
         if home_trimmed == Some(c) {
             String::new()
         } else {
             let bn = c.rsplit('/').next().unwrap_or(c);
-            slug(bn)
+            slug_unbounded(bn)
         }
     } else {
         String::new()
     };
-    if base.is_empty() {
-        base = slug(kind);
-    }
-    if base.is_empty() {
-        base = "agent".to_string();
-    }
 
-    let mut out = Vec::with_capacity(9);
-    out.push(base.clone());
-    for n in 2..=9 {
-        out.push(format!("{base}-{n}"));
+    match rule {
+        DefaultFullNameRule::Project => {
+            let mut base = raw_project
+                .chars()
+                .take(28)
+                .collect::<String>()
+                .trim_end_matches('-')
+                .to_string();
+            if base.is_empty() {
+                base = slug(kind);
+            }
+            if base.is_empty() {
+                base = "agent".to_string();
+            }
+
+            let mut out = Vec::with_capacity(9);
+            out.push(base.clone());
+            for n in 2..=9 {
+                out.push(format!("{base}-{n}"));
+            }
+            out
+        }
+        DefaultFullNameRule::ProjectCli => {
+            let raw_cli = slug_unbounded(kind);
+            let canonical_cli = recognize_agent_name(&raw_cli)
+                .map(str::to_string)
+                .unwrap_or(raw_cli);
+            let cli = if canonical_cli.is_empty() {
+                "agent".to_string()
+            } else {
+                // Keep enough budget for `-2`..`-9` suffix even if an exotic custom CLI name is long.
+                canonical_cli
+                    .chars()
+                    .take(MAX_FULL_NAME_LEN - 2)
+                    .collect::<String>()
+                    .trim_end_matches('-')
+                    .to_string()
+            };
+            let cli = if cli.is_empty() {
+                "agent".to_string()
+            } else {
+                cli
+            };
+
+            let build_slot = |suffix: Option<u8>| -> String {
+                let suffix_str = suffix.map(|n| format!("-{n}")).unwrap_or_default();
+                if raw_project.is_empty() {
+                    let cli_budget = MAX_FULL_NAME_LEN.saturating_sub(suffix_str.len());
+                    let cli_part = cli
+                        .chars()
+                        .take(cli_budget)
+                        .collect::<String>()
+                        .trim_end_matches('-')
+                        .to_string();
+                    let head = if cli_part.is_empty() {
+                        "agent".to_string()
+                    } else {
+                        cli_part
+                    };
+                    return format!("{head}{suffix_str}");
+                }
+                // Reserve exact budget for `-<cli>` + optional `-<n>` first; truncate ONLY project.
+                let tail = format!("-{cli}{suffix_str}");
+                let proj_budget = MAX_FULL_NAME_LEN.saturating_sub(tail.len());
+                if proj_budget == 0 {
+                    let cli_budget = MAX_FULL_NAME_LEN.saturating_sub(suffix_str.len());
+                    let cli_part = cli
+                        .chars()
+                        .take(cli_budget)
+                        .collect::<String>()
+                        .trim_end_matches('-')
+                        .to_string();
+                    let head = if cli_part.is_empty() {
+                        "agent".to_string()
+                    } else {
+                        cli_part
+                    };
+                    return format!("{head}{suffix_str}");
+                }
+                let proj_part = raw_project
+                    .chars()
+                    .take(proj_budget)
+                    .collect::<String>()
+                    .trim_end_matches('-')
+                    .to_string();
+                if proj_part.is_empty() {
+                    let cli_budget = MAX_FULL_NAME_LEN.saturating_sub(suffix_str.len());
+                    let cli_part = cli
+                        .chars()
+                        .take(cli_budget)
+                        .collect::<String>()
+                        .trim_end_matches('-')
+                        .to_string();
+                    format!("{cli_part}{suffix_str}")
+                } else {
+                    format!("{proj_part}{tail}")
+                }
+            };
+
+            let mut out = Vec::with_capacity(9);
+            out.push(build_slot(None));
+            for n in 2..=9 {
+                out.push(build_slot(Some(n)));
+            }
+            out
+        }
     }
-    out
 }
 
 /// A live same-session roster entry considered during target resolution.
@@ -1366,5 +1489,75 @@ mod tests {
                 .code,
             ErrorCode::StaleInstance
         );
+    }
+
+    #[test]
+    fn project_cli_auto_name_preserves_cli_and_collision_suffix_within_32_chars() {
+        // Default `project` rule keeps Phase 1 behavior intact.
+        let proj = auto_name_candidates_with_rule(
+            Some("/work/payments"),
+            Some("/home/u"),
+            "claude",
+            DefaultFullNameRule::Project,
+        );
+        assert_eq!(proj[0], "payments");
+        assert_eq!(proj[1], "payments-2");
+
+        // `project-cli` distinguishes Claude and Codex in the same repository.
+        let claude = auto_name_candidates_with_rule(
+            Some("/work/payments"),
+            Some("/home/u"),
+            "Claude Code",
+            DefaultFullNameRule::ProjectCli,
+        );
+        let codex = auto_name_candidates_with_rule(
+            Some("/work/payments"),
+            Some("/home/u"),
+            "codex",
+            DefaultFullNameRule::ProjectCli,
+        );
+        assert_eq!(claude[0], "payments-claude");
+        assert_eq!(claude[1], "payments-claude-2");
+        assert_eq!(codex[0], "payments-codex");
+        assert_eq!(codex[1], "payments-codex-2");
+
+        // Very long project name truncates ONLY the project segment while preserving CLI + `-2`..`-9`.
+        let long = auto_name_candidates_with_rule(
+            Some("/work/super-long-enterprise-microservice-platform"),
+            Some("/home/u"),
+            "claude",
+            DefaultFullNameRule::ProjectCli,
+        );
+        assert_eq!(long.len(), 9);
+        assert!(long[0].ends_with("-claude"), "slot 1: {}", long[0]);
+        assert!(long[0].len() <= MAX_FULL_NAME_LEN);
+        assert!(is_valid_full_name(&long[0]));
+        assert!(!long[0].contains("--"));
+        for (idx, cand) in long.iter().enumerate().skip(1) {
+            let suffix = format!("-claude-{}", idx + 1);
+            assert!(
+                cand.ends_with(&suffix),
+                "slot {} must preserve CLI and collision suffix: {cand}",
+                idx + 1
+            );
+            assert!(
+                cand.len() <= MAX_FULL_NAME_LEN,
+                "slot {} exceeds 32 chars: {cand} (len {})",
+                idx + 1,
+                cand.len()
+            );
+            assert!(is_valid_full_name(cand), "invalid full name: {cand}");
+            assert!(!cand.contains("--"), "double dash in {cand}");
+        }
+
+        // Non-ASCII directory falls back cleanly to CLI name without empty prefix.
+        let cjk = auto_name_candidates_with_rule(
+            Some("/tmp/测试项目"),
+            Some("/home/u"),
+            "codex",
+            DefaultFullNameRule::ProjectCli,
+        );
+        assert_eq!(cjk[0], "codex");
+        assert_eq!(cjk[1], "codex-2");
     }
 }

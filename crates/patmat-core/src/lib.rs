@@ -18,6 +18,9 @@ pub mod roster;
 pub mod screen;
 pub mod spawn;
 
+pub use config::{
+    CardConfig, CardRequirementMode, DefaultFullNameRule, NamingConfig, PatmatConfig,
+};
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 pub use host::HostCapabilities;
 pub use readiness::{

@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 
 use patmat_core::address::{
-    RosterCandidate, TargetQuery, auto_name_candidates, parse_target, resolve_target,
+    RosterCandidate, TargetQuery, auto_name_candidates_with_rule, parse_target, resolve_target,
 };
-use patmat_core::config::AfterStartMode;
+use patmat_core::config::{AfterStartMode, DefaultFullNameRule};
 use patmat_core::envelope::{
     derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
 };
@@ -33,6 +33,7 @@ use patmat_store::{
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -110,6 +111,7 @@ fn check_codex_projection_conflicts<'a>(
 /// - NEVER overwrites another thread's existing `tokens.sid` or contradicts a native `herdr:codex`
 ///   `agent_session`.
 /// - Callers check/skip on idempotent replays so replayed operations never mutate the host card.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_codex_caller_identity(
     adapter: &dyn HostAdapter,
@@ -120,6 +122,31 @@ pub(crate) fn project_codex_caller_identity(
     caller_inc: &Incarnation,
     caller_claims: &CallerClaims,
     now_ms: i64,
+) -> Result<HostAgent, PatmatError> {
+    project_codex_caller_identity_with_rule(
+        adapter,
+        host_kind,
+        session,
+        caller_pane,
+        caller_agent,
+        caller_inc,
+        caller_claims,
+        now_ms,
+        DefaultFullNameRule::Project,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_codex_caller_identity_with_rule(
+    adapter: &dyn HostAdapter,
+    host_kind: HostKind,
+    session: &WorkspaceSession,
+    caller_pane: &str,
+    caller_agent: HostAgent,
+    caller_inc: &Incarnation,
+    caller_claims: &CallerClaims,
+    now_ms: i64,
+    naming_rule: DefaultFullNameRule,
 ) -> Result<HostAgent, PatmatError> {
     if host_kind != HostKind::Herdr || !caller_agent.kind.eq_ignore_ascii_case("codex") {
         return Ok(caller_agent);
@@ -205,7 +232,12 @@ pub(crate) fn project_codex_caller_identity(
             .or(caller_claims.cwd.as_deref());
         let patch = CardPatch {
             current_name: None,
-            auto_name_candidates: auto_name_candidates(cwd, home.as_deref(), &live.kind),
+            auto_name_candidates: auto_name_candidates_with_rule(
+                cwd,
+                home.as_deref(),
+                &live.kind,
+                naming_rule,
+            ),
             codex_thread_id: Some(tid.to_string()),
             now_ms,
             ..CardPatch::default()
@@ -357,8 +389,9 @@ pub fn handle_ask(
         ));
     };
 
-    // 3. Codex thread initial claim projection on herdr when needed (F8; rulings Q12 L1165).
-    //    Skip projection on already-recorded operations so idempotent replays never mutate host cards.
+    // 3. Card completeness policy (#21 AC3) & Codex thread initial claim projection on herdr
+    //    when needed (F8; rulings Q12 L1165). Skip both on already-recorded operations so
+    //    idempotent replays always return their recorded outcome with zero host writes.
     let op_already_recorded = {
         let store = state.store();
         store
@@ -366,8 +399,11 @@ pub fn handle_ask(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    if !op_already_recorded {
-        caller_agent = project_codex_caller_identity(
+    let card_warnings = if !op_already_recorded {
+        let (cfg, warnings) =
+            evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "ask", host_kind.as_str())
+                .map_err(|e| RpcError::application(&e))?;
+        caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
             &caller.session,
@@ -376,9 +412,13 @@ pub fn handle_ask(
             &caller_inc,
             &parsed.caller,
             now,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
-    }
+        warnings
+    } else {
+        Vec::new()
+    };
 
     // 4. Fetch same-workspace-session roster and reconcile live instances in SQLite under a
     //    per-session reconciliation lock (MF-10 / rulings Q11) so stale roster snapshots cannot
@@ -1007,7 +1047,11 @@ pub fn handle_ask(
     };
 
     let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
-        let res = AskResult { record, to_brief };
+        let res = AskResult {
+            record,
+            to_brief,
+            warnings: card_warnings,
+        };
         let json = serde_json::to_string(&res).ok();
         ("completed", json, Ok(res))
     } else {

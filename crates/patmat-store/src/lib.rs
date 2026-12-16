@@ -771,6 +771,68 @@ impl Store {
         }
     }
 
+    /// Strictly read-only lookup of a live instance matching `(host, endpoint, host_generation,
+    /// pane_id, kind, incarnation)` without requiring `current_name` parity and with ZERO SQLite
+    /// writes (used by read-only `me` self-inspection, Issue #21).
+    pub fn find_live_instance_readonly(
+        &self,
+        host: HostKind,
+        endpoint: &str,
+        host_generation: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+    ) -> Result<Option<InstanceRecord>, PatmatError> {
+        let host_str = host.as_str();
+        self.conn
+            .query_row(
+                "SELECT
+                    i.instance_id, i.session_id, i.pane_id, i.kind,
+                    i.incarnation_kind, i.incarnation_value, i.current_name,
+                    i.first_seen_at, i.last_seen_at, i.ended_at
+                 FROM workspace_sessions ws
+                 JOIN instances i ON i.session_id = ws.session_id
+                 WHERE ws.host = ?1
+                   AND ws.endpoint = ?2
+                   AND ws.host_generation = ?3
+                   AND i.pane_id = ?4
+                   AND i.kind = ?5
+                   AND i.incarnation_kind = ?6
+                   AND i.incarnation_value = ?7
+                   AND i.ended_at IS NULL",
+                params![
+                    host_str,
+                    endpoint,
+                    host_generation,
+                    pane_id,
+                    kind,
+                    incarnation.kind,
+                    incarnation.value,
+                ],
+                |row| {
+                    Ok(InstanceRecord {
+                        instance_id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        pane_id: row.get(2)?,
+                        kind: row.get(3)?,
+                        incarnation_kind: row.get(4)?,
+                        incarnation_value: row.get(5)?,
+                        current_name: row.get(6)?,
+                        first_seen_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        ended_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("find live instance readonly: {e}"),
+                )
+            })
+    }
+
     /// Read-only check for an existing `operation_id` before performing target resolution or host
     /// inspection (MF-15 / rulings Q5):
     /// - `Ok(None)` if `operation_id` is new.
@@ -1329,6 +1391,148 @@ impl Store {
             )
             .optional()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select spawn_relation: {e}")))
+    }
+
+    /// Strictly read-only query returning all currently live sub-agents spawned by
+    /// `parent_instance_id` (`spawn_relations.ended_at IS NULL AND instances.ended_at IS NULL`).
+    pub fn list_active_child_relations_for_parent(
+        &self,
+        parent_instance_id: &str,
+    ) -> Result<Vec<(SpawnRelationRecord, InstanceRecord)>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT
+                    sr.child_instance_id, sr.parent_instance_id, sr.session_id,
+                    sr.operation_id, sr.created_tab_id, sr.created_at, sr.ended_at,
+                    i.instance_id, i.session_id, i.pane_id, i.kind,
+                    i.incarnation_kind, i.incarnation_value, i.current_name,
+                    i.first_seen_at, i.last_seen_at, i.ended_at
+                 FROM spawn_relations sr
+                 JOIN instances i ON i.instance_id = sr.child_instance_id
+                 WHERE sr.parent_instance_id = ?1
+                   AND sr.ended_at IS NULL
+                   AND i.ended_at IS NULL
+                 ORDER BY sr.created_at ASC, sr.child_instance_id ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare active child relations query: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![parent_instance_id], |row| {
+                let rel = SpawnRelationRecord {
+                    child_instance_id: row.get(0)?,
+                    parent_instance_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    operation_id: row.get(3)?,
+                    created_tab_id: row.get(4)?,
+                    created_at: row.get(5)?,
+                    ended_at: row.get(6)?,
+                };
+                let inst = InstanceRecord {
+                    instance_id: row.get(7)?,
+                    session_id: row.get(8)?,
+                    pane_id: row.get(9)?,
+                    kind: row.get(10)?,
+                    incarnation_kind: row.get(11)?,
+                    incarnation_value: row.get(12)?,
+                    current_name: row.get(13)?,
+                    first_seen_at: row.get(14)?,
+                    last_seen_at: row.get(15)?,
+                    ended_at: row.get(16)?,
+                };
+                Ok((rel, inst))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query active child relations: {e}"),
+                )
+            })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("decode active child relation: {e}"),
+                )
+            })?);
+        }
+        Ok(out)
+    }
+
+    /// Strictly read-only query returning all active authoritative parent-child relations in
+    /// `session_id` (`spawn_relations.ended_at IS NULL AND child.ended_at IS NULL`).
+    pub fn list_active_spawn_relations_in_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(SpawnRelationRecord, InstanceRecord)>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT
+                    sr.child_instance_id, sr.parent_instance_id, sr.session_id,
+                    sr.operation_id, sr.created_tab_id, sr.created_at, sr.ended_at,
+                    i.instance_id, i.session_id, i.pane_id, i.kind,
+                    i.incarnation_kind, i.incarnation_value, i.current_name,
+                    i.first_seen_at, i.last_seen_at, i.ended_at
+                 FROM spawn_relations sr
+                 JOIN instances i ON i.instance_id = sr.child_instance_id
+                 WHERE sr.session_id = ?1
+                   AND sr.ended_at IS NULL
+                   AND i.ended_at IS NULL
+                 ORDER BY sr.created_at ASC, sr.child_instance_id ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare session spawn relations query: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                let rel = SpawnRelationRecord {
+                    child_instance_id: row.get(0)?,
+                    parent_instance_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    operation_id: row.get(3)?,
+                    created_tab_id: row.get(4)?,
+                    created_at: row.get(5)?,
+                    ended_at: row.get(6)?,
+                };
+                let inst = InstanceRecord {
+                    instance_id: row.get(7)?,
+                    session_id: row.get(8)?,
+                    pane_id: row.get(9)?,
+                    kind: row.get(10)?,
+                    incarnation_kind: row.get(11)?,
+                    incarnation_value: row.get(12)?,
+                    current_name: row.get(13)?,
+                    first_seen_at: row.get(14)?,
+                    last_seen_at: row.get(15)?,
+                    ended_at: row.get(16)?,
+                };
+                Ok((rel, inst))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query session spawn relations: {e}"),
+                )
+            })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("decode session spawn relation: {e}"),
+                )
+            })?);
+        }
+        Ok(out)
     }
 
     /// Returns true if `parent_instance_id` previously owned a different (now-ended) child
@@ -8645,5 +8849,95 @@ mod tests {
             )
             .unwrap();
         assert_eq!(card_name, "forever-card");
+    }
+
+    #[test]
+    fn readonly_instance_and_spawn_relation_queries_succeed_under_query_only_pragma() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(dir.path(), 1_000).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "dev",
+                "/tmp/dev.sock",
+                "gen-1",
+                1_000,
+                || [0x51; 16],
+            )
+            .unwrap();
+        let parent_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-parent".into(),
+            source: "herdr".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &parent_inc,
+                Some("web"),
+                1_000,
+                || [0x52; 16],
+            )
+            .unwrap();
+        let child_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "sess-child".into(),
+            source: "herdr".into(),
+        };
+        let spawn_op = "op_55555555555555555555555555555555";
+        store
+            .reserve_operation(spawn_op, &parent.instance_id, "spawn", b"{}", 1_100)
+            .unwrap();
+        let (child, _rel) = store
+            .commit_spawn_child(
+                &parent.instance_id,
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &child_inc,
+                Some("web-codex"),
+                spawn_op,
+                Some("tab-1"),
+                1_200,
+                || [0x53; 16],
+                |_| "{}".into(),
+            )
+            .unwrap();
+
+        // Enforce SQLite read-only mode and verify zero changes across all readonly queries.
+        store
+            .connection()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+        let before = store.connection().total_changes();
+
+        let found = store
+            .find_live_instance_readonly(
+                HostKind::Herdr,
+                "/tmp/dev.sock",
+                "gen-1",
+                "w1:p1",
+                "claude",
+                &parent_inc,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.instance_id, parent.instance_id);
+
+        let by_parent = store
+            .list_active_child_relations_for_parent(&parent.instance_id)
+            .unwrap();
+        assert_eq!(by_parent.len(), 1);
+        assert_eq!(by_parent[0].1.instance_id, child.instance_id);
+
+        let by_sess = store
+            .list_active_spawn_relations_in_session(&sess.session_id)
+            .unwrap();
+        assert_eq!(by_sess.len(), 1);
+        assert_eq!(by_sess[0].0.child_instance_id, child.instance_id);
+
+        assert_eq!(store.connection().total_changes(), before);
     }
 }

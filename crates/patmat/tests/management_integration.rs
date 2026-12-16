@@ -1362,7 +1362,7 @@ fn auth_denials_grant_tampering_origin_mismatch_and_zero_ambient_escalation() {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         assert!(!names.contains(&"list_agents".to_string()));
         assert!(!names.contains(&"ask_agent".to_string()));
         host_mcp.close_and_wait();

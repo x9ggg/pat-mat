@@ -13,7 +13,11 @@ usage() {
   cat <<'EOF'
 patmat: messenger between coding agents on herdr and in the Herdr app
 
-  patmat who [--json]                     roster: who is online, what they own, what they are doing
+  patmat me [--json]                      inspect your own identity, card, session, and sub-agents (strictly read-only)
+  patmat who [QUERY...] [--peers|--mine] [--json]
+                                          roster: list or search online agents by name, session, cwd, role, and doing
+  patmat find [QUERY...] [--peers|--mine] [--json]
+                                          alias for patmat who to find agents by responsibility, directory, or task
   patmat daemon <run|status|stop|restart> manage the resident per-user patmat daemon
   patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT]
                                           post or update your own card (--doing "" clears it).
@@ -118,12 +122,26 @@ probe_existing_rust_bin() {
   return 1
 }
 
+cmd_me() {
+  # Strictly read-only identity self-inspection (#21); zero host fallback, zero writes.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" me "$@"
+}
+
 cmd_who() {
-  # Migrated to the resident Rust daemon in #6 (rulings Q2, Q3, board #25).
+  # Migrated to the resident Rust daemon in #6 (rulings Q2, Q3, board #25); extended in #21.
   # Zero fallback to direct host calls when binary or daemon is unavailable.
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" who "$@"
+}
+
+cmd_find() {
+  # Alias for `patmat who` (#21); zero fallback to direct host calls.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" find "$@"
 }
 
 cmd_daemon() {
@@ -831,7 +849,9 @@ main() {
   local cmd=${1:-help}
   [ $# -gt 0 ] && shift
   case "$cmd" in
+    me) cmd_me "$@" ;;
     who) cmd_who "$@" ;;
+    find) cmd_find "$@" ;;
     daemon) cmd_daemon "$@" ;;
     card) cmd_card "$@" ;;
     ask) cmd_ask "$@" ;;
