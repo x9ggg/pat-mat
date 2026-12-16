@@ -27,10 +27,32 @@ pub mod who;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 
+use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_proto::{ClientKind, Method, RpcError, RpcRequest, RpcResponse, rpc_code};
 
 use crate::daemon::state::DaemonState;
 use crate::sys::PeerCreds;
+
+/// Strict Phase 1 + Phase 2 RPC allowlist for `ClientKind::ManageCli | ClientKind::ManageMcp`
+/// connections: ordinary collaboration and sub-agent lifecycle RPCs (`me`, `who`, `card`, `ask`,
+/// `reply`, `tell`, `spawn`, `steer`, `stop`, `dismiss`, `release_reservation`, `peek`, `answer`,
+/// `presets`, `daemon_stop`, `selftest`) MUST fail closed before touching host adapters or SQLite.
+fn is_allowed_for_management_client(method: Method) -> bool {
+    matches!(
+        method,
+        Method::Hello
+            | Method::Ping
+            | Method::DaemonStatus
+            | Method::Doctor
+            | Method::ManageAuthorize
+            | Method::ManagePair
+            | Method::ManageConnections
+            | Method::ManageRevoke
+            | Method::ListAgents
+            | Method::AskAgent
+            | Method::GetResult
+    )
+}
 
 /// Dispatch a post-`hello` RPC request to the owning handler module.
 pub fn dispatch(
@@ -50,6 +72,24 @@ pub fn dispatch(
             ),
         );
     };
+
+    if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp)
+        && !is_allowed_for_management_client(method)
+    {
+        return RpcResponse::err(
+            req.id,
+            RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    format!(
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `get_result`, `manage_*`).",
+                        method.as_str()
+                    ),
+                )
+                .with_stage("auth"),
+            ),
+        );
+    }
 
     let result = match method {
         Method::Hello => Err(RpcError::new(

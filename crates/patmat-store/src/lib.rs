@@ -905,6 +905,30 @@ impl Store {
         }
     }
 
+    /// Strictly read-only lookup of a `workspace_sessions.session_id` matching
+    /// `(host, endpoint, host_generation)` with ZERO SQLite writes (used by read-only `me`).
+    pub fn find_workspace_session_id_readonly(
+        &self,
+        host: HostKind,
+        endpoint: &str,
+        host_generation: &str,
+    ) -> Result<Option<String>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT session_id FROM workspace_sessions
+                 WHERE host = ?1 AND endpoint = ?2 AND host_generation = ?3",
+                params![host.as_str(), endpoint, host_generation],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("find workspace session readonly: {e}"),
+                )
+            })
+    }
+
     /// Strictly read-only lookup of a live instance matching `(host, endpoint, host_generation,
     /// pane_id, kind, incarnation)` without requiring `current_name` parity and with ZERO SQLite
     /// writes (used by read-only `me` self-inspection, Issue #21).
@@ -2001,7 +2025,12 @@ impl Store {
         }
 
         // ADR 0006: enforce single-layer sub-agent isolation atomically before admitting a notice.
-        turns::enforce_notice_isolation_in_tx(&tx, from_instance_id, to_instance_id)?;
+        turns::enforce_notice_isolation_in_tx(
+            &tx,
+            self.schema_version,
+            from_instance_id,
+            to_instance_id,
+        )?;
 
         // Q14: allocate unique message ID in the shared deliveries namespace (up to 3 retries).
         let mut allocated: Option<String> = None;

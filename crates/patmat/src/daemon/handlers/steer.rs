@@ -193,6 +193,7 @@ pub(crate) fn resolve_live_child_for_parent(
                                 &inst.instance_id,
                                 now,
                             )?;
+                        state.prompts.observe_unblocked(&inst.instance_id, now);
                         archived_all.append(&mut archived);
                         return Ok((None, archived_all));
                     }
@@ -202,6 +203,7 @@ pub(crate) fn resolve_live_child_for_parent(
             None => {
                 let mut archived = store
                     .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now)?;
+                state.prompts.observe_unblocked(&inst.instance_id, now);
                 archived_all.append(&mut archived);
                 return Ok((None, archived_all));
             }
@@ -247,6 +249,7 @@ pub(crate) fn resolve_live_child_for_parent(
                                                 &inst.instance_id,
                                                 now,
                                             )?;
+                                        state.prompts.observe_unblocked(&inst.instance_id, now);
                                         archived_all.append(&mut archived);
                                         return Ok((None, archived_all));
                                     }
@@ -268,6 +271,9 @@ pub(crate) fn resolve_live_child_for_parent(
                                     &first.child_instance_id,
                                     now,
                                 )?;
+                            state
+                                .prompts
+                                .observe_unblocked(&first.child_instance_id, now);
                             archived_all.append(&mut archived);
                         }
                         return Ok((None, archived_all));
@@ -1014,15 +1020,19 @@ pub fn handle_steer(
     let live_child = match adapter.inspect(&child_addr, now_utc_ms()) {
         Ok(a) => a,
         Err(e) if e.code == ErrorCode::TargetNotFound => {
+            let end_now = now_utc_ms();
             let archived = {
                 let mut store = state.store();
                 store
                     .end_instance_archive_turns_and_release_reservation(
                         &child_rec.instance_id,
-                        now_utc_ms(),
+                        end_now,
                     )
                     .unwrap_or_default()
             };
+            state
+                .prompts
+                .observe_unblocked(&child_rec.instance_id, end_now);
             for id in archived {
                 state.waiters.notify_ask(&id);
             }
@@ -1129,19 +1139,47 @@ pub fn handle_steer(
             finish_steer_op_err(state, &operation_id, op_state, enriched)
         })?;
 
-    // 10. If the turn was `awaiting_reply` and steer injected/queued active work, transition back
-    //     to `active` (preserving the exact same `ask_id` and `turn`).
+    // 10. Invalidate any RAM-only `prompt_id` on supplementary steer delivery (MF-1), transition
+    //     `awaiting_reply -> active` when injected/queued, and immediately synchronize compact
+    //     progress projection under our already-held `_target_guard` (MF-2, zero `store()` held
+    //     across host I/O).
     let mut final_turn_state = turn_rec.state;
-    if matches!(steer_ev.status, SteerStatus::Injected | SteerStatus::Queued)
-        && turn_rec.state == ManagedTurnState::AwaitingReply
-    {
-        let mut store = state.store();
-        if store
-            .mark_turn_active(&turn_rec.ask_id, now_utc_ms())
-            .unwrap_or(false)
-        {
-            final_turn_state = ManagedTurnState::Active;
+    if matches!(
+        steer_ev.status,
+        SteerStatus::Injected | SteerStatus::Queued | SteerStatus::Unknown
+    ) {
+        state
+            .prompts
+            .observe_unblocked(&child_rec.instance_id, now_utc_ms());
+    }
+    if matches!(steer_ev.status, SteerStatus::Injected | SteerStatus::Queued) {
+        let sync_now = now_utc_ms();
+        if turn_rec.state == ManagedTurnState::AwaitingReply {
+            let mut store = state.store();
+            if store
+                .mark_turn_active(&turn_rec.ask_id, sync_now)
+                .unwrap_or(false)
+            {
+                final_turn_state = ManagedTurnState::Active;
+            }
         }
+        let proj_status = if steer_ev.status == SteerStatus::Injected {
+            "working"
+        } else {
+            live_child.status.as_str()
+        };
+        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+            state,
+            adapter,
+            &caller.session,
+            &child_rec.instance_id,
+            &target_agent.pane_id,
+            proj_status,
+            None,
+            None,
+            None,
+            sync_now,
+        );
     }
 
     let structured_error = match steer_ev.status {

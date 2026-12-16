@@ -2079,6 +2079,34 @@ fn deliver_initial_prompt_turn1(
             }
         }
 
+        // MF-2: Immediately project Turn 1 compact progress under our already-held `_child_guard`
+        // (ZERO `store()` lock held across host I/O, released strictly BEFORE Stage 3b session lock).
+        if deliv_state != DeliveryState::Failed {
+            let proj_status = match exec_state {
+                ExecutionState::Blocked => "blocked",
+                ExecutionState::Started => "working",
+                ExecutionState::TurnEnded => "idle",
+                ExecutionState::Unknown => match result.readiness {
+                    SpawnReadiness::Blocked => "blocked",
+                    SpawnReadiness::Working => "working",
+                    SpawnReadiness::Ready => "idle",
+                    _ => "unknown",
+                },
+            };
+            let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                state,
+                adapter,
+                session,
+                &child_id,
+                &child_pane,
+                proj_status,
+                None,
+                None,
+                None,
+                now_utc_ms(),
+            );
+        }
+
         (ask_id, deliv_state)
     }; // <-- `_child_guard` dropped strictly BEFORE any `session_reconcile_lock` acquisition!
 
