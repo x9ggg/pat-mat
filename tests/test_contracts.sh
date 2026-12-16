@@ -95,9 +95,9 @@ test_mcp_schema_and_runtime_contract_sync() {
   tools=$(jq -c '.result.tools' <<<"$resp")
 
   # Every tool must declare type=object, additionalProperties=false, and valid required keys.
-  # Phase 2 exposes 12 ordinary tools (Phase 1 9 tools + #21 `me` + #23 `list_presets` + #28 `peek`).
+  # Phase 2 exposes 14 ordinary tools (Phase 1 9 tools + #21 `me` + #23 `list_presets` + #28 `peek` + #29 `steer`/`stop`).
   jq -e '
-    length == 12 and
+    length == 14 and
     any(.[]; .name == "me" and (.inputSchema.properties | length == 0)) and
     any(.[]; .name == "who" and .inputSchema.properties.query.type == "string" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.peers.type == "boolean" and .inputSchema.properties.mine.type == "boolean" and .inputSchema.properties.orphans.type == "boolean") and
     any(.[]; .name == "dismiss" and .inputSchema.properties.reservation_id.type == "string") and
@@ -108,6 +108,8 @@ test_mcp_schema_and_runtime_contract_sync() {
     any(.[]; .name == "list_presets" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.validate.type == "boolean") and
     any(.[]; .name == "peek" and .inputSchema.required == ["child"] and .inputSchema.properties.child.type == "string" and .inputSchema.properties.lines.type == "integer" and .inputSchema.properties.lines.default == 30 and .inputSchema.properties.lines.maximum == 200) and
     any(.[]; .name == "spawn" and .inputSchema.properties.preset.type == "string" and .inputSchema.properties.prompt.type == "string" and .inputSchema.properties.subject.type == "string" and .inputSchema.properties.no_prompt.type == "boolean" and .inputSchema.properties.wait_seconds.type == "integer") and
+    any(.[]; .name == "steer" and .inputSchema.properties.child.type == "string" and .inputSchema.properties.body.type == "string" and .inputSchema.properties.turn.type == "integer") and
+    any(.[]; .name == "stop" and .inputSchema.properties.child.type == "string" and .inputSchema.properties.turn.type == "integer" and .inputSchema.properties.abandon.type == "boolean" and .inputSchema.properties.timeout_seconds.type == "integer") and
     all(.[];
       .inputSchema.type == "object" and
       .inputSchema.additionalProperties == false and

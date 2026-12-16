@@ -9,7 +9,7 @@ pub mod herdr;
 pub mod process;
 
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::DeliveryClassification;
+use patmat_core::evidence::{DeliveryClassification, SteerStatus};
 use patmat_core::host::HostCapabilities;
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use patmat_core::readiness::{StartupIdentityStage, StartupReadinessKind};
@@ -277,6 +277,37 @@ pub struct CloseEvidence {
     pub closed_tab_id: Option<String>,
 }
 
+/// Structured host observation returned by [`HostAdapter::interrupt_turn`] (#29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostInterruptOutcome {
+    /// Host confirmed the agent left `working` (e.g. `hc interrupt` returned `"stopped"`).
+    Stopped,
+    /// Host reported the agent exited (e.g. `hc interrupt` returned `"exited"`).
+    Exited,
+    /// Host reported the agent was still working after its wait window (`"still_working"`).
+    StillWorking,
+    /// Interrupt key/signal was transmitted; caller must poll `inspect` to confirm stop.
+    SignalSent,
+    /// Host could not confirm whether the interrupt took effect (`"unknown"`).
+    Unknown,
+}
+
+/// Evidence returned by [`HostAdapter::interrupt_turn`] (#29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptEvidence {
+    pub outcome: HostInterruptOutcome,
+    pub key: Option<String>,
+}
+
+/// Truthful four-state evidence returned by [`HostAdapter::steer`] (#29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerEvidence {
+    pub status: SteerStatus,
+    pub host_code: Option<String>,
+    pub detail: String,
+    pub observed_working: bool,
+}
+
 /// Foundational host adapter interface (rulings sequencing section).
 pub trait HostAdapter: Send + Sync {
     fn host_kind(&self) -> HostKind;
@@ -382,6 +413,33 @@ pub trait HostAdapter: Send + Sync {
         Err(PatmatError::new(
             ErrorCode::CapabilityUnverified,
             "interrupt not enabled on this adapter",
+        )
+        .with_stage("host")
+        .with_host(self.host_kind().as_str()))
+    }
+
+    /// Send a host-native interrupt signal/key and return structured stop evidence (#29).
+    fn interrupt_turn(&self, target: &VerifiedInstance) -> HostResult<InterruptEvidence> {
+        self.interrupt(target)?;
+        Ok(InterruptEvidence {
+            outcome: HostInterruptOutcome::SignalSent,
+            key: None,
+        })
+    }
+
+    /// Deliver a supplementary `steer` envelope to a verified sub-agent on an open managed turn
+    /// (`live_status`: `"idle"`, `"done"`, `"working"`, `"blocked"`, or `"unknown"`).
+    /// Returns truthful four-state evidence (`injected` / `queued` / `unsupported` / `unknown`)
+    /// or a definitive pre-dispatch error. NEVER auto-retries after dispatch begins (#29).
+    fn steer(
+        &self,
+        _target: &VerifiedInstance,
+        _envelope: &Envelope,
+        _live_status: &str,
+    ) -> HostResult<SteerEvidence> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "steer not enabled on this adapter",
         )
         .with_stage("host")
         .with_host(self.host_kind().as_str()))

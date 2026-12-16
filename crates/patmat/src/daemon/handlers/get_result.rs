@@ -1091,6 +1091,17 @@ fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
             .terminal_outcome
             .map(ManagedTurnOutcome::as_str)
             .unwrap_or("closed");
+        let next_step = if ask.terminal_outcome == Some(ManagedTurnOutcome::Abandoned) {
+            format!(
+                "Turn was explicitly abandoned while keeping {} alive. Send a new `patmat ask` to start the next turn if needed.",
+                ask.to_address
+            )
+        } else {
+            format!(
+                "Sub-agent {} ended without replying to {}. Spawn a new sub-agent if the task is still needed.",
+                ask.to_address, ask.id
+            )
+        };
         (
             format!(
                 "Managed turn for ask {}{} on {} ended ({reason}) without a reply.",
@@ -1098,10 +1109,7 @@ fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
             ),
             ErrorRecovery::Terminal,
             false,
-            format!(
-                "Sub-agent {} ended without replying to {}. Spawn a new sub-agent if the task is still needed.",
-                ask.to_address, ask.id
-            ),
+            next_step,
         )
     } else {
         (

@@ -25,7 +25,7 @@ pub use config::{
     PatmatConfig,
 };
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
-pub use evidence::{ManagedTurnOutcome, ManagedTurnState};
+pub use evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
 pub use host::HostCapabilities;
 pub use projection::{
     MAX_PROJECTION_LABEL_BYTES, PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, PEEK_MIN_LINES,

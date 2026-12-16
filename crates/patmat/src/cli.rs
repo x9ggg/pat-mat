@@ -20,11 +20,12 @@ use patmat_core::roster::{
     render_who_filtered_text, render_who_lines_with_session,
 };
 use patmat_proto::{
-    AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PeekArgs,
-    PeekResult, PresetsParams, PresetsResult, ProgressProjectionInfo, ReleaseReservationArgs,
-    ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
-    TellArgs, TellResult, WhoArgs, WhoResult, capability,
+    AskArgs, AskResult, CardArgs, CardResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS,
+    DismissArgs, DismissResult, GetResultArgs, GetResultResult, MAX_STOP_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PeekArgs, PeekResult, PresetsParams,
+    PresetsResult, ProgressProjectionInfo, ReleaseReservationArgs, ReleaseReservationResult,
+    ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult, SteerArgs, SteerResult,
+    StopArgs, StopResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -40,6 +41,8 @@ const ASK_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const REPLY_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
+const STEER_IPC_TIMEOUT: Duration = Duration::from_secs(45);
+const STOP_IPC_HEADROOM_SECS: u64 = 15;
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
@@ -121,7 +124,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss, peek, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -138,6 +141,8 @@ pub fn run(args: &[String]) -> i32 {
         "result" => run_result(&args[1..]),
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
+        "steer" => run_steer(&args[1..]),
+        "stop" => run_stop(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
         "peek" => run_peek(&args[1..]),
         "presets" => run_presets(&args[1..]),
@@ -828,6 +833,51 @@ pub(crate) fn call_spawn(
         })
 }
 
+pub(crate) fn call_steer(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: SteerArgs,
+) -> Result<SteerResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::STEER_V1, "steer")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("steer", &params, STEER_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+pub(crate) fn call_stop(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: StopArgs,
+) -> Result<StopResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::STOP_V1, "stop")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let timeout_secs = args
+        .timeout_seconds
+        .unwrap_or(DEFAULT_STOP_TIMEOUT_SECONDS)
+        .min(MAX_STOP_TIMEOUT_SECONDS);
+    let ipc_timeout = Duration::from_secs(timeout_secs.saturating_add(STOP_IPC_HEADROOM_SECS));
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("stop", &params, ipc_timeout)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
 pub(crate) fn call_release_reservation(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -1395,6 +1445,366 @@ fn run_spawn(args: &[String]) -> i32 {
                 "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat result {ask_id}` later to check."
             );
             130
+        }
+    }
+}
+
+fn parse_positive_turn(flag: &str, raw: &str) -> Result<i64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} must be a positive integer >= 1: {raw}"),
+        )
+        .with_stage("input"));
+    }
+    let val: i64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} must be a positive integer >= 1: {raw}"),
+        )
+        .with_stage("input")
+    })?;
+    if val <= 0 {
+        return Err(
+            PatmatError::new(ErrorCode::InvalidArgument, format!("{flag} must be >= 1"))
+                .with_stage("input"),
+        );
+    }
+    Ok(val)
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_cli_steer(
+    args: &[String],
+) -> Result<Option<(String, Option<i64>, Option<String>, bool)>, PatmatError> {
+    let mut child: Option<String> = None;
+    let mut turn: Option<i64> = None;
+    let mut inline_body: Option<String> = None;
+    let mut as_json = false;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            if cur == "--" {
+                after_sep = true;
+                i += 1;
+                continue;
+            }
+            if cur == "-h" || cur == "--help" {
+                return Ok(None);
+            }
+            if cur == "--json" {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--turn" {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "steer: duplicate --turn option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
+                }
+                turn = Some(parse_positive_turn("--turn", &args[i + 1])?);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--turn=") {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "steer: duplicate --turn option",
+                    ));
+                }
+                turn = Some(parse_positive_turn("--turn", val)?);
+                i += 1;
+                continue;
+            }
+            if cur.starts_with('-') {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("steer: unknown argument {cur}"),
+                )
+                .with_next_step("Run `patmat steer --help` for usage."));
+            }
+        }
+        if child.is_none() {
+            child = Some(cur.to_string());
+        } else if inline_body.is_none() {
+            inline_body = Some(cur.to_string());
+        } else {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("steer: unexpected argument {cur}"),
+            )
+            .with_next_step("Run `patmat steer --help` for usage."));
+        }
+        i += 1;
+    }
+    let Some(child) = child.filter(|s| !s.is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat steer <child> [--turn N] [--json] [<text>] (or body on stdin)",
+        )
+        .with_next_step("Run `patmat steer --help` for usage."));
+    };
+    Ok(Some((child, turn, inline_body, as_json)))
+}
+
+fn run_steer(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let parsed = match parse_cli_steer(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("steer");
+            return 0;
+        }
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    let (child, turn, inline_body, as_json) = parsed;
+    let body = match inline_body {
+        Some(text) => text,
+        None => match read_cli_stdin_body("steer") {
+            Ok(b) => b,
+            Err(err) => {
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        },
+    };
+    match call_steer(ClientKind::Cli, None, SteerArgs { child, turn, body }) {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn parse_cli_stop(args: &[String]) -> Result<Option<(StopArgs, bool)>, PatmatError> {
+    let mut child: Option<String> = None;
+    let mut turn: Option<i64> = None;
+    let mut abandon = false;
+    let mut timeout_seconds: Option<u64> = None;
+    let mut as_json = false;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            if cur == "--" {
+                after_sep = true;
+                i += 1;
+                continue;
+            }
+            if cur == "-h" || cur == "--help" {
+                return Ok(None);
+            }
+            if cur == "--json" {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--abandon" {
+                abandon = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--turn" {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --turn option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
+                }
+                turn = Some(parse_positive_turn("--turn", &args[i + 1])?);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--turn=") {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --turn option",
+                    ));
+                }
+                turn = Some(parse_positive_turn("--turn", val)?);
+                i += 1;
+                continue;
+            }
+            if cur == "--timeout" {
+                if timeout_seconds.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --timeout option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "--timeout needs a value",
+                    ));
+                }
+                let secs = parse_stop_timeout_str(&args[i + 1])?;
+                timeout_seconds = Some(secs);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--timeout=") {
+                if timeout_seconds.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --timeout option",
+                    ));
+                }
+                timeout_seconds = Some(parse_stop_timeout_str(val)?);
+                i += 1;
+                continue;
+            }
+            if cur.starts_with('-') {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("stop: unknown argument {cur}"),
+                )
+                .with_next_step("Run `patmat stop --help` for usage."));
+            }
+        }
+        if child.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("stop: unexpected argument {cur}"),
+            )
+            .with_next_step("Run `patmat stop --help` for usage."));
+        }
+        child = Some(cur.to_string());
+        i += 1;
+    }
+    let Some(child) = child.filter(|s| !s.is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json]",
+        )
+        .with_next_step("Run `patmat stop --help` for usage."));
+    };
+    if abandon && turn.is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "stop --abandon requires --turn N to prevent abandoning the wrong turn.",
+        )
+        .with_stage("input"));
+    }
+    Ok(Some((
+        StopArgs {
+            child,
+            turn,
+            abandon,
+            timeout_seconds,
+        },
+        as_json,
+    )))
+}
+
+fn parse_stop_timeout_str(raw: &str) -> Result<u64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}: {raw}"),
+        )
+        .with_stage("input"));
+    }
+    let secs: u64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout value {raw} is out of range (1..={MAX_STOP_TIMEOUT_SECONDS})"),
+        )
+        .with_stage("input")
+    })?;
+    if secs == 0 || secs > MAX_STOP_TIMEOUT_SECONDS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout must be between 1 and {MAX_STOP_TIMEOUT_SECONDS} (got {secs})"),
+        )
+        .with_stage("input"));
+    }
+    Ok(secs)
+}
+
+fn run_stop(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (spec, as_json) = match parse_cli_stop(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("stop");
+            return 0;
+        }
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    match call_stop(ClientKind::Cli, None, spec) {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
         }
     }
 }
@@ -3298,8 +3708,8 @@ fn print_subcommand_help(cmd: &str) {
 usage: patmat <subcommand> [options]
 
 Subcommands:
-  me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets,
-  manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
+  me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss,
+  peek, presets, manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
 
 Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
 Message bodies (`ask`, `reply`, `tell`) read UTF-8 text from stdin via quoted heredoc (`<<'EOF'`).
@@ -3532,6 +3942,60 @@ Common failures:
   exit 2 (invalid_argument) Unknown preset, duplicate preset, `--no-prompt` + `--prompt`/`--wait`, or `--` override violating read-only preset
   exit 6 (target_gone)      Child CLI exited immediately after starting (zero screen text persisted)
   exit 12 (client_unsupported) Ordinary `spawn dsh` is disabled; use `patmat selftest --client dsh`",
+
+        "steer" => "\
+usage: patmat steer <child> [--turn N] [--json] [--help] [<text>]
+       patmat steer <child> [--turn N] [--json] <<'EOF'
+  <UTF-8 supplementary guidance>
+EOF
+
+Send supplementary guidance to a sub-agent you started during its currently open
+managed turn (`active` or `awaiting_reply`), continuing the exact same `ask_id` and `turn`.
+
+Options:
+  --turn N    Require the target open turn to equal N (N >= 1; fails closed on mismatch)
+  --json      Emit structured JSON output (`steer_status`: injected | queued | unsupported | unknown)
+  --          End option parsing; remaining arguments are `<child>` and optional `<text>`
+  -h, --help  Show this help message (does not read stdin)
+
+Examples:
+  patmat steer review-codex \"Also check lock ordering in stop.rs\"
+  patmat steer review-codex --turn 1 <<'EOF'
+  Focus on edge cases and keep the diff minimal.
+  EOF
+
+Common failures:
+  exit 2 (usage / message_too_large) Missing `<child>`/body or rendered body > 98,304B
+  exit 6 (blocked)                   Child is blocked on a user confirmation prompt (`retry_safe=true`)
+  exit 7 (delivery_unknown)          Delivery could not be confirmed (`retry_safe=false`; do not auto-retry)
+  exit 9 (not_parent)                Only the direct parent agent that spawned `<child>` may steer it
+  exit 11 (operation_conflict)       Turn is closed/stopping or `--turn N` does not match; use `patmat ask <child>`
+  exit 12 (host_unsupported)         Host or CLI does not support mid-turn steer while working",
+
+        "stop" => "\
+usage: patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json] [--help]
+
+Interrupt your own sub-agent's currently running managed turn (`active` -> `stopping` ->
+`closed(interrupted)`) while preserving the child's session for subsequent turns.
+
+Options:
+  --turn N           Target a specific turn number (N >= 1; prevents interrupting turn N+1)
+  --abandon          Explicitly close `--turn N` as `closed(abandoned)` (requires `--turn N`)
+  --timeout SECONDS  Maximum seconds to wait for stop confirmation (1..=30; default 5)
+  --json             Emit structured JSON output (`stop_status`: interrupted | abandoned | exited | already_closed | unknown)
+  --                 End option parsing; next argument is `<child>`
+  -h, --help         Show this help message
+
+Examples:
+  patmat stop review-codex
+  patmat stop review-codex --turn 1 --timeout 10
+  patmat stop review-codex --turn 1 --abandon
+
+Common failures:
+  exit 2 (invalid_argument)   `--abandon` without `--turn N`, or `--timeout` outside 1..=30
+  exit 7 (operation_unknown)  Child did not confirm stop within `--timeout`; turn remains in `stopping`
+  exit 9 (not_parent)         Only the direct parent agent that spawned `<child>` may stop it
+  exit 11 (operation_conflict) Turn already closed (`answered`/`refused`/etc.), idle in `awaiting_reply`, or stale `--turn`",
 
         "dismiss" => "\
 usage: patmat dismiss (<full name> | --reservation ID) [--force] [--json] [--help]
@@ -4161,8 +4625,29 @@ mod tests {
         assert!(parse_cli_dismiss(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_peek(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_peek(&s(&["-h"])).unwrap().is_none());
+        assert!(parse_cli_steer(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_steer(&s(&["-h"])).unwrap().is_none());
+        assert!(parse_cli_stop(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_stop(&s(&["-h"])).unwrap().is_none());
         assert!(parse_cli_result(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_reply(&s(&["--help"])).unwrap().is_none());
+
+        // `steer` and `stop` `--` end-of-options separator boundaries
+        let (st_child, st_turn, st_body, st_json) =
+            parse_cli_steer(&s(&["--turn", "2", "--", "worker", "--help"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(st_child, "worker");
+        assert_eq!(st_turn, Some(2));
+        assert_eq!(st_body.as_deref(), Some("--help"));
+        assert!(!st_json);
+
+        let (sp_args, sp_json) = parse_cli_stop(&s(&["--turn", "1", "--", "-child-name"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sp_args.child, "-child-name");
+        assert_eq!(sp_args.turn, Some(1));
+        assert!(!sp_json);
 
         // `--` stops option parsing so `--help` after `--` is NOT treated as a help flag!
         let (who_after, as_json) = parse_cli_who("who", &s(&["--", "--help", "-x"]))

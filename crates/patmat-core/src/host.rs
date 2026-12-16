@@ -81,6 +81,16 @@ impl HostCapabilities {
     }
 }
 
+/// Whether this CLI kind is verified to accept and queue mid-turn follow-up input while actively
+/// `working` (`claude`, `codex`, `agy`). Other kinds require the child to be idle
+/// (`awaiting_reply`) or explicitly stopped before starting a new turn (#29).
+pub fn cli_supports_working_steer(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "claude" | "codex" | "agy"
+    )
+}
+
 /// Normalize a raw host-reported agent status into the canonical patmat status shared across
 /// `herdr`, `hc`, CLI, MCP, and `mods/patmat/main.js`.
 ///
@@ -409,5 +419,16 @@ mod tests {
                 .contains("herdr agent read w1:p9")
         );
         assert!(ec.next_step.as_deref().unwrap().contains("hc read t9"));
+    }
+
+    #[test]
+    fn working_steer_capability_is_truthful_per_cli_kind() {
+        assert!(cli_supports_working_steer("claude"));
+        assert!(cli_supports_working_steer("codex"));
+        assert!(cli_supports_working_steer("agy"));
+        assert!(cli_supports_working_steer("Codex"));
+        assert!(!cli_supports_working_steer("kimi"));
+        assert!(!cli_supports_working_steer("pi"));
+        assert!(!cli_supports_working_steer("dsh"));
     }
 }

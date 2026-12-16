@@ -31,6 +31,10 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
                                           start another CLI as a sub-agent (directly or via a named sub-agent preset; optional initial prompt on --prompt or non-empty stdin): on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
+  patmat steer <child> [--turn N] [--json] [<text>]
+                                          send supplementary guidance to your own sub-agent during its active or awaiting_reply turn (body on stdin or inline text)
+  patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json]
+                                          interrupt your own sub-agent's current turn while keeping its session alive (--turn N --abandon explicitly marks abandoned)
   patmat dismiss (<full name> | --reservation ID) [--force] [--json]
                                           close a sub-agent you started, or manually release an unreleased orphan reservation without killing any terminal
   patmat peek <child> [--lines N] [--json]
@@ -207,6 +211,20 @@ cmd_spawn() {
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" spawn "$@"
+}
+
+cmd_steer() {
+  # Phase 2 #29: supplementary guidance for a parent-owned sub-agent's open managed turn.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" steer "$@"
+}
+
+cmd_stop() {
+  # Phase 2 #29: safe turn interruption / explicit --abandon for a parent-owned sub-agent.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" stop "$@"
 }
 
 cmd_dismiss() {
@@ -1043,6 +1061,8 @@ main() {
     result) cmd_result "$@" ;;
     tell) cmd_tell "$@" ;;
     spawn) cmd_spawn "$@" ;;
+    steer) cmd_steer "$@" ;;
+    stop) cmd_stop "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
     peek) cmd_peek "$@" ;;
     presets) cmd_presets "$@" ;;
