@@ -279,16 +279,22 @@ pub fn handle_who(
                     live_panes.push(caller_pane);
                 }
             }
-            if let Err(e) =
-                store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now)
-            {
-                if has_filters {
-                    return Err(RpcError::application(&e));
+            let mut archived_asks = Vec::new();
+            match store.mark_missing_instances_ended_and_archive_turns(
+                &sess_rec.session_id,
+                &live_panes,
+                now,
+            ) {
+                Ok((_, mut ended_asks)) => archived_asks.append(&mut ended_asks),
+                Err(e) => {
+                    if has_filters {
+                        return Err(RpcError::application(&e));
+                    }
                 }
             }
             for a in &agents {
                 if let Some(inc) = &a.incarnation {
-                    match store.reconcile_instance_with_status(
+                    match store.reconcile_instance_full(
                         &sess_rec.session_id,
                         &a.pane_id,
                         &a.kind,
@@ -297,7 +303,8 @@ pub fn handle_who(
                         now,
                         random_16,
                     ) {
-                        Ok((rec, status)) => {
+                        Ok((rec, status, mut rep_archived)) => {
+                            archived_asks.append(&mut rep_archived);
                             inst_by_pane.insert(a.pane_id.clone(), rec);
                             status_by_pane.insert(a.pane_id.clone(), status);
                         }
@@ -326,6 +333,9 @@ pub fn handle_who(
                         }
                     }
                 }
+            }
+            for ask_id in archived_asks {
+                state.waiters.notify_ask(&ask_id);
             }
             if let Some((caller_pane, caller_agent, caller_inc)) = transient_shell_caller {
                 if !agents.iter().any(|a| a.pane_id == caller_pane) {

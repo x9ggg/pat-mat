@@ -44,6 +44,7 @@ use patmat_store::{
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
@@ -1283,11 +1284,18 @@ fn collect_session_agents(
                 live_panes.push(p.as_str());
             }
         }
-        let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now_ms);
+        let mut archived = Vec::new();
+        if let Ok((_, mut ended_asks)) = store.mark_missing_instances_ended_and_archive_turns(
+            &sess_rec.session_id,
+            &live_panes,
+            now_ms,
+        ) {
+            archived.append(&mut ended_asks);
+        }
         let mut map = HashMap::new();
         for a in &roster {
             if let Some(inc) = &a.incarnation {
-                if let Ok(rec) = store.reconcile_instance(
+                if let Ok((rec, mut rep_archived)) = store.reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &a.pane_id,
                     &a.kind,
@@ -1296,9 +1304,14 @@ fn collect_session_agents(
                     now_ms,
                     random_16,
                 ) {
+                    archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
                 }
             }
+        }
+        drop(store);
+        for ask_id in archived {
+            state.waiters.notify_ask(&ask_id);
         }
         (sess_rec.session_id, map)
     };
@@ -1614,6 +1627,18 @@ pub fn handle_ask_agent(
         ));
     };
 
+    // 2b. ADR 0006: management clients MUST NOT dispatch requests directly to any sub-agent.
+    {
+        let store = state.store();
+        isolation::ensure_manage_can_ask_agent(
+            &store,
+            &target_inst.instance_id,
+            &target_disc.entry.address,
+            host_kind,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+    }
+
     // 3. Serialize per-target delivery & re-inspect live instance immediately before Tx A.
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
     #[cfg(feature = "test-support")]
@@ -1630,7 +1655,7 @@ pub fn handle_ask_agent(
             &parsed.operation_id,
         );
     }
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
     // F7: Fast-fail immediately after acquiring target lock if the desktop pairing was revoked,
     // rotated, or disconnected while queued on `target_lock` (authoritative atomic check also runs
@@ -1900,6 +1925,12 @@ pub fn handle_ask_agent(
         target_label: target_display.clone(),
     };
 
+    // Drop `target_guard` before `dsh` ACP delivery (single-inflight is enforced inside `DshAcp`)
+    // so nested MCP `reply`/`card` calls on `NO_PRE_UPDATE` cannot self-deadlock on the unified
+    // `instance_id` lock; non-`dsh` targets retain `target_guard` across delivery (F6).
+    if dsh::is_dsh_target(state, &verified_target) {
+        drop(target_guard.take());
+    }
     let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
     {
         Ok(ev) => ev,
@@ -2005,6 +2036,10 @@ pub fn handle_ask_agent(
         reply: None,
         notification: None,
         timed_out: false,
+        turn: None,
+        turn_state: None,
+        terminal_outcome: None,
+        result_status: None,
     };
 
     let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
@@ -2168,6 +2203,16 @@ pub fn handle_manage_get_result(
                     "wait_seconds {} exceeds maximum allowed value of {MAX_WAIT_SECONDS}",
                     args.wait_seconds
                 ),
+            )
+            .with_stage("input"),
+        ));
+    }
+
+    if args.child.is_some() || args.turn.is_some() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "management get_result does not support --child/--turn; query by ask id or operation_id",
             )
             .with_stage("input"),
         ));
@@ -2435,6 +2480,9 @@ pub fn handle_manage_get_result(
             if let Some(cert) = parse_delivery_cert(&latest.delivery) {
                 err = err.with_delivery(cert);
             }
+            if latest.delivery == "unknown" {
+                err = err.with_retry_safe(false);
+            }
             return serialize_manage_result(GetResultResult {
                 record,
                 error: Some(err),
@@ -2446,7 +2494,25 @@ pub fn handle_manage_get_result(
 }
 
 fn evaluate_manage_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult> {
-    if ask.reply.is_some() {
+    if let Some(ref reply) = ask.reply {
+        if reply.body.trim().is_empty() {
+            let err = PatmatError::new(
+                ErrorCode::EmptyReply,
+                format!(
+                    "ask {} received an empty reply from {}; treating as empty_reply.",
+                    ask.id, reply.by_address
+                ),
+            )
+            .with_stage("result")
+            .with_host(ask.to_host.as_str())
+            .with_target(&ask.to_address)
+            .with_request_id(&ask.id)
+            .with_operation_id(&ask.operation_id);
+            return Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(err),
+            });
+        }
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
             error: None,
@@ -2615,6 +2681,8 @@ mod tests {
             args: GetResultArgs {
                 id: Some("mgr-123".into()),
                 operation_id: Some("op_0123456789abcdef0123456789abcdef".into()),
+                child: None,
+                turn: None,
                 wait_seconds: 0,
             },
         };

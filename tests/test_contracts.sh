@@ -103,9 +103,9 @@ test_mcp_schema_and_runtime_contract_sync() {
     any(.[]; .name == "card" and .inputSchema.properties.remember.type == "boolean" and .inputSchema.properties.forget.type == "boolean") and
     any(.[]; .name == "doctor" and .inputSchema.properties.no_start.type == "boolean") and
     any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer") and
-    any(.[]; .name == "get_result" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.operation_id.type == "string") and
+    any(.[]; .name == "get_result" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.operation_id.type == "string" and .inputSchema.properties.child.type == "string" and .inputSchema.properties.turn.type == "integer") and
     any(.[]; .name == "list_presets" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.validate.type == "boolean") and
-    any(.[]; .name == "spawn" and .inputSchema.properties.preset.type == "string") and
+    any(.[]; .name == "spawn" and .inputSchema.properties.preset.type == "string" and .inputSchema.properties.prompt.type == "string" and .inputSchema.properties.subject.type == "string" and .inputSchema.properties.no_prompt.type == "boolean" and .inputSchema.properties.wait_seconds.type == "integer") and
     all(.[];
       .inputSchema.type == "object" and
       .inputSchema.additionalProperties == false and

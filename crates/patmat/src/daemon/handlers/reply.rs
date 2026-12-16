@@ -159,20 +159,14 @@ pub fn handle_reply(
         .map_err(|e| RpcError::application(&e))?;
     }
 
-    // 4. Serialize reply reconciliation & commit under per-instance lock (rulings Q15).
-    let caller_lock_key = format!(
-        "reply:{}:{}:{caller_pane}",
-        caller.session.host.as_str(),
-        caller.session.endpoint
-    );
-    let caller_lock = state.instance_locks.lock_for(&caller_lock_key);
-    let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Fetch fresh same-session roster and reconcile under per-session lock (MF-10 / ruling #82 §②).
-    let (roster, caller_inst, inst_by_pane): (
+    // 4. Fetch fresh same-session roster and reconcile under per-session lock FIRST
+    //    (MF-10 / ruling #82 §② / #27 lock hierarchy: `session_reconcile_lock` -> release ->
+    //    `instance_lock(caller_inst.instance_id)` -> `store`, never holding both at once).
+    let (roster, caller_inst, inst_by_pane, archived_asks): (
         Vec<patmat_host::HostAgent>,
         InstanceRecord,
         HashMap<String, InstanceRecord>,
+        Vec<String>,
     ) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,10 +235,17 @@ pub fn handle_reply(
         if !live_panes.contains(&caller_pane.as_str()) {
             live_panes.push(caller_pane.as_str());
         }
-        let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+        let mut archived = Vec::new();
+        if let Ok((_, mut ended_asks)) = store.mark_missing_instances_ended_and_archive_turns(
+            &sess_rec.session_id,
+            &live_panes,
+            now,
+        ) {
+            archived.append(&mut ended_asks);
+        }
 
-        let c_inst = store
-            .reconcile_instance(
+        let (c_inst, mut caller_archived) = store
+            .reconcile_instance_with_archived_turns(
                 &sess_rec.session_id,
                 &caller_pane,
                 &caller_agent.kind,
@@ -254,6 +255,7 @@ pub fn handle_reply(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        archived.append(&mut caller_archived);
 
         let mut map = HashMap::new();
         map.insert(caller_pane.clone(), c_inst.clone());
@@ -262,7 +264,7 @@ pub fn handle_reply(
                 continue;
             }
             if let Some(inc) = &a.incarnation {
-                if let Ok(rec) = store.reconcile_instance(
+                if let Ok((rec, mut rep_archived)) = store.reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &a.pane_id,
                     &a.kind,
@@ -271,12 +273,22 @@ pub fn handle_reply(
                     now,
                     random_16,
                 ) {
+                    archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
                 }
             }
         }
-        (roster, c_inst, map)
+        (roster, c_inst, map, archived)
     };
+    for ask_id in archived_asks {
+        state.waiters.notify_ask(&ask_id);
+    }
+
+    // 4b. Serialize reply commit and managed-turn close under the UNIFIED `caller_inst.instance_id`
+    //     lock (shared with `dismiss`, `ask`, `tell`, `card`, and `manage ask`), strictly AFTER
+    //     releasing `session_reconcile_lock` and released BEFORE notifying the original requester.
+    let caller_lock = state.instance_locks.lock_for(&caller_inst.instance_id);
+    let _caller_guard = caller_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let candidates: Vec<RosterCandidate> = roster
         .iter()
@@ -834,5 +846,9 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         reply,
         notification: p.notification_state.clone(),
         timed_out: false,
+        turn: p.turn,
+        turn_state: p.turn_state,
+        terminal_outcome: p.terminal_outcome,
+        result_status: crate::daemon::handlers::isolation::derive_result_status(p),
     }
 }

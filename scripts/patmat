@@ -26,10 +26,10 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           ask a question or request work; UTF-8 body on stdin; prints this ask's id (async by default)
   patmat reply <id> [--refuse] [--json]   reply to an ask (legacy: patmat reply <target> --re <id>); UTF-8 body on stdin
   patmat result <id> [--wait SECONDS] [--body-only | --json]
-                                          query an ask's status and reply (or --operation <op_id>)
+                                          query an ask's status and reply (also --operation <op_id> or --child <name|instance_id> [--turn N])
   patmat tell <target> [--json]           one-way notice; UTF-8 body on stdin
-  patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
-                                          start another CLI as a sub-agent (directly or via a named sub-agent preset): on herdr in a new tab labelled with
+  patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]
+                                          start another CLI as a sub-agent (directly or via a named sub-agent preset; optional initial prompt on --prompt or non-empty stdin): on herdr in a new tab labelled with
                                           its name, in the Herdr app under you in the Agents list
   patmat dismiss <full name> [--force]    close a sub-agent you started
   patmat presets [--scope main|sub|all] [--validate] [--json]

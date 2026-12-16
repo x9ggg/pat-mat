@@ -127,6 +127,7 @@ error_codes! {
     SelftestIncomplete => ("selftest_incomplete", 13),
     NoReply => ("no_reply", 14),
     EmptyReply => ("empty_reply", 14),
+    Interrupted => ("interrupted", 14),
     ReadFailed => ("read_failed", 6),
     InputNotEmpty => ("input_not_empty", 6),
     InputStateUnknown => ("input_state_unknown", 6),
@@ -231,7 +232,7 @@ impl ErrorCode {
             | ErrorCode::InputNotEmpty
             | ErrorCode::InputStateUnknown => "delivery",
             ErrorCode::ReadFailed => "host",
-            ErrorCode::NoReply | ErrorCode::EmptyReply => "result",
+            ErrorCode::NoReply | ErrorCode::EmptyReply | ErrorCode::Interrupted => "result",
             ErrorCode::WaitTimeout => "wait",
             ErrorCode::AuthDenied | ErrorCode::NotAuthorized | ErrorCode::CredentialRevoked => {
                 "auth"
@@ -311,6 +312,7 @@ impl ErrorCode {
             | ErrorCode::AlreadyAnswered
             | ErrorCode::OperationConflict
             | ErrorCode::EmptyReply
+            | ErrorCode::Interrupted
             | ErrorCode::HostUnsupported
             | ErrorCode::ClientUnsupported
             | ErrorCode::CapabilityUnverified
@@ -430,6 +432,9 @@ impl ErrorCode {
             ErrorCode::EmptyReply => {
                 Some("The reply body is empty; ask the recipient to send a non-empty reply.")
             }
+            ErrorCode::Interrupted => Some(
+                "The managed turn was interrupted before replying; send a new ask to start the next turn.",
+            ),
             ErrorCode::ReadFailed => {
                 Some("Inspect the target terminal directly or retry reading its state shortly.")
             }
@@ -1193,6 +1198,13 @@ mod tests {
             ErrorRecovery::Terminal
         );
         assert!(!ErrorCode::EmptyReply.default_retry_safe());
+        assert_eq!(ErrorCode::Interrupted.exit_code(), 14);
+        assert_eq!(ErrorCode::Interrupted.as_str(), "interrupted");
+        assert_eq!(
+            ErrorCode::Interrupted.default_recovery(),
+            ErrorRecovery::Terminal
+        );
+        assert!(!ErrorCode::Interrupted.default_retry_safe());
     }
 
     #[test]

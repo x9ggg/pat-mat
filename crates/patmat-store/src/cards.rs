@@ -18,11 +18,10 @@ use std::path::{Component, Path, PathBuf};
 use patmat_core::address::{validate_display_name, validate_full_name};
 use patmat_core::error::{ErrorCode, PatmatError, validate_persisted_outcome_json};
 use patmat_core::identity::{Incarnation, normalize_process_name, recognize_agent_name};
-use patmat_core::ids::{IdKind, format_id};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{InstanceRecord, Store, is_herdr_codex_spawn_upgrade, store_err};
+use crate::{InstanceRecord, Store, store_err};
 
 /// Maximum bytes read when inspecting a `.git` file or `commondir` file.
 const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
@@ -510,163 +509,15 @@ impl Store {
         now_ms: i64,
         new_random: impl FnOnce() -> [u8; 16],
     ) -> Result<(InstanceRecord, InstanceReconcileStatus), PatmatError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("instance tx: {e}")))?;
-
-        let existing: Option<(String, String, String, String, i64)> = tx
-            .query_row(
-                "SELECT instance_id, kind, incarnation_kind, incarnation_value, first_seen_at
-                 FROM instances
-                 WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
-                params![session_id, pane_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select instance: {e}")))?;
-
-        let (record, status) = match existing {
-            Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
-                if old_kind == kind
-                    && old_inc_kind == incarnation.kind
-                    && old_inc_val == incarnation.value =>
-            {
-                tx.execute(
-                    "UPDATE instances SET current_name = ?1, last_seen_at = ?2 WHERE instance_id = ?3",
-                    params![current_name, now_ms, id],
-                )
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update instance: {e}")))?;
-                (
-                    InstanceRecord {
-                        instance_id: id,
-                        session_id: session_id.to_string(),
-                        pane_id: pane_id.to_string(),
-                        kind: kind.to_string(),
-                        incarnation_kind: incarnation.kind.clone(),
-                        incarnation_value: incarnation.value.clone(),
-                        current_name: current_name.map(str::to_string),
-                        first_seen_at,
-                        last_seen_at: now_ms,
-                        ended_at: None,
-                    },
-                    InstanceReconcileStatus::Existing,
-                )
-            }
-            Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
-                if is_herdr_codex_spawn_upgrade(
-                    &tx,
-                    session_id,
-                    &old_kind,
-                    &old_inc_kind,
-                    &old_inc_val,
-                    kind,
-                    incarnation,
-                )? =>
-            {
-                tx.execute(
-                    "UPDATE instances
-                     SET incarnation_kind = ?1, incarnation_value = ?2, current_name = ?3, last_seen_at = ?4
-                     WHERE instance_id = ?5",
-                    params![
-                        incarnation.kind,
-                        incarnation.value,
-                        current_name,
-                        now_ms,
-                        id
-                    ],
-                )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("upgrade spawn instance: {e}"),
-                    )
-                })?;
-                (
-                    InstanceRecord {
-                        instance_id: id,
-                        session_id: session_id.to_string(),
-                        pane_id: pane_id.to_string(),
-                        kind: kind.to_string(),
-                        incarnation_kind: incarnation.kind.clone(),
-                        incarnation_value: incarnation.value.clone(),
-                        current_name: current_name.map(str::to_string),
-                        first_seen_at,
-                        last_seen_at: now_ms,
-                        ended_at: None,
-                    },
-                    InstanceReconcileStatus::Existing,
-                )
-            }
-            Some((old_id, _, _, _, _)) => {
-                tx.execute(
-                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
-                    params![now_ms, old_id],
-                )
-                .map_err(|e| {
-                    store_err(ErrorCode::StoreFailure, format!("end old instance: {e}"))
-                })?;
-                let id = format_id(IdKind::Instance, new_random());
-                tx.execute(
-                    "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                    params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
-                )
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert replacement instance: {e}")))?;
-                (
-                    InstanceRecord {
-                        instance_id: id,
-                        session_id: session_id.to_string(),
-                        pane_id: pane_id.to_string(),
-                        kind: kind.to_string(),
-                        incarnation_kind: incarnation.kind.clone(),
-                        incarnation_value: incarnation.value.clone(),
-                        current_name: current_name.map(str::to_string),
-                        first_seen_at: now_ms,
-                        last_seen_at: now_ms,
-                        ended_at: None,
-                    },
-                    InstanceReconcileStatus::Replaced {
-                        previous_instance_id: old_id,
-                    },
-                )
-            }
-            None => {
-                let id = format_id(IdKind::Instance, new_random());
-                tx.execute(
-                    "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                    params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
-                )
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert instance: {e}")))?;
-                (
-                    InstanceRecord {
-                        instance_id: id,
-                        session_id: session_id.to_string(),
-                        pane_id: pane_id.to_string(),
-                        kind: kind.to_string(),
-                        incarnation_kind: incarnation.kind.clone(),
-                        incarnation_value: incarnation.value.clone(),
-                        current_name: current_name.map(str::to_string),
-                        first_seen_at: now_ms,
-                        last_seen_at: now_ms,
-                        ended_at: None,
-                    },
-                    InstanceReconcileStatus::Created,
-                )
-            }
-        };
-
-        tx.commit()
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit instance: {e}")))?;
+        let (record, status, _archived) = self.reconcile_instance_full(
+            session_id,
+            pane_id,
+            kind,
+            incarnation,
+            current_name,
+            now_ms,
+            new_random,
+        )?;
         Ok((record, status))
     }
 

@@ -2880,6 +2880,8 @@ trait IsolatedHostEnv: Sync {
             args: GetResultArgs {
                 id: Some(ask_id.to_string()),
                 operation_id: None,
+                child: None,
+                turn: None,
                 wait_seconds,
             },
         };
@@ -6273,6 +6275,8 @@ fn daemon_get_result(
         args: GetResultArgs {
             id: Some(ask_id.to_string()),
             operation_id: None,
+            child: None,
+            turn: None,
             wait_seconds,
         },
     };
@@ -12422,6 +12426,10 @@ mod tests {
             }),
             notification: reply_body.map(|_| "delivered".to_string()),
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         }
     }
 
@@ -13462,6 +13470,10 @@ mod tests {
                 }),
                 notification: Some("delivered".to_string()),
                 timed_out: false,
+                turn: None,
+                turn_state: None,
+                terminal_outcome: None,
+                result_status: None,
             }
         };
 
@@ -14156,6 +14168,10 @@ mod tests {
             reply: None,
             notification: None,
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -14225,6 +14241,10 @@ mod tests {
             }),
             notification: Some("delivered".into()),
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         };
 
         let t0 = Instant::now();
