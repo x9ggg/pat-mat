@@ -14,12 +14,15 @@ use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatErro
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
 use patmat_core::presets::{PresetScopeFilter, render_presets_text};
-use patmat_core::roster::render_who_lines;
+use patmat_core::roster::{
+    RosterNoMatchReport, RosterScope, RosterSearchCandidateSummary, RosterSearchEntry,
+    render_who_filtered_text, render_who_lines_with_session,
+};
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, PresetsParams, PresetsResult,
-    ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs,
-    WhoResult, capability,
+    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams,
+    PresetsParams, PresetsResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
+    TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -115,7 +118,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (who, card, ask, reply, result, tell, spawn, dismiss, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -123,7 +126,9 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     match args[0].as_str() {
-        "who" => run_who(&args[1..]),
+        "me" => run_me(&args[1..]),
+        "who" => run_who("who", &args[1..]),
+        "find" => run_who("find", &args[1..]),
         "card" => run_card(&args[1..]),
         "ask" => run_ask(&args[1..]),
         "reply" => run_reply(&args[1..]),
@@ -167,31 +172,23 @@ pub(crate) fn collect_caller_claims(
     Ok(claims)
 }
 
-pub(crate) fn fetch_who(
+pub(crate) fn fetch_me(
     client_kind: ClientKind,
     thread_override: Option<String>,
-) -> Result<WhoResult, PatmatError> {
+) -> Result<MeResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
     let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::ME_READONLY, "me")?;
     let params = OrdinaryParams {
         operation_id: None,
         caller: claims,
-        args: WhoArgs {},
+        args: MeArgs {},
     };
-    client.call("who", &params)
+    client.call("me", &params)
 }
 
-pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
-    if as_json {
-        serde_json::to_string_pretty(&res.agents).unwrap_or_else(|_| "[]".into())
-    } else {
-        let home = std::env::var("HOME").unwrap_or_default();
-        render_who_lines(&res.agents, res.me.as_deref(), &home).join("\n")
-    }
-}
-
-fn run_who(args: &[String]) -> i32 {
+fn run_me(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
     let mut as_json = false;
     for arg in args {
@@ -199,18 +196,212 @@ fn run_who(args: &[String]) -> i32 {
             "--json" => as_json = true,
             other => {
                 let err =
-                    PatmatError::new(ErrorCode::Usage, format!("who: unknown argument {other}"));
+                    PatmatError::new(ErrorCode::Usage, format!("me: unknown argument {other}"));
                 print_daemon_err(&err, want_json);
                 return err.exit_code;
             }
         }
     }
 
-    match fetch_who(ClientKind::Cli, None) {
+    match fetch_me(ClientKind::Cli, None) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                let home = std::env::var("HOME").unwrap_or_default();
+                println!("{}", res.render_text(&home));
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+pub(crate) fn fetch_who(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: WhoArgs,
+) -> Result<WhoResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    if args.has_filters() {
+        client.require_capability(capability::WHO_QUERY_V1, "who query/scope filters")?;
+    }
+    let params = OrdinaryParams {
+        operation_id: None,
+        caller: claims,
+        args,
+    };
+    client.call("who", &params)
+}
+
+pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
+    let filtered = res.scope != RosterScope::All || !res.query.is_empty();
+    if as_json {
+        if !filtered {
+            // Preserve exact Phase 1 bare-array JSON output for unfiltered `patmat who --json`.
+            serde_json::to_string_pretty(&res.agents).unwrap_or_else(|_| "[]".into())
+        } else {
+            let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+            serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
+        }
+    } else if !filtered {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let session_label = match res.session.host {
+            patmat_core::identity::HostKind::Herdr => {
+                format!("herdr/{}", res.session.name.as_deref().unwrap_or("default"))
+            }
+            patmat_core::identity::HostKind::Hc => "hc/app".to_string(),
+        };
+        render_who_lines_with_session(&res.agents, res.me.as_deref(), &home, Some(&session_label))
+            .join("\n")
+    } else {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let entries: Vec<RosterSearchEntry> = res
+            .matches
+            .iter()
+            .enumerate()
+            .map(|(index, m)| RosterSearchEntry {
+                index,
+                pane_id: m.pane_id.clone(),
+                full_name: m.full_name.clone(),
+                short: m.short.clone(),
+                qualified_address: m.qualified_address.clone(),
+                session_address: m.session_address.clone(),
+                kind: m.agent.clone(),
+                status: m.status.clone(),
+                cwd: m.cwd.clone(),
+                role: m.role.clone(),
+                doing: m.doing.clone(),
+                is_sub_agent: m.agent_role == "sub_agent",
+                parent_pane_id: m.parent_pane_id.clone(),
+                is_me: m.is_me,
+                duplicate_name: m.duplicate_name,
+                match_kind: m.match_kind,
+                matched_fields: m.matched_fields.clone(),
+            })
+            .collect();
+        let no_match = res.no_match.as_ref().map(|nm| RosterNoMatchReport {
+            reason: nm.reason.clone(),
+            missing_info: nm.missing_info.clone(),
+            candidates: nm
+                .candidates
+                .iter()
+                .map(|c| RosterSearchCandidateSummary {
+                    pane_id: c.pane_id.clone(),
+                    qualified_address: c.qualified_address.clone(),
+                    short: c.short.clone(),
+                    kind: c.agent.clone(),
+                    cwd: c.cwd.clone(),
+                    role: c.role.clone(),
+                    doing: c.doing.clone(),
+                    missing_card_fields: c.missing_card_fields.clone(),
+                })
+                .collect(),
+            auto_dispatched: nm.auto_dispatched,
+        });
+        let session_name = res.session.name.as_deref().unwrap_or("default");
+        render_who_filtered_text(
+            &entries,
+            no_match.as_ref(),
+            res.session.host,
+            session_name,
+            &home,
+            !res.query.is_empty(),
+        )
+    }
+}
+
+fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), PatmatError> {
+    let mut as_json = false;
+    let mut peers = false;
+    let mut mine = false;
+    let mut query: Vec<String> = Vec::new();
+    let mut after_sep = false;
+
+    for arg in args {
+        if !after_sep {
+            match arg.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                "--peers" => {
+                    peers = true;
+                    continue;
+                }
+                "--mine" => {
+                    mine = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("{cmd_name}: unknown argument {other}"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if arg.trim().is_empty() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("{cmd_name}: query terms must be non-empty"),
+            ));
+        }
+        for token in arg.split_whitespace() {
+            query.push(token.to_string());
+        }
+    }
+
+    if peers && mine {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            format!("{cmd_name}: --peers and --mine cannot be combined"),
+        ));
+    }
+    let scope = if peers {
+        RosterScope::Peers
+    } else if mine {
+        RosterScope::Mine
+    } else {
+        RosterScope::All
+    };
+    Ok((WhoArgs { query, scope }, as_json))
+}
+
+fn run_who(cmd_name: &str, args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (who_args, as_json) = match parse_cli_who(cmd_name, args) {
+        Ok(v) => v,
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+
+    match fetch_who(ClientKind::Cli, None, who_args) {
         Ok(res) => {
             let text = format_who_output(&res, as_json);
             if !text.is_empty() || as_json {
                 println!("{text}");
+            }
+            if !as_json {
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
             }
             0
         }
@@ -756,6 +947,9 @@ fn run_spawn(args: &[String]) -> i32 {
 
     if mode == ResultOutputMode::Text {
         println!("{}", res.message);
+        for w in &res.warnings {
+            eprintln!("patmat: warning: {w}");
+        }
         let _ = std::io::stdout().flush();
     }
     install_cli_wait_sigint();
@@ -776,7 +970,9 @@ fn run_spawn(args: &[String]) -> i32 {
         None,
         cli_interrupted,
     ) {
-        CancellableCall::Ok(get_res) => emit_cli_get_result(&get_res, mode),
+        CancellableCall::Ok(get_res) => {
+            emit_cli_get_result_with_warnings(&get_res, mode, &res.warnings)
+        }
         CancellableCall::Err(mut err) => {
             if err.request_id().is_none() {
                 err = err.with_request_id(&ask_id);
@@ -1233,21 +1429,27 @@ fn run_ask(args: &[String]) -> i32 {
 
     if wait_secs == 0 {
         if mode.is_json() {
-            let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
+            let doc = json!({ "ok": true, "data": ask_res.record, "warnings": ask_res.warnings });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
             println!("{}", ask_res.cli_line());
+            for w in &ask_res.warnings {
+                eprintln!("patmat: warning: {w}");
+            }
         }
         return 0;
     }
 
     // Q16 L1523 & Phase 2 #26: In text mode, print the admitted ask ID before blocking;
     // in `--json` and `--body-only` modes, keep stdout clean until final output (pure body
-    // only on `--body-only`, never printing admission ID). On Ctrl-C, print the known ask ID
-    // to stderr and exit 130.
+    // only on `--body-only`, never printing admission ID or non-blocking hints). On Ctrl-C,
+    // print the known ask ID to stderr and exit 130.
     let ask_id = ask_res.record.id.clone();
     if mode == ResultOutputMode::Text {
         println!("{}", ask_res.cli_line());
+        for w in &ask_res.warnings {
+            eprintln!("patmat: warning: {w}");
+        }
         let _ = std::io::stdout().flush();
     }
     install_cli_wait_sigint();
@@ -1262,7 +1464,9 @@ fn run_ask(args: &[String]) -> i32 {
         None,
         cli_interrupted,
     ) {
-        CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
+        CancellableCall::Ok(res) => {
+            emit_cli_get_result_with_warnings(&res, mode, &ask_res.warnings)
+        }
         CancellableCall::Err(err) => {
             let err = enrich_wait_error_for_known_ask(err, &ask_res.record);
             if mode.is_json() {
@@ -1479,6 +1683,14 @@ pub(crate) fn resolve_body_only_result(
 }
 
 pub(crate) fn emit_cli_get_result(res: &GetResultResult, mode: ResultOutputMode) -> i32 {
+    emit_cli_get_result_with_warnings(res, mode, &[])
+}
+
+pub(crate) fn emit_cli_get_result_with_warnings(
+    res: &GetResultResult,
+    mode: ResultOutputMode,
+    warnings: &[String],
+) -> i32 {
     if mode.is_body_only() {
         return match resolve_body_only_result(res) {
             Ok((body, notice)) => {
@@ -1501,7 +1713,7 @@ pub(crate) fn emit_cli_get_result(res: &GetResultResult, mode: ResultOutputMode)
     match &res.error {
         None => {
             if mode.is_json() {
-                let doc = json!({ "ok": true, "data": res.record, "warnings": [] });
+                let doc = json!({ "ok": true, "data": res.record, "warnings": warnings });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 println!("{}", res.record.render_text());
@@ -1790,10 +2002,13 @@ fn run_card(args: &[String]) -> i32 {
     match call_card(ClientKind::Cli, None, card_args) {
         Ok(res) => {
             if as_json {
-                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 println!("{}", res.cli_line());
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
             }
             0
         }
@@ -1865,10 +2080,13 @@ fn run_tell(args: &[String]) -> i32 {
     match call_tell(ClientKind::Cli, None, TellArgs { to, body }) {
         Ok(res) => {
             if as_json {
-                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 println!("{}", res.cli_line());
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
             }
             0
         }

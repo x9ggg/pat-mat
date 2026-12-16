@@ -22,7 +22,8 @@ use patmat_proto::{OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnRes
 use patmat_store::OperationReservation;
 use serde_json::{Value, json};
 
-use crate::daemon::handlers::ask::project_codex_caller_identity;
+use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
+use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::state::DaemonState;
 use crate::paths::read_config_file;
 use crate::selftest::check_agy_spawn_preflight;
@@ -367,9 +368,13 @@ pub fn handle_spawn(
         }
     }
 
-    // 4b. Project verified Codex thread claim (`sid` + auto-name) on herdr before spawning (F8).
+    // 4b. Card completeness policy (#21 AC3) & verified Codex thread claim (`sid` + auto-name)
+    //     on herdr before spawning (F8).
+    let (cfg, card_warnings) =
+        evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "spawn", host_kind.as_str())
+            .map_err(|e| RpcError::application(&e))?;
     let prev_name = caller_agent.name.clone();
-    caller_agent = project_codex_caller_identity(
+    caller_agent = project_codex_caller_identity_with_rule(
         adapter,
         host_kind,
         &caller.session,
@@ -378,6 +383,7 @@ pub fn handle_spawn(
         &caller_incarnation,
         &parsed.caller,
         now,
+        cfg.naming.default_full_name,
     )
     .map_err(|e| RpcError::application(&e))?;
     if caller_agent.name != prev_name {
@@ -571,7 +577,11 @@ pub fn handle_spawn(
                     initial_ask_id: None,
                     preset: resolved_preset.clone(),
                     effective_args: effective_args.clone(),
-                    warnings: preset_warnings.clone(),
+                    warnings: {
+                        let mut combined = card_warnings.clone();
+                        combined.extend(preset_warnings.iter().cloned());
+                        combined
+                    },
                 };
                 let s = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
                 final_result = Some(res);

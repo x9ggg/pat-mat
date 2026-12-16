@@ -23,7 +23,10 @@ use patmat_store::{CommitReplyParams, InstanceRecord, PersistedAskRecord, ReplyC
 use serde_json::Value;
 
 use crate::daemon::dsh;
-use crate::daemon::handlers::ask::{classify_deliver_err_certainty, project_codex_caller_identity};
+use crate::daemon::handlers::ask::{
+    classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
+};
+use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -141,7 +144,8 @@ pub fn handle_reply(
             .is_some()
     };
     if !op_already_recorded {
-        caller_agent = project_codex_caller_identity(
+        let (cfg, _) = load_patmat_config_or_warn(&state.paths);
+        caller_agent = project_codex_caller_identity_with_rule(
             adapter,
             host_kind,
             &caller.session,
@@ -150,6 +154,7 @@ pub fn handle_reply(
             &caller_inc,
             &parsed.caller,
             now,
+            cfg.naming.default_full_name,
         )
         .map_err(|e| RpcError::application(&e))?;
     }
