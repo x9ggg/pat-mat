@@ -281,6 +281,115 @@ test_cross_session_card_and_tell_isolation() {
   assert_eq "0" "$(wc -l <"$MOCK_STATE/deliveries" | tr -d ' ')" "zero cross-session deliveries permitted"
 }
 
+test_passive_daemon_status_and_stop_zero_writes_and_rejects_unsafe_runtime_dir() {
+  local probe_root
+  probe_root=$(mktemp -d /private/tmp/patmat-t4-sh-XXXXXX)
+  local absent_state="$TEST_SANDBOX/absent-state"
+  local absent_rt="$probe_root/absent-parent/rt"
+  local absent_sock="$absent_rt/d.sock"
+  local out rc=0
+
+  # 1. Missing runtime dir & state dir -> daemon status / status --json / stop exit 4 with ZERO writes.
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$absent_sock" \
+    "$PATMAT" daemon status 2>&1) || rc=$?
+  assert_eq 4 "$rc" "daemon status on missing runtime dir must exit 4"
+  [ ! -e "$probe_root/absent-parent" ] || fail "daemon status must not create missing parent dir"
+  [ ! -e "$absent_rt" ] || fail "daemon status must not create missing runtime dir"
+  [ ! -e "$absent_state" ] || fail "daemon status must not create missing state dir"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$absent_sock" \
+    "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
+  assert_eq 4 "$rc" "daemon status --json on missing runtime dir must exit 4"
+  assert_eq "daemon_unavailable" "$(jq -r '.error.code' <<<"$out")"
+  [ ! -e "$probe_root/absent-parent" ] || fail "daemon status --json must not create missing dirs"
+  [ ! -e "$absent_state" ] || fail "daemon status --json must not create state dir"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$absent_sock" \
+    "$PATMAT" daemon stop 2>&1) || rc=$?
+  assert_eq 4 "$rc" "daemon stop on missing runtime dir must exit 4"
+  [ ! -e "$probe_root/absent-parent" ] || fail "daemon stop must not create missing runtime dir"
+  [ ! -e "$absent_state" ] || fail "daemon stop must not create missing state dir"
+
+  # 2. Bad permissions (0755) on runtime dir -> rejected (exit 9 auth_denied), no chmod.
+  local bad_rt="$probe_root/bad-perms" bad_mode=""
+  mkdir -p "$bad_rt"
+  chmod 755 "$bad_rt"
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$bad_rt/d.sock" \
+    "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
+  assert_eq 9 "$rc" "daemon status must reject 0755 runtime dir with exit 9"
+  assert_eq "auth_denied" "$(jq -r '.error.code' <<<"$out")"
+  bad_mode=$(stat -f '%Lp' "$bad_rt" 2>/dev/null || stat -c '%a' "$bad_rt")
+  assert_eq "755" "$bad_mode" "daemon status must not chmod runtime dir"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$bad_rt/d.sock" \
+    "$PATMAT" daemon stop 2>&1) || rc=$?
+  assert_eq 9 "$rc" "daemon stop must reject 0755 runtime dir with exit 9"
+
+  # 3. Symlinked runtime dir -> rejected (exit 4, mentions symlink).
+  local real_rt="$probe_root/real-rt"
+  local link_rt="$probe_root/link-rt"
+  mkdir -p "$real_rt"
+  chmod 700 "$real_rt"
+  ln -s "$real_rt" "$link_rt"
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$link_rt/d.sock" \
+    "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
+  assert_eq 4 "$rc" "daemon status must reject symlinked runtime dir with exit 4"
+  assert_eq "daemon_unavailable" "$(jq -r '.error.code' <<<"$out")"
+  assert_contains "$(jq -r '.error.message' <<<"$out")" "symlink"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$link_rt/d.sock" \
+    "$PATMAT" daemon stop 2>&1) || rc=$?
+  assert_eq 4 "$rc" "daemon stop must reject symlinked runtime dir with exit 4"
+
+  # 4. Regular file runtime path -> rejected (exit 4, mentions not a directory).
+  local file_rt="$probe_root/file-rt"
+  printf 'x\n' >"$file_rt"
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$file_rt/d.sock" \
+    "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
+  assert_eq 4 "$rc" "daemon status must reject non-directory runtime path with exit 4"
+  assert_eq "daemon_unavailable" "$(jq -r '.error.code' <<<"$out")"
+  assert_contains "$(jq -r '.error.message' <<<"$out")" "not a directory"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$file_rt/d.sock" \
+    "$PATMAT" daemon stop 2>&1) || rc=$?
+  assert_eq 4 "$rc" "daemon stop must reject non-directory runtime path with exit 4"
+
+  # 5. Symlinked socket inside valid 0700 runtime dir -> rejected (exit 4, mentions symlink).
+  ln -s "$probe_root/target.sock" "$real_rt/d.sock"
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$real_rt/d.sock" \
+    "$PATMAT" daemon status --json 2>/dev/null) || rc=$?
+  assert_eq 4 "$rc" "daemon status must reject symlinked socket with exit 4"
+  assert_eq "daemon_unavailable" "$(jq -r '.error.code' <<<"$out")"
+  assert_contains "$(jq -r '.error.message' <<<"$out")" "symlink"
+
+  rc=0
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" \
+    PATMAT_STATE_DIR="$absent_state" PATMAT_SOCKET="$real_rt/d.sock" \
+    "$PATMAT" daemon stop 2>&1) || rc=$?
+  assert_eq 4 "$rc" "daemon stop must reject symlinked socket with exit 4"
+
+  rm -rf "$probe_root"
+}
+
 echo "Running Issue #6 & #7 daemon, roster, card & tell contract tests..."
 run_test "daemon_shared_session_scoped_and_survives_client_exit" test_daemon_shared_session_scoped_and_survives_client_exit
 run_test "daemon_unreachable_and_missing_binary_zero_fallback" test_daemon_unreachable_and_missing_binary_zero_fallback
@@ -288,6 +397,7 @@ run_test "mcp_single_process_codex_thread_switch_on_who_and_json" test_mcp_singl
 run_test "hc_r1_dsh_excluded_from_roster_and_zero_hc_send" test_hc_r1_dsh_excluded_from_roster_and_zero_hc_send
 run_test "rust_and_js_card_classifier_parity" test_rust_and_js_card_classifier_parity
 run_test "cross_session_card_and_tell_isolation" test_cross_session_card_and_tell_isolation
+run_test "passive_daemon_status_and_stop_zero_writes_and_rejects_unsafe_runtime_dir" test_passive_daemon_status_and_stop_zero_writes_and_rejects_unsafe_runtime_dir
 
 printf 'daemon tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

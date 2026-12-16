@@ -268,44 +268,106 @@ test_hc_native_parent_mismatch_and_readiness_states() {
   fi
 }
 
+MCP_LAST_RESP=""
+
+# Bash 3.2-compatible interactive MCP helper: write one JSON-RPC request to FD 3 and wait for
+# the response with matching `.id` on FD 4 (with an explicit timeout so regressions cannot hang).
+mcp_call_wait_id() {
+  local expected_id=$1
+  local request=$2
+  local line="" got_id=""
+  MCP_LAST_RESP=""
+  printf '%s\n' "$request" >&3
+  while IFS= read -t 20 -r line <&4; do
+    [ -n "$line" ] || continue
+    got_id=$(jq -r '.id // empty' <<<"$line" 2>/dev/null || true)
+    if [ "$got_id" = "$expected_id" ]; then
+      MCP_LAST_RESP=$line
+      return 0
+    fi
+  done
+  return 1
+}
+
+mcp_close_session() {
+  local pid=$1
+  local force_kill=${2:-0}
+  local rc=0
+  exec 3>&- 2>/dev/null || true
+  if [ "$force_kill" -eq 1 ]; then
+    exec 4<&- 2>/dev/null || true
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 0
+  fi
+  wait "$pid" || rc=$?
+  exec 4<&- 2>/dev/null || true
+  return "$rc"
+}
+
 test_mcp_spawn_dismiss_structured_content_and_codex_thread_switch() {
   seed_two_herdr_peers
-  local out
-  # Single MCP process starts with inherited HERDR_PANE_ID=w1:p1 (alice), but:
+  local in_fifo="$TEST_SANDBOX/mcp_in.fifo"
+  local out_fifo="$TEST_SANDBOX/mcp_out.fifo"
+  mkfifo "$in_fifo" "$out_fifo"
+
+  # Single MCP process starts with inherited HERDR_PANE_ID=w1:p1 (alice).
+  # Because all valid MCP `spawn` calls run asynchronously (SPEC-W7), wait explicitly for each
+  # response by JSON-RPC id before sending dependent calls:
   # id 1: thread-B (bob, w1:p2) spawns a child
   # id 2: thread-A (alice, w1:p1) attempts dismiss --force -> MUST FAIL with not_parent (exit_code 9)
   # id 3: thread-B (bob, w1:p2) dismisses its own child -> MUST SUCCEED
   # id 4: spawn dsh -> client_unsupported (exit_code 12)
-  out=$(
-    cat <<'EOF' | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 "$PATMAT" mcp
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"claude","cwd":"/tmp","full_name":"mcp-child","name":"MCP子"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"mcp-child","force":true},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"mcp-child"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"dsh","cwd":"/tmp"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}
-EOF
-  )
+  PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
+    HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
+    "$PATMAT" mcp <"$in_fifo" >"$out_fifo" &
+  local mcp_pid=$!
+  exec 3>"$in_fifo"
+  exec 4<"$out_fifo"
 
-  local r1 r2 r3 r4
-  r1=$(printf '%s\n' "$out" | sed -n '1p')
-  r2=$(printf '%s\n' "$out" | sed -n '2p')
-  r3=$(printf '%s\n' "$out" | sed -n '3p')
-  r4=$(printf '%s\n' "$out" | sed -n '4p')
-
+  local r1 r2 r3 r4 mcp_rc=0
+  if ! mcp_call_wait_id 1 '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"claude","cwd":"/tmp","full_name":"mcp-child","name":"MCP子"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}'; then
+    mcp_close_session "$mcp_pid" 1
+    fail "timed out waiting for MCP spawn response (id=1)"
+    return 1
+  fi
+  r1=$MCP_LAST_RESP
   assert_eq "false" "$(jq -r '.result.isError' <<<"$r1")" "thread-B spawn must succeed"
   assert_eq "true" "$(jq -r '.result.structuredContent.ok' <<<"$r1")"
   assert_eq "mcp-child" "$(jq -r '.result.structuredContent.data.full_name' <<<"$r1")"
   assert_contains "$(cat "$MOCK_STATE/log")" "parent=w1:p2"
 
+  if ! mcp_call_wait_id 2 '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"mcp-child","force":true},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-A"}}}}'; then
+    mcp_close_session "$mcp_pid" 1
+    fail "timed out waiting for MCP non-parent dismiss response (id=2)"
+    return 1
+  fi
+  r2=$MCP_LAST_RESP
   assert_eq "true" "$(jq -r '.result.isError' <<<"$r2")" "thread-A non-parent dismiss --force must fail"
   assert_eq "not_parent" "$(jq -r '.result.structuredContent.error.code' <<<"$r2")"
   assert_eq "9" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$r2")"
 
+  if ! mcp_call_wait_id 3 '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"mcp-child"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}'; then
+    mcp_close_session "$mcp_pid" 1
+    fail "timed out waiting for MCP parent dismiss response (id=3)"
+    return 1
+  fi
+  r3=$MCP_LAST_RESP
   assert_eq "false" "$(jq -r '.result.isError' <<<"$r3")" "thread-B real parent dismiss must succeed"
   assert_eq "true" "$(jq -r '.result.structuredContent.ok' <<<"$r3")"
 
+  if ! mcp_call_wait_id 4 '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"dsh","cwd":"/tmp"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}'; then
+    mcp_close_session "$mcp_pid" 1
+    fail "timed out waiting for MCP spawn dsh response (id=4)"
+    return 1
+  fi
+  r4=$MCP_LAST_RESP
   assert_eq "true" "$(jq -r '.result.isError' <<<"$r4")" "MCP spawn dsh must fail"
   assert_eq "client_unsupported" "$(jq -r '.result.structuredContent.error.code' <<<"$r4")"
   assert_eq "12" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$r4")"
+
+  mcp_close_session "$mcp_pid" 0 || mcp_rc=$?
+  assert_eq 0 "$mcp_rc" "MCP process must exit cleanly after EOF drain"
 }
 
 test_daemon_unreachable_zero_fallback_for_spawn_and_dismiss() {
@@ -343,15 +405,22 @@ test_daemon_unreachable_zero_fallback_for_spawn_and_dismiss() {
     "$PATMAT" dismiss forged-hc --force 2>&1) || rc=$?
   assert_eq 4 "$rc" "missing binary hc dismiss must exit 4"
 
-  # MCP spawn & dismiss with unreachable daemon -> structured error, ZERO host calls
+  # MCP spawn & dismiss with unreachable daemon -> structured error, ZERO host calls.
+  # Parse by JSON-RPC id because `spawn` runs asynchronously while `dismiss` runs synchronously.
   out=$(
     cat <<'EOF' | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" PATMAT_SOCKET="$bad_sock" HERDR_ENV=0 HC_TERMINAL_ID=t1 "$PATMAT" mcp
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"claude","cwd":"/tmp"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dismiss","arguments":{"full_name":"forged-hc","force":true}}}
 EOF
   )
-  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '1p' | jq -r '.result.isError')"
-  assert_eq "true" "$(printf '%s\n' "$out" | sed -n '2p' | jq -r '.result.isError')"
+  local unreach_r1 unreach_r2
+  assert_eq "2" "$(jq -s 'length' <<<"$out")" "expected 2 MCP responses for unreachable daemon spawn+dismiss"
+  unreach_r1=$(jq -sc 'map(select(.id == 1))[0] // empty' <<<"$out")
+  unreach_r2=$(jq -sc 'map(select(.id == 2))[0] // empty' <<<"$out")
+  [ -n "$unreach_r1" ] || fail "missing MCP response for id=1 (spawn)"
+  [ -n "$unreach_r2" ] || fail "missing MCP response for id=2 (dismiss)"
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$unreach_r1")" "unreachable daemon MCP spawn must return isError=true"
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$unreach_r2")" "unreachable daemon MCP dismiss must return isError=true"
 
   assert_eq "0" "$(wc -l <"$MOCK_STATE/log" | tr -d ' ')" "ZERO direct host spawn/close calls permitted when daemon is unreachable"
   rm -rf "$bad_sock_dir"
