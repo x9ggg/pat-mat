@@ -10,6 +10,7 @@
 //!   peers or unrelated work.
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::ManagedTurnState;
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id};
 use patmat_host::herdr::{
@@ -703,6 +704,34 @@ pub fn handle_dismiss(
             .with_host(host_kind.as_str())
             .with_target(target_input),
         ));
+    }
+
+    // #29 / ADR 0006: protect a managed turn currently in `stopping` from non-`--force` dismiss so
+    // an in-flight `stop` confirmation finishes cleanly (or `--force` explicitly closes and
+    // archives `stopping -> closed(exited)` with waiter wakeup).
+    if !parsed.args.force {
+        let open_turn = {
+            let store = state.store();
+            store.get_open_managed_turn(&child_rec.instance_id)
+        }
+        .map_err(fail_op)?;
+        if let Some(mt) = open_turn {
+            if mt.state == ManagedTurnState::Stopping {
+                return Err(fail_op(
+                    PatmatError::new(
+                        ErrorCode::ChildWorking,
+                        format!(
+                            "{target_input} is currently stopping turn {} (ask {}). Wait for stop to finish before dismissing, or add --force to close it immediately.",
+                            mt.turn, mt.ask_id
+                        ),
+                    )
+                    .with_stage("protection")
+                    .with_host(host_kind.as_str())
+                    .with_target(target_input)
+                    .with_request_id(&mt.ask_id),
+                ));
+            }
+        }
     }
 
     // On hc, corroborate native parent if reported and non-empty so a host contradiction aborts.

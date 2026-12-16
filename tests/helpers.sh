@@ -256,6 +256,29 @@ case "${1:-}" in
       read)
         cat "$state/screen" 2>/dev/null || true
         ;;
+      send-keys)
+        target=$1
+        shift
+        printf '%s %s\n' "$target" "$*" >>"$state/send_keys"
+        stop_mode=$(cat "$state/stop_mode" 2>/dev/null || echo stopped)
+        case "$stop_mode" in
+          stopped)
+            if [ -f "$state/agents.json" ]; then
+              tmp=$(mktemp)
+              jq --arg t "$target" '.result.agents |= map(if (.pane_id == $t or .name == $t) then .agent_status = "idle" else . end)' "$state/agents.json" >"$tmp"
+              mv "$tmp" "$state/agents.json"
+            fi
+            printf '{"result":{"ok":true}}\n'
+            ;;
+          stay_working)
+            printf '{"result":{"ok":true}}\n'
+            ;;
+          error)
+            printf '{"error":{"code":"unavailable","message":"send-keys failed"}}\n' >&2
+            exit 1
+            ;;
+        esac
+        ;;
       start)
         name=$1
         kind="" pane=""
@@ -556,6 +579,38 @@ case "${1:-}" in
     ;;
   wait)
     printf '{"ok":true}\n'
+    ;;
+  interrupt)
+    addr=$2
+    imode=$(cat "$state/interrupt_mode" 2>/dev/null || echo stopped)
+    case "$imode" in
+      stopped)
+        if [ -f "$state/terminals.json" ]; then
+          tmp=$(mktemp)
+          jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .status.state = "idle" else . end)' "$state/terminals.json" >"$tmp"
+          mv "$tmp" "$state/terminals.json"
+        fi
+        printf '{"key":"esc","outcome":"stopped"}\n'
+        ;;
+      still_working)
+        printf '{"key":"esc","outcome":"still_working"}\n'
+        ;;
+      unknown)
+        printf '{"key":"ctrl+c","outcome":"unknown"}\n'
+        ;;
+      exited)
+        if [ -f "$state/terminals.json" ]; then
+          tmp=$(mktemp)
+          jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .state = "exited" else . end)' "$state/terminals.json" >"$tmp"
+          mv "$tmp" "$state/terminals.json"
+        fi
+        printf '{"key":"esc","outcome":"exited"}\n'
+        ;;
+      finished)
+        printf '{"error":{"kind":"finished","message":"%s has finished"}}\n' "$addr" >&2
+        exit 11
+        ;;
+    esac
     ;;
   kill)
     addr=$2

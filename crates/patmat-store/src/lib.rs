@@ -18,7 +18,9 @@ pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,
 };
-pub use turns::{ChildTurnCandidate, ManagedTurnRecord};
+pub use turns::{
+    ChildTurnCandidate, ManagedTurnFinalizeResult, ManagedTurnRecord, StopPrepareOutcome,
+};
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};

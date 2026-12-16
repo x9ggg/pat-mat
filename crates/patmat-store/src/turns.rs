@@ -49,6 +49,35 @@ pub struct ChildTurnCandidate {
     pub turn_count: i64,
 }
 
+/// Result of Stage 1 atomic `stop` preparation inside `BEGIN IMMEDIATE` (#29; ADR 0006).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopPrepareOutcome {
+    /// Turn transitioned to (or was already in) `stopping`, immediately blocking new turns.
+    Stopping {
+        turn: ManagedTurnRecord,
+        was_already_stopping: bool,
+    },
+    /// Turn is in `awaiting_reply` (idle without reply); caller checks live status and either
+    /// transitions to `stopping` if actively working again or guides to `steer` / `--abandon`.
+    AwaitingReply(ManagedTurnRecord),
+    /// The targeted (or latest) turn is ALREADY closed with a terminal outcome (never overwritten).
+    AlreadyClosed {
+        turn: ManagedTurnRecord,
+        current_open: Option<ManagedTurnRecord>,
+    },
+}
+
+/// Result of an atomic terminal transition on a managed turn (#29; ADR 0006).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManagedTurnFinalizeResult {
+    /// This transaction atomically transitioned the turn to `closed(outcome)`.
+    ClosedNow(ManagedTurnRecord),
+    /// A concurrent `reply`, `dismiss`, or `stop` ALREADY closed this turn earlier; preserved untouched.
+    AlreadyClosed(ManagedTurnRecord),
+    /// The turn is still open in a state that did not match the expected precondition.
+    StillOpen(ManagedTurnRecord),
+}
+
 fn decode_managed_turn_row(row: &Row<'_>) -> rusqlite::Result<ManagedTurnRecord> {
     let state_raw: String = row.get(4)?;
     let state = ManagedTurnState::parse(&state_raw).ok_or_else(|| {
@@ -476,18 +505,30 @@ pub(crate) fn close_managed_turn_on_reply_in_tx(
         ReplyKind::Answer => ManagedTurnOutcome::Answered,
         ReplyKind::Refusal => ManagedTurnOutcome::Refused,
     };
-    tx.execute(
-        "UPDATE managed_turns
-         SET state = 'closed', terminal_outcome = ?1, updated_at = ?2, closed_at = ?2
-         WHERE ask_id = ?3 AND state != 'closed'",
-        params![outcome.as_str(), now_ms, ask_id],
-    )
-    .map_err(|e| {
-        store_err(
-            ErrorCode::StoreFailure,
-            format!("close managed_turn on reply {ask_id}: {e}"),
+    let updated = tx
+        .execute(
+            "UPDATE managed_turns
+             SET state = 'closed', terminal_outcome = ?1, updated_at = ?2, closed_at = ?2
+             WHERE ask_id = ?3 AND state != 'closed'",
+            params![outcome.as_str(), now_ms, ask_id],
         )
-    })?;
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("close managed_turn on reply {ask_id}: {e}"),
+            )
+        })?;
+    if updated != 1 {
+        return Err(PatmatError::new(
+            ErrorCode::OperationConflict,
+            format!(
+                "managed turn {} for ask {} closed concurrently; late reply rejected.",
+                rec.turn, ask_id
+            ),
+        )
+        .with_stage("state")
+        .with_request_id(ask_id));
+    }
     rec.state = ManagedTurnState::Closed;
     rec.terminal_outcome = Some(outcome);
     rec.updated_at = now_ms;
@@ -934,6 +975,622 @@ impl Store {
             )
         })?;
         Ok(changed == 1)
+    }
+
+    /// Verify parent-child ownership and validate that `child_instance_id` currently has an open
+    /// steerable managed turn (`active` or `awaiting_reply`, matching `expected_turn` when given).
+    ///
+    /// Rejects non-parent callers (`NotParent`, exit 9), ended ownership (`TargetGone`, exit 6),
+    /// and non-steerable turns (`stopping`, `closed`, or absent -> `OperationConflict`, exit 11
+    /// with guidance to start a new turn via `patmat ask`).
+    pub fn verify_steer_target_turn(
+        &self,
+        child_instance_id: &str,
+        parent_instance_id: &str,
+        child_label: &str,
+        expected_turn: Option<i64>,
+    ) -> Result<ManagedTurnRecord, PatmatError> {
+        let rel = self.get_spawn_relation_any(child_instance_id)?;
+        let Some(rel) = rel else {
+            return Err(PatmatError::new(
+                ErrorCode::NotParent,
+                format!(
+                    "{child_label} is not a sub-agent you started; only the parent agent that started it can steer it."
+                ),
+            )
+            .with_stage("authorization")
+            .with_target(child_label)
+            .with_next_step("Only the parent agent that spawned this sub-agent can steer it."));
+        };
+        if rel.parent_instance_id != parent_instance_id {
+            return Err(PatmatError::new(
+                ErrorCode::NotParent,
+                format!(
+                    "{child_label} is not a sub-agent you started; only the parent agent that started it can steer it."
+                ),
+            )
+            .with_stage("authorization")
+            .with_target(child_label)
+            .with_next_step("Only the parent agent that spawned this sub-agent can steer it."));
+        }
+        if rel.ended_at.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::TargetGone,
+                format!("sub-agent {child_label} ownership has ended; cannot steer."),
+            )
+            .with_stage("state")
+            .with_target(child_label));
+        }
+
+        let open = self.get_open_managed_turn(child_instance_id)?;
+        let Some(open) = open else {
+            if let Some(t) = expected_turn {
+                if let Some(hist) = self.get_managed_turn_by_child_and_turn(child_instance_id, t)? {
+                    let outcome = hist
+                        .terminal_outcome
+                        .map(ManagedTurnOutcome::as_str)
+                        .unwrap_or("closed");
+                    return Err(PatmatError::new(
+                        ErrorCode::OperationConflict,
+                        format!(
+                            "sub-agent {child_label} turn {t} (ask {}) is already closed ({outcome}); cannot steer a closed turn.",
+                            hist.ask_id
+                        ),
+                    )
+                    .with_stage("state")
+                    .with_target(child_label)
+                    .with_request_id(&hist.ask_id)
+                    .with_next_step(format!(
+                        "Start a new turn with `patmat ask {child_label}`."
+                    )));
+                }
+            }
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "sub-agent {child_label} has no active or awaiting_reply managed turn to steer."
+                ),
+            )
+            .with_stage("state")
+            .with_target(child_label)
+            .with_next_step(format!("Start a new turn with `patmat ask {child_label}`.")));
+        };
+
+        if let Some(t) = expected_turn {
+            if open.turn != t {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "sub-agent {child_label} is currently on turn {} (ask {}), not turn {t}; refusing stale steer.",
+                        open.turn, open.ask_id
+                    ),
+                )
+                .with_stage("state")
+                .with_target(child_label)
+                .with_request_id(&open.ask_id)
+                .with_next_step(format!(
+                    "Inspect the current turn with `patmat result --child {child_label}` or pass `--turn {}`.",
+                    open.turn
+                )));
+            }
+        }
+
+        if open.state == ManagedTurnState::Stopping {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "sub-agent {child_label} turn {} (ask {}) is currently stopping; cannot steer a stopping turn.",
+                    open.turn, open.ask_id
+                ),
+            )
+            .with_stage("state")
+            .with_target(child_label)
+            .with_request_id(&open.ask_id)
+            .with_next_step(format!(
+                "Wait for stop to complete (or explicitly abandon with `patmat stop {child_label} --turn {} --abandon`), then start a new turn with `patmat ask {child_label}`.",
+                open.turn
+            )));
+        }
+
+        Ok(open)
+    }
+
+    /// Stage 1 atomic `stop` preparation inside ONE `BEGIN IMMEDIATE` transaction (#29; ADR 0006):
+    /// - Verifies parent-child ownership (`spawn_relations`).
+    /// - Validates `expected_turn` when provided (never touches a newer turn on stale `--turn N`).
+    /// - Atomically transitions `active -> stopping` (immediately blocking any new `ask` turn).
+    /// - Preserves `closed` turns untouched (returns `StopPrepareOutcome::AlreadyClosed`).
+    /// - Leaves `awaiting_reply` untouched so the caller can inspect live status before deciding
+    ///   whether to transition to `stopping` (if resumed working) or guide to `steer`/`--abandon`.
+    pub fn prepare_turn_stop_for_child(
+        &mut self,
+        child_instance_id: &str,
+        parent_instance_id: &str,
+        child_label: &str,
+        expected_turn: Option<i64>,
+        now_ms: i64,
+    ) -> Result<StopPrepareOutcome, PatmatError> {
+        if self.schema_version < 2 {
+            return Err(PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                "managed turns require SQLite schema v2",
+            )
+            .with_stage("store"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare_turn_stop_for_child tx: {e}"),
+                )
+            })?;
+
+        let rel: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT parent_instance_id, ended_at FROM spawn_relations WHERE child_instance_id = ?1",
+                params![child_instance_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check spawn_relation in prepare_turn_stop: {e}"),
+                )
+            })?;
+        let Some((owner_parent_id, rel_ended_at)) = rel else {
+            return Err(PatmatError::new(
+                ErrorCode::NotParent,
+                format!(
+                    "{child_label} is not a sub-agent you started; only the parent agent that started it can stop it."
+                ),
+            )
+            .with_stage("authorization")
+            .with_target(child_label)
+            .with_next_step("Only the parent agent that spawned this sub-agent can stop it."));
+        };
+        if owner_parent_id != parent_instance_id {
+            return Err(PatmatError::new(
+                ErrorCode::NotParent,
+                format!(
+                    "{child_label} is not a sub-agent you started; only the parent agent that started it can stop it."
+                ),
+            )
+            .with_stage("authorization")
+            .with_target(child_label)
+            .with_next_step("Only the parent agent that spawned this sub-agent can stop it."));
+        }
+        if rel_ended_at.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::TargetGone,
+                format!("sub-agent {child_label} is already closed."),
+            )
+            .with_stage("state")
+            .with_target(child_label));
+        }
+
+        let open_turn: Option<ManagedTurnRecord> = tx
+            .query_row(
+                "SELECT ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at
+                 FROM managed_turns
+                 WHERE child_instance_id = ?1 AND state != 'closed'
+                 LIMIT 1",
+                params![child_instance_id],
+                decode_managed_turn_row,
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select open managed_turn in prepare_turn_stop: {e}"),
+                )
+            })?;
+
+        let target_turn: ManagedTurnRecord = if let Some(req_turn) = expected_turn {
+            let by_turn: Option<ManagedTurnRecord> = tx
+                .query_row(
+                    "SELECT ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at
+                     FROM managed_turns
+                     WHERE child_instance_id = ?1 AND turn = ?2",
+                    params![child_instance_id, req_turn],
+                    decode_managed_turn_row,
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("select managed_turn by turn in prepare_turn_stop: {e}"),
+                    )
+                })?;
+            match by_turn {
+                Some(rec) => rec,
+                None => {
+                    if let Some(open) = open_turn {
+                        return Err(PatmatError::new(
+                            ErrorCode::OperationConflict,
+                            format!(
+                                "sub-agent {child_label} is currently on turn {} (ask {}), not turn {req_turn}; refusing mismatched stop.",
+                                open.turn, open.ask_id
+                            ),
+                        )
+                        .with_stage("state")
+                        .with_target(child_label)
+                        .with_request_id(&open.ask_id)
+                        .with_next_step(format!(
+                            "Verify the current turn with `patmat result --child {child_label}` before stopping."
+                        )));
+                    }
+                    return Err(PatmatError::new(
+                        ErrorCode::UnknownId,
+                        format!("sub-agent {child_label} has no managed turn {req_turn}."),
+                    )
+                    .with_stage("request")
+                    .with_target(child_label));
+                }
+            }
+        } else {
+            match open_turn.clone() {
+                Some(rec) => rec,
+                None => {
+                    let latest: Option<ManagedTurnRecord> = tx
+                        .query_row(
+                            "SELECT ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at
+                             FROM managed_turns
+                             WHERE child_instance_id = ?1
+                             ORDER BY turn DESC
+                             LIMIT 1",
+                            params![child_instance_id],
+                            decode_managed_turn_row,
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("select latest managed_turn in prepare_turn_stop: {e}"),
+                            )
+                        })?;
+                    if let Some(last) = latest {
+                        return Ok(StopPrepareOutcome::AlreadyClosed {
+                            turn: last,
+                            current_open: None,
+                        });
+                    }
+                    return Err(PatmatError::new(
+                        ErrorCode::OperationConflict,
+                        format!("sub-agent {child_label} has no open managed turn to stop."),
+                    )
+                    .with_stage("state")
+                    .with_target(child_label));
+                }
+            }
+        };
+
+        if target_turn.state == ManagedTurnState::Closed {
+            return Ok(StopPrepareOutcome::AlreadyClosed {
+                turn: target_turn,
+                current_open: open_turn,
+            });
+        }
+        if target_turn.state == ManagedTurnState::AwaitingReply {
+            return Ok(StopPrepareOutcome::AwaitingReply(target_turn));
+        }
+        if target_turn.state == ManagedTurnState::Stopping {
+            return Ok(StopPrepareOutcome::Stopping {
+                turn: target_turn,
+                was_already_stopping: true,
+            });
+        }
+
+        // Transition `active -> stopping` atomically.
+        let updated = tx
+            .execute(
+                "UPDATE managed_turns
+                 SET state = 'stopping', updated_at = ?1
+                 WHERE ask_id = ?2 AND state = 'active'",
+                params![now_ms, target_turn.ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "transition active -> stopping for {}: {e}",
+                        target_turn.ask_id
+                    ),
+                )
+            })?;
+        if updated != 1 {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "managed turn {} for ask {} changed state concurrently while entering stopping.",
+                    target_turn.turn, target_turn.ask_id
+                ),
+            )
+            .with_stage("state")
+            .with_target(child_label)
+            .with_request_id(&target_turn.ask_id));
+        }
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare_turn_stop_for_child commit: {e}"),
+            )
+        })?;
+
+        let mut stopping_turn = target_turn;
+        stopping_turn.state = ManagedTurnState::Stopping;
+        stopping_turn.updated_at = now_ms;
+        Ok(StopPrepareOutcome::Stopping {
+            turn: stopping_turn,
+            was_already_stopping: false,
+        })
+    }
+
+    /// Stage 3 atomic finalization of a `stopping` managed turn to `closed(outcome)` inside ONE
+    /// `BEGIN IMMEDIATE` transaction (#29; ADR 0006).
+    ///
+    /// Guarantees single terminal outcome: if a concurrent `reply` (`answered`/`refused`),
+    /// `dismiss` (`exited`), or `stop --abandon` (`abandoned`) already closed the turn, this
+    /// returns `ManagedTurnFinalizeResult::AlreadyClosed` WITHOUT overwriting the terminal state.
+    pub fn finalize_stopping_turn(
+        &mut self,
+        ask_id: &str,
+        outcome: ManagedTurnOutcome,
+        now_ms: i64,
+    ) -> Result<ManagedTurnFinalizeResult, PatmatError> {
+        if self.schema_version < 2 {
+            return Err(PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                "managed turns require SQLite schema v2",
+            )
+            .with_stage("store"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finalize_stopping_turn tx: {e}"),
+                )
+            })?;
+        let existing: Option<ManagedTurnRecord> = tx
+            .query_row(
+                "SELECT ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at
+                 FROM managed_turns WHERE ask_id = ?1",
+                params![ask_id],
+                decode_managed_turn_row,
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select managed_turn in finalize_stopping_turn {ask_id}: {e}"),
+                )
+            })?;
+        let Some(mut rec) = existing else {
+            return Err(PatmatError::new(
+                ErrorCode::UnknownId,
+                format!("managed turn for ask {ask_id} was not found."),
+            )
+            .with_stage("request")
+            .with_request_id(ask_id));
+        };
+
+        if rec.state == ManagedTurnState::Closed {
+            return Ok(ManagedTurnFinalizeResult::AlreadyClosed(rec));
+        }
+        if rec.state != ManagedTurnState::Stopping {
+            return Ok(ManagedTurnFinalizeResult::StillOpen(rec));
+        }
+
+        let has_reply: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replies WHERE ask_id = ?1)",
+                params![ask_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check reply existence in finalize_stopping_turn {ask_id}: {e}"),
+                )
+            })?;
+        if has_reply {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "ask {ask_id} already has a persisted reply; refusing to overwrite with {}.",
+                    outcome.as_str()
+                ),
+            )
+            .with_stage("state")
+            .with_request_id(ask_id));
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE managed_turns
+                 SET state = 'closed', terminal_outcome = ?1, updated_at = ?2, closed_at = ?2
+                 WHERE ask_id = ?3 AND state = 'stopping'",
+                params![outcome.as_str(), now_ms, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("finalize_stopping_turn update {ask_id}: {e}"),
+                )
+            })?;
+        if changed != 1 {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!("managed turn for ask {ask_id} changed state concurrently."),
+            )
+            .with_stage("state")
+            .with_request_id(ask_id));
+        }
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("finalize_stopping_turn commit: {e}"),
+            )
+        })?;
+
+        rec.state = ManagedTurnState::Closed;
+        rec.terminal_outcome = Some(outcome);
+        rec.updated_at = now_ms;
+        rec.closed_at = Some(now_ms);
+        Ok(ManagedTurnFinalizeResult::ClosedNow(rec))
+    }
+
+    /// Explicitly abandon `(child_instance_id, expected_turn)` as `closed(abandoned)` inside ONE
+    /// `BEGIN IMMEDIATE` transaction (`patmat stop <child> --turn N --abandon`; ADR 0006).
+    ///
+    /// Never claims `interrupted`, and NEVER overwrites a turn that is already closed with any
+    /// terminal outcome (`answered`, `refused`, `interrupted`, `exited`, `abandoned`).
+    pub fn abandon_managed_turn(
+        &mut self,
+        child_instance_id: &str,
+        parent_instance_id: &str,
+        child_label: &str,
+        expected_turn: i64,
+        now_ms: i64,
+    ) -> Result<ManagedTurnFinalizeResult, PatmatError> {
+        if self.schema_version < 2 {
+            return Err(PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                "managed turns require SQLite schema v2",
+            )
+            .with_stage("store"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("abandon_managed_turn tx: {e}"),
+                )
+            })?;
+
+        let owner_parent_id: Option<String> = tx
+            .query_row(
+                "SELECT parent_instance_id FROM spawn_relations WHERE child_instance_id = ?1",
+                params![child_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check spawn_relation in abandon_managed_turn: {e}"),
+                )
+            })?;
+        match owner_parent_id {
+            Some(ref p) if p == parent_instance_id => {}
+            _ => {
+                return Err(PatmatError::new(
+                    ErrorCode::NotParent,
+                    format!(
+                        "{child_label} is not a sub-agent you started; only the parent agent that started it can abandon its turn."
+                    ),
+                )
+                .with_stage("authorization")
+                .with_target(child_label)
+                .with_next_step("Only the parent agent that spawned this sub-agent can stop or abandon its turns."));
+            }
+        }
+
+        let existing: Option<ManagedTurnRecord> = tx
+            .query_row(
+                "SELECT ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at
+                 FROM managed_turns
+                 WHERE child_instance_id = ?1 AND turn = ?2",
+                params![child_instance_id, expected_turn],
+                decode_managed_turn_row,
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select managed_turn in abandon_managed_turn: {e}"),
+                )
+            })?;
+        let Some(mut rec) = existing else {
+            return Err(PatmatError::new(
+                ErrorCode::UnknownId,
+                format!("sub-agent {child_label} has no managed turn {expected_turn}."),
+            )
+            .with_stage("request")
+            .with_target(child_label));
+        };
+
+        if rec.state == ManagedTurnState::Closed {
+            return Ok(ManagedTurnFinalizeResult::AlreadyClosed(rec));
+        }
+
+        let has_reply: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replies WHERE ask_id = ?1)",
+                params![rec.ask_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check reply in abandon_managed_turn: {e}"),
+                )
+            })?;
+        if has_reply {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "ask {} already has a persisted reply; refusing to abandon.",
+                    rec.ask_id
+                ),
+            )
+            .with_stage("state")
+            .with_request_id(&rec.ask_id));
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE managed_turns
+                 SET state = 'closed', terminal_outcome = 'abandoned', updated_at = ?1, closed_at = ?1
+                 WHERE ask_id = ?2 AND state != 'closed'",
+                params![now_ms, rec.ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("abandon_managed_turn update {}: {e}", rec.ask_id),
+                )
+            })?;
+        if changed != 1 {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "managed turn {} for ask {} closed concurrently.",
+                    rec.turn, rec.ask_id
+                ),
+            )
+            .with_stage("state")
+            .with_request_id(&rec.ask_id));
+        }
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("abandon_managed_turn commit: {e}"),
+            )
+        })?;
+
+        rec.state = ManagedTurnState::Closed;
+        rec.terminal_outcome = Some(ManagedTurnOutcome::Abandoned);
+        rec.updated_at = now_ms;
+        rec.closed_at = Some(now_ms);
+        Ok(ManagedTurnFinalizeResult::ClosedNow(rec))
     }
 
     /// Find all child instances (both live and ended historical) owned by `parent_instance_id`
@@ -2055,5 +2712,321 @@ mod tests {
                 .contains(&child_p.instance_id),
             "crash recovery must preserve Stage 2 child address in outcome_json"
         );
+    }
+
+    #[test]
+    fn issue29_stop_stopping_reply_abandon_and_steer_state_machine_invariants() {
+        let mut fx = setup_fixture();
+        let t0 = fx.t0;
+
+        // 0. No open turn -> steer rejected with OperationConflict + ask hint.
+        let no_turn_err = fx
+            .store
+            .verify_steer_target_turn(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(no_turn_err.code, ErrorCode::OperationConflict);
+        assert!(
+            no_turn_err
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains("patmat ask reviewer")
+        );
+
+        // 1. Admit Turn 1 (`active`): non-parent steer/stop rejected (`NotParent`).
+        let ask1 = admit_parent_ask(
+            &mut fx,
+            "op_70000000000000000000000000000001",
+            71,
+            "turn 1 work",
+            t0 + 100,
+        )
+        .unwrap();
+        let np_steer = fx
+            .store
+            .verify_steer_target_turn(
+                &fx.child.instance_id,
+                &fx.peer.instance_id,
+                "reviewer",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(np_steer.code, ErrorCode::NotParent);
+        let np_stop = fx
+            .store
+            .prepare_turn_stop_for_child(
+                &fx.child.instance_id,
+                &fx.peer.instance_id,
+                "reviewer",
+                Some(1),
+                t0 + 101,
+            )
+            .unwrap_err();
+        assert_eq!(np_stop.code, ErrorCode::NotParent);
+
+        // Parent can steer Turn 1 (`active`), wrong `--turn 2` rejected.
+        let steerable = fx
+            .store
+            .verify_steer_target_turn(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(steerable.ask_id, ask1);
+        let wrong_turn = fx
+            .store
+            .verify_steer_target_turn(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(2),
+            )
+            .unwrap_err();
+        assert_eq!(wrong_turn.code, ErrorCode::OperationConflict);
+
+        // 2. Stage 1 `prepare_turn_stop_for_child` transitions `active -> stopping`,
+        //    blocking BOTH new turns (`ChildWorking`) and `steer` (`OperationConflict`).
+        let prep1 = fx
+            .store
+            .prepare_turn_stop_for_child(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(1),
+                t0 + 102,
+            )
+            .unwrap();
+        match prep1 {
+            StopPrepareOutcome::Stopping {
+                turn,
+                was_already_stopping,
+            } => {
+                assert_eq!(turn.ask_id, ask1);
+                assert_eq!(turn.turn, 1);
+                assert_eq!(turn.state, ManagedTurnState::Stopping);
+                assert!(!was_already_stopping);
+            }
+            other => panic!("expected Stopping, got {other:?}"),
+        }
+        assert_eq!(
+            admit_parent_ask(
+                &mut fx,
+                "op_70000000000000000000000000000002",
+                72,
+                "blocked while stopping",
+                t0 + 103,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ChildWorking
+        );
+        assert_eq!(
+            fx.store
+                .verify_steer_target_turn(
+                    &fx.child.instance_id,
+                    &fx.parent.instance_id,
+                    "reviewer",
+                    Some(1),
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::OperationConflict
+        );
+
+        // 3. Concurrent `reply` wins DURING `stopping` -> closes Turn 1 as `closed(answered)`.
+        //    Then `finalize_stopping_turn(..., Interrupted)` MUST return `AlreadyClosed(Answered)`
+        //    and NEVER overwrite `answered`!
+        let rep1 = fx
+            .store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_70000000000000000000000000000003",
+                ask_id: &ask1,
+                canonical_args: b"r1",
+                caller_inst: &fx.child,
+                caller_by_address: "reviewer@w1:p3",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "finished just in time",
+                now_ms: t0 + 104,
+            })
+            .unwrap();
+        assert!(matches!(rep1, crate::ReplyCommitOutcome::Committed(_)));
+
+        let fin1 = fx
+            .store
+            .finalize_stopping_turn(&ask1, ManagedTurnOutcome::Interrupted, t0 + 105)
+            .unwrap();
+        match fin1 {
+            ManagedTurnFinalizeResult::AlreadyClosed(rec) => {
+                assert_eq!(rec.state, ManagedTurnState::Closed);
+                assert_eq!(rec.terminal_outcome, Some(ManagedTurnOutcome::Answered));
+            }
+            other => panic!("expected AlreadyClosed(Answered), got {other:?}"),
+        }
+        let mt1 = fx.store.get_managed_turn_by_ask_id(&ask1).unwrap().unwrap();
+        assert_eq!(mt1.terminal_outcome, Some(ManagedTurnOutcome::Answered));
+
+        // 4. Turn 2 opens; stale `stop --turn 1` sees `AlreadyClosed` with `current_open = Turn 2`
+        //    and NEVER mutates Turn 2!
+        let ask2 = admit_parent_ask(
+            &mut fx,
+            "op_70000000000000000000000000000004",
+            74,
+            "turn 2 work",
+            t0 + 110,
+        )
+        .unwrap();
+        let stale_stop = fx
+            .store
+            .prepare_turn_stop_for_child(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(1),
+                t0 + 111,
+            )
+            .unwrap();
+        match stale_stop {
+            StopPrepareOutcome::AlreadyClosed { turn, current_open } => {
+                assert_eq!(turn.turn, 1);
+                assert_eq!(turn.terminal_outcome, Some(ManagedTurnOutcome::Answered));
+                assert_eq!(current_open.unwrap().turn, 2);
+            }
+            other => panic!("expected AlreadyClosed on stale turn 1, got {other:?}"),
+        }
+        // Turn 2 is completely untouched (`active`).
+        assert_eq!(
+            fx.store
+                .get_managed_turn_by_ask_id(&ask2)
+                .unwrap()
+                .unwrap()
+                .state,
+            ManagedTurnState::Active
+        );
+
+        // 5. Turn 2 enters `awaiting_reply` -> `prepare_turn_stop_for_child` returns `AwaitingReply`
+        //    (does not fake `interrupted`), `verify_steer_target_turn` ALLOWS steering,
+        //    and `abandon_managed_turn(..., 2)` atomically closes as `closed(abandoned)`!
+        assert!(fx.store.mark_turn_awaiting_reply(&ask2, t0 + 112).unwrap());
+        assert_eq!(
+            fx.store
+                .verify_steer_target_turn(
+                    &fx.child.instance_id,
+                    &fx.parent.instance_id,
+                    "reviewer",
+                    Some(2),
+                )
+                .unwrap()
+                .state,
+            ManagedTurnState::AwaitingReply
+        );
+        assert!(matches!(
+            fx.store
+                .prepare_turn_stop_for_child(
+                    &fx.child.instance_id,
+                    &fx.parent.instance_id,
+                    "reviewer",
+                    Some(2),
+                    t0 + 113,
+                )
+                .unwrap(),
+            StopPrepareOutcome::AwaitingReply(_)
+        ));
+        let ab2 = fx
+            .store
+            .abandon_managed_turn(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                2,
+                t0 + 114,
+            )
+            .unwrap();
+        match ab2 {
+            ManagedTurnFinalizeResult::ClosedNow(rec) => {
+                assert_eq!(rec.state, ManagedTurnState::Closed);
+                assert_eq!(rec.terminal_outcome, Some(ManagedTurnOutcome::Abandoned));
+            }
+            other => panic!("expected ClosedNow(Abandoned), got {other:?}"),
+        }
+
+        // Late reply to abandoned Turn 2 MUST be rejected with OperationConflict!
+        let late_rep2 = fx
+            .store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_70000000000000000000000000000005",
+                ask_id: &ask2,
+                canonical_args: b"late2",
+                caller_inst: &fx.child,
+                caller_by_address: "reviewer@w1:p3",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "late after abandon",
+                now_ms: t0 + 115,
+            })
+            .unwrap_err();
+        assert_eq!(late_rep2.code, ErrorCode::OperationConflict);
+        assert!(
+            fx.store
+                .get_ask_record(&ask2)
+                .unwrap()
+                .unwrap()
+                .reply
+                .is_none()
+        );
+
+        // 6. Turn 3 starts (`stopping`) -> dismiss archives `stopping -> closed(exited)` ->
+        //    `finalize_stopping_turn` sees `AlreadyClosed(Exited)` and never overwrites `exited`!
+        let ask3 = admit_parent_ask(
+            &mut fx,
+            "op_70000000000000000000000000000006",
+            76,
+            "turn 3 work",
+            t0 + 120,
+        )
+        .unwrap();
+        let _ = fx
+            .store
+            .prepare_turn_stop_for_child(
+                &fx.child.instance_id,
+                &fx.parent.instance_id,
+                "reviewer",
+                Some(3),
+                t0 + 121,
+            )
+            .unwrap();
+        let dis_op = "op_70000000000000000000000000000007";
+        fx.store
+            .reserve_operation(dis_op, &fx.parent.instance_id, "dismiss", b"{}", t0 + 122)
+            .unwrap();
+        let archived = fx
+            .store
+            .end_spawn_relation_and_archive_turns(
+                &fx.child.instance_id,
+                dis_op,
+                r#"{"ok":true}"#,
+                t0 + 123,
+            )
+            .unwrap();
+        assert_eq!(archived, vec![ask3.clone()]);
+        let fin3 = fx
+            .store
+            .finalize_stopping_turn(&ask3, ManagedTurnOutcome::Interrupted, t0 + 124)
+            .unwrap();
+        match fin3 {
+            ManagedTurnFinalizeResult::AlreadyClosed(rec) => {
+                assert_eq!(rec.terminal_outcome, Some(ManagedTurnOutcome::Exited));
+            }
+            other => panic!("expected AlreadyClosed(Exited), got {other:?}"),
+        }
     }
 }
