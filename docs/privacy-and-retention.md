@@ -10,12 +10,12 @@ This document explains what `patmat` stores on disk, how long records are retain
 | :--- | :--- | :--- | :--- |
 | `~/.config/patmat/config.toml` | Personal config | Custom spawn presets, card/naming defaults, concurrency limits, and `[retention]` windows. | **Never auto-expired**; preserved across upgrades and default `patmat uninstall`. |
 | `~/.local/state/patmat/state.sqlite3` | Local SQLite DB (`WAL`) | `asks`, `replies`, `notices`, `deliveries`, `instances`, `operations`, `long_term_cards`, `management_clients`, and Phase 2 metadata tables. | History pruned automatically on daemon startup and periodically per `[retention]`; `long_term_cards` and active `management_clients` **never auto-expire**. |
-| `~/.local/state/patmat/backups/state-v*.sqlite3` | Pre-migration backups | Automatic online SQLite snapshots taken before schema upgrades. | Keeps newest `max_migration_backups` copies (default `2`) by count only (no 7-day age wipe); matches only managed `state-v*.sqlite3` backups and never touches `backups/install/`. |
+| `~/.local/state/patmat/backups/state-v*.sqlite3` | Pre-migration backups | Automatic online SQLite snapshots taken before schema upgrades. | Keeps newest `max_migration_backups` copies (default `2`) by count only (no 7-day age wipe); matches only managed regular `state-v*.sqlite3` backups and never touches `backups/install/` or symlinks. |
 | `~/.local/state/patmat/backups/install/` | Installer file backups | Immutable timestamped backups captured before installer edits to user configs. | Preserved across upgrades and default `patmat uninstall`; never pruned by SQLite migration-backup retention. |
 | `~/.local/state/patmat/credentials/<client-id>.token` | Private `0600` credentials | Paired Desktop management client tokens (never written into Desktop app config files). | Retained until `patmat manage revoke <client-id>` or explicit `--purge-data`. |
 | `~/.local/state/patmat/logs/daemon.log` | Redacted daemon log | Structured 10-field operational diagnostics (`timestamp`, `direction`, `method`, `request_id`, `operation_id`, `host`, `stage`, `error_code`, `duration_ms`, `byte_count`). | Mode `0600`, rotated above 1 MiB (up to 5 files); contains **no** message bodies, screen text, or tokens. |
-| `~/.local/state/patmat/install-manifest.json` | Installer ownership record | SHA-256 checksums of installer-managed shims, sidebar entries, mods, and pointers so upgrades/uninstall never overwrite user edits. | Updated on `patmat install` / `patmat uninstall`. |
-| `/private/tmp/patmat-<uid>/patmatd.sock` | Runtime IPC socket | Local `0600` UNIX domain socket inside private `0700` runtime directory `/private/tmp/patmat-<uid>/`. | Ephemeral while the daemon is active; passive `patmat daemon status` / `stop` never create the runtime directory or start the daemon. |
+| `~/.local/state/patmat/install-manifest.json` | Installer ownership record | SHA-256 checksums of installer-managed shims, sidebar entries, mods, and pointers so upgrades/uninstall never overwrite user edits. | Updated on `patmat install` / `patmat uninstall` (retained with empty `entries` after default uninstall so repeated uninstalls never re-enter legacy Phase 1 removal; deleted on `--purge-data`). |
+| `/private/tmp/patmat-<uid>/patmatd.sock` | Runtime IPC socket | Local `0600` UNIX domain socket inside private `0700` runtime directory `/private/tmp/patmat-<uid>/`. | Ephemeral while the daemon is active; passive `patmat daemon status` and `patmat daemon stop` perform zero directory/lock writes when absent and never start the daemon. |
 | `~/.local/state/patmat/daemon.lock`, `~/.local/state/patmat/spawn.lock` | Runtime lock files | Private `0600` lock files for single-instance daemon lifetime (`daemon.lock`) and serialized on-demand startup (`spawn.lock`). | Retained in state dir while installed; checked before daemon start or `--purge-data`. |
 
 When `PATMAT_MCP_LOG` is explicitly set by a user or test harness, MCP server logging emits only the same 10 redacted structured fields — never request/reply bodies, screen captures, or management tokens.
@@ -58,7 +58,7 @@ open_ask_days = 90         # unanswered open asks (default: 90 days)
 max_migration_backups = 2  # newest pre-migration SQLite backups kept in backups/ (default: 2; count-based only)
 ```
 
-`max_migration_backups` applies strictly by count to managed `backups/state-v*.sqlite3` migration snapshots (there is no 7-day age wipe), and never touches `~/.local/state/patmat/backups/install/` or unrelated files.
+`max_migration_backups` applies strictly by count to managed regular `backups/state-v*.sqlite3` migration snapshots (there is no 7-day age wipe), and never touches `~/.local/state/patmat/backups/install/`, symlinks, or unrelated files.
 
 ### Items That Never Auto-Expire
 
@@ -68,7 +68,7 @@ Automatic retention cleanup **never** deletes:
 2. **User configuration (`~/.config/patmat/config.toml`)** — including custom `[presets.*]`, `[naming]`, `[card]`, `[concurrency]`, and `[retention]`.
 3. **Active paired management clients (`management_clients` with `revoked_at IS NULL`)** and their `0600` credentials — these stay valid until explicitly revoked via `patmat manage revoke <client-id>`.
 4. **Installer config backups (`~/.local/state/patmat/backups/install/`)** — never removed by SQLite migration-backup pruning.
-5. **Unclosed managed turns (`state != 'closed'`) of still-live sub-agents** — active/awaiting/stopping sub-agent turns are protected from premature history pruning while the sub-agent remains alive.
+5. **Unclosed managed turns (`state != 'closed'`) and turn-number watermarks of still-live sub-agents** — active/`awaiting_reply`/`stopping` turns are exempt from `open_ask_days` expiry, and a live sub-agent's latest `MAX(turn)` watermark row is retained while it remains alive so turn numbering never resets after older closed turns expire.
 
 If `~/.config/patmat/config.toml` contains syntax or validation errors, the daemon preserves the original file untouched, logs a redacted warning to `daemon.log`, and falls back to the built-in default retention windows (7 / 7 / 30 / 30 / 90 days, 2 backups) rather than failing to start or deleting data unexpectedly. Validate edits at any time with:
 
@@ -103,14 +103,14 @@ Re-running `install.sh` or `patmat install` upgrades binaries and installer-owne
 
 ### Default Uninstall (`patmat uninstall`)
 
-Default `patmat uninstall` removes **only** artifacts still owned by the installer (`~/.local/bin/patmat`, untouched skill symlinks, untouched pointer blocks, untouched herdr sidebar / Herdr app mod entries). It deletes **zero personal data** and prints a transparent `Left in place:` summary listing:
+Default `patmat uninstall` removes **only** artifacts whose ownership and digest are verified in `install-manifest.json` (`~/.local/bin/patmat`, untouched skill symlinks, untouched pointer blocks, untouched herdr sidebar / Herdr app mod entries), preserving any untracked or user-modified configs and retaining `install-manifest.json` (with empty `entries: []` when cleared) so repeated uninstalls never re-enter legacy Phase 1 removal. It deletes **zero personal data** and prints a transparent `Left in place:` summary listing:
 - `~/.config/patmat/` (user config & custom presets),
 - saved `long_term_cards` count and names (if any),
-- `~/.local/state/patmat/` (SQLite history, logs, migration backups),
+- `~/.local/state/patmat/` (SQLite history, logs, migration backups, and `backups/install/`),
 - active management pairings (with the exact `patmat manage revoke <client-id>` command), and
 - the repository checkout directory.
 
-Pass `--dry-run` (and optionally `--json`) to preview uninstall with **zero filesystem writes** (even SQLite inspection uses read-only immutable mode and never creates `-wal`/`-shm` files):
+Pass `--dry-run` (and optionally `--json`) to preview uninstall with **zero filesystem writes** (even SQLite inspection uses read-only `immutable=1` mode and never creates `-wal`/`-shm` files, checkpoints the DB, or starts the daemon). When `state.sqlite3-wal` contains uncheckpointed writes (`completeness: "main_database_only"`) or the database is unavailable (`completeness: "unavailable"`), `Left in place:` omits definitive counts (`count: null` in `--json`), merges metadata-only `credentials/` filenames (`.token`/`.cred`/`.key` without reading contents) as unverified candidates, and never falsely reports `0` or `no active pairings found`:
 
 ```bash
 patmat uninstall --dry-run

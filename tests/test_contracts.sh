@@ -442,6 +442,9 @@ test_docs_log_socket_cli_and_ledger_contracts() {
   assert_contains "$privacy_doc" "patmat answer" "privacy doc billable commands must include patmat answer"
   assert_contains "$privacy_doc" "max_migration_backups" "privacy doc must document max_migration_backups"
   assert_contains "$privacy_doc" "backups/install/" "privacy doc must note backups/install/ is never pruned"
+  local rust_default_backups
+  rust_default_backups=$(awk '/^pub const DEFAULT_RETENTION_MAX_MIGRATION_BACKUPS:/ { gsub(/[^0-9]/, "", $NF); print $NF; exit }' "$REPO_ROOT/crates/patmat-core/src/config.rs")
+  assert_contains "$privacy_doc" "max_migration_backups = $rust_default_backups" "privacy doc default max_migration_backups must match patmat-core config.rs ($rust_default_backups)"
 
   # Troubleshooting startup guidance, wait syntax, Phase 2 dsh status, and interrupted exit 14.
   assert_not_contains "$trouble_doc" "run \`patmat daemon status\` or \`patmat doctor\` (active mode) to start it" "troubleshooting doc must not instruct starting daemon with daemon status"
@@ -543,9 +546,11 @@ test_docs_log_socket_cli_and_ledger_contracts() {
   "$bin" ask peer-a --wait 60 <<<"Goal: verify documented CLI syntax" >/dev/null 2>&1 || rc=$?
   assert_eq "3" "$rc" "documented 'patmat ask peer-a --wait 60' must pass CLI parsing (exit 3 not_in_host)"
 
+  local absent_rt="$TEST_SANDBOX/absent-rt"
   rc=0
-  "$bin" daemon status --json </dev/null >/dev/null 2>&1 || rc=$?
+  PATMAT_SOCKET="$absent_rt/d.sock" "$bin" daemon status --json </dev/null >/dev/null 2>&1 || rc=$?
   assert_eq "4" "$rc" "documented 'patmat daemon status --json' must pass CLI parsing and report daemon_unavailable (exit 4) passively"
+  [ ! -e "$absent_rt" ] || fail "patmat daemon status --json must perform zero directory writes when runtime dir is absent (STD-1)"
   [ ! -S "$PATMAT_SOCKET" ] || fail "patmat daemon status --json must never start the daemon"
 
   rc=0

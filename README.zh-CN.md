@@ -94,8 +94,8 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
 ### 第二期集成候选与验收台账（`#34`）
 
 - **已记录的第二期基线代码候选（`phase2-integration` 上的 `622c4af`；`main` 保持 `938b06b` 未动，冻结规格/ADR/Schema 基线 `20e05b0`）**：
-  - 覆盖 `#21`–`#33`（`schema_version = 2`、15 个宿主内普通 MCP 工具、3 个桌面管理 MCP 工具、宿主外 0 工具、可配置 `[retention]`、安装 `--dry-run`/归属保护、受管理子 Agent 回合、`peek`/`steer`/`stop`/`answer`，以及严格屏幕/代答输入零落盘）。
-  - **`622c4af` 已实测记录**（精确二进制 SHA-256 与模块溯源见 `#34` 台账）：离线静态/MSRV `1.85.0`/测试套件（`605` 条唯一 Rust 测试 / `964` 次执行 + `76` 条 Bash 用例，0 失败）及隔离实机 `codex 0.177.3 × {herdr 0.9.5, hc 0.1.23}` 工作流（金丝雀零落盘扫描 0 命中）。`phase2-integration` 后续审计修复将在 `#34` 台账中按增量记录追加，绝不覆写 `622c4af` 历史归属。
+  - 覆盖 `#21`–`#33`（`schema_version = 2`、15 个宿主内普通 MCP 工具及全量非阻塞异步 `spawn`/等待、3 个桌面管理 MCP 工具、宿主外 0 工具、可配置 `[retention]`、安装 `--dry-run`/归属保护、受管理子 Agent 回合、`peek`/`steer`/`stop`/`answer`，以及严格屏幕/代答输入零落盘）。
+  - **`622c4af` 已实测记录**（精确二进制 SHA-256 与模块溯源见 `#34` 台账）：离线静态/MSRV `1.85.0`/测试套件（`605` 条唯一 Rust 测试 / `964` 次执行 + `76` 条 Bash 用例，0 失败）及隔离实机 `codex 0.177.3 × {herdr 0.9.5, hc 0.1.23}` 工作流（金丝雀零落盘扫描 0 命中）。`phase2-integration` 上的后续审计加固（安装归属与 WAL 完整性保护、保守名单缺席核验、严格 `InputState::Empty` 启动门槛、`hc` `peek` 降级告警、非阻塞 MCP `spawn` 及只读零写入 `daemon status`/`stop`）将在 `#34` 台账中按增量记录追加，绝不覆写 `622c4af` 历史归属。
   - **第二期显式边界与不可替代项**：
     - **`kimi`（`#25`）**：离线契约通过（`kimi_adapter_integration` `5/5`），实机 CLI 为 **`UNVERIFIED`**（本机未安装 `kimi`/`kimi-code`/`kimi-cli`）。
     - **独立系统账号 / VM 正式发行物验收（`#34` AC1）**：**`PENDING_USER_ENV`**（须在独立账号或 VM 中按 `#34` 第 8.2 节清单执行）。
