@@ -14,7 +14,8 @@ use patmat_core::host::{
 };
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, classify_hc_terminal_with_status,
-    corroborated_reported_agent_kind, is_shell_name, normalize_process_name, recognize_agent_name,
+    corroborated_reported_agent_kind, corroborated_reported_agent_kind_with_program, is_shell_name,
+    normalize_process_name, recognize_agent_name, recognize_agent_process,
 };
 use patmat_core::readiness::{
     CodexUpdateSkipPlan, StartupObservation, evaluate_startup_readiness, plan_codex_update_skip,
@@ -364,11 +365,13 @@ impl HostAdapter for HcAdapter {
             .get("foreground")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         let prog_name = term
             .get("program")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         let effective_fg = fg_name.or(prog_name);
         if effective_fg.is_some_and(is_shell_name) {
@@ -388,9 +391,10 @@ impl HostAdapter for HcAdapter {
             }
         } else if !agent.delivery_eligible {
             // Non-reporting hc callers (and terminals with stale/uncorroborated `reported=true` +
-            // stale `status.app` after terminal reuse) MUST be an exact known agent name/alias
-            // (board #24 Q1 / #42 Q2). Reject non-agent processes (`node`, `dsh`, `python3`, empty).
-            let Some(known_kind) = effective_fg.and_then(recognize_agent_name) else {
+            // stale `status.app` after terminal reuse) MUST be an exact known agent name/alias or
+            // a program-corroborated truncated Kimi title (board #24 Q1, #42 Q2, Issue #25).
+            // Reject non-agent processes (`node`, `dsh`, `python3`, `kimi-1.2`, empty).
+            let Some(known_kind) = recognize_agent_process(fg_name, prog_name) else {
                 return Err(PatmatError::new(
                     ErrorCode::IdentityUnverified,
                     format!(
@@ -735,6 +739,19 @@ impl HostAdapter for HcAdapter {
                 launch_args.push(prompt.clone());
             }
         }
+        // For Kimi, resolve the concrete executable path (`~/.kimi-code/bin`, `~/.local/bin`,
+        // `/opt/homebrew/bin`, `PATH`, covering `kimi` / `kimi-code` / `kimi-cli`) so `herdr-core`
+        // finds Kimi outside minimal GUI PATH AND `argv[0]` has enough length to prevent
+        // `setproctitle("Kimi Code")` truncation when no `--model` flag is passed — without ever
+        // hardcoding a paid fallback model (Issue #25).
+        let launch_program: String = if spec.kind == "kimi" {
+            self.exec_env
+                .find_cli_binary("kimi")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| spec.kind.clone())
+        } else {
+            spec.kind.clone()
+        };
 
         let label_short = spec
             .short
@@ -798,7 +815,7 @@ impl HostAdapter for HcAdapter {
                 argv.push(r);
             }
             argv.push("--");
-            argv.push(&spec.kind);
+            argv.push(&launch_program);
             for a in &launch_args {
                 argv.push(a.as_str());
             }
@@ -1523,17 +1540,20 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
         .get("foreground")
         .and_then(|f| f.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
     let prog_name = term
         .get("program")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let status_obj = term.get("status").and_then(Value::as_object);
     let status_app = status_obj
         .and_then(|s| s.get("app"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let raw_incarnation = extract_hc_incarnation(term);
@@ -1564,22 +1584,31 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
 
     // Derive `kind` from live process evidence FIRST so stale `status.app` left behind after an old
     // agent exits can NEVER misidentify a newly launched unmanaged process (e.g. `node`/`dsh`) or
-    // different agent in a reused terminal.
-    let kind = fg_name
-        .or(prog_name)
-        .map(|p| {
+    // different agent in a reused terminal. When `reported == true`, check
+    // `corroborated_reported_agent_kind_with_program` first so status-corroborated truncated Kimi
+    // titles (e.g. `fg="Kimi Cod"`, `program="zsh"`, `status.app="kimi"`) normalize to canonical
+    // `"kimi"` while mismatched/stale `status.app` still falls back to live process evidence.
+    let kind = if reported {
+        corroborated_reported_agent_kind_with_program(fg_name, prog_name, status_app)
+            .or_else(|| recognize_agent_process(fg_name, prog_name).map(str::to_string))
+    } else {
+        recognize_agent_process(fg_name, prog_name).map(str::to_string)
+    }
+    .or_else(|| {
+        fg_name.or(prog_name).map(|p| {
             recognize_agent_name(p)
                 .map(str::to_string)
                 .unwrap_or_else(|| normalize_process_name(p))
         })
-        .or_else(|| {
-            status_app.map(|app| {
-                recognize_agent_name(app)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| normalize_process_name(app))
-            })
+    })
+    .or_else(|| {
+        status_app.map(|app| {
+            recognize_agent_name(app)
+                .map(str::to_string)
+                .unwrap_or_else(|| normalize_process_name(app))
         })
-        .unwrap_or_else(|| "agent".to_string());
+    })
+    .unwrap_or_else(|| "agent".to_string());
     // Only trust `status.state` when `reported=true` is corroborated with the live process;
     // otherwise stale status from a previously exited agent must report `"unknown"`.
     // Normalize through `normalize_host_agent_status` so `"error"` aligns with `"blocked"` across
@@ -2646,5 +2675,235 @@ printf '{{"ok":true,"result":{{}}}}\n'
         let logged = std::fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("read t_err --lines 40"));
         assert!(logged.contains("interrupt t_err --timeout 5 --json"));
+    }
+
+    #[test]
+    fn kimi_hc_aliases_truncated_titles_readonly_boundary_and_resolved_launch_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let now = 1_700_000_000_000_i64;
+
+        // 1. Unreported `hc` Kimi aliases & program-corroborated truncated title -> listed read-only,
+        //    canonical `kind == "kimi"`, `status == "unknown"`, NEVER `delivery_eligible`!
+        for (fg, prog) in [
+            ("kimi-code", Some("zsh")),
+            ("kimi-cli", Some("zsh")),
+            ("Kimi Code", Some("zsh")),
+            ("Kimi Cod", Some("/Users/u/.kimi-code/bin/kimi")),
+            ("kimi-cod", Some("kimi-code")),
+            ("kim", Some("kimi-cli")),
+        ] {
+            let term = json!({
+                "address": "t25",
+                "name": "t25",
+                "state": "live",
+                "reported": false,
+                "turn": 1,
+                "pid": 8201,
+                "created_ms": 1_700_000_000_000_i64,
+                "cwd": "/tmp/kimi",
+                "foreground": {"name": fg, "pid": 8201},
+                "program": {"name": prog.unwrap_or("")},
+                "status": null,
+                "labels": {"patmat.name": "kimi-dev", "patmat.short": "Kimi"}
+            });
+            let a = normalize_hc_terminal(&term, now).unwrap();
+            assert!(a.listed, "fg={fg} prog={prog:?} should be listed");
+            assert!(a.identity_verified, "fg={fg} prog={prog:?}");
+            assert!(
+                !a.delivery_eligible,
+                "unreported hc Kimi ({fg}) MUST NOT be delivery_eligible"
+            );
+            assert_eq!(a.kind, "kimi", "fg={fg} prog={prog:?}");
+            assert_eq!(a.status, "unknown", "fg={fg} prog={prog:?}");
+        }
+
+        // Uncorroborated truncated title (zsh program, no reported status) MUST remain unlisted.
+        let uncorroborated = json!({
+            "address": "t26",
+            "state": "live",
+            "reported": false,
+            "pid": 8202,
+            "created_ms": 1_700_000_000_000_i64,
+            "foreground": {"name": "Kimi Cod", "pid": 8202},
+            "program": {"name": "zsh"},
+            "status": null,
+            "labels": {"patmat.name": "spoof"}
+        });
+        let a_bad = normalize_hc_terminal(&uncorroborated, now).unwrap();
+        assert!(!a_bad.listed && !a_bad.identity_verified && !a_bad.delivery_eligible);
+
+        // Reported `hc` Kimi with truncated title (`Kimi Cod` / `kimi-`) and `program.name="zsh"`
+        // corroborated by `status.app="kimi"` MUST normalize `kind` AND `raw["agent"]` to `"kimi"`.
+        for (fg, app) in [("Kimi Cod", "kimi"), ("kimi-", "kimi-code")] {
+            let reported_trunc = json!({
+                "address": "t27",
+                "state": "live",
+                "reported": true,
+                "pid": 8203,
+                "created_ms": 1_700_000_000_000_i64,
+                "foreground": {"name": fg, "pid": 8203},
+                "program": {"name": "zsh"},
+                "status": {"app": app, "state": "idle"},
+                "labels": {"patmat.name": "k-reported-trunc"}
+            });
+            let a_rep = normalize_hc_terminal(&reported_trunc, now).unwrap();
+            assert!(a_rep.listed, "reported trunc fg={fg} app={app}");
+            assert!(a_rep.identity_verified, "reported trunc fg={fg} app={app}");
+            assert!(a_rep.delivery_eligible, "reported trunc fg={fg} app={app}");
+            assert_eq!(a_rep.kind, "kimi", "reported trunc fg={fg} app={app}");
+            assert_eq!(
+                a_rep.raw["agent"], "kimi",
+                "reported trunc fg={fg} app={app}"
+            );
+            assert_eq!(a_rep.status, "idle", "reported trunc fg={fg} app={app}");
+        }
+
+        // Program-corroborated 5-char `kimi-` truncation (unreported) stays listed read-only.
+        let dash_trunc = json!({
+            "address": "t28",
+            "state": "live",
+            "reported": false,
+            "pid": 8204,
+            "created_ms": 1_700_000_000_000_i64,
+            "foreground": {"name": "kimi-", "pid": 8204},
+            "program": {"name": "/Users/demo/.kimi-code/bin/kimi-code"},
+            "status": null,
+            "labels": {"patmat.name": "k-dash-trunc"}
+        });
+        let a_dash = normalize_hc_terminal(&dash_trunc, now).unwrap();
+        assert!(a_dash.listed && a_dash.identity_verified && !a_dash.delivery_eligible);
+        assert_eq!(a_dash.kind, "kimi");
+        assert_eq!(a_dash.raw["agent"], "kimi");
+
+        // 2. Spawning `kimi` on `hc` resolves installed binary path (e.g. `~/.kimi-code/bin/kimi`
+        //    or alias `kimi-code` on PATH) with ZERO hardcoded `--model` flag, preventing short
+        //    4-char `argv[0]` truncation while staying read-only (`readiness == Unknown`).
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let kimi_bin = fake_home.join(".kimi-code/bin/kimi-code");
+        std::fs::create_dir_all(kimi_bin.parent().unwrap()).unwrap();
+        std::fs::write(&kimi_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kimi_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_hc = dir.path().join("hc");
+        let log_file = dir.path().join("hc.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = connect ]; then
+  printf '{{"result":{{"terminals":[]}}}}\n'
+  exit 0
+fi
+if [ "$1" = run ]; then
+  printf '{{"address":"t90"}}\n'
+  exit 0
+fi
+if [ "$1" = wait ]; then
+  exit 0
+fi
+if [ "$1" = get ]; then
+  printf '{{"address":"t90","name":"k-hc","state":"live","reported":false,"parent":"t1","turn":1,"pid":9001,"created_ms":1700000000000,"cwd":"/tmp","program":{{"name":"{}","pid":9001}},"foreground":{{"name":"Kimi Cod","pid":9001}},"status":null,"labels":{{"patmat.name":"k-hc"}}}}\n'
+  exit 0
+fi
+if [ "$1" = read ]; then
+  printf '› Ask Kimi anything...\n'
+  exit 0
+fi
+printf '{{}}\n'
+"#,
+            log_file.display(),
+            kimi_bin.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            Some(fake_home.to_str().unwrap()),
+            None,
+            true,
+        );
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let session = WorkspaceSession {
+            host: HostKind::Hc,
+            session_name: "app".into(),
+            endpoint: "default".into(),
+            host_generation: "mock".into(),
+        };
+        let parent = VerifiedInstance {
+            instance_id: "i_p".into(),
+            session: session.clone(),
+            pane_id: "t1".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "process".into(),
+                value: "100:1".into(),
+                source: "hc".into(),
+            },
+        };
+        let spec = SpawnSpec {
+            kind: "kimi".into(),
+            explicit_name: Some("k-hc".into()),
+            base_name: "k-hc".into(),
+            short: None,
+            cwd: "/tmp".into(),
+            role: None,
+            args: Vec::new(),
+            context_injection_args: Vec::new(),
+            initial_prompt: None,
+            cli_version: None,
+            hc_scope: None,
+        };
+
+        let ev = adapter.spawn(&parent, &spec).unwrap();
+        assert!(!ev.reported);
+        assert_eq!(ev.readiness, HostSpawnReadiness::Unknown);
+        assert!(!ev.safe_for_post_start_once);
+        let child = ev.child_agent.expect("child agent present");
+        assert!(child.listed);
+        assert!(child.identity_verified);
+        assert!(!child.delivery_eligible);
+        assert_eq!(child.kind, "kimi");
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let run_line = logged
+            .lines()
+            .find(|l| l.starts_with("run "))
+            .expect("hc run recorded");
+        assert!(
+            run_line.ends_with(&format!("-- {}", kimi_bin.display())),
+            "hc run should launch resolved Kimi path without hardcoded model flags: {run_line}"
+        );
+        assert!(!run_line.contains("--model"));
+        assert!(!run_line.contains("-m"));
+
+        // 3. Delivering to that unreported `hc` Kimi child MUST fail with CapabilityUnverified
+        //    (exit 12) and emit ZERO `hc send` calls!
+        let target = VerifiedInstance {
+            instance_id: "i_k".into(),
+            session,
+            pane_id: "t90".into(),
+            kind: "kimi".into(),
+            incarnation: child.incarnation.unwrap(),
+        };
+        let deliv_err = adapter
+            .deliver(
+                &target,
+                &Envelope {
+                    marker: "k-msg-1".into(),
+                    target_label: "k-hc".into(),
+                    text: "[pat&mat ask k-msg-1] hi".into(),
+                    seq_before: Some(1),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(deliv_err.code, ErrorCode::CapabilityUnverified);
+        assert_eq!(deliv_err.exit_code, 12);
+        let logged_after = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !logged_after.lines().any(|l| l.starts_with("send ")),
+            "unreported hc Kimi MUST trigger ZERO hc send calls: {logged_after}"
+        );
     }
 }

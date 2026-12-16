@@ -26,6 +26,7 @@ use patmat_core::doctor::{
 };
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::identity::{CallerClaims, select_entry};
+use patmat_host::process::HostExecEnv;
 use patmat_proto::{ClientKind, DoctorDaemonResult, DoctorParams, PROTO_VERSION};
 
 use crate::client::DaemonClient;
@@ -97,6 +98,13 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     } else {
         None
     };
+    let allow_prod_cli_dirs = !test_mode && !test_mode_requested;
+    let cli_exec_env = HostExecEnv::resolve(
+        &path_env,
+        (!home.is_empty()).then_some(home.as_str()),
+        mock_state.clone(),
+        allow_prod_cli_dirs,
+    );
 
     let (shim_path, repo_root) = resolve_shim_and_root();
     let rust_bin = std::env::current_exe().ok();
@@ -121,6 +129,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     check_install_layer(
         &mut checks,
         &path_env,
+        &cli_exec_env,
         &home_path,
         shim_path.as_deref(),
         repo_root.as_deref(),
@@ -137,6 +146,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     check_local_versions(
         &mut checks,
         &path_env,
+        &cli_exec_env,
         &home_path,
         shim_path.as_deref(),
         herdr_bin.as_deref(),
@@ -190,7 +200,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     // -------------------------------------------------------------------------
     // Layer 6: login (honest non-billable status; NEVER invokes paid models)
     // -------------------------------------------------------------------------
-    check_login_layer(&mut checks, &path_env);
+    check_login_layer(&mut checks, &path_env, &cli_exec_env);
 
     // -------------------------------------------------------------------------
     // Layer 7: management (paired/revoked state + shared config hygiene)
@@ -218,6 +228,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
 fn check_install_layer(
     checks: &mut Vec<DoctorCheck>,
     path_env: &str,
+    cli_exec_env: &HostExecEnv,
     home: &Path,
     shim_path: Option<&Path>,
     repo_root: Option<&Path>,
@@ -716,7 +727,7 @@ fn check_install_layer(
                 ("grok", "grok"),
                 ("agy", "antigravity-cli"),
             ] {
-                if find_on_path(path_env, cli_bin).is_none() {
+                if find_cli_binary(cli_exec_env, path_env, cli_bin).is_none() {
                     continue;
                 }
                 let matched = status_out.lines().find(|line| {
@@ -1502,17 +1513,20 @@ fn check_install_layer(
         }
     }
 
-    // Optional manual-setup CLI notes (preserving baseline hints)
+    // Optional manual-setup CLI notes (preserving baseline hints; Kimi probes common install dirs & aliases)
     for extra in ["kimi", "gemini"] {
-        if find_on_path(path_env, extra).is_some() {
-            checks.push(DoctorCheck::new(
-                DoctorLayer::Install,
-                format!("cli_{extra}"),
-                CheckStatus::NotApplicable,
-                format!(
-                    "{extra}: symlink this skill into its global skill dir and append 'patmat pointer' to its global instruction file"
-                ),
-            ));
+        if let Some(bin) = find_cli_binary(cli_exec_env, path_env, extra) {
+            checks.push(
+                DoctorCheck::new(
+                    DoctorLayer::Install,
+                    format!("cli_{extra}"),
+                    CheckStatus::NotApplicable,
+                    format!(
+                        "{extra}: symlink this skill into its global skill dir and append 'patmat pointer' to its global instruction file"
+                    ),
+                )
+                .with_path(bin.to_string_lossy().into_owned()),
+            );
         }
     }
 }
@@ -1521,6 +1535,7 @@ fn check_install_layer(
 fn check_local_versions(
     checks: &mut Vec<DoctorCheck>,
     path_env: &str,
+    cli_exec_env: &HostExecEnv,
     home: &Path,
     shim_path: Option<&Path>,
     herdr_bin: Option<&Path>,
@@ -1627,11 +1642,16 @@ fn check_local_versions(
 
     // Installed CLI client versions (ONLY local `--version` metadata; NEVER invokes paid models).
     for cli in ["claude", "codex", "grok", "agy", "dsh", "kimi", "gemini"] {
-        let Some(bin) = find_on_path(path_env, cli) else {
+        let Some(bin) = find_cli_binary(cli_exec_env, path_env, cli) else {
             continue;
         };
         let bin_str = bin.to_string_lossy().into_owned();
-        let ver = run_probe_cmd(&bin, &["--version"], path_env, home, mock_state)
+        let probe_path = if cli == "kimi" {
+            cli_exec_env.path.as_str()
+        } else {
+            path_env
+        };
+        let ver = run_probe_cmd(&bin, &["--version"], probe_path, home, mock_state)
             .map(|s| first_non_empty_line(&s))
             .filter(|s| !s.is_empty());
         if cli == "dsh" {
@@ -2141,39 +2161,47 @@ fn check_identity_layer(
     }
 }
 
-fn check_login_layer(checks: &mut Vec<DoctorCheck>, path_env: &str) {
+fn check_login_layer(checks: &mut Vec<DoctorCheck>, path_env: &str, cli_exec_env: &HostExecEnv) {
     // Q26: Require a tested non-billable authentication signal for `authenticated` or
     // `unauthenticated`. Credential-file existence alone yields `unknown`. NEVER call paid models!
-    for cli in ["claude", "codex", "grok", "agy", "dsh"] {
-        let Some(bin) = find_on_path(path_env, cli) else {
+    for cli in ["claude", "codex", "grok", "agy", "dsh", "kimi"] {
+        let Some(bin) = find_cli_binary(cli_exec_env, path_env, cli) else {
+            let msg = if cli == "kimi" {
+                "kimi is not installed (Phase 2 extension; unverified on this machine).".to_string()
+            } else {
+                format!("{cli} is not installed.")
+            };
             checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Login,
-                    cli,
-                    CheckStatus::NotApplicable,
-                    format!("{cli} is not installed."),
-                )
-                .with_login_status(LoginStatus::NotInstalled),
+                DoctorCheck::new(DoctorLayer::Login, cli, CheckStatus::NotApplicable, msg)
+                    .with_login_status(LoginStatus::NotInstalled),
             );
             continue;
         };
-        checks.push(
-            DoctorCheck::new(
-                DoctorLayer::Login,
-                cli,
-                CheckStatus::Unknown,
+        let (msg, next_step) = if cli == "kimi" {
+            (
+                "kimi login status is unknown (Phase 2 extension, unverified; no reliable non-billable local login signal; credential-file presence alone is not verified)."
+                    .to_string(),
+                "Verify kimi authentication interactively before live use (never invokes paid models)."
+                    .to_string(),
+            )
+        } else {
+            (
                 format!(
                     "{cli} login status is unknown (no reliable non-billable local login signal; credential-file presence alone is not verified)."
                 ),
+                format!(
+                    "Verify {cli} authentication interactively before running patmat selftest."
+                ),
             )
-            .with_code("login_unknown")
-            .with_path(bin.to_string_lossy().into_owned())
-            .with_reason("no_reliable_local_signal")
-            .with_login_status(LoginStatus::Unknown)
-            .with_wakes_service(false)
-            .with_next_step(format!(
-                "Verify {cli} authentication interactively before running patmat selftest."
-            )),
+        };
+        checks.push(
+            DoctorCheck::new(DoctorLayer::Login, cli, CheckStatus::Unknown, msg)
+                .with_code("login_unknown")
+                .with_path(bin.to_string_lossy().into_owned())
+                .with_reason("no_reliable_local_signal")
+                .with_login_status(LoginStatus::Unknown)
+                .with_wakes_service(false)
+                .with_next_step(next_step),
         );
     }
 }
@@ -2338,6 +2366,14 @@ fn read_shim_version(shim: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn find_cli_binary(exec_env: &HostExecEnv, path_env: &str, cli: &str) -> Option<PathBuf> {
+    if cli == "kimi" {
+        exec_env.find_cli_binary("kimi")
+    } else {
+        find_on_path(path_env, cli)
+    }
 }
 
 fn find_on_path(path_env: &str, name: &str) -> Option<PathBuf> {
@@ -2558,5 +2594,31 @@ mod tests {
             extract_plist_string_value(wrong_type, "CFBundleShortVersionString"),
             None
         );
+    }
+
+    #[test]
+    fn doctor_kimi_binary_lookup_respects_prod_dirs_aliases_and_test_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("home");
+        let path_dir = tmp.path().join("bin");
+        let kimi_dir = fake_home.join(".kimi-code/bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&kimi_dir).unwrap();
+
+        let kimi_alias = kimi_dir.join("kimi-code");
+        fs::write(&kimi_alias, "#!/bin/sh\necho 'kimi-code 1.15.0'\n").unwrap();
+        fs::set_permissions(&kimi_alias, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = path_dir.to_string_lossy().into_owned();
+        let prod_env =
+            HostExecEnv::resolve(&path_env, Some(fake_home.to_str().unwrap()), None, true);
+        assert_eq!(
+            find_cli_binary(&prod_env, &path_env, "kimi"),
+            Some(kimi_alias.clone())
+        );
+
+        let isolated_env =
+            HostExecEnv::resolve(&path_env, Some(fake_home.to_str().unwrap()), None, false);
+        assert_eq!(find_cli_binary(&isolated_env, &path_env, "kimi"), None);
     }
 }

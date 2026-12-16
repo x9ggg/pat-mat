@@ -1883,15 +1883,15 @@ fn resolve_codex_caller_with_mode(
 
 fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
     let pane_id = val.get("pane_id")?.as_str()?.to_string();
-    let kind = val
-        .get("agent")
-        .and_then(Value::as_str)
-        .unwrap_or("agent")
-        .to_string();
+    let raw_kind = val.get("agent").and_then(Value::as_str).unwrap_or("agent");
     // Shell exclusion safety even if a host ever reports a shell name.
-    if is_shell_name(&kind) {
+    if is_shell_name(raw_kind) {
         return None;
     }
+    let kind_norm = raw_kind.trim().to_ascii_lowercase().replace('_', "-");
+    let kind = recognize_agent_name(&kind_norm)
+        .map(str::to_string)
+        .unwrap_or_else(|| raw_kind.to_string());
     let status =
         normalize_host_agent_status(val.get("agent_status").and_then(Value::as_str)).to_string();
     let name = val
@@ -1911,6 +1911,9 @@ fn parse_herdr_agent(val: &Value, test_mode: bool) -> Option<HostAgent> {
 
     let mut raw = val.clone();
     if let Some(obj) = raw.as_object_mut() {
+        if raw_kind != kind {
+            obj.insert("agent".into(), Value::String(kind.clone()));
+        }
         if obj
             .get("agent_status")
             .and_then(Value::as_str)
@@ -3019,5 +3022,158 @@ esac
         assert!(logged.contains(
             "agent start s3a-child --kind codex --pane w1:p9 -- -c check_for_update_on_startup=false -c developer_instructions=\"ctx\" Start turn 1 immediately"
         ));
+    }
+
+    #[test]
+    fn kimi_aliases_normalize_and_fail_closed_on_mismatched_session_and_spawn_has_no_fallback_model()
+     {
+        // 1. Kimi aliases and "Kimi Code" title normalize to canonical `"kimi"` and accept
+        //    matching `herdr:kimi*` sessions while rejecting mismatched/malformed sessions (MF-05).
+        for (raw_agent, sess_agent, sess_source) in [
+            ("kimi", "kimi", "herdr:kimi"),
+            ("kimi-code", "kimi_code", "herdr:kimi_code"),
+            ("kimi-cli", "kimi_cli", "herdr:kimi_cli"),
+            ("Kimi Code", "kimi-code", "herdr:kimi"),
+        ] {
+            let parsed = parse_herdr_agent(
+                &json!({
+                    "pane_id": "w1:p5",
+                    "name": "km",
+                    "agent": raw_agent,
+                    "agent_status": "idle",
+                    "terminal_id": "term_k5",
+                    "agent_session": {
+                        "agent": sess_agent,
+                        "source": sess_source,
+                        "kind": "id",
+                        "value": "kimi-sess-1"
+                    }
+                }),
+                false,
+            )
+            .unwrap();
+            assert_eq!(parsed.kind, "kimi", "raw_agent={raw_agent}");
+            assert_eq!(parsed.raw["agent"], "kimi", "raw_agent={raw_agent}");
+            assert!(parsed.identity_verified, "raw_agent={raw_agent}");
+            assert_eq!(
+                parsed.incarnation.as_ref().map(|i| i.value.as_str()),
+                Some("kimi-sess-1")
+            );
+        }
+
+        // Mismatched session agent (`claude` on a `kimi-code` pane) MUST fail closed (`identity_verified = false`).
+        let mismatched = parse_herdr_agent(
+            &json!({
+                "pane_id": "w1:p6",
+                "name": "km-bad",
+                "agent": "kimi-code",
+                "agent_status": "idle",
+                "terminal_id": "term_k6",
+                "agent_session": {
+                    "agent": "claude",
+                    "source": "herdr:claude",
+                    "kind": "id",
+                    "value": "wrong-sess"
+                }
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(mismatched.kind, "kimi");
+        assert!(!mismatched.identity_verified);
+        assert!(mismatched.incarnation.is_none());
+
+        // 2. Spawning `kimi` with no model args passes `--kind kimi` with ZERO hardcoded `--model`
+        //    or approval-bypass flags.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let log_file = dir.path().join("herdr.log");
+        let sock = dir.path().join("herdr.sock");
+        std::fs::write(&sock, "").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = pane ] && [ "$2" = get ]; then
+  printf '{{"result":{{"pane":{{"pane_id":"w1:p1","workspace_id":"w1"}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = tab ] && [ "$2" = create ]; then
+  printf '{{"result":{{"tab":{{"tab_id":"t_k"}},"root_pane":{{"pane_id":"w1:p9"}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = start ]; then
+  printf '{{"result":{{"ok":true}}}}\n'
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = get ]; then
+  printf '{{"result":{{"agent":{{"pane_id":"w1:p9","name":"k-child","agent":"kimi-code","agent_status":"idle","terminal_id":"term_k9","state_change_seq":1,"agent_session":{{"agent":"kimi_code","source":"herdr:kimi","kind":"id","value":"k-sess-9"}}}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = read ]; then
+  printf '────────────────────\n› \033[2mAsk Kimi anything...\033[0m\n────────────────────\n'
+  exit 0
+fi
+printf '{{"result":{{"ok":true}}}}\n'
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let parent = VerifiedInstance {
+            instance_id: "i_parent".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                endpoint: sock.to_string_lossy().into_owned(),
+                session_name: "default".into(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "w1:p1".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "v1:term_p:uuid-p".into(),
+                source: "herdr:codex".into(),
+            },
+        };
+        let spec = SpawnSpec {
+            kind: "kimi".into(),
+            explicit_name: Some("k-child".into()),
+            base_name: "k-child".into(),
+            short: None,
+            cwd: "/tmp".into(),
+            role: None,
+            args: Vec::new(),
+            context_injection_args: Vec::new(),
+            initial_prompt: None,
+            cli_version: None,
+            hc_scope: None,
+        };
+
+        let ev = adapter.spawn(&parent, &spec).unwrap();
+        assert_eq!(ev.readiness, HostSpawnReadiness::Ready);
+        let child = ev.child_agent.expect("child agent");
+        assert_eq!(child.kind, "kimi");
+        assert!(child.identity_verified);
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let start_line = logged
+            .lines()
+            .find(|l| l.starts_with("agent start "))
+            .expect("agent start recorded");
+        assert_eq!(start_line, "agent start k-child --kind kimi --pane w1:p9");
+        assert!(!start_line.contains("--model"));
+        assert!(!start_line.contains("-m"));
+        assert!(!start_line.contains("--yolo"));
+        assert!(!start_line.contains("--auto"));
     }
 }

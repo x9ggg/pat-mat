@@ -15,7 +15,9 @@ use crate::envelope::{
     MAX_BODY_BYTES, MAX_RENDERED_MESSAGE_BYTES, normalize_body, sanitize_single_line,
 };
 use crate::error::{ErrorCode, PatmatError};
-use crate::identity::{is_shell_name, normalize_process_name, recognize_agent_name};
+use crate::identity::{
+    is_kimi_truncated_process_title, is_shell_name, normalize_process_name, recognize_agent_name,
+};
 use crate::screen::{
     InputState, ScreenAssessment, ScreenPromptKind, assess_screen, strip_ansi_to_plain_lines,
 };
@@ -850,11 +852,19 @@ fn token_matches_agent(raw: &str, target_kind: &str) -> bool {
         return false;
     }
     let target_norm = target_kind.to_ascii_lowercase();
-    if recognize_agent_name(trimmed).is_some() || normalize_process_name(trimmed) == target_norm {
+    let target_is_kimi =
+        target_norm == "kimi" || recognize_agent_name(&target_norm) == Some("kimi");
+    if recognize_agent_name(trimmed).is_some()
+        || normalize_process_name(trimmed) == target_norm
+        || (target_is_kimi && is_kimi_truncated_process_title(trimmed))
+    {
         return true;
     }
     for tok in trimmed.split_whitespace() {
-        if recognize_agent_name(tok).is_some() || normalize_process_name(tok) == target_norm {
+        if recognize_agent_name(tok).is_some()
+            || normalize_process_name(tok) == target_norm
+            || (target_is_kimi && is_kimi_truncated_process_title(tok))
+        {
             return true;
         }
     }
@@ -1665,6 +1675,63 @@ mod tests {
         assert_eq!(
             verify_herdr_pane_busy_can_retry(true, false, Some(&node_pane), None, "codex"),
             PaneBusyDecision::CannotVerify
+        );
+
+        // Kimi aliases, "Kimi Code" process title, and truncated Kimi titles MUST be recognized as
+        // `AgentAlreadyPresent` on `agent_pane_busy` so `herdr` never double-spawns Kimi.
+        for kimi_proc in [
+            "kimi",
+            "kimi-code",
+            "kimi-cli",
+            "Kimi Code",
+            "Kimi Cod",
+            "kimi-cod",
+        ] {
+            let kimi_info = json!({
+                "result": {
+                    "process_info": {
+                        "pane_id": "w1:p9",
+                        "foreground_processes": [{"pid": 27310, "name": kimi_proc}]
+                    }
+                }
+            });
+            assert_eq!(
+                verify_herdr_pane_busy_can_retry(
+                    true,
+                    false,
+                    Some(&real_clean_pane),
+                    Some(&kimi_info),
+                    "kimi"
+                ),
+                PaneBusyDecision::AgentAlreadyPresent,
+                "kimi_proc={kimi_proc:?}"
+            );
+        }
+
+        // Unreported `hc` Kimi MUST stay `StartupReadinessKind::Unknown` with `safe_for_post_start_once = false`.
+        let hc_unreported = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: false,
+            host_status: "unknown".into(),
+            host_launch_blocked: false,
+            screen: Some(assess_screen_for_host(
+                "╭──────────╮\n│ >        │\n╰──────────╯\n",
+                false,
+            )),
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+        });
+        assert_eq!(hc_unreported.readiness, StartupReadinessKind::Unknown);
+        assert!(!hc_unreported.safe_for_post_start_once);
+
+        // `plan_codex_update_skip` NEVER skips dialogs on Kimi.
+        let update_screen = "Update available! 1.15.0 -> 1.16.0\n› 1. Update now\n  2. Skip\n";
+        assert_eq!(
+            plan_codex_update_skip("kimi", Some("kimi 1.15.0"), update_screen),
+            CodexUpdateSkipPlan::KeepBlocked {
+                reason: "non_codex_cli"
+            }
         );
     }
 }

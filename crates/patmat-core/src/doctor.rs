@@ -290,7 +290,7 @@ pub const TESTED_VERSION_BASELINES: &[TestedVersionEntry] = &[
         observed_version: None,
         evidence: BaselineEvidence::Untested,
         evidence_ref: "README.md",
-        evidence_note: "no Phase 1 functional verification record",
+        evidence_note: "Phase 2 extension; no live round-trip verification record (does not count toward the initial 9 clients)",
     },
     TestedVersionEntry {
         component: "gemini",
@@ -509,8 +509,13 @@ fn selftest_hint_for_component(component: &str) -> String {
             "Run patmat selftest --host <herdr|hc> --client dsh when authorized (never uses pane-input)."
                 .to_string()
         }
-        "kimi" | "gemini" => {
-            format!("{component} has no Phase 1 verification record; verify behavior manually before relying on it.")
+        "kimi" => {
+            "kimi is a Phase 2 extension with no live verification record (UNVERIFIED); verify discovery, spawn, and reply manually with a real kimi CLI before relying on it."
+                .to_string()
+        }
+        "gemini" => {
+            "gemini has no Phase 1 verification record; verify behavior manually before relying on it."
+                .to_string()
         }
         other => format!("Run patmat selftest --host <herdr|hc> --client {other} when authorized."),
     }
@@ -1241,7 +1246,36 @@ mod tests {
         let kimi = evaluate_component_version("kimi", Some("kimi 0.4.0"), None);
         assert_eq!(kimi.status, CheckStatus::Warn);
         assert_eq!(kimi.version_status, Some(VersionStatus::Unverified));
+        assert_eq!(kimi.compatibility, Some(CompatStatus::Unverified));
         assert_eq!(kimi.evidence, Some(BaselineEvidence::Untested));
+        assert_eq!(kimi.tested_version, None);
+
+        for (raw, expected) in [
+            ("kimi-code 1.16.2", "1.16.2"),
+            ("kimi-cli, version 0.58.0", "0.58.0"),
+            ("Kimi Code v1.15.0", "1.15.0"),
+            ("kimi 1.15.0-beta.1", "1.15.0-beta.1"),
+        ] {
+            let chk = evaluate_component_version(
+                "kimi",
+                Some(raw),
+                Some("/Users/demo/.kimi-code/bin/kimi".into()),
+            );
+            assert_eq!(chk.status, CheckStatus::Warn, "raw={raw}");
+            assert_eq!(chk.version.as_deref(), Some(expected), "raw={raw}");
+            assert_eq!(chk.version_status, Some(VersionStatus::Unverified));
+            assert_eq!(chk.compatibility, Some(CompatStatus::Unverified));
+            assert_eq!(chk.evidence, Some(BaselineEvidence::Untested));
+            assert_eq!(chk.tested_version, None);
+            assert_eq!(chk.path.as_deref(), Some("/Users/demo/.kimi-code/bin/kimi"));
+        }
+        let kimi_unparseable = evaluate_component_version("kimi", Some("kimi dev-build"), None);
+        assert_eq!(kimi_unparseable.status, CheckStatus::Unknown);
+        assert_eq!(
+            kimi_unparseable.version_status,
+            Some(VersionStatus::Unknown)
+        );
+        assert_eq!(kimi_unparseable.evidence, Some(BaselineEvidence::Untested));
 
         // 4. Version read/parse failure -> unknown (non-blocking).
         let unreadable = evaluate_component_version("herdr", None, None);
