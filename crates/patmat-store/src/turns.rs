@@ -355,7 +355,7 @@ pub(crate) fn prepare_managed_turn_in_tx(
         .with_target(req.to_address)
         .with_request_id(&open_ask_id)
         .with_next_step(format!(
-            "Inspect or wait for the current turn with `patmat result {open_ask_id} --wait` before sending a follow-up ask."
+            "Inspect or wait for the current turn with `patmat result {open_ask_id} --wait 60` before sending a follow-up ask."
         )));
     }
 
@@ -1920,7 +1920,16 @@ impl Store {
     }
 
     /// Mark any live instances in `session_id` whose `pane_id` is not in `live_panes` as ended,
-    /// atomically archiving any open `managed_turns` on disappeared children as `closed(exited)`.
+    /// atomically archiving any open `managed_turns` on disappeared non-reserved children as
+    /// `closed(exited)`.
+    ///
+    /// Phase 2 SPEC-W3 protection: managed sub-agents holding an unreleased `spawn_reservations`
+    /// row (`child_instance_id = i.instance_id AND released_at IS NULL`) are NOT prematurely ended
+    /// or archived as `closed(exited)` on a single batch roster omission; their reservation
+    /// transitions to `orphan` via `mark_missing_active_reservations_orphan` while exit/replacement
+    /// confirmation happens via direct host `inspect`, `reconcile_instance_full`, `dismiss`, or
+    /// manual reservation cleanup. Ordinary Main Agents preserve immediate Phase 1 behavior.
+    ///
     /// Returns `(ended_instance_count, archived_ask_ids)`.
     pub fn mark_missing_instances_ended_and_archive_turns(
         &mut self,
@@ -1933,10 +1942,27 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end missing tx: {e}")))?;
 
+        let sql = if self.schema_version >= 2 {
+            "SELECT i.instance_id, i.pane_id
+             FROM instances i
+             WHERE i.session_id = ?1
+               AND i.ended_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM spawn_reservations sr
+                   WHERE sr.child_instance_id = i.instance_id
+                     AND sr.released_at IS NULL
+               )"
+        } else {
+            "SELECT instance_id, pane_id FROM instances WHERE session_id = ?1 AND ended_at IS NULL"
+        };
+
         let current_live: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT instance_id, pane_id FROM instances WHERE session_id = ?1 AND ended_at IS NULL")
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select live instances: {e}")))?;
+            let mut stmt = tx.prepare(sql).map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select live instances: {e}"),
+                )
+            })?;
             let rows = stmt
                 .query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(|e| {
@@ -3064,5 +3090,209 @@ mod tests {
             }
             other => panic!("expected AlreadyClosed(Exited), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn batch_roster_miss_preserves_reserved_subagent_and_turns_while_ending_main_agent() {
+        use crate::{NewSpawnReservationParams, SpawnAdmission, SpawnReservationState};
+        use patmat_core::config::ConcurrencyConfig;
+        use patmat_core::ids::format_id;
+
+        let mut fx = setup_fixture();
+        let t0 = fx.t0 + 1_000;
+        let limits = ConcurrencyConfig::default();
+
+        // Spawn a managed child with an active spawn_reservation (normal Phase 2 flow).
+        let spawn_op = format_id(IdKind::Operation, [0x91; 16]);
+        let res_id = match fx
+            .store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &spawn_op,
+                    parent_instance_id: &fx.parent.instance_id,
+                    session_id: &fx.sess.session_id,
+                    canonical_args: br#"{"child":"reserved"}"#,
+                    kind: "claude",
+                    worktree_root: Some("/tmp/wt-reserved"),
+                    is_write_task: true,
+                    now_ms: t0,
+                },
+                &limits,
+                || [0x92; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            _ => unreachable!(),
+        };
+        let (reserved_child, _) = fx
+            .store
+            .commit_spawn_child(
+                &fx.parent.instance_id,
+                &fx.sess.session_id,
+                "w1:p9",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-reserved-child".into(),
+                    source: "herdr:claude".into(),
+                },
+                Some("reserved-child"),
+                &spawn_op,
+                Some("tab-9"),
+                t0 + 1,
+                || [0x93; 16],
+                |_| r#"{"ok":true}"#.into(),
+            )
+            .unwrap();
+
+        // Open Turn 1 on the reserved child.
+        let ask_op = format_id(IdKind::Operation, [0x94; 16]);
+        let ask_id = match fx
+            .store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: &ask_op,
+                    principal_id: &fx.parent.instance_id,
+                    canonical_args: b"turn1",
+                    from_type: "agent",
+                    from_id: &fx.parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&fx.sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &reserved_child.instance_id,
+                    to_session_id: &fx.sess.session_id,
+                    to_pane_id: "w1:p9",
+                    to_address: "reserved-child@w1:p9",
+                    subject: "Task",
+                    subject_source: SubjectSource::Explicit,
+                    body: "Work on task",
+                    id_prefix: "lead",
+                    now_ms: t0 + 2,
+                },
+                || Ok([0x95; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id, .. } => ask_id,
+            _ => unreachable!(),
+        };
+
+        // Also check STD-2 `--wait 60` hint when a second ask conflicts with the open turn.
+        let conflict_err = fx
+            .store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: &format_id(IdKind::Operation, [0x96; 16]),
+                    principal_id: &fx.parent.instance_id,
+                    canonical_args: b"turn2-conflict",
+                    from_type: "agent",
+                    from_id: &fx.parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&fx.sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &reserved_child.instance_id,
+                    to_session_id: &fx.sess.session_id,
+                    to_pane_id: "w1:p9",
+                    to_address: "reserved-child@w1:p9",
+                    subject: "Conflict",
+                    subject_source: SubjectSource::Explicit,
+                    body: "Too early",
+                    id_prefix: "lead",
+                    now_ms: t0 + 3,
+                },
+                || Ok([0x97; 16]),
+            )
+            .unwrap_err();
+        assert_eq!(conflict_err.code, ErrorCode::ChildWorking);
+        assert!(
+            conflict_err
+                .next_step
+                .as_deref()
+                .is_some_and(|s| s.contains("--wait 60")),
+            "expected --wait 60 hint, got {:?}",
+            conflict_err.next_step
+        );
+
+        // Single batch roster miss omitting BOTH Main Agent `peer` (`w1:p2`) AND reserved child (`w1:p9`).
+        let (ended_count, archived_asks) = fx
+            .store
+            .mark_missing_instances_ended_and_archive_turns(
+                &fx.sess.session_id,
+                &["w1:p1", "w1:p3"],
+                t0 + 10,
+            )
+            .unwrap();
+        assert_eq!(
+            ended_count, 1,
+            "only ordinary Main Agent `peer` should end on batch roster miss"
+        );
+        assert!(
+            archived_asks.is_empty(),
+            "reserved sub-agent turn MUST NOT be archived on single batch roster miss"
+        );
+
+        // Ordinary Main Agent `peer` IS ended (Phase 1 behavior unchanged).
+        assert!(
+            fx.store
+                .get_instance(&fx.peer.instance_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        // Reserved sub-agent stays alive with open Turn 1 intact!
+        assert!(
+            fx.store
+                .get_instance(&reserved_child.instance_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none()
+        );
+        let mt = fx
+            .store
+            .get_managed_turn_by_ask_id(&ask_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mt.state, ManagedTurnState::Active);
+        assert!(mt.terminal_outcome.is_none());
+
+        // `mark_missing_active_reservations_orphan` marks the missing active reservation `orphan`
+        // even while `instances.ended_at IS NULL`, keeping quota occupied.
+        assert_eq!(
+            fx.store
+                .mark_missing_active_reservations_orphan(
+                    &fx.sess.session_id,
+                    &["w1:p1", "w1:p3"],
+                    t0 + 11,
+                )
+                .unwrap(),
+            1
+        );
+        let det = fx.store.get_spawn_reservation(&res_id).unwrap().unwrap();
+        assert_eq!(det.record.state, SpawnReservationState::Orphan);
+        assert!(det.record.released_at.is_none());
+        assert!(!det.child_ended);
+
+        // When the same child reappears live, `restore_live_orphan_reservations_active` restores
+        // `orphan -> active` without losing instance identity or open Turn 1!
+        assert_eq!(
+            fx.store
+                .restore_live_orphan_reservations_active(
+                    &fx.sess.session_id,
+                    &[reserved_child.instance_id.as_str()],
+                    t0 + 12,
+                )
+                .unwrap(),
+            1
+        );
+        let det_restored = fx.store.get_spawn_reservation(&res_id).unwrap().unwrap();
+        assert_eq!(det_restored.record.state, SpawnReservationState::Active);
+        assert!(det_restored.record.released_at.is_none());
     }
 }

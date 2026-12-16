@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
 use crate::daemon::handlers::card::load_patmat_config_or_warn;
 use crate::daemon::handlers::steer::{
-    live_child_incarnation_matches, resolve_live_child_for_parent,
+    is_confirmed_absent_or_replaced, live_child_incarnation_matches, resolve_live_child_for_parent,
 };
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
@@ -441,13 +441,49 @@ pub fn handle_stop(
                         &child_incarnation,
                         inst,
                     ) {
-                        if !is_hc_transient_live(
-                            state,
-                            adapter,
+                        if host_kind == HostKind::Hc && !live.listed {
+                            match check_hc_transient_live(
+                                state,
+                                adapter,
+                                &child_addr,
+                                &sess_rec.session_id,
+                                &target_agent.kind,
+                                &child_incarnation,
+                                inst,
+                            ) {
+                                HcTransientCheck::ConfirmedTransient => {
+                                    warnings.push(format!(
+                                        "{child_display} still appeared to be running a foreground command; --abandon closed turn {req_turn} as abandoned without confirming the process stopped."
+                                    ));
+                                }
+                                HcTransientCheck::Unknown => {
+                                    warnings.push(format!(
+                                        "Could not confirm live host status for {child_display} on hc; instance and reservation were preserved while --abandon closed turn {req_turn} as abandoned."
+                                    ));
+                                }
+                                HcTransientCheck::NotTransient => {
+                                    let end_now = now_utc_ms();
+                                    let archived = {
+                                        let mut store = state.store();
+                                        store
+                                            .end_instance_archive_turns_and_release_reservation(
+                                                &child_rec.instance_id,
+                                                end_now,
+                                            )
+                                            .unwrap_or_default()
+                                    };
+                                    state
+                                        .prompts
+                                        .observe_unblocked(&child_rec.instance_id, end_now);
+                                    for id in archived {
+                                        state.waiters.notify_ask(&id);
+                                    }
+                                }
+                            }
+                        } else if is_confirmed_absent_or_replaced(
                             host_kind,
-                            &child_addr,
-                            &sess_rec.session_id,
-                            &child_rec.instance_id,
+                            &live,
+                            &target_agent.kind,
                         ) {
                             let end_now = now_utc_ms();
                             let archived = {
@@ -467,7 +503,7 @@ pub fn handle_stop(
                             }
                         } else {
                             warnings.push(format!(
-                                "{child_display} still appeared to be running a foreground command; --abandon closed turn {req_turn} as abandoned without confirming the process stopped."
+                                "Could not verify live incarnation for {child_display}; instance and reservation were preserved while --abandon closed turn {req_turn} as abandoned."
                             ));
                         }
                     } else if live.status == "working" {
@@ -793,18 +829,56 @@ pub fn handle_stop(
                 &child_inst_live,
             );
             if !matches_inc {
-                if is_hc_transient_live(
-                    state,
-                    adapter,
-                    host_kind,
-                    &child_addr,
-                    &sess_rec.session_id,
-                    &child_rec.instance_id,
-                ) {
-                    // Foreground command is actively running on `hc`: treat as `"working"` so
-                    // Stage 1c never misclassifies it as `child_already_idle`.
-                    live.status = "working".to_string();
+                let confirmed_gone = if host_kind == HostKind::Hc && !live.listed {
+                    match check_hc_transient_live(
+                        state,
+                        adapter,
+                        &child_addr,
+                        &sess_rec.session_id,
+                        &target_agent.kind,
+                        &child_incarnation,
+                        &child_inst_live,
+                    ) {
+                        HcTransientCheck::ConfirmedTransient => {
+                            // Foreground command is actively running on `hc`: treat as `"working"` so
+                            // Stage 1c never misclassifies it as `child_already_idle`.
+                            live.status = "working".to_string();
+                            false
+                        }
+                        HcTransientCheck::Unknown => {
+                            return Err(fail_op(
+                                PatmatError::new(
+                                    ErrorCode::ReadFailed,
+                                    format!(
+                                        "Failed to confirm live status for {target_input} ({}) on hc; instance, turn, and reservation preserved.",
+                                        target_agent.pane_id
+                                    ),
+                                )
+                                .with_stage("stop")
+                                .with_host("hc")
+                                .with_target(&target_agent.pane_id)
+                                .with_retry_safe(true),
+                            ));
+                        }
+                        HcTransientCheck::NotTransient => true,
+                    }
+                } else if is_confirmed_absent_or_replaced(host_kind, &live, &target_agent.kind) {
+                    true
                 } else {
+                    return Err(fail_op(
+                        PatmatError::new(
+                            ErrorCode::IdentityUnverified,
+                            format!(
+                                "{target_input} ({}) lacks verified incarnation evidence before stop; instance, turn, and reservation preserved.",
+                                target_agent.pane_id
+                            ),
+                        )
+                        .with_stage("identity")
+                        .with_host(host_kind.as_str())
+                        .with_target(&target_agent.pane_id),
+                    ));
+                };
+                if confirmed_gone {
                     let end_now = now_utc_ms();
                     let archived = {
                         let mut store = state.store();
@@ -921,7 +995,24 @@ pub fn handle_stop(
                 .with_target(&target_agent.pane_id),
             ));
         }
-        Err(e) => return Err(fail_op(e)),
+        Err(e) => {
+            return Err(fail_op(
+                PatmatError::new(
+                    e.code,
+                    format!(
+                        "Host {} inspection failed before stop (code={}); instance, turn, and reservation preserved.",
+                        host_kind.as_str(),
+                        e.code.as_str()
+                    ),
+                )
+                .with_stage("inspection")
+                .with_host(host_kind.as_str())
+                .with_target(&target_agent.pane_id)
+                .with_recovery(e.recovery)
+                .with_retry_safe(e.retry_safe)
+                .normalized(),
+            ));
+        }
     };
 
     // 1c. Lazily sync an `active` turn whose child already went idle on the host without replying
@@ -1102,7 +1193,7 @@ pub fn handle_stop(
                 // Host interrupt failed or timed out; route through Stage 3 lock check so a concurrent
                 // `reply`/`dismiss` is never masked while keeping an open turn safely in `stopping`.
                 StopPollVerdict::Unknown {
-                    last_status: Some(format!("interrupt_error: {}", e.message)),
+                    last_status: Some(format!("interrupt_error: {}", e.code.as_str())),
                 }
             }
             Ok(intr_ev) => {
@@ -1126,7 +1217,6 @@ pub fn handle_stop(
                             host_kind,
                             &child_addr,
                             &sess_rec.session_id,
-                            &child_rec.instance_id,
                             &target_agent.kind,
                             &child_incarnation,
                             &child_inst_live,
@@ -1140,7 +1230,6 @@ pub fn handle_stop(
                         host_kind,
                         &child_addr,
                         &sess_rec.session_id,
-                        &child_rec.instance_id,
                         &target_agent.kind,
                         &child_incarnation,
                         &child_inst_live,
@@ -1481,7 +1570,6 @@ fn poll_until_stopped(
     host_kind: HostKind,
     child_addr: &HostAddress,
     sess_id: &str,
-    child_instance_id: &str,
     expected_kind: &str,
     child_incarnation: &patmat_core::identity::Incarnation,
     child_inst_live: &patmat_store::InstanceRecord,
@@ -1526,17 +1614,25 @@ fn poll_until_stopped(
                     child_incarnation,
                     child_inst_live,
                 ) {
-                    if !is_hc_transient_live(
-                        state,
-                        adapter,
-                        host_kind,
-                        child_addr,
-                        sess_id,
-                        child_instance_id,
-                    ) {
+                    if host_kind == HostKind::Hc && !live.listed {
+                        match check_hc_transient_live(
+                            state,
+                            adapter,
+                            child_addr,
+                            sess_id,
+                            expected_kind,
+                            child_incarnation,
+                            child_inst_live,
+                        ) {
+                            HcTransientCheck::ConfirmedTransient => Some("working".to_string()),
+                            HcTransientCheck::Unknown => Some("unknown".to_string()),
+                            HcTransientCheck::NotTransient => return Ok(StopPollVerdict::Exited),
+                        }
+                    } else if is_confirmed_absent_or_replaced(host_kind, &live, expected_kind) {
                         return Ok(StopPollVerdict::Exited);
+                    } else {
+                        Some("unknown".to_string())
                     }
-                    Some("working".to_string())
                 } else if live.status == "idle" || live.status == "done" {
                     return Ok(StopPollVerdict::Stopped);
                 } else {
@@ -1558,20 +1654,40 @@ fn poll_until_stopped(
     }
 }
 
-fn is_hc_transient_live(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HcTransientCheck {
+    ConfirmedTransient,
+    NotTransient,
+    Unknown,
+}
+
+/// Distinguish confirmed `hc` transient foreground command, confirmed absence, and query failure
+/// (SPEC-W3) without ever holding `store()` across `roster_snapshot()` or acquiring
+/// `session_reconcile_lock` while a caller may hold `child_instance_lock`.
+fn check_hc_transient_live(
     state: &DaemonState,
     adapter: &dyn patmat_host::HostAdapter,
-    host_kind: HostKind,
     child_addr: &HostAddress,
     sess_id: &str,
-    _child_instance_id: &str,
-) -> bool {
-    if host_kind != HostKind::Hc {
-        return false;
-    }
+    expected_kind: &str,
+    child_incarnation: &patmat_core::identity::Incarnation,
+    child_inst_live: &patmat_store::InstanceRecord,
+) -> HcTransientCheck {
     let Ok(snap) = adapter.roster_snapshot(&child_addr.session, now_utc_ms()) else {
-        return false;
+        return HcTransientCheck::Unknown;
     };
+    if snap.agents.iter().any(|a| {
+        a.pane_id == child_addr.pane_id
+            && live_child_incarnation_matches(
+                HostKind::Hc,
+                a,
+                expected_kind,
+                child_incarnation,
+                child_inst_live,
+            )
+    }) {
+        return HcTransientCheck::ConfirmedTransient;
+    }
     let store = state.store();
     let Ok(preserved) = collect_preserved_live_panes(
         &store,
@@ -1580,9 +1696,13 @@ fn is_hc_transient_live(
         &snap.agents,
         &snap.transient_live,
     ) else {
-        return false;
+        return HcTransientCheck::Unknown;
     };
-    preserved.iter().any(|p| p == &child_addr.pane_id)
+    if preserved.iter().any(|p| p == &child_addr.pane_id) {
+        HcTransientCheck::ConfirmedTransient
+    } else {
+        HcTransientCheck::NotTransient
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

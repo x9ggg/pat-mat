@@ -334,6 +334,10 @@ case "${1:-}" in
         printf '{"result":{"ok":true}}\n'
         exit 0
         ;;
+      prompt)
+        printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        exit 0
+        ;;
       start)
         name=$3
         shift 3
@@ -2046,6 +2050,218 @@ fn verifier_r1_all_six_findings_e2e() {
         String::from_utf8_lossy(&parent_rel.stderr)
     );
     assert_eq!(sb.count_lines("close.log"), closes_before_pf);
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn spec_w3_batch_roster_miss_preserves_subagent_turn_and_quota_until_confirmed() {
+    let sb = ConcurrencySandbox::new();
+    sb.write_config(
+        r#"
+[concurrency]
+max_per_parent = 1
+max_global = 1
+"#,
+    );
+
+    // 1. Spawn child `c1` occupying 1/1 quota, then open Turn 1 via `ask`.
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "c1",
+            "--cwd",
+            "/tmp",
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert!(
+        sp.status.success(),
+        "spawn c1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_pane = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_inst_id = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_full_name = sp_doc["data"]["full_name"].as_str().unwrap().to_string();
+    let res1_id = sp_doc["data"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ask_cmd = sb.cmd(&["ask", &child_full_name, "--json"]);
+    ask_cmd
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ask_child = ask_cmd.spawn().unwrap();
+    ask_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"keep working on turn 1")
+        .unwrap();
+    let ask_out = ask_child.wait_with_output().unwrap();
+    assert!(
+        ask_out.status.success(),
+        "ask c1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ask_out.stdout),
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask1_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+
+    // Save the full agents.json snapshot before simulating a transient roster omission.
+    let saved_agents = fs::read_to_string(sb.mock_state.join("agents.json")).unwrap();
+    {
+        let mut doc: Value = serde_json::from_str(&saved_agents).unwrap();
+        doc["result"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["pane_id"].as_str() != Some(child_pane.as_str()));
+        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
+    }
+
+    // 2. Run batch roster refresh (`who --orphans`) AND peer `tell` while `c1` is omitted:
+    //    - `c1` reservation transitions `active -> orphan`, keeping quota 1/1 occupied!
+    //    - `c1`'s `instances.ended_at` MUST stay NULL and Turn 1 MUST stay `active` (NOT `exited`)!
+    let who_miss = sb.run_as("w1:p1", &["who", "--orphans", "--json"]);
+    assert!(who_miss.status.success());
+    let wm_doc: Value = serde_json::from_slice(&who_miss.stdout).unwrap();
+    assert_eq!(wm_doc["data"]["capacity"]["parent_used"], 1);
+    assert_eq!(wm_doc["data"]["capacity"]["global_used"], 1);
+    assert_eq!(
+        wm_doc["data"]["orphan_reservations"][0]["reservation_id"],
+        res1_id
+    );
+    assert_eq!(wm_doc["data"]["orphan_reservations"][0]["state"], "orphan");
+
+    let mut tell_cmd = sb.cmd(&["tell", "bob", "--json"]);
+    tell_cmd
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut tell_child = tell_cmd.spawn().unwrap();
+    tell_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"peer ping during child roster miss")
+        .unwrap();
+    let tell_out = tell_child.wait_with_output().unwrap();
+    assert!(tell_out.status.success());
+
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none(),
+            "batch roster miss MUST NOT end reserved sub-agent instance"
+        );
+        let mt = store.get_managed_turn_by_ask_id(&ask1_id).unwrap().unwrap();
+        assert_eq!(
+            mt.state,
+            patmat_core::evidence::ManagedTurnState::Active,
+            "batch roster miss MUST NOT archive open managed turn as exited"
+        );
+        assert!(mt.terminal_outcome.is_none());
+    }
+
+    // Quota is still full (1/1) -> spawning another child MUST be rejected!
+    let sp_blocked = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "c2",
+            "--cwd",
+            "/tmp",
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert_eq!(sp_blocked.status.code(), Some(4));
+    let sp_blk_doc: Value = serde_json::from_slice(&sp_blocked.stdout).unwrap();
+    assert_eq!(sp_blk_doc["error"]["code"], "busy");
+
+    // 3. `c1` reappears on the roster with the EXACT SAME incarnation -> `who` restores its
+    //    reservation from `orphan` back to `active`, preserves `child_inst_id`, and `c1`
+    //    completes Turn 1 via `reply` cleanly!
+    fs::write(sb.mock_state.join("agents.json"), &saved_agents).unwrap();
+    let who_rec = sb.run_as("w1:p1", &["who", "--orphans", "--json"]);
+    assert!(who_rec.status.success());
+    let wr_doc: Value = serde_json::from_slice(&who_rec.stdout).unwrap();
+    assert_eq!(wr_doc["data"]["capacity"]["parent_used"], 1);
+    assert_eq!(wr_doc["data"]["capacity"]["orphan_count"], 0);
+    assert_eq!(
+        wr_doc["data"]
+            .get("orphan_reservations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        0,
+        "reappeared live child reservation must restore from orphan to active: {wr_doc}"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let det = store.get_spawn_reservation(&res1_id).unwrap().unwrap();
+        assert_eq!(det.record.state, SpawnReservationState::Active);
+    }
+
+    let mut rep_cmd = sb.cmd(&["reply", &ask1_id, "--json"]);
+    rep_cmd
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", &child_pane)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut rep_child = rep_cmd.spawn().unwrap();
+    rep_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"recovered turn 1 reply")
+        .unwrap();
+    let rep_out = rep_child.wait_with_output().unwrap();
+    assert!(
+        rep_out.status.success(),
+        "child MUST still reply to Turn 1 after transient roster miss recovery: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep_out.stdout),
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+
+    // 4. Genuine disappearance + manual `dismiss --reservation` cleanly ends instance & frees 1/1 quota.
+    {
+        let mut doc: Value = serde_json::from_str(&saved_agents).unwrap();
+        doc["result"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["pane_id"].as_str() != Some(child_pane.as_str()));
+        fs::write(sb.mock_state.join("agents.json"), doc.to_string()).unwrap();
+    }
+    let who_gone = sb.run_as("w1:p1", &["who", "--orphans", "--json"]);
+    assert!(who_gone.status.success());
+    let rel = sb.run_as("w1:p1", &["dismiss", "--reservation", &res1_id, "--json"]);
+    assert!(rel.status.success());
+    let rel_doc: Value = serde_json::from_slice(&rel.stdout).unwrap();
+    assert_eq!(rel_doc["data"]["capacity"]["parent_used"], 0);
+    assert_eq!(rel_doc["data"]["capacity"]["global_used"], 0);
 
     sb.stop_daemon();
 }

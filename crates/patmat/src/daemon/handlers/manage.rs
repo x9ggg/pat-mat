@@ -1292,6 +1292,11 @@ fn collect_session_agents(
         ) {
             archived.append(&mut ended_asks);
         }
+        let _ = store.mark_missing_active_reservations_orphan(
+            &sess_rec.session_id,
+            &live_panes,
+            now_ms,
+        );
         let mut map = HashMap::new();
         for a in &roster {
             if let Some(inc) = &a.incarnation {
@@ -1307,8 +1312,39 @@ fn collect_session_agents(
                     archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
                 }
+            } else if session.host == HostKind::Herdr {
+                if let Some(placeholder) =
+                    patmat_host::herdr::herdr_codex_spawn_terminal_incarnation(a)
+                {
+                    if let Ok(Some(existing)) =
+                        store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id)
+                    {
+                        if existing.kind == "codex"
+                            && existing.incarnation_kind == placeholder.kind
+                            && existing.incarnation_value == placeholder.value
+                        {
+                            map.insert(a.pane_id.clone(), existing);
+                        } else if let Ok(mut rep_archived) = store
+                            .end_instance_archive_turns_and_release_reservation(
+                                &existing.instance_id,
+                                now_ms,
+                            )
+                        {
+                            state
+                                .prompts
+                                .observe_unblocked(&existing.instance_id, now_ms);
+                            archived.append(&mut rep_archived);
+                        }
+                    }
+                }
             }
         }
+        let live_inst_ids: Vec<&str> = map.values().map(|r| r.instance_id.as_str()).collect();
+        let _ = store.restore_live_orphan_reservations_active(
+            &sess_rec.session_id,
+            &live_inst_ids,
+            now_ms,
+        );
         drop(store);
         for ask_id in archived {
             state.waiters.notify_ask(&ask_id);

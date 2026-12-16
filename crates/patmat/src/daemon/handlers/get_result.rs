@@ -452,7 +452,7 @@ pub fn handle_get_result(
             let deliv_cert = parse_delivery_certainty(&latest.delivery);
             let next_step = if latest.delivery == "unknown" {
                 format!(
-                    "{GUIDANCE_UNKNOWN} The request remains open; re-check with `patmat result {} --wait` before deciding whether to resend.",
+                    "{GUIDANCE_UNKNOWN} The request remains open; re-check with `patmat result {} --wait 60` before deciding whether to resend.",
                     latest.id
                 )
             } else {
@@ -877,6 +877,16 @@ fn observe_open_managed_turn(
                     if preserved.iter().any(|p| p == &ask.to_pane_id) {
                         return Ok(None);
                     }
+                } else if live.listed
+                    && live.kind == child_inst.kind
+                    && !live.identity_verified
+                    && live.incarnation.is_none()
+                    && (child_sess.host != HostKind::Herdr
+                        || herdr_codex_spawn_terminal_incarnation(&live).is_none())
+                {
+                    // Identity is temporarily unverified without conflicting incarnation/terminal
+                    // evidence: preserve instance, open turn, and reservation until confirmed.
+                    return Ok(None);
                 }
 
                 let end_now = now_utc_ms();
@@ -1142,7 +1152,7 @@ fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
             ErrorRecovery::Waitable,
             true,
             format!(
-                "Inspect {} before sending a follow-up or waiting again with `patmat result {} --wait`.",
+                "Inspect {} before sending a follow-up or waiting again with `patmat result {} --wait 60`.",
                 ask.to_address, ask.id
             ),
         )
@@ -1214,7 +1224,7 @@ fn unknown_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
         .with_operation_id(&ask.operation_id)
         .with_delivery(DeliveryCertainty::Unknown)
         .with_next_step(format!(
-            "{GUIDANCE_UNKNOWN} Inspect {} with `patmat who` and re-check with `patmat result {} --wait` before deciding whether to resend.",
+            "{GUIDANCE_UNKNOWN} Inspect {} with `patmat who` and re-check with `patmat result {} --wait 60` before deciding whether to resend.",
             ask.to_address, ask.id
         ))
 }
