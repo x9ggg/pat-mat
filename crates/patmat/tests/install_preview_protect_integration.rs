@@ -1549,3 +1549,149 @@ fn spec_sc1_independent_install_state_dir_and_non_test_mode_purge_refusal() {
         "keep-canary"
     );
 }
+
+#[test]
+fn uninstall_fails_closed_when_manifest_cannot_be_persisted() {
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    // Part 1: Manifest-less Phase 1 symlink-only uninstall with unwritable (0500) install_state_dir.
+    // Must fail closed instead of exiting 0 with a fabricated manifest_path or saved_manifest_path.
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+    fs::create_dir_all(sb.home_dir.join(".local/bin")).unwrap();
+    symlink(&sb.shim_path, sb.home_dir.join(".local/bin/patmat")).unwrap();
+
+    let state_dir = sb.home_dir.join(".local/state/patmat");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let restore_ro = RestoreDirMode(state_dir.clone());
+    let mpath = state_dir.join("install-manifest.json");
+    assert!(!mpath.exists());
+
+    let out = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    drop(restore_ro);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "uninstall with unwritable install_state_dir must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["code"], "install_failed");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("manifest:uninstall"),
+        "error message must identify manifest:uninstall: {doc}"
+    );
+    assert!(
+        doc["data"].get("manifest_path").is_none(),
+        "failed uninstall must not fabricate manifest_path: {doc}"
+    );
+    let rec = &doc["data"]["recovery_manifest"];
+    assert_eq!(rec["mode"], "uninstall");
+    assert_eq!(rec["failed_step"], "manifest:uninstall");
+    assert_eq!(rec["failed_path"], mpath.to_string_lossy().as_ref());
+    assert!(
+        rec["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to persist ownership manifest after uninstall"),
+        "unexpected recovery error: {rec}"
+    );
+    assert!(
+        rec.get("saved_manifest_path").is_none(),
+        "recovery_manifest must not fabricate saved_manifest_path when dir is unwritable: {rec}"
+    );
+    assert!(
+        rec["applied_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["step"] == "bin:patmat")
+    );
+    assert!(
+        !mpath.exists(),
+        "ownership manifest must still be absent on disk"
+    );
+
+    // Part 2: Post-install uninstall where install-manifest.json already existed and backups/install
+    // is writable, but install_state_dir itself is unwritable (0500). Must fail closed instead of
+    // reporting ok:true while leaving stale pre-uninstall entries on disk.
+    let sb2 = InstallSandbox::new();
+    sb2.install_mock_tools();
+    fs::create_dir_all(sb2.home_dir.join(".claude")).unwrap();
+    fs::write(sb2.home_dir.join(".claude/CLAUDE.md"), "# Original\n").unwrap();
+
+    let inst = sb2.cmd(&["install"]).output().unwrap();
+    assert_eq!(inst.status.code(), Some(0));
+
+    let state_dir2 = sb2.home_dir.join(".local/state/patmat");
+    let mpath2 = state_dir2.join("install-manifest.json");
+    assert!(mpath2.is_file());
+    assert!(state_dir2.join("backups/install").is_dir());
+    let manifest_before_raw = fs::read_to_string(&mpath2).unwrap();
+    let manifest_before: Value = serde_json::from_str(&manifest_before_raw).unwrap();
+    assert!(!manifest_before["entries"].as_array().unwrap().is_empty());
+
+    fs::set_permissions(&state_dir2, fs::Permissions::from_mode(0o500)).unwrap();
+    let restore_ro2 = RestoreDirMode(state_dir2.clone());
+
+    let out2 = sb2.cmd(&["uninstall", "--json"]).output().unwrap();
+    drop(restore_ro2);
+
+    assert_eq!(
+        out2.status.code(),
+        Some(1),
+        "post-install uninstall with unwritable install_state_dir must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let doc2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(doc2["ok"], false);
+    assert_eq!(doc2["error"]["code"], "install_failed");
+    assert!(
+        doc2["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("manifest:uninstall"),
+        "error message must identify manifest:uninstall: {doc2}"
+    );
+    assert!(
+        doc2["data"].get("manifest_path").is_none(),
+        "failed uninstall must not fabricate manifest_path: {doc2}"
+    );
+    let rec2 = &doc2["data"]["recovery_manifest"];
+    assert_eq!(rec2["mode"], "uninstall");
+    assert_eq!(rec2["failed_step"], "manifest:uninstall");
+    assert_eq!(rec2["failed_path"], mpath2.to_string_lossy().as_ref());
+    assert!(
+        rec2["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to persist ownership manifest after uninstall"),
+        "unexpected recovery error: {rec2}"
+    );
+    assert!(!rec2["applied_steps"].as_array().unwrap().is_empty());
+    let saved_rec = rec2["saved_manifest_path"]
+        .as_str()
+        .expect("recovery manifest should be saved inside writable backup run dir");
+    assert!(
+        Path::new(saved_rec).is_file(),
+        "saved recovery manifest must actually exist on disk: {saved_rec}"
+    );
+    assert_eq!(
+        fs::read_to_string(&mpath2).unwrap(),
+        manifest_before_raw,
+        "pre-uninstall manifest remained stale on disk and was not silently reported as updated"
+    );
+}
