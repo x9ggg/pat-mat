@@ -41,8 +41,8 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 ### Layer 3: `daemon`
 
 - **`daemon_unavailable` (exit `4`)**:
-  - Under `--no-start`, a stopped daemon is expected and non-fatal; run `patmat daemon status` or `patmat doctor` (active mode) to start it.
-  - If startup fails, check `~/.local/state/patmat/logs/daemon.log` (redacted 9-field diagnostics) and verify `~/.local/state/patmat/` is owned by your user with mode `0700` and is not a symlink.
+  - Under `--no-start`, a stopped daemon is expected and non-fatal. `patmat daemon status` only checks passively (never starts the daemon or creates runtime directories); run `patmat doctor` (active mode, without `--no-start`) to start the daemon on demand, then verify with `patmat daemon status --json` (or run `patmat daemon run` in the foreground for debugging).
+  - If startup fails, check `~/.local/state/patmat/logs/daemon.log` (redacted 10-field diagnostics: `timestamp`, `direction`, `method`, `request_id`, `operation_id`, `host`, `stage`, `error_code`, `duration_ms`, `byte_count`) and verify both `~/.local/state/patmat/` and `/private/tmp/patmat-<uid>/` are owned by your user with mode `0700` and are not symlinks (with `/private/tmp/patmat-<uid>/patmatd.sock` at mode `0600`).
 - **`protocol_mismatch` or `daemon_capability_unsupported` (exit `4` / `12`)**:
   - The resident daemon was started from an older build. Run `patmat daemon restart`.
 - **`schema_too_new` / `store_corrupt` (exit `10`)**:
@@ -89,12 +89,13 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 | `target_not_found` / `ambiguous_target` | `5` | `terminal` / `needs_user` | Run `patmat who` (or `patmat find <query>`) and address the peer by its exact full name or `instance_id`. |
 | `blocked` / `input_not_empty` / `input_state_unknown` | `6` | `needs_user` / `waitable` | The target pane is waiting on a confirmation prompt, has unsent draft text, or its input state could not be verified. Check the target pane before retrying. |
 | `delivery_unknown` | `7` | `waitable` | Delivery to the host could not be confirmed. Check `patmat result <ask_id>` and the target pane before deciding whether to resend. |
-| `wait_timeout` | `8` | `waitable` | The peer has not replied yet; the ask remains open. Poll later with `patmat result <ask_id>` or `patmat result --wait <ask_id>`. |
+| `wait_timeout` | `8` | `waitable` | The peer has not replied yet; the ask remains open. Poll later with `patmat result <ask_id>` or `patmat result <ask_id> --wait 60`. |
 | `auth_denied` | `9` | `needs_user` | Local Touch ID / password confirmation was canceled or Desktop provenance verification failed. Retry and approve the system prompt, or check pairing via `patmat manage connections`. |
 | `child_working` | `11` | `waitable` | `patmat dismiss` refuses to close a sub-agent with open work by default. Wait for it to finish, or pass `--force` only when you intentionally want to discard active work. |
 | `already_answered` | `11` | `terminal` | That `ask_id` already has a recorded reply. Read it with `patmat result <ask_id>`. |
-| `client_unsupported` | `12` | `terminal` | Ordinary `spawn dsh` is disabled in Phase 1 (pane-input delivery to `dsh` is forbidden). Use a supported client or `patmat selftest --client dsh`. |
-| `no_reply` / `empty_reply` | `14` | `waitable` / `terminal` | `patmat result --body-only` found no reply yet (`no_reply`) or an empty reply body (`empty_reply`). Run `patmat result <ask_id>` for full status. |
+| `client_unsupported` | `12` | `terminal` | Ordinary `spawn dsh` remains disabled in Phase 2 (plain pane-input delivery to `dsh` is permanently forbidden). Use a supported client or `patmat selftest --client dsh`. |
+| `no_reply` / `empty_reply` | `14` | `waitable` / `terminal` | `patmat result <ask_id> --body-only` found no reply yet (`no_reply`) or an empty reply body (`empty_reply`). Run `patmat result <ask_id>` for full status. |
+| `interrupted` | `14` | `terminal` | The managed sub-agent turn was interrupted (via `patmat stop`) before replying (`retry_safe=false`). Run `patmat result <ask_id>` or `patmat result --child <name> --turn <N>` for status, or send a new `patmat ask <child>` to start the next turn. |
 
 ---
 
