@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, PatmatError};
 use crate::screen::{
-    DIRECTORY_TRUST_PHRASES, ScreenAssessment, ScreenPromptKind, strip_ansi_to_indented_lines,
+    DIRECTORY_TRUST_STRONG_PHRASES, DIRECTORY_TRUST_WEAK_PHRASES, ScreenAssessment,
+    ScreenPromptKind, strip_ansi_to_indented_lines,
 };
 
 /// Strict allowlist of host key names that daemon-synthesized structured dialog actions may emit
@@ -303,8 +304,11 @@ fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static st
         return Some("auth_or_credential_requires_human");
     }
 
-    if DIRECTORY_TRUST_PHRASES
+    // Defense-in-depth: inside an active blocking dialog, ANY strong or weak directory-trust
+    // signal MUST stay human-handled even if an upstream classifier mislabeled the modal as Choice.
+    if DIRECTORY_TRUST_STRONG_PHRASES
         .iter()
+        .chain(DIRECTORY_TRUST_WEAK_PHRASES.iter())
         .any(|p| normalized.contains(p))
     {
         return Some("directory_trust_requires_human");
@@ -995,6 +999,17 @@ mod tests {
         let wrapped_trust = "  Your trust\n  decision will be saved.\n› 1. Continue\n  2. Back\n";
         assert_eq!(
             analyze_blocking_dialog(wrapped_trust, &misclassified_choice, "blocked"),
+            DialogAnalysis::RequiresHuman {
+                kind: ScreenPromptKind::Choice,
+                reason: "directory_trust_requires_human",
+            }
+        );
+
+        // Weak-title-only truncated modal misclassified as Choice MUST STILL be blocked by
+        // `answer.rs`'s independent human-only defense (NEVER issue a dangerous `prompt_id`!).
+        let weak_title_truncated = "  Folder access\n› 1. Continue\n  2. Back\n";
+        assert_eq!(
+            analyze_blocking_dialog(weak_title_truncated, &misclassified_choice, "blocked"),
             DialogAnalysis::RequiresHuman {
                 kind: ScreenPromptKind::Choice,
                 reason: "directory_trust_requires_human",

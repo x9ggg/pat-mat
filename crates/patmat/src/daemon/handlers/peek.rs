@@ -23,7 +23,10 @@ use patmat_core::projection::{
     validate_peek_lines,
 };
 use patmat_core::screen::{InputState, ScreenPromptKind};
-use patmat_host::{HostAdapter, HostAddress, HostAgent, ProgressProjectionPatch, WorkspaceSession};
+use patmat_host::{
+    HostAdapter, HostAddress, HostAgent, ProgressProjectionPatch, ScreenReadCoverage,
+    ScreenReadDegradation, WorkspaceSession,
+};
 use patmat_proto::{
     ClientKind, HumanHandoffPath, OrdinaryParams, PeekArgs, PeekBlockingPrompt, PeekResult,
     ProgressProjectionInfo, RpcError, SessionSummary, rpc_code,
@@ -347,6 +350,43 @@ pub(crate) fn sync_subagent_progress_under_lock(
     live_raw_opt: Option<&Value>,
     now: i64,
 ) -> Option<ProgressProjectionInfo> {
+    sync_subagent_progress_under_lock_with_host_write(
+        state,
+        adapter,
+        session,
+        child_instance_id,
+        pane_id,
+        host_status,
+        prompt_kind,
+        waiting_on_override,
+        live_raw_opt,
+        true,
+        now,
+    )
+}
+
+/// Like [`sync_subagent_progress_under_lock`], with explicit control over whether host projection
+/// tokens/labels may be written (`write_to_host = false` updates conservative SQLite state only,
+/// e.g. when the host was unreachable and live pane continuity could not be re-verified).
+///
+/// Hard invariants:
+/// - Never writes when `inst.ended_at.is_some()`.
+/// - Never lets `waiting_on_override` overwrite `ManagedTurnState::Closed` or `Stopping` turns.
+/// - Never holds `store()` across host I/O and never acquires any lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_subagent_progress_under_lock_with_host_write(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    session: &WorkspaceSession,
+    child_instance_id: &str,
+    pane_id: &str,
+    host_status: &str,
+    prompt_kind: Option<ScreenPromptKind>,
+    waiting_on_override: Option<WaitingOn>,
+    live_raw_opt: Option<&Value>,
+    write_to_host: bool,
+    now: i64,
+) -> Option<ProgressProjectionInfo> {
     let (info, needs_host_write) = {
         let mut store = state.store();
         let inst = store.get_instance(child_instance_id).ok().flatten()?;
@@ -368,13 +408,17 @@ pub(crate) fn sync_subagent_progress_under_lock(
                 .saturating_sub(t.started_at)
                 .max(0)
         });
-        let mut waiting_on = waiting_on_override
+        let effective_override = if matches!(
+            turn_state,
+            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+        ) {
+            None
+        } else {
+            waiting_on_override
+        };
+        let mut waiting_on = effective_override
             .unwrap_or_else(|| derive_waiting_on(host_status, turn_state, prompt_kind));
-        let downgraded_human_block = waiting_on_override == Some(WaitingOn::User)
-            && !matches!(
-                turn_state,
-                Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
-            )
+        let downgraded_human_block = effective_override == Some(WaitingOn::User)
             && matches!(
                 prompt_kind,
                 Some(
@@ -474,7 +518,7 @@ pub(crate) fn sync_subagent_progress_under_lock(
         }
     };
 
-    match (info, needs_host_write) {
+    match (info, write_to_host && needs_host_write) {
         (Some(info), true) => {
             let patch = ProgressProjectionPatch {
                 instance_id: info.instance_id.clone(),
@@ -1002,6 +1046,9 @@ pub fn handle_peek(
         }
         DialogAnalysis::NotBlocked => None,
     };
+    let read_coverage = snap.coverage;
+    let read_degradation = snap.degradation;
+    let host_reported_incomplete = snap.host_reported_incomplete;
     drop(snap);
 
     // 6. Synchronize monotonic compact progress projection (strictly allowlisted metadata ONLY).
@@ -1166,6 +1213,34 @@ pub fn handle_peek(
     {
         warnings.push(
             "Host hc strips ANSI styling; dim input placeholder could not be proved empty (input_state=unknown)."
+                .to_string(),
+        );
+    }
+    match (read_coverage, read_degradation) {
+        (ScreenReadCoverage::VisibleFallback, Some(ScreenReadDegradation::ScrollbackTimeout)) => {
+            warnings.push(
+                "Host hc scrollback read timed out and fell back to the visible screen only; earlier output may be missing."
+                    .to_string(),
+            );
+        }
+        (ScreenReadCoverage::VisibleFallback, _) => {
+            warnings.push(
+                "Host hc scrollback read failed and fell back to the visible screen only; earlier output may be missing."
+                    .to_string(),
+            );
+        }
+        (ScreenReadCoverage::VisibleOnly, _) if extracted.total_lines < requested_lines => {
+            warnings.push(format!(
+                "Host hc read the visible screen only (scrollback not requested on fast-path reads); returned {} of {} requested lines, so earlier output may exist.",
+                extracted.lines.len(),
+                requested_lines
+            ));
+        }
+        _ => {}
+    }
+    if host_reported_incomplete {
+        warnings.push(
+            "Host hc reported incomplete output; earlier scrollback history may be missing."
                 .to_string(),
         );
     }

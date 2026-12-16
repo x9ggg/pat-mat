@@ -30,16 +30,18 @@ use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::{Map, Value, json};
 
 use crate::process::{
-    CmdOutput, DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT,
-    SubprocessLimiter, endpoint_generation, is_process_descendant, normalize_socket_path,
-    process_start_time_and_ppid, run_host_command, run_host_command_checked,
+    CmdOutput, CommandFailureKind, DELIVERY_TIMEOUT, DISMISS_TIMEOUT, HostCommandError,
+    HostExecEnv, INSPECT_TIMEOUT, SPAWN_TIMEOUT, SubprocessLimiter, endpoint_generation,
+    is_process_descendant, normalize_socket_path, process_start_time_and_ppid, run_host_command,
+    run_host_command_checked,
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
     Envelope, HostAdapter, HostAddress, HostAgent, HostInterruptOutcome, HostResult,
-    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, RosterSnapshot, ScreenSnapshot,
-    SpawnEvidence, SpawnSpec, SteerEvidence, TransientLiveAgent, VerifiedInstance,
-    WorkspaceSession,
+    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, RosterSnapshot,
+    ScreenReadCoverage, ScreenReadDegradation, ScreenSnapshot, SpawnEvidence, SpawnSpec,
+    SteerEvidence, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
+    controlled_host_error_summary, sanitize_host_error_code,
 };
 
 /// Threshold at or below which `HcAdapter::read_screen` calls `hc read <addr>` without `--lines`.
@@ -106,14 +108,18 @@ impl HcAdapter {
         })
     }
 
-    fn run_hc(
+    fn run_hc_checked(
         &self,
         session: &WorkspaceSession,
         args: &[&str],
         extra_env: &[(&str, &str)],
         timeout: Duration,
-    ) -> HostResult<CmdOutput> {
-        let bin = self.bin()?;
+    ) -> Result<CmdOutput, HostCommandError> {
+        let bin = self.bin().map_err(|err| HostCommandError {
+            err,
+            dispatched: false,
+            kind: CommandFailureKind::Other,
+        })?;
         let mut env: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 2);
         if !session.endpoint.is_empty() && session.endpoint != "default" {
             env.push(("HC_TERMINAL_SOCKET", &session.endpoint));
@@ -122,7 +128,7 @@ impl HcAdapter {
         for &(k, v) in extra_env {
             env.push((k, v));
         }
-        run_host_command(
+        run_host_command_checked(
             bin,
             args,
             &self.exec_env,
@@ -131,6 +137,17 @@ impl HcAdapter {
             timeout,
             &self.limiter,
         )
+    }
+
+    fn run_hc(
+        &self,
+        session: &WorkspaceSession,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        timeout: Duration,
+    ) -> HostResult<CmdOutput> {
+        self.run_hc_checked(session, args, extra_env, timeout)
+            .map_err(|e| e.err)
     }
 
     fn call_get(&self, session: &WorkspaceSession, addr: &str) -> HostResult<Value> {
@@ -238,19 +255,34 @@ impl HcAdapter {
         })
     }
 
-    fn parse_hc_read_output(pane_id: &str, out: CmdOutput) -> (HostResult<ScreenSnapshot>, bool) {
+    fn parse_hc_read_output(
+        pane_id: &str,
+        out: CmdOutput,
+        coverage: ScreenReadCoverage,
+        fallback_degradation: Option<ScreenReadDegradation>,
+    ) -> (HostResult<ScreenSnapshot>, Option<ScreenReadDegradation>) {
         if out.status == Some(0) {
+            let host_reported_incomplete = hc_output_reports_incomplete(&out.stdout);
+            let degradation = fallback_degradation.or_else(|| {
+                host_reported_incomplete.then_some(ScreenReadDegradation::HostReportedIncomplete)
+            });
             return (
                 Ok(ScreenSnapshot {
                     host: HostKind::Hc,
                     pane_id: pane_id.to_string(),
                     raw_ansi: out.stdout,
+                    coverage,
+                    degradation,
+                    host_reported_incomplete,
                 }),
-                false,
+                None,
             );
         }
         let op_not_permitted = out.stderr.contains("Operation not permitted");
         let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
+        if op_not_permitted {
+            return (Err(err.with_target(pane_id)), None);
+        }
         if host_kind.is_none() {
             return (
                 Err(PatmatError::new(
@@ -260,12 +292,23 @@ impl HcAdapter {
                 .with_stage("host")
                 .with_host("hc")
                 .with_target(pane_id)),
-                !op_not_permitted,
+                Some(ScreenReadDegradation::ScrollbackReadFailed),
             );
         }
-        let fallback_eligible = !op_not_permitted
-            && should_fallback_hc_scrollback_read_error(host_kind.as_deref(), &err);
-        (Err(err.with_target(pane_id)), fallback_eligible)
+        let fallback_reason =
+            if should_fallback_hc_scrollback_read_error(host_kind.as_deref(), &err) {
+                if host_kind
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("timeout"))
+                {
+                    Some(ScreenReadDegradation::ScrollbackTimeout)
+                } else {
+                    Some(ScreenReadDegradation::ScrollbackReadFailed)
+                }
+            } else {
+                None
+            };
+        (Err(err.with_target(pane_id)), fallback_reason)
     }
 }
 
@@ -700,19 +743,6 @@ impl HostAdapter for HcAdapter {
             .with_target(&envelope.target_label)
             .with_delivery(DeliveryCertainty::Failed));
         }
-        if !live_check.delivery_eligible {
-            return Err(PatmatError::new(
-                ErrorCode::CapabilityUnverified,
-                format!(
-                    "{} is not a verified delivery-eligible agent (terminal {}); the message was not delivered.",
-                    envelope.target_label, target.pane_id
-                ),
-            )
-            .with_stage("delivery")
-            .with_host("hc")
-            .with_target(&envelope.target_label)
-            .with_delivery(DeliveryCertainty::Failed));
-        }
 
         let bin = self
             .bin()
@@ -755,28 +785,30 @@ impl HostAdapter for HcAdapter {
 
         if out.status != Some(0) {
             let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-                let kind = v
+                let raw_kind = v
                     .get("error")
                     .and_then(|e| e.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let msg = v
+                let raw_msg = v
                     .get("error")
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
-                    .unwrap_or(out.stderr.trim())
-                    .to_string();
-                match kind {
-                    "blocked" => HcDeliveryObservation::ExplicitBlocked { message: msg },
-                    "" => HcDeliveryObservation::TransportLost { message: msg },
-                    other => HcDeliveryObservation::ExplicitRejected {
+                    .unwrap_or(out.stderr.trim());
+                let safe_kind = sanitize_host_error_code(raw_kind);
+                let safe_msg =
+                    controlled_host_error_summary(HostKind::Hc, safe_kind.as_deref(), raw_msg);
+                match safe_kind.as_deref() {
+                    Some("blocked") => HcDeliveryObservation::ExplicitBlocked { message: safe_msg },
+                    None => HcDeliveryObservation::TransportLost { message: safe_msg },
+                    Some(other) => HcDeliveryObservation::ExplicitRejected {
                         host_code: Some(other.to_string()),
-                        message: msg,
+                        message: safe_msg,
                     },
                 }
             } else {
                 HcDeliveryObservation::TransportLost {
-                    message: out.stderr.trim().to_string(),
+                    message: controlled_host_error_summary(HostKind::Hc, None, out.stderr.trim()),
                 }
             };
             return Ok(DeliveryEvidence {
@@ -1126,11 +1158,10 @@ impl HostAdapter for HcAdapter {
         }
 
         // Assess screen with `supports_screen_ansi = false` (hc 0.1.23 plain-text read) and
-        // confirm brief idle stability when the candidate looks input-safe.
-        // Only for this freshly spawned isolated terminal (`reported == true`, `idle`/`done`,
-        // `turn == Some(0)`), allow a clean single-line known placeholder (`is_clean_plain_placeholder`)
-        // to enter the brief-idle confirmation check; `turn > 0`, `NonEmpty`, dialogs, active work,
-        // and unrecognized screens stay strictly fail-closed.
+        // confirm brief idle stability ONLY when the input box is strictly verified `Empty`
+        // (`safe_to_submit() == true`). Under frozen SPEC:76, `InputState::Unknown` (including
+        // plain-text placeholders without ANSI dim proof), `NonEmpty`, dialogs, active work, and
+        // unrecognized screens all fail closed so user drafts are never overwritten.
         let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
         let mut brief_idle_confirmed = false;
         let initial_reported = final_term
@@ -1146,17 +1177,13 @@ impl HostAdapter for HcAdapter {
         );
         let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
         let initial_turn = final_term.get("turn").and_then(Value::as_i64);
-        let hc_spawn_screen_safe =
-            |reported: bool, turn: Option<i64>, assess: Option<ScreenAssessment>| -> bool {
-                assess.is_some_and(|s| {
-                    s.safe_to_submit()
-                        || (reported && turn == Some(0) && s.is_clean_plain_placeholder())
-                })
-            };
+        let hc_spawn_screen_safe = |assess: Option<ScreenAssessment>| -> bool {
+            assess.is_some_and(|s| s.safe_to_submit())
+        };
         if !launch_blocked
             && initial_reported
             && initial_idle
-            && hc_spawn_screen_safe(initial_reported, initial_turn, screen_assessment)
+            && hc_spawn_screen_safe(screen_assessment)
         {
             let turn1 = initial_turn;
             let brief_delay = if self.test_mode {
@@ -1193,7 +1220,7 @@ impl HostAdapter for HcAdapter {
                     let stable = rep2
                         && (status2 == "idle" || status2 == "done")
                         && turn2 == turn1
-                        && hc_spawn_screen_safe(rep2, turn2, assess2);
+                        && hc_spawn_screen_safe(assess2);
                     final_term = term2;
                     screen_assessment = assess2;
                     brief_idle_confirmed = stable;
@@ -1215,7 +1242,6 @@ impl HostAdapter for HcAdapter {
             .get("reported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let final_turn = final_term.get("turn").and_then(Value::as_i64);
         let host_status = normalize_host_agent_status(
             final_term
                 .get("status")
@@ -1239,7 +1265,7 @@ impl HostAdapter for HcAdapter {
             screen: screen_assessment,
             brief_idle_confirmed,
             update_dialog_skipped,
-            fresh_hc_placeholder_allowed: reported && final_turn == Some(0),
+            fresh_hc_placeholder_allowed: false,
         });
 
         Ok(SpawnEvidence {
@@ -1322,34 +1348,46 @@ impl HostAdapter for HcAdapter {
     }
 
     fn read_screen(&self, target: &HostAddress, max_lines: usize) -> HostResult<ScreenSnapshot> {
-        let read_visible_only = || -> HostResult<ScreenSnapshot> {
+        let read_visible_only = |coverage: ScreenReadCoverage,
+                                 fallback_degradation: Option<ScreenReadDegradation>|
+         -> HostResult<ScreenSnapshot> {
             let out = self.run_hc(
                 &target.session,
                 &["read", &target.pane_id],
                 &[],
                 INSPECT_TIMEOUT,
             )?;
-            Self::parse_hc_read_output(&target.pane_id, out).0
+            Self::parse_hc_read_output(&target.pane_id, out, coverage, fallback_degradation).0
         };
 
         if max_lines <= HC_READ_VISIBLE_SCREEN_THRESHOLD {
-            return read_visible_only();
+            return read_visible_only(ScreenReadCoverage::VisibleOnly, None);
         }
 
         let lines_arg = max_lines.to_string();
-        match self.run_hc(
+        match self.run_hc_checked(
             &target.session,
             &["read", &target.pane_id, "--lines", &lines_arg],
             &[],
             INSPECT_TIMEOUT,
         ) {
-            Ok(out) => match Self::parse_hc_read_output(&target.pane_id, out) {
+            Ok(out) => match Self::parse_hc_read_output(
+                &target.pane_id,
+                out,
+                ScreenReadCoverage::ScrollbackRequested,
+                None,
+            ) {
                 (Ok(snap), _) => Ok(snap),
-                (Err(_), true) => read_visible_only(),
-                (Err(err), false) => Err(err),
+                (Err(_), Some(deg)) => {
+                    read_visible_only(ScreenReadCoverage::VisibleFallback, Some(deg))
+                }
+                (Err(err), None) => Err(err),
             },
-            Err(err) if err.message.contains("timed out") => read_visible_only(),
-            Err(err) => Err(err),
+            Err(cmd_err) if cmd_err.is_timeout() => read_visible_only(
+                ScreenReadCoverage::VisibleFallback,
+                Some(ScreenReadDegradation::ScrollbackTimeout),
+            ),
+            Err(cmd_err) => Err(cmd_err.err),
         }
     }
 
@@ -1515,22 +1553,22 @@ impl HostAdapter for HcAdapter {
 
         if out.status != Some(0) {
             if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-                let kind = v
+                let raw_kind = v
                     .get("error")
                     .and_then(|e| e.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let msg = v
+                let raw_msg = v
                     .get("error")
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
-                    .unwrap_or(out.stderr.trim())
-                    .to_string();
-                return match kind {
-                    "blocked" => Err(PatmatError::new(
+                    .unwrap_or(out.stderr.trim());
+                let safe_kind = sanitize_host_error_code(raw_kind);
+                return match safe_kind.as_deref() {
+                    Some("blocked") => Err(PatmatError::new(
                         ErrorCode::Blocked,
                         format!(
-                            "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered ({msg}).",
+                            "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
                             envelope.target_label
                         ),
                     )
@@ -1539,18 +1577,21 @@ impl HostAdapter for HcAdapter {
                     .with_target(&envelope.target_label)
                     .with_delivery(DeliveryCertainty::Failed)
                     .normalized()),
-                    "unsupported" | "unimplemented" | "steer_unsupported" | "status_mismatch" => {
-                        Ok(SteerEvidence {
-                            status: SteerStatus::Unsupported,
-                            host_code: Some(kind.to_string()),
-                            detail: format!(
-                                "hc does not support steering {} in its current state ({msg}).",
-                                envelope.target_label
-                            ),
-                            observed_working: effective_status == "working",
-                        })
-                    }
-                    "" => Ok(SteerEvidence {
+                    Some(
+                        kind @ ("unsupported"
+                        | "unimplemented"
+                        | "steer_unsupported"
+                        | "status_mismatch"),
+                    ) => Ok(SteerEvidence {
+                        status: SteerStatus::Unsupported,
+                        host_code: Some(kind.to_string()),
+                        detail: format!(
+                            "hc does not support steering {} in its current state ({kind}).",
+                            envelope.target_label
+                        ),
+                        observed_working: effective_status == "working",
+                    }),
+                    None => Ok(SteerEvidence {
                         status: SteerStatus::Unknown,
                         host_code: Some("transport_lost".into()),
                         detail: format!(
@@ -1559,11 +1600,15 @@ impl HostAdapter for HcAdapter {
                         ),
                         observed_working: false,
                     }),
-                    other => Err(classify_host_error(HostKind::Hc, Some(other), &msg)
-                        .with_stage("steer")
-                        .with_target(&envelope.target_label)
-                        .with_delivery(DeliveryCertainty::Failed)
-                        .normalized()),
+                    Some(other) => {
+                        let safe_msg =
+                            controlled_host_error_summary(HostKind::Hc, Some(other), raw_msg);
+                        Err(classify_host_error(HostKind::Hc, Some(other), &safe_msg)
+                            .with_stage("steer")
+                            .with_target(&envelope.target_label)
+                            .with_delivery(DeliveryCertainty::Failed)
+                            .normalized())
+                    }
                 };
             }
             return Ok(SteerEvidence {
@@ -1830,28 +1875,30 @@ impl HostAdapter for HcAdapter {
 
         if out.status != Some(0) {
             let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-                let kind = v
+                let raw_kind = v
                     .get("error")
                     .and_then(|e| e.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let msg = v
+                let raw_msg = v
                     .get("error")
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
-                    .unwrap_or(out.stderr.trim())
-                    .to_string();
-                match kind {
-                    "blocked" => HcDeliveryObservation::ExplicitBlocked { message: msg },
-                    "" => HcDeliveryObservation::TransportLost { message: msg },
-                    other => HcDeliveryObservation::ExplicitRejected {
+                    .unwrap_or(out.stderr.trim());
+                let safe_kind = sanitize_host_error_code(raw_kind);
+                let safe_msg =
+                    controlled_host_error_summary(HostKind::Hc, safe_kind.as_deref(), raw_msg);
+                match safe_kind.as_deref() {
+                    Some("blocked") => HcDeliveryObservation::ExplicitBlocked { message: safe_msg },
+                    None => HcDeliveryObservation::TransportLost { message: safe_msg },
+                    Some(other) => HcDeliveryObservation::ExplicitRejected {
                         host_code: Some(other.to_string()),
-                        message: msg,
+                        message: safe_msg,
                     },
                 }
             } else {
                 HcDeliveryObservation::TransportLost {
-                    message: out.stderr.trim().to_string(),
+                    message: controlled_host_error_summary(HostKind::Hc, None, out.stderr.trim()),
                 }
             };
             return Ok(DeliveryEvidence {
@@ -2495,6 +2542,14 @@ fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
     None
 }
 
+fn hc_output_reports_incomplete(raw: &str) -> bool {
+    raw.lines().any(|l| {
+        l.trim()
+            .to_ascii_lowercase()
+            .starts_with("[hc] incomplete:")
+    })
+}
+
 fn should_fallback_hc_scrollback_read_error(host_kind: Option<&str>, err: &PatmatError) -> bool {
     host_kind.is_some_and(|k| k.eq_ignore_ascii_case("timeout"))
         || err.code == ErrorCode::ReadFailed
@@ -2506,7 +2561,7 @@ fn classify_hc_error(stderr: &str) -> PatmatError {
 
 fn classify_hc_error_with_kind(stderr: &str) -> (Option<String>, PatmatError) {
     if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
-        let kind = v
+        let raw_kind = v
             .get("error")
             .and_then(|e| e.get("kind"))
             .and_then(Value::as_str)
@@ -2516,20 +2571,18 @@ fn classify_hc_error_with_kind(stderr: &str) -> (Option<String>, PatmatError) {
                     .and_then(Value::as_str)
             })
             .unwrap_or("");
-        let msg = v
+        let raw_msg = v
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .unwrap_or(stderr.trim());
-        let host_kind = if kind.is_empty() {
-            None
-        } else {
-            Some(kind.to_string())
-        };
-        let err = classify_host_error(HostKind::Hc, host_kind.as_deref(), msg);
+        let host_kind = sanitize_host_error_code(raw_kind);
+        let safe_msg = controlled_host_error_summary(HostKind::Hc, host_kind.as_deref(), raw_msg);
+        let err = classify_host_error(HostKind::Hc, host_kind.as_deref(), &safe_msg);
         return (host_kind, err);
     }
-    (None, classify_host_error(HostKind::Hc, None, stderr.trim()))
+    let safe_msg = controlled_host_error_summary(HostKind::Hc, None, stderr.trim());
+    (None, classify_host_error(HostKind::Hc, None, &safe_msg))
 }
 
 #[cfg(test)]
@@ -3314,6 +3367,18 @@ if [ "$1" = "read" ]; then
         printf '{{"error":{{"kind":"finished","message":"terminal %s exited"}}}}\n' "$addr" >&2
         exit 11
         ;;
+      perm_denied_timed_out_text)
+        printf '{{"error":{{"kind":"permission_denied","message":"session timed out for user"}}}}\n' >&2
+        exit 1
+        ;;
+      eperm)
+        printf 'connect: Operation not permitted HC_EPERM_CANARY\n' >&2
+        exit 1
+        ;;
+      incomplete_visible)
+        printf '› Ask Codex to do anything\n[hc] incomplete: older output may be missing\n'
+        exit 0
+        ;;
       double_fail_canary)
         printf 'untyped scrollback boom HC_READ_SECRET_CANARY_904\n' >&2
         exit 1
@@ -3323,6 +3388,10 @@ if [ "$1" = "read" ]; then
     if [ "$mode" = "double_fail_canary" ]; then
       printf 'untyped visible boom HC_READ_SECRET_CANARY_904\n' >&2
       exit 1
+    fi
+    if [ "$mode" = "incomplete_visible" ]; then
+      printf '› Ask Codex to do anything\n[hc] incomplete: older output may be missing\n'
+      exit 0
     fi
     printf '› Ask Codex to do anything\n\n  GPT-6.3-Astra · Context 0%% used\n'
     exit 0
@@ -3350,12 +3419,16 @@ printf '{{}}\n'
             pane_id: "t_vis".into(),
         };
 
-        // (a) max_lines <= 60 (including default peek=30, spawn=40, boundary=60) omits `--lines`.
+        // (a) max_lines <= 60 (including default peek=30, spawn=40, boundary=60) omits `--lines`
+        //     and records `ScreenReadCoverage::VisibleOnly`.
         std::fs::write(&mode_file, "ok").unwrap();
         for max_lines in [30usize, 40, 60] {
             std::fs::write(&log_file, "").unwrap();
             let snap = adapter.read_screen(&addr, max_lines).unwrap();
             assert!(snap.raw_ansi.contains("Ask Codex to do anything"));
+            assert_eq!(snap.coverage, ScreenReadCoverage::VisibleOnly);
+            assert_eq!(snap.degradation, None);
+            assert!(!snap.host_reported_incomplete);
             let logged = std::fs::read_to_string(&log_file).unwrap();
             assert_eq!(
                 logged.lines().collect::<Vec<_>>(),
@@ -3364,11 +3437,26 @@ printf '{{}}\n'
             );
         }
 
-        // (b) max_lines > 60 (boundary=61 and explicit history=120) passes `--lines N`.
+        // (a2) `[hc] incomplete:` marker on visible-only read sets `host_reported_incomplete = true`.
+        std::fs::write(&mode_file, "incomplete_visible").unwrap();
+        let snap_inc = adapter.read_screen(&addr, 32).unwrap();
+        assert_eq!(snap_inc.coverage, ScreenReadCoverage::VisibleOnly);
+        assert_eq!(
+            snap_inc.degradation,
+            Some(ScreenReadDegradation::HostReportedIncomplete)
+        );
+        assert!(snap_inc.host_reported_incomplete);
+        std::fs::write(&mode_file, "ok").unwrap();
+
+        // (b) max_lines > 60 (boundary=61 and explicit history=120) passes `--lines N`
+        //     and records `ScreenReadCoverage::ScrollbackRequested`.
         for max_lines in [61usize, 120] {
             std::fs::write(&log_file, "").unwrap();
             let snap = adapter.read_screen(&addr, max_lines).unwrap();
             assert!(snap.raw_ansi.contains("history line 1"));
+            assert_eq!(snap.coverage, ScreenReadCoverage::ScrollbackRequested);
+            assert_eq!(snap.degradation, None);
+            assert!(!snap.host_reported_incomplete);
             let logged = std::fs::read_to_string(&log_file).unwrap();
             assert_eq!(
                 logged.lines().collect::<Vec<_>>(),
@@ -3377,11 +3465,17 @@ printf '{{}}\n'
             );
         }
 
-        // (c1) max_lines > 60 hitting real INSPECT_TIMEOUT falls back once to `hc read <addr>`.
+        // (c1) max_lines > 60 hitting real INSPECT_TIMEOUT falls back once to `hc read <addr>`
+        //      and records `VisibleFallback` + `ScrollbackTimeout`.
         std::fs::write(&mode_file, "sleep_timeout").unwrap();
         std::fs::write(&log_file, "").unwrap();
         let snap_timeout = adapter.read_screen(&addr, 80).unwrap();
         assert!(snap_timeout.raw_ansi.contains("Ask Codex to do anything"));
+        assert_eq!(snap_timeout.coverage, ScreenReadCoverage::VisibleFallback);
+        assert_eq!(
+            snap_timeout.degradation,
+            Some(ScreenReadDegradation::ScrollbackTimeout)
+        );
         let logged_timeout = std::fs::read_to_string(&log_file).unwrap();
         assert_eq!(
             logged_timeout.lines().collect::<Vec<_>>(),
@@ -3389,12 +3483,21 @@ printf '{{}}\n'
             "real subprocess timeout on --lines > 60 must fall back once to `hc read t_vis`"
         );
 
-        // (c2) Structured hc `timeout` and `read_failed` on `--lines > 60` degrade cleanly too.
-        for mode in ["json_timeout", "json_read_failed"] {
+        // (c2) Structured hc `timeout` and `read_failed` on `--lines > 60` degrade cleanly with
+        //      accurate degradation kinds.
+        for (mode, expected_deg) in [
+            ("json_timeout", ScreenReadDegradation::ScrollbackTimeout),
+            (
+                "json_read_failed",
+                ScreenReadDegradation::ScrollbackReadFailed,
+            ),
+        ] {
             std::fs::write(&mode_file, mode).unwrap();
             std::fs::write(&log_file, "").unwrap();
             let snap = adapter.read_screen(&addr, 90).unwrap();
             assert!(snap.raw_ansi.contains("Ask Codex to do anything"));
+            assert_eq!(snap.coverage, ScreenReadCoverage::VisibleFallback);
+            assert_eq!(snap.degradation, Some(expected_deg), "mode={mode}");
             let logged = std::fs::read_to_string(&log_file).unwrap();
             assert_eq!(
                 logged.lines().collect::<Vec<_>>(),
@@ -3403,15 +3506,23 @@ printf '{{}}\n'
             );
         }
 
-        // (c3) Definite terminal errors (`not_found`, `finished`) must NOT trigger fallback.
+        // (c3) Definite terminal & permission errors (`not_found`, `finished`, `permission_denied`
+        //      even with `"timed out"` inside error text, and `Operation not permitted`) MUST NOT fallback!
         for (mode, expected_code) in [
             ("not_found", ErrorCode::TargetNotFound),
             ("finished", ErrorCode::TargetGone),
+            ("perm_denied_timed_out_text", ErrorCode::NotAuthorized),
+            ("eperm", ErrorCode::HostUnavailable),
         ] {
             std::fs::write(&mode_file, mode).unwrap();
             std::fs::write(&log_file, "").unwrap();
             let err = adapter.read_screen(&addr, 90).unwrap_err();
             assert_eq!(err.code, expected_code, "mode={mode}");
+            assert!(
+                !err.message.contains("HC_EPERM_CANARY"),
+                "raw stderr canary must never leak: {}",
+                err.message
+            );
             let logged = std::fs::read_to_string(&log_file).unwrap();
             assert_eq!(
                 logged.lines().collect::<Vec<_>>(),
@@ -4026,5 +4137,116 @@ esac
             let ev = adapter.interrupt_turn(&target).unwrap();
             assert_eq!(ev.outcome, expected, "hc interrupt mode={mode}");
         }
+    }
+
+    #[test]
+    fn x4_hc_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let canary = "HC_X4_SCREEN_CANARY_987654";
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let send_mode = dir.path().join("send_mode");
+        let script = format!(
+            "#!/bin/sh\n\
+             sm=$(cat '{}' 2>/dev/null || echo blocked)\n\
+             if [ \"$1\" = \"get\" ]; then\n\
+               printf '{{\"address\":\"t3\",\"name\":\"rev\",\"state\":\"live\",\"reported\":true,\"turn\":1,\"pid\":999,\"created_ms\":1700000000001,\"cwd\":\"/tmp\",\"foreground\":{{\"name\":\"claude\",\"cwd\":\"/tmp\"}},\"status\":{{\"app\":\"claude\",\"state\":\"idle\"}},\"labels\":{{\"patmat.name\":\"rev\"}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"send\" ]; then\n\
+               case \"$sm\" in\n\
+                 blocked) printf '{{\"error\":{{\"kind\":\"blocked\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"kind\":\"status_mismatch\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 other) printf '{{\"error\":{{\"kind\":\"finished\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 bad_kind) printf '{{\"error\":{{\"kind\":\"bad {canary}\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 raw_stderr) printf 'raw stderr dump {canary}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"ok\":true}}\\n'\n",
+            send_mode.display(),
+            canary = canary,
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let live = adapter
+            .inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: "t3".into(),
+                },
+                0,
+            )
+            .unwrap();
+        let target = VerifiedInstance {
+            instance_id: "i_hc".into(),
+            session,
+            pane_id: "t3".into(),
+            kind: "claude".into(),
+            incarnation: live.incarnation.unwrap(),
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "check".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        for mode in ["blocked", "unsupported", "other", "bad_kind", "raw_stderr"] {
+            std::fs::write(&send_mode, mode).unwrap();
+            match adapter.steer(&target, &env_msg, "idle") {
+                Ok(ev) => {
+                    assert!(
+                        !ev.detail.contains(canary),
+                        "hc steer Ok(detail) leaked canary in mode={mode}: {}",
+                        ev.detail
+                    );
+                    assert!(
+                        !ev.host_code.as_deref().unwrap_or("").contains(canary),
+                        "hc steer host_code leaked canary in mode={mode}: {:?}",
+                        ev.host_code
+                    );
+                }
+                Err(err) => {
+                    assert!(
+                        !err.message.contains(canary),
+                        "hc steer Err(message) leaked canary in mode={mode}: {}",
+                        err.message
+                    );
+                }
+            }
+            let deliv = adapter.deliver(&target, &env_msg).unwrap();
+            assert!(
+                !deliv.classification.message.contains(canary),
+                "hc deliver classification leaked canary in mode={mode}: {}",
+                deliv.classification.message
+            );
+            assert!(
+                !deliv
+                    .classification
+                    .host_code
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(canary),
+                "hc deliver host_code leaked canary in mode={mode}: {:?}",
+                deliv.classification.host_code
+            );
+        }
+
+        // Direct `classify_hc_error` preserves `Operation not permitted` without echoing raw canary.
+        let eperm = classify_hc_error(&format!("connect: Operation not permitted {canary}"));
+        assert_eq!(eperm.code, ErrorCode::HostUnavailable);
+        assert!(eperm.message.contains("Operation not permitted"));
+        assert!(!eperm.message.contains(canary));
     }
 }

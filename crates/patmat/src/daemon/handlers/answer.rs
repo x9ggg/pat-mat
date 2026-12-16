@@ -46,6 +46,7 @@ use crate::daemon::handlers::me::live_agent_matches_instance;
 use crate::daemon::handlers::peek::{
     build_human_handoff_path, extract_host_seq, live_agent_matches_any_selector,
     live_child_matches_selector, sha256_hex_bytes, sync_subagent_progress_under_lock,
+    sync_subagent_progress_under_lock_with_host_write,
 };
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::{
@@ -74,6 +75,173 @@ struct PersistedAnswerOutcome {
     host_status_after: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_kind_after: Option<ScreenPromptKind>,
+}
+
+enum UnknownContinuity {
+    /// Re-confirmed same live child instance: safe to update SQLite + host projection.
+    ConfirmedSame(Box<HostAgent>),
+    /// Host transiently unreachable on re-inspect: update conservative SQLite projection ONLY
+    /// (`write_to_host = false`) so an unverified pane is never mutated.
+    HostUnreachable,
+    /// Target exited/gone or pane was replaced by another instance: NEVER write stale progress to
+    /// SQLite or to the replaced host pane.
+    ReplacedOrGone,
+}
+
+enum ReadbackOutcome {
+    Complete(Box<(HostAgent, patmat_host::ScreenSnapshot)>),
+    Failed(UnknownContinuity),
+}
+
+fn is_gone_or_replaced_err(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::TargetNotFound | ErrorCode::TargetGone | ErrorCode::StaleInstance
+    )
+}
+
+fn probe_unknown_continuity(
+    adapter: &dyn patmat_host::HostAdapter,
+    child_addr: &HostAddress,
+    child_inst: &InstanceRecord,
+    now_ms: i64,
+) -> UnknownContinuity {
+    match adapter.inspect(child_addr, now_ms) {
+        Ok(agent) if live_agent_matches_instance(child_addr.session.host, &agent, child_inst) => {
+            UnknownContinuity::ConfirmedSame(Box::new(agent))
+        }
+        Ok(_) => UnknownContinuity::ReplacedOrGone,
+        Err(err) if is_gone_or_replaced_err(err.code) => UnknownContinuity::ReplacedOrGone,
+        Err(_) => UnknownContinuity::HostUnreachable,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_early_unknown_answer(
+    state: &DaemonState,
+    adapter: &dyn patmat_host::HostAdapter,
+    session: &patmat_host::WorkspaceSession,
+    session_summary: SessionSummary,
+    op_id: String,
+    parent_instance_id: String,
+    child_inst: &InstanceRecord,
+    fresh_child: &HostAgent,
+    full_name: Option<String>,
+    address: String,
+    live_turn_state: Option<ManagedTurnState>,
+    consumed: &crate::daemon::state::PromptBinding,
+    handoff: HumanHandoffPath,
+    continuity: UnknownContinuity,
+    summary: String,
+    err: PatmatError,
+    now_ms: i64,
+) -> Result<Value, RpcError> {
+    let host_kind = session.host;
+    state
+        .prompts
+        .observe_unblocked(&child_inst.instance_id, now_ms);
+
+    // Synchronize compact monotonic progress under the ALREADY-HELD child instance lock
+    // (zero `store()` held across host I/O, zero nested locks, never mutating a replaced pane,
+    // and never overwriting `Closed` / `Stopping` turns).
+    let (progress, final_pane_id) = match continuity {
+        UnknownContinuity::ConfirmedSame(agent_after) => {
+            let pane_id = agent_after.pane_id.clone();
+            let prog = sync_subagent_progress_under_lock_with_host_write(
+                state,
+                adapter,
+                session,
+                &child_inst.instance_id,
+                &pane_id,
+                "unknown",
+                None,
+                Some(WaitingOn::User),
+                Some(&agent_after.raw),
+                true,
+                now_ms,
+            );
+            (prog, pane_id)
+        }
+        UnknownContinuity::HostUnreachable => {
+            let prog = sync_subagent_progress_under_lock_with_host_write(
+                state,
+                adapter,
+                session,
+                &child_inst.instance_id,
+                &fresh_child.pane_id,
+                "unknown",
+                None,
+                Some(WaitingOn::User),
+                None,
+                false,
+                now_ms,
+            );
+            (prog, fresh_child.pane_id.clone())
+        }
+        UnknownContinuity::ReplacedOrGone => (None, fresh_child.pane_id.clone()),
+    };
+
+    let (turn, turn_state, ask_id, waiting_on) = match &progress {
+        Some(p) => (
+            (p.turn > 0).then_some(p.turn).or(consumed.turn),
+            p.turn_state.or(live_turn_state),
+            p.ask_id.clone().or_else(|| consumed.ask_id.clone()),
+            p.waiting_on,
+        ),
+        None => (
+            consumed.turn,
+            live_turn_state,
+            consumed.ask_id.clone(),
+            WaitingOn::User,
+        ),
+    };
+
+    let persisted = PersistedAnswerOutcome {
+        operation_id: op_id.clone(),
+        host: host_kind,
+        child_instance_id: child_inst.instance_id.clone(),
+        parent_instance_id: parent_instance_id.clone(),
+        pane_id: final_pane_id.clone(),
+        turn,
+        ask_id: ask_id.clone(),
+        prompt_kind: consumed.prompt_kind,
+        prompt_generation: consumed.prompt_generation,
+        status: AnswerStatus::Unknown,
+        retry_safe: false,
+        host_status_after: "unknown".to_string(),
+        prompt_kind_after: None,
+    };
+    finish_answer_outcome(state, &op_id, &persisted, now_ms);
+
+    let res = AnswerResult {
+        operation_id: op_id,
+        host: host_kind,
+        session: session_summary,
+        child_instance_id: child_inst.instance_id.clone(),
+        parent_instance_id,
+        pane_id: final_pane_id,
+        full_name,
+        address,
+        kind: fresh_child.kind.clone(),
+        turn,
+        turn_state,
+        ask_id,
+        prompt_kind: consumed.prompt_kind,
+        prompt_generation: consumed.prompt_generation,
+        status: AnswerStatus::Unknown,
+        retry_safe: false,
+        host_status: "unknown".to_string(),
+        waiting_on,
+        progress,
+        screen: None,
+        blocking: None,
+        human_handoff: handoff,
+        summary,
+        lines: Vec::new(),
+        warnings: Vec::new(),
+        error: Some(err),
+    };
+    serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
 fn finish_answer_error(state: &DaemonState, op_id: &str, err: &PatmatError, now_ms: i64) {
@@ -912,57 +1080,27 @@ pub fn handle_answer(
                 .with_next_step(&handoff.summary)
                 .normalized();
             let done_now = now_utc_ms();
-            state
-                .prompts
-                .observe_unblocked(&child_inst.instance_id, done_now);
-            let persisted = PersistedAnswerOutcome {
-                operation_id: op_id.clone(),
-                host: host_kind,
-                child_instance_id: child_inst.instance_id.clone(),
-                parent_instance_id: caller_inst.instance_id.clone(),
-                pane_id: fresh_child.pane_id.clone(),
-                turn: consumed.turn,
-                ask_id: consumed.ask_id.clone(),
-                prompt_kind: consumed.prompt_kind,
-                prompt_generation: consumed.prompt_generation,
-                status: AnswerStatus::Unknown,
-                retry_safe: false,
-                host_status_after: "unknown".to_string(),
-                prompt_kind_after: None,
-            };
-            finish_answer_outcome(state, &op_id, &persisted, done_now);
-            let res = AnswerResult {
-                operation_id: op_id,
-                host: host_kind,
-                session: session_summary,
-                child_instance_id: child_inst.instance_id,
-                parent_instance_id: caller_inst.instance_id,
-                pane_id: fresh_child.pane_id,
+            let continuity = probe_unknown_continuity(adapter, &child_addr, &child_inst, done_now);
+            return finalize_early_unknown_answer(
+                state,
+                adapter,
+                &caller.session,
+                session_summary,
+                op_id,
+                caller_inst.instance_id,
+                &child_inst,
+                &fresh_child,
                 full_name,
                 address,
-                kind: fresh_child.kind,
-                turn: consumed.turn,
-                turn_state: live_turn_state,
-                ask_id: consumed.ask_id,
-                prompt_kind: consumed.prompt_kind,
-                prompt_generation: consumed.prompt_generation,
-                status: AnswerStatus::Unknown,
-                retry_safe: false,
-                host_status: "unknown".to_string(),
-                waiting_on: WaitingOn::User,
-                progress: None,
-                screen: None,
-                blocking: None,
-                human_handoff: handoff,
-                summary:
-                    "unknown: structured key delivery outcome could not be confirmed (retry_safe=false); inspect child terminal before retrying."
-                        .to_string(),
-                lines: Vec::new(),
-                warnings: Vec::new(),
-                error: Some(err),
-            };
-            return serde_json::to_value(res)
-                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                live_turn_state,
+                &consumed,
+                handoff,
+                continuity,
+                "unknown: structured key delivery outcome could not be confirmed (retry_safe=false); inspect child terminal before retrying."
+                    .to_string(),
+                err,
+                done_now,
+            );
         }
         DialogKeySendOutcome::Sent => {}
     }
@@ -975,21 +1113,37 @@ pub fn handle_answer(
         &[Duration::from_millis(250), Duration::from_millis(250)]
     };
 
-    let mut readback_pair: Option<(HostAgent, patmat_host::ScreenSnapshot)> = None;
+    let mut readback_outcome = ReadbackOutcome::Failed(UnknownContinuity::HostUnreachable);
     for (idx, delay) in settle_rounds.iter().enumerate() {
         thread::sleep(*delay);
         let probe_now = now_utc_ms();
-        let Ok(agent_after) = adapter.inspect(&child_addr, probe_now) else {
-            readback_pair = None;
-            break;
+        let agent_after = match adapter.inspect(&child_addr, probe_now) {
+            Ok(a) => a,
+            Err(e) if is_gone_or_replaced_err(e.code) => {
+                readback_outcome = ReadbackOutcome::Failed(UnknownContinuity::ReplacedOrGone);
+                break;
+            }
+            Err(_) => {
+                readback_outcome = ReadbackOutcome::Failed(UnknownContinuity::HostUnreachable);
+                break;
+            }
         };
         if !live_agent_matches_instance(caller.session.host, &agent_after, &child_inst) {
-            readback_pair = None;
+            readback_outcome = ReadbackOutcome::Failed(UnknownContinuity::ReplacedOrGone);
             break;
         }
-        let Ok(snap_after) = adapter.read_screen(&child_addr, read_lines) else {
-            readback_pair = None;
-            break;
+        let snap_after = match adapter.read_screen(&child_addr, read_lines) {
+            Ok(s) => s,
+            Err(e) if is_gone_or_replaced_err(e.code) => {
+                readback_outcome = ReadbackOutcome::Failed(UnknownContinuity::ReplacedOrGone);
+                break;
+            }
+            Err(_) => {
+                readback_outcome = ReadbackOutcome::Failed(UnknownContinuity::ConfirmedSame(
+                    Box::new(agent_after),
+                ));
+                break;
+            }
         };
         let is_last = idx + 1 == settle_rounds.len();
         if !is_last && agent_after.status == "blocked" {
@@ -1001,79 +1155,52 @@ pub fn handle_answer(
                 if fp_tmp == consumed.screen_fingerprint
                     && extract_host_seq(&agent_after.raw) == consumed.host_seq
                 {
-                    readback_pair = Some((agent_after, snap_after));
+                    readback_outcome =
+                        ReadbackOutcome::Complete(Box::new((agent_after, snap_after)));
                     continue;
                 }
             }
         }
-        readback_pair = Some((agent_after, snap_after));
+        readback_outcome = ReadbackOutcome::Complete(Box::new((agent_after, snap_after)));
         break;
     }
 
     let readback_now = now_utc_ms();
-    let Some((agent_after, snap_after)) = readback_pair else {
-        state
-            .prompts
-            .observe_unblocked(&child_inst.instance_id, readback_now);
-        let err = PatmatError::new(
-            ErrorCode::OperationUnknown,
-            "keys were sent, but post-answer child state or screen could not be read back; inspect target before retrying.",
-        )
-        .with_stage("answer")
-        .with_host(host_kind.as_str())
-        .with_target(&address)
-        .with_operation_id(&op_id)
-        .with_retry_safe(false)
-        .with_next_step(&handoff.summary)
-        .normalized();
-        let persisted = PersistedAnswerOutcome {
-            operation_id: op_id.clone(),
-            host: host_kind,
-            child_instance_id: child_inst.instance_id.clone(),
-            parent_instance_id: caller_inst.instance_id.clone(),
-            pane_id: fresh_child.pane_id.clone(),
-            turn: consumed.turn,
-            ask_id: consumed.ask_id.clone(),
-            prompt_kind: consumed.prompt_kind,
-            prompt_generation: consumed.prompt_generation,
-            status: AnswerStatus::Unknown,
-            retry_safe: false,
-            host_status_after: "unknown".to_string(),
-            prompt_kind_after: None,
-        };
-        finish_answer_outcome(state, &op_id, &persisted, readback_now);
-        let res = AnswerResult {
-            operation_id: op_id,
-            host: host_kind,
-            session: session_summary,
-            child_instance_id: child_inst.instance_id,
-            parent_instance_id: caller_inst.instance_id,
-            pane_id: fresh_child.pane_id,
-            full_name,
-            address,
-            kind: fresh_child.kind,
-            turn: consumed.turn,
-            turn_state: live_turn_state,
-            ask_id: consumed.ask_id,
-            prompt_kind: consumed.prompt_kind,
-            prompt_generation: consumed.prompt_generation,
-            status: AnswerStatus::Unknown,
-            retry_safe: false,
-            host_status: "unknown".to_string(),
-            waiting_on: WaitingOn::User,
-            progress: None,
-            screen: None,
-            blocking: None,
-            human_handoff: handoff,
-            summary:
+    let (agent_after, snap_after) = match readback_outcome {
+        ReadbackOutcome::Complete(boxed) => *boxed,
+        ReadbackOutcome::Failed(continuity) => {
+            let err = PatmatError::new(
+                ErrorCode::OperationUnknown,
+                "keys were sent, but post-answer child state or screen could not be read back; inspect target before retrying.",
+            )
+            .with_stage("answer")
+            .with_host(host_kind.as_str())
+            .with_target(&address)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false)
+            .with_next_step(&handoff.summary)
+            .normalized();
+            return finalize_early_unknown_answer(
+                state,
+                adapter,
+                &caller.session,
+                session_summary,
+                op_id,
+                caller_inst.instance_id,
+                &child_inst,
+                &fresh_child,
+                full_name,
+                address,
+                live_turn_state,
+                &consumed,
+                handoff,
+                continuity,
                 "unknown: post-answer readback failed (retry_safe=false); inspect child terminal before retrying."
                     .to_string(),
-            lines: Vec::new(),
-            warnings: Vec::new(),
-            error: Some(err),
-        };
-        return serde_json::to_value(res)
-            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                err,
+                readback_now,
+            );
+        }
     };
 
     let screen_after = snap_after.assess_for_host();

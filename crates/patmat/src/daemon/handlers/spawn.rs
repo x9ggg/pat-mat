@@ -1415,16 +1415,75 @@ fn deliver_initial_prompt_turn1(
         pane_id: child_pane.clone(),
     };
 
-    let persist_spawn_result = |res: &SpawnResult, linked_ask: Option<&str>| {
-        if let Ok(json_str) = serde_json::to_string(res) {
-            let mut store = state.store();
-            let _ = store.finish_operation(
-                spawn_operation_id,
-                "completed",
-                linked_ask,
-                Some(&json_str),
-                now_utc_ms(),
+    let persist_spawn_result = |res: &mut SpawnResult, op_state: &str, linked_ask: Option<&str>| {
+        let persist_err: Option<String> = match serde_json::to_string(res) {
+            Ok(json_str) => {
+                let mut store = state.store();
+                store
+                    .finish_operation(
+                        spawn_operation_id,
+                        op_state,
+                        linked_ask,
+                        Some(&json_str),
+                        now_utc_ms(),
+                    )
+                    .err()
+                    .map(|e| e.message)
+            }
+            Err(e) => Some(format!("serialize spawn outcome: {e}")),
+        };
+        if let Some(err_detail) = persist_err {
+            let ask_hint = linked_ask.map_or_else(
+                || format!("`patmat result --child {child_name}`"),
+                |aid| {
+                    format!(
+                        "`patmat result {aid} --wait 60` or `patmat result --child {child_name} --wait 60`"
+                    )
+                },
             );
+            if res.initial_prompt_error.is_none() {
+                let deliv_cert = match res.initial_delivery.as_deref() {
+                    Some("delivered") => DeliveryCertainty::Delivered,
+                    Some("failed") => DeliveryCertainty::Failed,
+                    _ => DeliveryCertainty::Unknown,
+                };
+                let mut err = PatmatError::new(
+                    ErrorCode::StoreFailure,
+                    format!(
+                        "Host acknowledged initial prompt delivery for sub-agent {child_name} ({child_pane}), but persisting final spawn operation {spawn_operation_id} failed: {err_detail}. Do NOT resend automatically."
+                    ),
+                )
+                .with_stage("store")
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_operation_id(spawn_operation_id)
+                .with_delivery(deliv_cert)
+                .with_retry_safe(false)
+                .with_next_step(format!(
+                    "Do NOT resend automatically. Sub-agent {child_name} ({child_pane}, {child_id}) is preserved; inspect existing results with {ask_hint}."
+                ));
+                if let Some(aid) = linked_ask {
+                    err = err.with_request_id(aid);
+                }
+                res.stage = Some(SpawnStage::InitialPromptUnknown);
+                res.initial_prompt_error = Some(err.normalized());
+                res.message = append_capacity_and_worktree_notes(
+                    &format!(
+                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}); host acknowledged turn 1 delivery, but persisting spawn operation {spawn_operation_id} failed ({err_detail}). Do NOT resend automatically; inspect with {ask_hint}."
+                    ),
+                    capacity_summary,
+                    worktree_warning,
+                );
+            } else {
+                if let Some(existing) = res.initial_prompt_error.as_mut() {
+                    if linked_ask.is_some() {
+                        existing.retry_safe = false;
+                    }
+                }
+                res.warnings.push(format!(
+                    "Failed to persist final spawn operation {spawn_operation_id} state: {err_detail}."
+                ));
+            }
         }
         state.waiters.notify_ask(spawn_operation_id);
     };
@@ -1466,6 +1525,13 @@ fn deliver_initial_prompt_turn1(
                         "Sub-agent {child_name} ({child_pane}) was created but is still busy/working; initial prompt was not sent."
                     ),
                 ),
+                _ if result.input_state == Some(InputState::Unknown) => (
+                    ErrorCode::DeliveryFailed,
+                    true,
+                    format!(
+                        "Sub-agent {child_name} ({child_pane}) was created but is not ready for input (input_state=unknown; empty input box could not be verified); initial prompt was not sent."
+                    ),
+                ),
                 _ => (
                     ErrorCode::DeliveryFailed,
                     true,
@@ -1497,13 +1563,13 @@ fn deliver_initial_prompt_turn1(
         result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
         result.initial_prompt_error = Some(err);
         result.message = format!("{} {reason}", result.message);
-        persist_spawn_result(result, None);
+        persist_spawn_result(result, "completed", None);
         return;
     }
 
     // Lock ONLY `child_instance_id` (NEVER `parent_instance_id`) for Stage 3 Turn-1 delivery,
     // and drop `_child_guard` before any post-delivery Q14 session reconciliation.
-    let (linked_ask_id, final_deliv_state) = {
+    let (linked_ask_id, final_deliv_state, final_op_state) = {
         let child_lock = state.instance_locks.lock_for(&child_id);
         let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1537,7 +1603,7 @@ fn deliver_initial_prompt_turn1(
                 result.stage = Some(SpawnStage::InitialPromptFailed);
                 result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
                 result.initial_prompt_error = Some(err);
-                persist_spawn_result(result, None);
+                persist_spawn_result(result, "completed", None);
                 return;
             }
         };
@@ -1564,7 +1630,7 @@ fn deliver_initial_prompt_turn1(
             result.stage = Some(SpawnStage::InitialPromptFailed);
             result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
             result.initial_prompt_error = Some(err);
-            persist_spawn_result(result, None);
+            persist_spawn_result(result, "completed", None);
             return;
         }
         if !fresh_child.delivery_eligible {
@@ -1584,7 +1650,7 @@ fn deliver_initial_prompt_turn1(
             result.stage = Some(SpawnStage::InitialPromptFailed);
             result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
             result.initial_prompt_error = Some(err);
-            persist_spawn_result(result, None);
+            persist_spawn_result(result, "completed", None);
             return;
         }
         if fresh_child.status == "blocked" || fresh_child.status == "working" {
@@ -1615,7 +1681,7 @@ fn deliver_initial_prompt_turn1(
             result.stage = Some(SpawnStage::InitialPromptFailed);
             result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
             result.initial_prompt_error = Some(err);
-            persist_spawn_result(result, None);
+            persist_spawn_result(result, "completed", None);
             return;
         }
 
@@ -1672,7 +1738,7 @@ fn deliver_initial_prompt_turn1(
                 Ok(AskAdmission::Admitted { ask_id }) => ask_id,
                 Ok(AskAdmission::Replay { .. }) => {
                     drop(store);
-                    persist_spawn_result(result, None);
+                    persist_spawn_result(result, "completed", None);
                     return;
                 }
                 Err(e) => {
@@ -1686,7 +1752,7 @@ fn deliver_initial_prompt_turn1(
                     result.stage = Some(SpawnStage::InitialPromptFailed);
                     result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
                     result.initial_prompt_error = Some(err);
-                    persist_spawn_result(result, None);
+                    persist_spawn_result(result, "completed", None);
                     return;
                 }
             };
@@ -1732,7 +1798,7 @@ fn deliver_initial_prompt_turn1(
             result.initial_turn = Some(1);
             result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
             result.initial_prompt_error = Some(err);
-            persist_spawn_result(result, Some(&ask_id));
+            persist_spawn_result(result, "unknown", Some(&ask_id));
             return;
         }
 
@@ -1776,23 +1842,32 @@ fn deliver_initial_prompt_turn1(
                             });
                         }
                     }
-                    let _ = store.record_ask_delivery_outcome(
-                        &ask_id,
-                        &ask_op_id,
-                        DeliveryState::Failed,
-                        ExecutionState::Unknown,
-                        Some(err.code.as_str()),
-                        r#"{"receipt":false}"#,
-                        "failed",
-                        Some(&err.to_persisted_json().to_string()),
-                        now_utc_ms(),
-                    );
+                    let record_err = store
+                        .record_ask_delivery_outcome(
+                            &ask_id,
+                            &ask_op_id,
+                            DeliveryState::Failed,
+                            ExecutionState::Unknown,
+                            Some(err.code.as_str()),
+                            r#"{"receipt":false}"#,
+                            "failed",
+                            Some(&err.to_persisted_json().to_string()),
+                            now_utc_ms(),
+                        )
+                        .err();
+                    drop(store);
+                    if let Some(se) = record_err {
+                        result.warnings.push(format!(
+                            "Failed to persist initial prompt envelope failure for ask {ask_id}: {}.",
+                            se.message
+                        ));
+                    }
                 }
                 result.stage = Some(SpawnStage::InitialPromptFailed);
                 result.initial_ask_id = Some(ask_id.clone());
                 result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
                 result.initial_prompt_error = Some(err);
-                persist_spawn_result(result, Some(&ask_id));
+                persist_spawn_result(result, "completed", Some(&ask_id));
                 return;
             }
         };
@@ -1863,7 +1938,7 @@ fn deliver_initial_prompt_turn1(
                             ));
                     } else {
                         err = err.with_retry_safe(false).with_next_step(format!(
-                                "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait` or `patmat result --child {child_name} --wait`."
+                                "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name} --wait 60`."
                             ));
                     }
                     Some(err.normalized())
@@ -1894,7 +1969,7 @@ fn deliver_initial_prompt_turn1(
                         ));
                 } else {
                     err = err.with_retry_safe(false).with_next_step(format!(
-                            "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait` or `patmat result --child {child_name} --wait`."
+                            "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name} --wait 60`."
                         ));
                 }
                 let err = err.normalized();
@@ -1977,7 +2052,7 @@ fn deliver_initial_prompt_turn1(
         // Transaction C: persist ask delivery & update `first_prompt_prefix` (if claimed).
         // Definite `DeliveryState::Failed` releases the open unanswered `managed_turns` row so
         // explicit resend via `patmat ask <child>` is never blocked and starts at turn 1!
-        {
+        let record_delivery_res = {
             let mut store = state.store();
             if claimed_prefix {
                 let (as_state, as_err) = match deliv_state {
@@ -2023,7 +2098,7 @@ fn deliver_initial_prompt_turn1(
                     });
                 }
             }
-            let _ = store.record_ask_delivery_outcome(
+            store.record_ask_delivery_outcome(
                 &ask_id,
                 &ask_op_id,
                 deliv_state,
@@ -2033,52 +2108,112 @@ fn deliver_initial_prompt_turn1(
                 ask_op_state,
                 ask_outcome_json.as_deref(),
                 now_utc_ms(),
-            );
-        }
+            )
+        };
 
         result.initial_ask_id = Some(ask_id.clone());
-        result.initial_turn = turn_opt;
-        match deliv_state {
-            DeliveryState::Delivered => {
-                result.stage = Some(SpawnStage::InitialPromptDelivered);
-                result.initial_delivery = Some(DeliveryCertainty::Delivered.as_str().to_string());
-                result.initial_ask = Some(ask_record);
-                result.initial_prompt_error = None;
-                result.message = append_capacity_and_worktree_notes(
-                    &format!(
-                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}) and delivered turn 1 ({ask_id}). Wait or inspect with `patmat result {ask_id} --wait` or `patmat result --child {child_name}`."
-                    ),
-                    capacity_summary,
-                    worktree_warning,
-                );
+        let final_op_state = if let Err(store_err) = record_delivery_res {
+            // X3: NEVER silently ignore `record_ask_delivery_outcome` errors or falsely claim
+            // `InitialPromptDelivered`. Preserve `ask_id`, `operation_id`, and child address,
+            // distinguish host delivery certainty from local SQLite persistence failure, never
+            // auto-resend, and strictly set `retry_safe = false`.
+            let err_msg = match deliv_state {
+                DeliveryState::Delivered => format!(
+                    "Host acknowledged initial prompt delivery for sub-agent {child_name} ({child_pane}, ask {ask_id}, turn 1), but persisting the delivery outcome failed: {}. Do NOT resend automatically.",
+                    store_err.message
+                ),
+                DeliveryState::Failed => format!(
+                    "Host rejected initial prompt delivery for sub-agent {child_name} ({child_pane}, ask {ask_id}), and persisting the failure outcome also failed: {}. Do NOT resend automatically before checking local state.",
+                    store_err.message
+                ),
+                _ => format!(
+                    "Initial prompt delivery for sub-agent {child_name} ({child_pane}, ask {ask_id}, turn 1) had unknown host outcome, and persisting that outcome failed: {}. Do NOT resend automatically.",
+                    store_err.message
+                ),
+            };
+            let persist_err = PatmatError::new(ErrorCode::StoreFailure, err_msg)
+                .with_stage("store")
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_request_id(&ask_id)
+                .with_operation_id(spawn_operation_id)
+                .with_delivery(deliv_state)
+                .with_retry_safe(false)
+                .with_next_step(format!(
+                    "Do NOT resend automatically. Sub-agent {child_name} ({child_pane}, {child_id}) and ask {ask_id} are preserved; inspect existing results with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name} --wait 60`."
+                ))
+                .normalized();
+            result.stage = Some(SpawnStage::InitialPromptUnknown);
+            result.initial_turn = Some(1);
+            result.initial_delivery = Some(deliv_state.as_str().to_string());
+            result.initial_ask = None;
+            result.initial_prompt_error = Some(persist_err);
+            let summary_detail = match deliv_state {
+                DeliveryState::Delivered => format!(
+                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}); host acknowledged turn 1 delivery ({ask_id}), but local persistence failed ({}). Do NOT resend automatically; inspect with `patmat result {ask_id} --wait 60`.",
+                    store_err.message
+                ),
+                DeliveryState::Failed => format!(
+                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}); host rejected turn 1 delivery ({ask_id}), and local persistence failed ({}). Do NOT resend automatically before inspecting local state.",
+                    store_err.message
+                ),
+                _ => format!(
+                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}); turn 1 delivery ({ask_id}) outcome is unknown and local persistence failed ({}). Do NOT resend automatically; inspect with `patmat result {ask_id} --wait 60`.",
+                    store_err.message
+                ),
+            };
+            result.message = append_capacity_and_worktree_notes(
+                &summary_detail,
+                capacity_summary,
+                worktree_warning,
+            );
+            "unknown"
+        } else {
+            result.initial_turn = turn_opt;
+            match deliv_state {
+                DeliveryState::Delivered => {
+                    result.stage = Some(SpawnStage::InitialPromptDelivered);
+                    result.initial_delivery =
+                        Some(DeliveryCertainty::Delivered.as_str().to_string());
+                    result.initial_ask = Some(ask_record);
+                    result.initial_prompt_error = None;
+                    result.message = append_capacity_and_worktree_notes(
+                        &format!(
+                            "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}) and delivered turn 1 ({ask_id}). Wait or inspect with `patmat result {ask_id} --wait 60` or `patmat result --child {child_name}`."
+                        ),
+                        capacity_summary,
+                        worktree_warning,
+                    );
+                }
+                DeliveryState::Failed => {
+                    result.stage = Some(SpawnStage::InitialPromptFailed);
+                    result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+                    result.initial_ask = Some(ask_record);
+                    result.initial_prompt_error = stage_err;
+                    result.message = append_capacity_and_worktree_notes(
+                        &format!(
+                            "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery failed ({ask_id}); sub-agent address is preserved."
+                        ),
+                        capacity_summary,
+                        worktree_warning,
+                    );
+                }
+                _ => {
+                    result.stage = Some(SpawnStage::InitialPromptUnknown);
+                    result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
+                    result.initial_ask = Some(ask_record);
+                    result.initial_prompt_error = stage_err;
+                    result.message = append_capacity_and_worktree_notes(
+                        &format!(
+                            "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery ({ask_id}, turn 1) could not be confirmed; no automatic retry was performed."
+                        ),
+                        capacity_summary,
+                        worktree_warning,
+                    );
+                }
             }
-            DeliveryState::Failed => {
-                result.stage = Some(SpawnStage::InitialPromptFailed);
-                result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
-                result.initial_ask = Some(ask_record);
-                result.initial_prompt_error = stage_err;
-                result.message = append_capacity_and_worktree_notes(
-                    &format!(
-                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery failed ({ask_id}); sub-agent address is preserved."
-                    ),
-                    capacity_summary,
-                    worktree_warning,
-                );
-            }
-            _ => {
-                result.stage = Some(SpawnStage::InitialPromptUnknown);
-                result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
-                result.initial_ask = Some(ask_record);
-                result.initial_prompt_error = stage_err;
-                result.message = append_capacity_and_worktree_notes(
-                    &format!(
-                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery ({ask_id}, turn 1) could not be confirmed; no automatic retry was performed."
-                    ),
-                    capacity_summary,
-                    worktree_warning,
-                );
-            }
-        }
+            "completed"
+        };
 
         // MF-2: Immediately project Turn 1 compact progress under our already-held `_child_guard`
         // (ZERO `store()` lock held across host I/O, released strictly BEFORE Stage 3b session lock).
@@ -2108,7 +2243,7 @@ fn deliver_initial_prompt_turn1(
             );
         }
 
-        (ask_id, deliv_state)
+        (ask_id, deliv_state, final_op_state)
     }; // <-- `_child_guard` dropped strictly BEFORE any `session_reconcile_lock` acquisition!
 
     // Q14 Stage 3b: if Turn 1 was sent to a clean pre-turn-1 `herdr` `codex` child, await its
@@ -2147,7 +2282,7 @@ fn deliver_initial_prompt_turn1(
         }
     }
 
-    persist_spawn_result(result, Some(&linked_ask_id));
+    persist_spawn_result(result, final_op_state, Some(&linked_ask_id));
     state.waiters.notify_ask(&linked_ask_id);
 }
 

@@ -89,12 +89,12 @@ impl ScreenAssessment {
     }
 
     /// True ONLY when a plain-text host (`hc`, `supports_screen_ansi = false`) recognized a clean,
-    /// single-line known CLI placeholder with no blocking dialog, no active work, and no multiline
-    /// draft (`input_state == Unknown && has_placeholder`).
+    /// single-line fixture-proven exact CLI placeholder with no blocking dialog, no active work,
+    /// and no multiline draft (`input_state == Unknown && has_placeholder`).
     ///
-    /// Callers MUST restrict this strictly to freshly spawned isolated `hc` terminals
-    /// (`reported == true`, `idle`/`done`, `turn == Some(0)`) confirmed across brief-idle; `peek`,
-    /// `turn > 0`, `NonEmpty`, dialogs, and unrecognized screens MUST remain fail-closed.
+    /// Observational/diagnostic ONLY: under frozen SPEC:76, `InputState::Unknown` MUST NEVER
+    /// authorize automatic `post_start_once` or initial prompt submission (`safe_to_submit()`
+    /// stays strictly `false`).
     pub fn is_clean_plain_placeholder(&self) -> bool {
         self.recognizable
             && self.prompt_kind == ScreenPromptKind::None
@@ -508,12 +508,11 @@ pub fn assess_screen_for_host(raw_ansi: &str, supports_screen_ansi: bool) -> Scr
     }
 }
 
-/// Shared directory/workspace trust phrases (always human-handled; reused by `answer.rs` defense
-/// in depth and `projection.rs` modal line highlighting so real CLI trust phrasing never drifts).
-pub(crate) const DIRECTORY_TRUST_PHRASES: &[&str] = &[
+/// Strong directory/workspace trust phrases (always human-handled in active prompts; reused by
+/// `answer.rs` defense-in-depth and `projection.rs` modal line highlighting).
+pub(crate) const DIRECTORY_TRUST_STRONG_PHRASES: &[&str] = &[
     "do you trust the files in this folder",
     "do you trust this folder",
-    "folder access",
     "trust this folder",
     "trust this directory",
     "trust the files in this",
@@ -528,6 +527,246 @@ pub(crate) const DIRECTORY_TRUST_PHRASES: &[&str] = &[
     "信任该目录",
     "信任此文件夹",
 ];
+
+/// Weak directory-trust modal titles that can also appear in ordinary chat prose (e.g.
+/// "The folder access bug has been fixed."). In `screen.rs`, weak titles ONLY trigger
+/// `DirectoryTrust` when presented as a standalone title accompanied by active modal cues
+/// (numbered choices, menu cursor, modal navigation hints, or path + trust/action wording).
+/// `answer.rs` defense-in-depth still rejects both strong and weak phrases inside active modals.
+pub(crate) const DIRECTORY_TRUST_WEAK_PHRASES: &[&str] = &["folder access"];
+
+/// True when `trimmed` is a standalone weak directory-trust modal title (e.g. `"Folder access"`,
+/// `"│ Folder access │"`, `"Folder access:"`), NOT embedded inside ordinary conversation prose.
+pub(crate) fn is_directory_trust_weak_title(trimmed: &str) -> bool {
+    let stripped = trimmed
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '│' | '┃' | '║' | '•' | '·' | '⚠' | ':' | '—' | '-')
+        })
+        .to_ascii_lowercase();
+    DIRECTORY_TRUST_WEAK_PHRASES
+        .iter()
+        .any(|&title| stripped == title)
+}
+
+fn is_standalone_directory_path_line(trimmed: &str) -> bool {
+    let inner = trimmed.trim_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '┃' | '║'));
+    if inner.len() < 2
+        || inner.ends_with('.')
+        || inner.ends_with('?')
+        || inner.ends_with('!')
+        || inner.contains(", ")
+        || inner.contains("; ")
+    {
+        return false;
+    }
+    inner.starts_with('/')
+        || inner.starts_with("~/")
+        || inner.starts_with("./")
+        || inner.starts_with("../")
+        || (inner.len() >= 3
+            && inner.as_bytes()[0].is_ascii_alphabetic()
+            && inner.as_bytes()[1] == b':'
+            && matches!(inner.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn has_modal_nav_hint(combined: &str) -> bool {
+    contains_any(
+        combined,
+        &[
+            "enter to select",
+            "enter to confirm",
+            "enter continue",
+            "use arrow keys",
+            "↑/↓",
+            "up/down to navigate",
+            "esc to cancel",
+            "esc back",
+        ],
+    )
+}
+
+fn has_inline_yn_prompt(combined: &str) -> bool {
+    contains_any(combined, &["[y/n]", "(y/n)", "[y/n/a]", "(y/n/a)"])
+}
+
+/// If `window` ends with a clearly framed bottom coding-agent input box (either boxed `╭─`/`╰─`
+/// or top-ruled `────` + prompt) accompanied by either a recognized coding-agent status bar line
+/// (not merely `[hc] incomplete:`) or a dimmed placeholder, AND neither the box nor lines below
+/// it contain numbered choices, modal navigation hints, or `[y/n]`, return the starting line index
+/// of that input box so historical chat lines strictly above it quoting a trust dialog are not
+/// mistaken for an active `DirectoryTrust` modal.
+fn framed_idle_chat_input_top_idx(window: &[ParsedLine]) -> Option<usize> {
+    if window.is_empty() {
+        return None;
+    }
+    // Try boxed input (`╭─` ... `╰─`).
+    let mut bottom_box = None;
+    let mut has_agent_status = false;
+    let search_floor = window.len().saturating_sub(8);
+    for idx in (search_floor..window.len()).rev() {
+        let trimmed = &window[idx].plain_trimmed;
+        if is_box_bottom(trimmed) {
+            bottom_box = Some(idx);
+            break;
+        }
+        if !is_status_bar_line(trimmed) {
+            break;
+        }
+        if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("[hc] incomplete:") {
+            has_agent_status = true;
+        }
+    }
+    if let Some(bottom) = bottom_box {
+        let top_floor = bottom.saturating_sub(14);
+        let mut top_box = None;
+        for idx in (top_floor..bottom).rev() {
+            let trimmed = &window[idx].plain_trimmed;
+            if is_box_top(trimmed) {
+                top_box = Some(idx);
+                break;
+            }
+            if !is_box_side(trimmed) {
+                break;
+            }
+        }
+        if let Some(top) = top_box {
+            let mut found_non_choice_prompt = false;
+            let mut has_dim_placeholder = false;
+            for line in &window[(top + 1)..bottom] {
+                let interior = strip_box_borders(&line.chars);
+                if let Some(after) = strip_leading_prompt(interior) {
+                    let plain_interior: String = interior.iter().map(|c| c.ch).collect();
+                    if is_numbered_choice_line(plain_interior.trim()) {
+                        return None;
+                    }
+                    found_non_choice_prompt = true;
+                    let (_, d, _) = inspect_styled_content(after);
+                    if d {
+                        has_dim_placeholder = true;
+                    }
+                }
+            }
+            if found_non_choice_prompt && (has_agent_status || has_dim_placeholder) {
+                return Some(top);
+            }
+        }
+    }
+
+    // Try top-ruled input (`────` above prompt line + optional bottom rule + coding-agent status).
+    let mut cursor = window.len();
+    let mut skipped_status = 0usize;
+    let mut ruled_agent_status = false;
+    while cursor > 0 && skipped_status < 8 {
+        let trimmed = &window[cursor - 1].plain_trimmed;
+        if trimmed.is_empty() || is_status_bar_line(trimmed) {
+            if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("[hc] incomplete:")
+            {
+                ruled_agent_status = true;
+            }
+            cursor -= 1;
+            skipped_status += 1;
+        } else {
+            break;
+        }
+    }
+    if cursor == 0 {
+        return None;
+    }
+    if is_horizontal_rule(&window[cursor - 1].plain_trimmed) {
+        cursor -= 1;
+    }
+    if cursor == 0 {
+        return None;
+    }
+    let area_end = cursor;
+    let scan_floor = area_end.saturating_sub(10);
+    for idx in (scan_floor..area_end).rev() {
+        let trimmed = &window[idx].plain_trimmed;
+        if is_horizontal_rule(trimmed) {
+            return None;
+        }
+        if let Some(after) = strip_leading_prompt(&window[idx].chars) {
+            if is_numbered_choice_line(trimmed) {
+                return None;
+            }
+            if idx > 0 && is_horizontal_rule(&window[idx - 1].plain_trimmed) {
+                let (_, d, _) = inspect_styled_content(after);
+                if ruled_agent_status || d {
+                    return Some(idx - 1);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn detect_directory_trust(window: &[ParsedLine], relevant: &[&str], combined: &str) -> bool {
+    let numbered_choices = relevant
+        .iter()
+        .filter(|line| is_numbered_choice_line(line))
+        .count();
+    let has_choices_or_cursor = numbered_choices >= 2 || has_menu_cursor_line(relevant);
+    let has_nav = has_modal_nav_hint(combined);
+    let has_yn = has_inline_yn_prompt(combined);
+
+    if contains_any(combined, DIRECTORY_TRUST_STRONG_PHRASES) {
+        // If there are NO dialog choices, NO menu cursor, NO modal nav hints, and NO `[y/n]`
+        // anywhere in the bottom region, AND the screen clearly terminates in a framed idle
+        // coding-agent input box whose interior/footer contains ZERO trust phrases, treat a
+        // historical trust phrase strictly above the input box divider as ordinary chat context.
+        if !has_choices_or_cursor && !has_nav && !has_yn {
+            if let Some(input_top) = framed_idle_chat_input_top_idx(window) {
+                let in_or_below_input = window[input_top..]
+                    .iter()
+                    .filter(|l| !l.is_blank())
+                    .flat_map(|l| l.plain_trimmed.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if !contains_any(&in_or_below_input, DIRECTORY_TRUST_STRONG_PHRASES)
+                    && !window[input_top..]
+                        .iter()
+                        .any(|l| is_directory_trust_weak_title(&l.plain_trimmed))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Weak directory-trust modal titles (e.g. `"Folder access"`) require a standalone heading
+    // line plus active modal cues (options/cursor, modal nav hints, or standalone path + trust/
+    // permission/continue wording) so ordinary prose like "The folder access bug has been fixed."
+    // never false-positives.
+    let has_weak_title = relevant
+        .iter()
+        .any(|line| is_directory_trust_weak_title(line));
+    if !has_weak_title {
+        return false;
+    }
+    if has_choices_or_cursor || has_nav || has_yn {
+        return true;
+    }
+    let has_path = relevant
+        .iter()
+        .any(|line| is_standalone_directory_path_line(line));
+    has_path
+        && (numbered_choices >= 1
+            || contains_any(
+                combined,
+                &[
+                    "trust",
+                    "permission",
+                    "continue",
+                    "proceed",
+                    "back",
+                    "cancel",
+                    "exit",
+                ],
+            ))
+}
 
 fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
     // Inspect the bottom-most 20 non-blank lines (where active prompts/modals render).
@@ -576,7 +815,7 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
     }
 
     // 2. Directory / workspace trust prompts (always human-handled).
-    if contains_any(&combined, DIRECTORY_TRUST_PHRASES) {
+    if detect_directory_trust(window, &relevant, &combined) {
         return ScreenPromptKind::DirectoryTrust;
     }
 
@@ -745,34 +984,85 @@ fn is_braille_char(ch: char) -> bool {
     ('\u{2800}'..='\u{28FF}').contains(&ch)
 }
 
-fn normalize_placeholder_candidate(raw: &str) -> String {
-    let replaced: String = raw
-        .chars()
-        .map(|ch| if is_braille_char(ch) { ' ' } else { ch })
-        .collect();
-    replaced
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+/// True ONLY for a single-dot Braille snowfall particle (`⠁⠂⠄⠈⠐⠠⡀⢀`) observed in Codex
+/// 0.177.3 startup overlay animation. Excludes blank Braille (`⠀`) and multi-dot Braille letters
+/// (e.g. `⠓⠑⠇⠇⠕`) so real Braille user input is never mistaken for startup animation.
+fn is_braille_snowfall_dot(ch: char) -> bool {
+    is_braille_char(ch) && ((ch as u32) - 0x2800).count_ones() == 1
 }
 
-/// Known single-line placeholder strings rendered dimmed inside coding-agent input boxes.
-/// Used ONLY when `supports_screen_ansi == false` (`hc`) so plain-text placeholders degrade to
-/// `InputState::Unknown` (fail-closed) rather than falsely reporting `Empty` or `NonEmpty`.
-/// Tolerates Codex startup Braille snowfall overlay characters (`U+2800..U+28FF`) occupying blank
-/// cells around or between placeholder words without ever matching arbitrary user drafts.
-fn is_known_plain_text_placeholder(trimmed: &str) -> bool {
-    let lc = normalize_placeholder_candidate(trimmed);
-    if lc.is_empty() {
+/// True ONLY when `chars[idx]` is an isolated single-dot Braille snowfall particle (neither
+/// preceded nor followed by another Braille character), preventing consecutive Braille sequences
+/// like `⠁⠂` or `⠓⠑⠇⠇⠕` from being stripped as snowfall noise.
+fn is_isolated_snowfall_dot_at(chars: &[StyledChar], idx: usize) -> bool {
+    if !is_braille_snowfall_dot(chars[idx].ch) {
         return false;
     }
+    let prev_is_braille = idx > 0 && is_braille_char(chars[idx - 1].ch);
+    let next_is_braille = idx + 1 < chars.len() && is_braille_char(chars[idx + 1].ch);
+    !prev_is_braille && !next_is_braille
+}
+
+fn is_isolated_snowfall_char_at(chars: &[char], idx: usize) -> bool {
+    if !is_braille_snowfall_dot(chars[idx]) {
+        return false;
+    }
+    let prev_is_braille = idx > 0 && is_braille_char(chars[idx - 1]);
+    let next_is_braille = idx + 1 < chars.len() && is_braille_char(chars[idx + 1]);
+    !prev_is_braille && !next_is_braille
+}
+
+/// Normalize a single-line plain-text placeholder candidate strictly by stripping ONLY leading
+/// and trailing whitespace and isolated single-dot Braille snowfall particles (`⠁⠂⠄⠈⠐⠠⡀⢀`).
+///
+/// Rejects multiline strings, any Braille character inside the core text, multi-dot Braille,
+/// or consecutive Braille sequences so real user drafts can NEVER collapse into a placeholder.
+fn normalize_placeholder_candidate(raw: &str) -> Option<String> {
+    if raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut start = 0usize;
+    while start < chars.len()
+        && (chars[start].is_whitespace() || is_isolated_snowfall_char_at(&chars, start))
+    {
+        start += 1;
+    }
+    let mut end = chars.len();
+    while end > start
+        && (chars[end - 1].is_whitespace() || is_isolated_snowfall_char_at(&chars, end - 1))
+    {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+    let core = &chars[start..end];
+    if core.iter().any(|&c| is_braille_char(c)) {
+        return None;
+    }
+    let s: String = core.iter().collect();
+    Some(s.to_ascii_lowercase())
+}
+
+/// Known exact complete single-line placeholder strings rendered dimmed inside coding-agent input
+/// boxes. Used ONLY when `supports_screen_ansi == false` (`hc`) so plain-text placeholders degrade
+/// to `InputState::Unknown` (fail-closed) rather than falsely reporting `Empty` or `NonEmpty`.
+///
+/// Broad prefixes (`starts_with("ask ... ")`, `starts_with("try \"")`) are strictly forbidden so
+/// user drafts like `"Ask Codex to review my pending changes"` stay `InputState::NonEmpty`.
+fn is_known_plain_text_placeholder(trimmed: &str) -> bool {
+    let Some(lc) = normalize_placeholder_candidate(trimmed) else {
+        return false;
+    };
     matches!(
         lc.as_str(),
         "ask codex to do anything"
             | "ask anything"
             | "ask anything..."
             | "ask anything…"
+            | "ask kimi anything..."
+            | "ask kimi anything…"
             | "type your message..."
             | "type your message…"
             | "type a message..."
@@ -784,12 +1074,7 @@ fn is_known_plain_text_placeholder(trimmed: &str) -> bool {
             | "message kimi..."
             | "message kimi…"
             | "what would you like to do?"
-    ) || lc.starts_with("try \"")
-        || lc.starts_with("ask codex ")
-        || lc.starts_with("ask claude ")
-        || lc.starts_with("ask grok ")
-        || lc.starts_with("ask gemini ")
-        || lc.starts_with("ask kimi ")
+    )
 }
 
 struct InputBoxResult {
@@ -903,7 +1188,9 @@ fn strip_leading_prompt(chars: &[StyledChar]) -> Option<&[StyledChar]> {
     let after = i + 1;
     if after == chars.len()
         || chars[after].ch.is_whitespace()
-        || (matches!(chars[i].ch, '›' | '❯' | '»') && is_braille_char(chars[after].ch))
+        || (matches!(chars[i].ch, '›' | '❯' | '»')
+            && is_braille_snowfall_dot(chars[after].ch)
+            && (after + 1 == chars.len() || !is_braille_char(chars[after + 1].ch)))
     {
         Some(&chars[after..])
     } else {
@@ -912,18 +1199,18 @@ fn strip_leading_prompt(chars: &[StyledChar]) -> Option<&[StyledChar]> {
 }
 
 /// Inspect styled characters inside an input line (after prompt glyph).
-/// Returns `(has_non_dim_text, has_dim_text, has_non_dim_braille)`.
+/// Returns `(has_non_dim_text, has_dim_text, has_isolated_non_dim_snowfall)`.
 fn inspect_styled_content(chars: &[StyledChar]) -> (bool, bool, bool) {
     let mut has_user = false;
     let mut has_dim = false;
     let mut has_braille = false;
-    for sc in chars {
+    for (idx, sc) in chars.iter().enumerate() {
         if sc.ch.is_whitespace()
             || matches!(sc.ch, '█' | '▉' | '▊' | '▋' | '▌' | '▍' | '▎' | '▏' | '▕')
         {
             continue;
         }
-        if is_braille_char(sc.ch) {
+        if is_isolated_snowfall_dot_at(chars, idx) {
             if !sc.dimmed {
                 has_braille = true;
             }
@@ -1463,5 +1750,135 @@ mod tests {
         assert!(a_ml.multiline_draft);
         assert!(!a_ml.safe_to_submit());
         assert!(!a_ml.is_clean_plain_placeholder());
+    }
+
+    #[test]
+    fn spec_w4_broad_prefixes_and_tightened_braille_never_masquerade_as_placeholder() {
+        // Every previously-broad prefix followed by a real user draft MUST stay NonEmpty
+        // with `has_placeholder == false` and `safe_to_submit() == false`!
+        let real_drafts = [
+            "Ask Codex to review my pending changes",
+            "Ask Claude to fix the login timeout",
+            "Ask Grok to explain this diff",
+            "Ask Gemini to summarize the PR",
+            "Ask Kimi to check unit tests",
+            "Try \"cargo test --locked\"",
+            "Try \"fix lint errors\" and commit",
+            // Braille inserted inside or appended as multi-dot / consecutive Braille MUST stay NonEmpty!
+            "Ask⠁Codex to do anything",
+            "Ask Codex to do anything ⠓⠑⠇⠇⠕",
+            "Ask Codex to do anything ⠁⠂",
+            "Ask Codex to do anything\u{2800}",
+        ];
+        for draft in real_drafts {
+            let screen = format!(
+                "────────────────────────────────────────\n› {draft}\n────────────────────────────────────────\n  ? for shortcuts\n"
+            );
+            let a = assess_screen_for_host(&screen, false);
+            assert_eq!(
+                a.input_state,
+                InputState::NonEmpty,
+                "draft must stay NonEmpty on plain-text host: {draft:?}"
+            );
+            assert!(
+                !a.has_placeholder,
+                "real user draft must not set has_placeholder: {draft:?}"
+            );
+            assert!(!a.safe_to_submit(), "draft={draft:?}");
+            assert!(!a.is_clean_plain_placeholder(), "draft={draft:?}");
+        }
+
+        // Non-dim multi-dot or consecutive Braille next to a dimmed placeholder on ANSI host (`herdr`)
+        // MUST be treated as real user text (`NonEmpty`), NOT snowfall animation!
+        for braille_user in [
+            "› \x1b[2mAsk Codex to do anything\x1b[0m ⠓⠑⠇⠇⠕\n  ? for shortcuts\n",
+            "› \x1b[2mAsk Codex to do anything\x1b[0m ⠁⠂\n  ? for shortcuts\n",
+            "› \x1b[2mAsk Codex to do anything\x1b[0m\n  ⠓⠑⠇⠇⠕\n  ? for shortcuts\n",
+        ] {
+            let a = assess_screen_for_host(braille_user, true);
+            assert_eq!(
+                a.input_state,
+                InputState::NonEmpty,
+                "real Braille next to dim placeholder must stay NonEmpty: {braille_user:?}"
+            );
+            assert!(!a.safe_to_submit(), "screen={braille_user:?}");
+        }
+    }
+
+    #[test]
+    fn spec_w4_directory_trust_splits_strong_and_weak_signals_without_chat_false_positives() {
+        // 1. Ordinary idle chat mentioning "folder access" MUST NOT false-positive as DirectoryTrust!
+        let bare_chat = "The folder access bug has been fixed.\n\n› \n";
+        let a_bare = assess_screen(bare_chat);
+        assert_eq!(a_bare.prompt_kind, ScreenPromptKind::None);
+        assert_eq!(a_bare.input_state, InputState::Empty);
+        assert!(a_bare.safe_to_submit());
+
+        let framed_chat_weak = concat!(
+            "We audited folder access permissions for /workspace/repo and fixed the regression.\n",
+            "────────────────────────────────────────\n",
+            "› \x1b[2mAsk Codex to do anything\x1b[0m\n",
+            "────────────────────────────────────────\n",
+            "  GPT-6.3-Astra · Context 4% used\n",
+            "  ← for agents · ? for shortcuts\n"
+        );
+        let a_fw = assess_screen(framed_chat_weak);
+        assert_eq!(a_fw.prompt_kind, ScreenPromptKind::None);
+        assert_eq!(a_fw.input_state, InputState::Empty);
+        assert!(a_fw.safe_to_submit());
+
+        // 2. Chat quoting historical trust dialog strictly above a framed coding-agent input box
+        //    with ZERO modal choices or nav hints MUST NOT false-positive as DirectoryTrust!
+        let historical_trust_chat = concat!(
+            "Earlier Codex showed \"Do you trust the files in this folder?\" and we added a fixture.\n",
+            "All regression tests are now green.\n",
+            "────────────────────────────────────────\n",
+            "› \x1b[2mAsk Codex to do anything\x1b[0m\n",
+            "────────────────────────────────────────\n",
+            "  GPT-6.3-Astra · Context 8% used\n",
+            "  ← for agents · ? for shortcuts\n"
+        );
+        let a_hist = assess_screen(historical_trust_chat);
+        assert_eq!(a_hist.prompt_kind, ScreenPromptKind::None);
+        assert_eq!(a_hist.input_state, InputState::Empty);
+        assert!(a_hist.safe_to_submit());
+
+        // 3. Standalone weak title WITHOUT modal options, nav hints, or trust/action cues in idle chat
+        //    MUST NOT false-positive as DirectoryTrust!
+        let prose_heading = concat!(
+            "Folder access\n",
+            "We documented the new read-only rules.\n",
+            "────────────────────────────────────────\n",
+            "› \n",
+            "────────────────────────────────────────\n",
+            "  ? for shortcuts\n"
+        );
+        let a_ph = assess_screen(prose_heading);
+        assert_eq!(a_ph.prompt_kind, ScreenPromptKind::None);
+        assert_eq!(a_ph.input_state, InputState::Empty);
+
+        // 4. Truncated real modal retaining ONLY standalone title + options OR title + path + nav
+        //    MUST STILL classify as DirectoryTrust (NEVER weaken LIVE-1 P0 protection)!
+        for real_modal in [
+            "  Folder access\n› 1. Continue\n  2. Back\n",
+            "  Folder access\n  /workspace/repo\n› 1. Continue\n  2. Back\n",
+            "  Folder access\n  /workspace/repo\n  enter continue · esc back · ⌃c quit\n",
+            "Do you trust the files in this folder?\n/workspace/untrusted-git\n",
+            "Do you trust the files in this folder? [y/n]\n────────────────────────────────────────\n› \n────────────────────────────────────────\n",
+        ] {
+            let a = assess_screen(real_modal);
+            assert_eq!(
+                a.prompt_kind,
+                ScreenPromptKind::DirectoryTrust,
+                "real trust modal MUST remain DirectoryTrust: {real_modal:?}"
+            );
+            assert!(!a.safe_to_submit(), "modal={real_modal:?}");
+        }
+
+        // 5. Incomplete / ambiguous partial screen without input box STILL fails closed (never Empty).
+        let partial_ambiguous = "  Folder access\n  /workspace/repo\n";
+        let a_part = assess_screen(partial_ambiguous);
+        assert_eq!(a_part.input_state, InputState::Unknown);
+        assert!(!a_part.safe_to_submit());
     }
 }
