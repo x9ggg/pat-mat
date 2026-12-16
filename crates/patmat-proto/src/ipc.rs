@@ -3,7 +3,7 @@
 
 use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
-use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
+use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
 use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
@@ -43,6 +43,8 @@ pub enum Method {
     Tell,
     GetResult,
     Spawn,
+    Steer,
+    Stop,
     Dismiss,
     Presets,
     Doctor,
@@ -69,6 +71,8 @@ impl Method {
         Method::Tell,
         Method::GetResult,
         Method::Spawn,
+        Method::Steer,
+        Method::Stop,
         Method::Dismiss,
         Method::Presets,
         Method::Doctor,
@@ -95,6 +99,8 @@ impl Method {
             Method::Tell => "tell",
             Method::GetResult => "get_result",
             Method::Spawn => "spawn",
+            Method::Steer => "steer",
+            Method::Stop => "stop",
             Method::Dismiss => "dismiss",
             Method::Presets => "presets",
             Method::Doctor => "doctor",
@@ -282,6 +288,12 @@ pub mod capability {
     /// tracking, `result --child [--turn N]`, and `--wait` late-reply observation on
     /// `delivery_unknown` (`#27`).
     pub const MANAGED_TURNS_V1: &str = "managed.turns.v1";
+    /// Daemon supports parent -> sub-agent `steer` follow-up instructions on open managed turns
+    /// (`active` / `awaiting_reply`, four-state `injected` / `queued` / `unsupported` / `unknown`, `#29`).
+    pub const STEER_V1: &str = "managed.steer.v1";
+    /// Daemon supports parent -> sub-agent `stop` interruption, `stopping` mutual exclusion, and
+    /// explicit `--turn N --abandon` termination on managed turns (`#29`; ADR 0006).
+    pub const STOP_V1: &str = "managed.stop.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -298,6 +310,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_READINESS_V1,
     capability::SPAWN_INITIAL_PROMPT,
     capability::MANAGED_TURNS_V1,
+    capability::STEER_V1,
+    capability::STOP_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1208,6 +1222,78 @@ pub struct PresetsResult {
     pub error: Option<PatmatError>,
 }
 
+/// Default confirmation timeout for `stop` in seconds (aligns with `hc interrupt --timeout 5`).
+pub const DEFAULT_STOP_TIMEOUT_SECONDS: u64 = 5;
+/// Maximum confirmation timeout for `stop` in seconds.
+pub const MAX_STOP_TIMEOUT_SECONDS: u64 = 30;
+
+/// Arguments for the `steer` RPC method (Phase 2 Issue #29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerArgs {
+    pub child: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    pub body: String,
+}
+
+/// Result returned by the `steer` RPC method (Phase 2 Issue #29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerResult {
+    pub operation_id: String,
+    pub ask_id: String,
+    pub turn: i64,
+    pub turn_state: ManagedTurnState,
+    pub steer_status: SteerStatus,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub child_address: String,
+    pub pane_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+/// Arguments for the `stop` RPC method (Phase 2 Issue #29; ADR 0006).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopArgs {
+    pub child: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub abandon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Result returned by the `stop` RPC method (Phase 2 Issue #29; ADR 0006).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopResult {
+    pub operation_id: String,
+    pub ask_id: String,
+    pub turn: i64,
+    pub turn_state: ManagedTurnState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    pub stop_status: StopStatus,
+    pub host: HostKind,
+    pub session_id: String,
+    pub parent_instance_id: String,
+    pub child_instance_id: String,
+    pub child_address: String,
+    pub pane_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
 /// Arguments for the `dismiss` RPC method (rulings Q24).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1645,6 +1731,26 @@ mod tests {
         assert!(populated.supports(capability::SPAWN_READINESS_V1));
         assert!(populated.supports(capability::SPAWN_INITIAL_PROMPT));
         assert!(populated.supports(capability::MANAGED_TURNS_V1));
+        assert!(populated.supports(capability::STEER_V1));
+        assert!(populated.supports(capability::STOP_V1));
+
+        // Legacy daemon without `managed.steer.v1` / `managed.stop.v1` must fail closed.
+        let steer_err = legacy
+            .require_capability(capability::STEER_V1, "steer")
+            .unwrap_err();
+        assert_eq!(steer_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(steer_err.exit_code, 12);
+        let stop_err = legacy
+            .require_capability(capability::STOP_V1, "stop")
+            .unwrap_err();
+        assert_eq!(stop_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(stop_err.exit_code, 12);
+
+        // SteerArgs & StopArgs reject unknown fields.
+        assert!(
+            serde_json::from_str::<SteerArgs>(r#"{"child":"rev","body":"hi","extra":1}"#).is_err()
+        );
+        assert!(serde_json::from_str::<StopArgs>(r#"{"child":"rev","extra":1}"#).is_err());
 
         // Legacy daemon without `managed.turns.v1` must fail closed on `result --child`.
         let turns_err = legacy

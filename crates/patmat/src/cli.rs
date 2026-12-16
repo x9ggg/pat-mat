@@ -19,10 +19,11 @@ use patmat_core::roster::{
     render_who_filtered_text, render_who_lines_with_session,
 };
 use patmat_proto::{
-    AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams,
-    PresetsParams, PresetsResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
-    TellArgs, TellResult, WhoArgs, WhoResult, capability,
+    AskArgs, AskResult, CardArgs, CardResult, ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS,
+    DismissArgs, DismissResult, GetResultArgs, GetResultResult, MAX_STOP_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PresetsParams, PresetsResult, ReplyArgs,
+    ReplyResult, RequestRecord, SpawnArgs, SpawnResult, SteerArgs, SteerResult, StopArgs,
+    StopResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -38,6 +39,8 @@ const ASK_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const REPLY_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
+const STEER_IPC_TIMEOUT: Duration = Duration::from_secs(45);
+const STOP_IPC_HEADROOM_SECS: u64 = 15;
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
@@ -118,7 +121,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, steer, stop, dismiss, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -135,6 +138,8 @@ pub fn run(args: &[String]) -> i32 {
         "result" => run_result(&args[1..]),
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
+        "steer" => run_steer(&args[1..]),
+        "stop" => run_stop(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
         "presets" => run_presets(&args[1..]),
         "manage" => crate::manage::run_manage(&args[1..]),
@@ -667,6 +672,51 @@ pub(crate) fn call_spawn(
         })
 }
 
+pub(crate) fn call_steer(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: SteerArgs,
+) -> Result<SteerResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::STEER_V1, "steer")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("steer", &params, STEER_IPC_TIMEOUT)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
+pub(crate) fn call_stop(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: StopArgs,
+) -> Result<StopResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::STOP_V1, "stop")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let timeout_secs = args
+        .timeout_seconds
+        .unwrap_or(DEFAULT_STOP_TIMEOUT_SECONDS)
+        .min(MAX_STOP_TIMEOUT_SECONDS);
+    let ipc_timeout = Duration::from_secs(timeout_secs.saturating_add(STOP_IPC_HEADROOM_SECS));
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("stop", &params, ipc_timeout)
+        .map_err(|e| attach_uncertain_op_id(e, &op_id))
+}
+
 pub(crate) fn call_dismiss(
     client_kind: ClientKind,
     thread_override: Option<String>,
@@ -1185,6 +1235,344 @@ fn run_spawn(args: &[String]) -> i32 {
                 "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat result {ask_id}` later to check."
             );
             130
+        }
+    }
+}
+
+fn parse_positive_turn(flag: &str, raw: &str) -> Result<i64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} must be a positive integer >= 1: {raw}"),
+        )
+        .with_stage("input"));
+    }
+    let val: i64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("{flag} must be a positive integer >= 1: {raw}"),
+        )
+        .with_stage("input")
+    })?;
+    if val <= 0 {
+        return Err(
+            PatmatError::new(ErrorCode::InvalidArgument, format!("{flag} must be >= 1"))
+                .with_stage("input"),
+        );
+    }
+    Ok(val)
+}
+
+fn parse_cli_steer(
+    args: &[String],
+) -> Result<(String, Option<i64>, Option<String>, bool), PatmatError> {
+    let mut child: Option<String> = None;
+    let mut turn: Option<i64> = None;
+    let mut inline_body: Option<String> = None;
+    let mut as_json = false;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            if cur == "--" {
+                after_sep = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--json" {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--turn" {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "steer: duplicate --turn option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
+                }
+                turn = Some(parse_positive_turn("--turn", &args[i + 1])?);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--turn=") {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "steer: duplicate --turn option",
+                    ));
+                }
+                turn = Some(parse_positive_turn("--turn", val)?);
+                i += 1;
+                continue;
+            }
+            if cur.starts_with('-') {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("steer: unknown argument {cur}"),
+                ));
+            }
+        }
+        if child.is_none() {
+            child = Some(cur.to_string());
+        } else if inline_body.is_none() {
+            inline_body = Some(cur.to_string());
+        } else {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("steer: unexpected argument {cur}"),
+            ));
+        }
+        i += 1;
+    }
+    let Some(child) = child.filter(|s| !s.is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat steer <child> [--turn N] [--json] [<text>] (or body on stdin)",
+        ));
+    };
+    Ok((child, turn, inline_body, as_json))
+}
+
+fn run_steer(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (child, turn, inline_body, as_json) = match parse_cli_steer(args) {
+        Ok(v) => v,
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    let body = match inline_body {
+        Some(text) => text,
+        None => match read_cli_stdin_body("steer") {
+            Ok(b) => b,
+            Err(err) => {
+                print_daemon_err(&err, as_json);
+                return err.exit_code;
+            }
+        },
+    };
+    match call_steer(ClientKind::Cli, None, SteerArgs { child, turn, body }) {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn parse_cli_stop(args: &[String]) -> Result<(StopArgs, bool), PatmatError> {
+    let mut child: Option<String> = None;
+    let mut turn: Option<i64> = None;
+    let mut abandon = false;
+    let mut timeout_seconds: Option<u64> = None;
+    let mut as_json = false;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if !after_sep {
+            if cur == "--" {
+                after_sep = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--json" {
+                as_json = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--abandon" {
+                abandon = true;
+                i += 1;
+                continue;
+            }
+            if cur == "--turn" {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --turn option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
+                }
+                turn = Some(parse_positive_turn("--turn", &args[i + 1])?);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--turn=") {
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --turn option",
+                    ));
+                }
+                turn = Some(parse_positive_turn("--turn", val)?);
+                i += 1;
+                continue;
+            }
+            if cur == "--timeout" {
+                if timeout_seconds.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --timeout option",
+                    ));
+                }
+                if i + 1 >= args.len() || args[i + 1].is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "--timeout needs a value",
+                    ));
+                }
+                let secs = parse_stop_timeout_str(&args[i + 1])?;
+                timeout_seconds = Some(secs);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = cur.strip_prefix("--timeout=") {
+                if timeout_seconds.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "stop: duplicate --timeout option",
+                    ));
+                }
+                timeout_seconds = Some(parse_stop_timeout_str(val)?);
+                i += 1;
+                continue;
+            }
+            if cur.starts_with('-') {
+                return Err(PatmatError::new(
+                    ErrorCode::Usage,
+                    format!("stop: unknown argument {cur}"),
+                ));
+            }
+        }
+        if child.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                format!("stop: unexpected argument {cur}"),
+            ));
+        }
+        child = Some(cur.to_string());
+        i += 1;
+    }
+    let Some(child) = child.filter(|s| !s.is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat stop <child> [--turn N] [--abandon] [--timeout SECONDS] [--json]",
+        ));
+    };
+    if abandon && turn.is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            "stop --abandon requires --turn N to prevent abandoning the wrong turn.",
+        )
+        .with_stage("input"));
+    }
+    Ok((
+        StopArgs {
+            child,
+            turn,
+            abandon,
+            timeout_seconds,
+        },
+        as_json,
+    ))
+}
+
+fn parse_stop_timeout_str(raw: &str) -> Result<u64, PatmatError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}: {raw}"),
+        )
+        .with_stage("input"));
+    }
+    let secs: u64 = raw.parse().map_err(|_| {
+        PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout value {raw} is out of range (1..={MAX_STOP_TIMEOUT_SECONDS})"),
+        )
+        .with_stage("input")
+    })?;
+    if secs == 0 || secs > MAX_STOP_TIMEOUT_SECONDS {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!("--timeout must be between 1 and {MAX_STOP_TIMEOUT_SECONDS} (got {secs})"),
+        )
+        .with_stage("input"));
+    }
+    Ok(secs)
+}
+
+fn run_stop(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (spec, as_json) = match parse_cli_stop(args) {
+        Ok(v) => v,
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    match call_stop(ClientKind::Cli, None, spec) {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.message);
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
         }
     }
 }

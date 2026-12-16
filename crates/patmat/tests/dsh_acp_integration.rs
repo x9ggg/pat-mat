@@ -1325,7 +1325,7 @@ fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pas
     assert_eq!(mcp_frames[0]["id"], 1);
     assert_eq!(mcp_frames[1]["id"], 2);
     let tools = mcp_frames[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11, "ordinary MCP must expose 11 tools");
+    assert_eq!(tools.len(), 13, "ordinary MCP must expose 13 tools");
     let spawn_enum = tools
         .iter()
         .find(|t| t["name"] == "spawn")

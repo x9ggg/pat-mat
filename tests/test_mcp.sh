@@ -69,10 +69,10 @@ test_mcp_tools_list_env_gating() {
   assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
 
-  # Inside herdr with HERDR_PANE_ID: 11 tools (Phase 1 9 tools + #21 me + #23 list_presets), who has json/query/scope/peers/mine, doctor has no_start, get_result has id/operation_id/wait_seconds, list_presets has scope/validate
+  # Inside herdr with HERDR_PANE_ID: 13 tools (Phase 1 9 tools + #21 me + #23 list_presets + #29 steer/stop)
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 11 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 13 "$(jq '.result.tools | length' <<<"$out")"
   assert_eq "object" "$(jq -r '.result.tools[] | select(.name=="me") | .inputSchema.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
   assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.query.type' <<<"$out")"
@@ -82,6 +82,9 @@ test_mcp_tools_list_env_gating() {
   assert_eq "integer" "$(jq -r '.result.tools[] | select(.name=="get_result") | .inputSchema.properties.wait_seconds.type' <<<"$out")"
   assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="list_presets") | .inputSchema.properties.scope.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="list_presets") | .inputSchema.properties.validate.type' <<<"$out")"
+  assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="steer") | .inputSchema.properties.child.type' <<<"$out")"
+  assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="steer") | .inputSchema.properties.body.type' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="stop") | .inputSchema.properties.abandon.type' <<<"$out")"
 }
 
 test_mcp_who_json_and_sigpipe_safety() {

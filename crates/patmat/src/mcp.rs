@@ -30,16 +30,16 @@ use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
-    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
-    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, WhoArgs, management_mcp_tools,
-    ordinary_mcp_tools, rpc_code,
+    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_STOP_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS, ManagementAuth, ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs,
+    TellArgs, WhoArgs, management_mcp_tools, ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
     call_ask, call_card, call_dismiss, call_get_result, call_presets, call_reply, call_spawn,
-    call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
-    format_who_output, lookup_durable_ask_record,
+    call_steer, call_stop, call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask,
+    fetch_me, fetch_who, format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -70,6 +70,8 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "get_result",
     "tell",
     "spawn",
+    "steer",
+    "stop",
     "dismiss",
     "doctor",
     "list_presets",
@@ -749,6 +751,8 @@ enum ParsedTool {
         args: SpawnArgs,
         wait_seconds: u64,
     },
+    Steer(SteerArgs),
+    Stop(StopArgs),
     Dismiss(DismissArgs),
     Doctor {
         no_start: bool,
@@ -1650,6 +1654,172 @@ fn parse_tool_arguments(
                 wait_seconds,
             })
         }
+        "steer" => {
+            const ALLOWED: &[&str] = &["child", "body", "turn"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("steer: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "steer requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let body = match map.get("body").and_then(Value::as_str) {
+                Some(s) => s.to_string(),
+                None => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidBody,
+                        "steer requires a string \"body\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let turn = match map.get("turn") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "steer: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > i64::MAX as u64 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "steer: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u as i64)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "steer: turn must be an integer >= 1",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Steer(SteerArgs { child, turn, body }))
+        }
+        "stop" => {
+            const ALLOWED: &[&str] = &["child", "turn", "abandon", "timeout_seconds"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("stop: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "stop requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let turn = match map.get("turn") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "stop: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > i64::MAX as u64 {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "stop: turn must be an integer >= 1",
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u as i64)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "stop: turn must be an integer >= 1",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let abandon = match map.get("abandon") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "stop: abandon must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            if abandon && turn.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "stop: \"abandon\" requires \"turn\"",
+                )
+                .with_stage("mcp"));
+            }
+            let timeout_seconds = match map.get("timeout_seconds") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "stop: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    if u == 0 || u > MAX_STOP_TIMEOUT_SECONDS {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "stop: timeout_seconds must be between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    }
+                    Some(u)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "stop: timeout_seconds must be an integer between 1 and {MAX_STOP_TIMEOUT_SECONDS}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Stop(StopArgs {
+                child,
+                turn,
+                abandon,
+                timeout_seconds,
+            }))
+        }
         "dismiss" => {
             const ALLOWED: &[&str] = &["full_name", "force"];
             for k in map.keys() {
@@ -2156,6 +2326,46 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 cancel,
             )
         }
+        ParsedTool::Steer(args) => match call_steer(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                match res.error {
+                    None => {
+                        let text = append_mcp_warnings(res.message, &res.warnings);
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                    Some(err) => {
+                        let err = err.normalized();
+                        let text = append_mcp_warnings(
+                            format!("{}\n{}", res.message, err.cli_text()),
+                            &res.warnings,
+                        );
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
+        ParsedTool::Stop(args) => match call_stop(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                match res.error {
+                    None => {
+                        let text = append_mcp_warnings(res.message, &res.warnings);
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                    Some(err) => {
+                        let err = err.normalized();
+                        let text = append_mcp_warnings(
+                            format!("{}\n{}", res.message, err.cli_text()),
+                            &res.warnings,
+                        );
+                        ToolOutcome::err_with_data(text, data, &err)
+                    }
+                }
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
         ParsedTool::Dismiss(args) => {
             match call_dismiss(ClientKind::Mcp, call.thread_override, args) {
                 Ok(res) => {
@@ -2470,5 +2680,91 @@ mod tests {
         assert_eq!(gr.turn, Some(2));
         // Management MCP get_result MUST reject child/turn.
         assert!(parse_management_tool_arguments("get_result", child_res).is_err());
+    }
+
+    #[test]
+    fn steer_and_stop_argument_validation() {
+        // `steer` requires non-empty child & string body; optional positive integer turn.
+        assert!(parse_tool_arguments("steer", Map::new()).is_err());
+
+        let mut steer_missing_body = Map::new();
+        steer_missing_body.insert("child".into(), json!("worker"));
+        let Err(err) = parse_tool_arguments("steer", steer_missing_body) else {
+            panic!("expected steer without body to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidBody);
+
+        let mut steer_bad_turn = Map::new();
+        steer_bad_turn.insert("child".into(), json!("worker"));
+        steer_bad_turn.insert("body".into(), json!("focus on auth"));
+        steer_bad_turn.insert("turn".into(), json!(0));
+        let Err(err) = parse_tool_arguments("steer", steer_bad_turn) else {
+            panic!("expected steer turn=0 to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut steer_unknown = Map::new();
+        steer_unknown.insert("child".into(), json!("worker"));
+        steer_unknown.insert("body".into(), json!("focus on auth"));
+        steer_unknown.insert("extra".into(), json!(true));
+        let Err(err) = parse_tool_arguments("steer", steer_unknown) else {
+            panic!("expected steer unknown arg to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut steer_ok = Map::new();
+        steer_ok.insert("child".into(), json!("worker"));
+        steer_ok.insert("body".into(), json!("check edge cases"));
+        steer_ok.insert("turn".into(), json!(2));
+        let Ok(ParsedTool::Steer(sa)) = parse_tool_arguments("steer", steer_ok) else {
+            panic!("expected ParsedTool::Steer");
+        };
+        assert_eq!(sa.child, "worker");
+        assert_eq!(sa.body, "check edge cases");
+        assert_eq!(sa.turn, Some(2));
+
+        // `stop` requires non-empty child; `abandon=true` requires `turn`; timeout in 1..=30.
+        assert!(parse_tool_arguments("stop", Map::new()).is_err());
+
+        let mut stop_abandon_no_turn = Map::new();
+        stop_abandon_no_turn.insert("child".into(), json!("worker"));
+        stop_abandon_no_turn.insert("abandon".into(), json!(true));
+        let Err(err) = parse_tool_arguments("stop", stop_abandon_no_turn) else {
+            panic!("expected stop abandon without turn to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut stop_bad_timeout = Map::new();
+        stop_bad_timeout.insert("child".into(), json!("worker"));
+        stop_bad_timeout.insert("timeout_seconds".into(), json!(31));
+        let Err(err) = parse_tool_arguments("stop", stop_bad_timeout) else {
+            panic!("expected stop timeout=31 to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut stop_zero_timeout = Map::new();
+        stop_zero_timeout.insert("child".into(), json!("worker"));
+        stop_zero_timeout.insert("timeout_seconds".into(), json!(0));
+        let Err(err) = parse_tool_arguments("stop", stop_zero_timeout) else {
+            panic!("expected stop timeout=0 to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut stop_ok = Map::new();
+        stop_ok.insert("child".into(), json!("worker"));
+        stop_ok.insert("turn".into(), json!(3));
+        stop_ok.insert("abandon".into(), json!(true));
+        stop_ok.insert("timeout_seconds".into(), json!(10));
+        let Ok(ParsedTool::Stop(st)) = parse_tool_arguments("stop", stop_ok) else {
+            panic!("expected ParsedTool::Stop");
+        };
+        assert_eq!(st.child, "worker");
+        assert_eq!(st.turn, Some(3));
+        assert!(st.abandon);
+        assert_eq!(st.timeout_seconds, Some(10));
+
+        // Management MCP MUST reject steer & stop.
+        assert!(parse_management_tool_arguments("steer", Map::new()).is_err());
+        assert!(parse_management_tool_arguments("stop", Map::new()).is_err());
     }
 }

@@ -29,7 +29,7 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets` = 11 tools).
+/// Ordinary in-host MCP tools (Phase 1 9 tools + #21 `me` + #23 `list_presets` + #29 `steer`/`stop` = 13 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -297,6 +297,66 @@ pub fn ordinary_mcp_tools() -> Value {
             }
         },
         {
+            "name": "steer",
+            "description": "Send supplementary guidance to your own sub-agent during its open managed turn (active or awaiting_reply), continuing the same ask_id and turn. Truthfully reports injected, queued, unsupported, or unknown.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child", "body"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, pane id, or instance_id (parent-owned only)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Supplementary instruction text in the user's language."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional expected 1-based managed turn number to prevent steering a different turn."
+                    }
+                }
+            }
+        },
+        {
+            "name": "stop",
+            "description": "Safely interrupt your own sub-agent's current managed turn while keeping its session alive (transitions to stopping before confirming stopped -> interrupted, or unknown on timeout; pass turn + abandon=true to explicitly record abandoned).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, pane id, or instance_id (parent-owned only)."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional expected 1-based managed turn number (required when abandon=true; prevents late interrupts from affecting a newer turn)."
+                    },
+                    "abandon": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly close the specified turn as abandoned without claiming confirmed interruption (requires turn)."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "default": 5,
+                        "description": "Seconds to wait for stop confirmation (1..=30, default 5)."
+                    }
+                }
+            }
+        },
+        {
             "name": "dismiss",
             "description": "Close a sub-agent you started after verifying its work.",
             "inputSchema": {
@@ -437,7 +497,32 @@ mod tests {
     fn ordinary_tools_include_me_list_presets_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 11);
+        assert_eq!(arr.len(), 13);
+        let steer = arr.iter().find(|t| t["name"] == "steer").unwrap();
+        assert_eq!(steer["inputSchema"]["additionalProperties"], false);
+        assert_eq!(steer["inputSchema"]["required"], json!(["child", "body"]));
+        assert_eq!(
+            steer["inputSchema"]["properties"]["child"]["type"],
+            "string"
+        );
+        assert_eq!(steer["inputSchema"]["properties"]["body"]["type"], "string");
+        assert_eq!(
+            steer["inputSchema"]["properties"]["turn"]["type"],
+            "integer"
+        );
+        let stop = arr.iter().find(|t| t["name"] == "stop").unwrap();
+        assert_eq!(stop["inputSchema"]["additionalProperties"], false);
+        assert_eq!(stop["inputSchema"]["required"], json!(["child"]));
+        assert_eq!(stop["inputSchema"]["properties"]["child"]["type"], "string");
+        assert_eq!(stop["inputSchema"]["properties"]["turn"]["type"], "integer");
+        assert_eq!(
+            stop["inputSchema"]["properties"]["abandon"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            stop["inputSchema"]["properties"]["timeout_seconds"]["type"],
+            "integer"
+        );
         let me = arr.iter().find(|t| t["name"] == "me").unwrap();
         assert_eq!(me["inputSchema"]["additionalProperties"], false);
         assert_eq!(me["inputSchema"]["properties"], json!({}));

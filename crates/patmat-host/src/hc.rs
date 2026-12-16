@@ -8,9 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use patmat_core::DOING_TTL_MS;
 use patmat_core::address::{is_hc_reserved_name, validate_full_name_for_host};
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
-use patmat_core::evidence::{HcDeliveryObservation, HcFollowupObservation, classify_hc_delivery};
+use patmat_core::evidence::{
+    HcDeliveryObservation, HcFollowupObservation, SteerStatus, classify_hc_delivery,
+};
 use patmat_core::host::{
-    classify_host_error, normalize_host_agent_status, spawn_exited_immediately_error,
+    classify_host_error, cli_supports_working_steer, normalize_host_agent_status,
+    spawn_exited_immediately_error,
 };
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, classify_hc_terminal_with_status,
@@ -31,8 +34,9 @@ use crate::process::{
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, RosterSnapshot, ScreenSnapshot,
-    SpawnEvidence, SpawnSpec, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
+    HostAddress, HostAgent, HostInterruptOutcome, HostResult, HostSpawnReadiness,
+    InterruptEvidence, RosterSnapshot, ScreenSnapshot, SpawnEvidence, SpawnSpec, SteerEvidence,
+    TransientLiveAgent, VerifiedInstance, WorkspaceSession,
 };
 
 pub struct HcAdapter {
@@ -1225,6 +1229,11 @@ impl HostAdapter for HcAdapter {
     }
 
     fn interrupt(&self, target: &VerifiedInstance) -> HostResult<()> {
+        let _ = self.interrupt_turn(target)?;
+        Ok(())
+    }
+
+    fn interrupt_turn(&self, target: &VerifiedInstance) -> HostResult<InterruptEvidence> {
         // Real `hc 0.1.23` defaults `hc interrupt` to `--timeout 10`s. Explicitly pass
         // `--timeout 5` and wait up to `DISMISS_TIMEOUT` (15s) so the host always returns a
         // structured JSON result instead of being SIGKILL'd by a shorter subprocess timeout.
@@ -1239,7 +1248,288 @@ impl HostAdapter for HcAdapter {
                 .with_stage("host")
                 .with_target(&target.pane_id));
         }
-        Ok(())
+        let parsed = serde_json::from_str::<Value>(out.stdout.trim()).ok();
+        let outcome_raw = parsed.as_ref().and_then(|v| {
+            v.get("outcome")
+                .or_else(|| v.get("result").and_then(|r| r.get("outcome")))
+                .and_then(Value::as_str)
+        });
+        let key = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("key")
+                    .or_else(|| v.get("result").and_then(|r| r.get("key")))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string);
+        let outcome = match outcome_raw {
+            Some("stopped") => HostInterruptOutcome::Stopped,
+            Some("exited") => HostInterruptOutcome::Exited,
+            Some("still_working") => HostInterruptOutcome::StillWorking,
+            Some("unknown") => HostInterruptOutcome::Unknown,
+            _ => HostInterruptOutcome::SignalSent,
+        };
+        Ok(InterruptEvidence { outcome, key })
+    }
+
+    fn steer(
+        &self,
+        target: &VerifiedInstance,
+        envelope: &Envelope,
+        live_status: &str,
+    ) -> HostResult<SteerEvidence> {
+        // Re-verify live terminal is still the exact same listed, verified instance immediately
+        // before invoking `hc send` (same defense-in-depth as `deliver`).
+        let live_check = self
+            .inspect(
+                &HostAddress {
+                    session: target.session.clone(),
+                    pane_id: target.pane_id.clone(),
+                },
+                0,
+            )
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        if live_check.listed && !live_check.delivery_eligible {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unsupported,
+                host_code: Some("unreported_agent".into()),
+                detail: format!(
+                    "{} (terminal {}) does not report status to hc and cannot be steered safely.",
+                    envelope.target_label, target.pane_id
+                ),
+                observed_working: false,
+            });
+        }
+        let same_incarnation = live_check.incarnation.as_ref().is_some_and(|inc| {
+            inc.kind == target.incarnation.kind && inc.value == target.incarnation.value
+        });
+        if !live_check.listed
+            || !live_check.identity_verified
+            || live_check.kind != target.kind
+            || !same_incarnation
+        {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "{} (terminal {}) was replaced or is no longer the verified target instance before steer; nothing was delivered.",
+                    envelope.target_label, target.pane_id
+                ),
+            )
+            .with_stage("steer")
+            .with_host("hc")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed));
+        }
+
+        let effective_status = if live_check.status.is_empty() {
+            live_status
+        } else {
+            live_check.status.as_str()
+        };
+        if effective_status == "blocked" {
+            return Err(PatmatError::new(
+                ErrorCode::Blocked,
+                format!(
+                    "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
+                    envelope.target_label
+                ),
+            )
+            .with_stage("steer")
+            .with_host("hc")
+            .with_target(&envelope.target_label)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized());
+        }
+        if effective_status == "working" && !cli_supports_working_steer(&target.kind) {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unsupported,
+                host_code: Some("working_steer_unsupported".into()),
+                detail: format!(
+                    "{} ({}) does not support live mid-turn steering while working; wait until idle (awaiting_reply) or stop the turn first.",
+                    envelope.target_label, target.kind
+                ),
+                observed_working: true,
+            });
+        }
+
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+
+        // Invoke `hc send` ONCE — NEVER retry automatically after dispatch begins.
+        let out = match run_host_command_checked(
+            bin,
+            &["send", target.pane_id.as_str(), envelope.text.as_str()],
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(_) => {
+                return Ok(SteerEvidence {
+                    status: SteerStatus::Unknown,
+                    host_code: Some("transport_lost".into()),
+                    detail: format!(
+                        "Connection to herdr-core was lost after steer dispatch to {} began; outcome is unknown.",
+                        envelope.target_label
+                    ),
+                    observed_working: false,
+                });
+            }
+        };
+
+        if out.status != Some(0) {
+            if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+                let kind = v
+                    .get("error")
+                    .and_then(|e| e.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(out.stderr.trim())
+                    .to_string();
+                return match kind {
+                    "blocked" => Err(PatmatError::new(
+                        ErrorCode::Blocked,
+                        format!(
+                            "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered ({msg}).",
+                            envelope.target_label
+                        ),
+                    )
+                    .with_stage("steer")
+                    .with_host("hc")
+                    .with_target(&envelope.target_label)
+                    .with_delivery(DeliveryCertainty::Failed)
+                    .normalized()),
+                    "unsupported" | "unimplemented" | "steer_unsupported" | "status_mismatch" => {
+                        Ok(SteerEvidence {
+                            status: SteerStatus::Unsupported,
+                            host_code: Some(kind.to_string()),
+                            detail: format!(
+                                "hc does not support steering {} in its current state ({msg}).",
+                                envelope.target_label
+                            ),
+                            observed_working: effective_status == "working",
+                        })
+                    }
+                    "" => Ok(SteerEvidence {
+                        status: SteerStatus::Unknown,
+                        host_code: Some("transport_lost".into()),
+                        detail: format!(
+                            "Steer delivery to {} failed without a structured hc error; outcome is unknown.",
+                            envelope.target_label
+                        ),
+                        observed_working: false,
+                    }),
+                    other => Err(classify_host_error(HostKind::Hc, Some(other), &msg)
+                        .with_stage("steer")
+                        .with_target(&envelope.target_label)
+                        .with_delivery(DeliveryCertainty::Failed)
+                        .normalized()),
+                };
+            }
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unknown,
+                host_code: Some("transport_lost".into()),
+                detail: format!(
+                    "Steer delivery to {} returned a non-JSON hc error; outcome is unknown.",
+                    envelope.target_label
+                ),
+                observed_working: false,
+            });
+        }
+
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unknown,
+                host_code: Some("malformed_receipt".into()),
+                detail: format!(
+                    "hc send returned malformed JSON while steering {}; outcome is unknown.",
+                    envelope.target_label
+                ),
+                observed_working: false,
+            });
+        };
+        if obj.contains_key("error") {
+            return Ok(SteerEvidence {
+                status: SteerStatus::Unknown,
+                host_code: Some("unexpected_error_receipt".into()),
+                detail: format!(
+                    "hc send returned an unexpected error payload while steering {}; outcome is unknown.",
+                    envelope.target_label
+                ),
+                observed_working: false,
+            });
+        }
+
+        let explicit_status = obj
+            .get("steer")
+            .or_else(|| obj.get("steer_status"))
+            .and_then(Value::as_str)
+            .and_then(SteerStatus::parse);
+        let explicit_queued = obj.get("queued").and_then(Value::as_bool) == Some(true);
+        let sent_status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(effective_status);
+
+        let (status, observed_working) = if let Some(s) = explicit_status {
+            (s, matches!(s, SteerStatus::Injected | SteerStatus::Queued))
+        } else if explicit_queued {
+            (SteerStatus::Queued, true)
+        } else {
+            match obj.get("started") {
+                Some(Value::Bool(true)) => {
+                    if sent_status == "working" || effective_status == "working" {
+                        (SteerStatus::Queued, true)
+                    } else {
+                        (SteerStatus::Injected, true)
+                    }
+                }
+                Some(Value::Bool(false)) | Some(Value::Null) | None => {
+                    (SteerStatus::Unknown, false)
+                }
+                _ => (SteerStatus::Unknown, false),
+            }
+        };
+
+        let detail = match status {
+            SteerStatus::Injected => format!(
+                "Injected supplementary guidance into {} (terminal {}).",
+                envelope.target_label, target.pane_id
+            ),
+            SteerStatus::Queued => format!(
+                "Queued supplementary guidance for active {} (terminal {}).",
+                envelope.target_label, target.pane_id
+            ),
+            SteerStatus::Unsupported => format!(
+                "{} (terminal {}) reported steer unsupported.",
+                envelope.target_label, target.pane_id
+            ),
+            SteerStatus::Unknown => format!(
+                "hc send to {} (terminal {}) could not confirm steer delivery; no automatic retry was performed.",
+                envelope.target_label, target.pane_id
+            ),
+        };
+        Ok(SteerEvidence {
+            status,
+            host_code: (status == SteerStatus::Unknown).then(|| "not_confirmed".into()),
+            detail,
+            observed_working,
+        })
     }
 
     fn send_post_start_once(
@@ -2905,5 +3195,130 @@ printf '{{}}\n'
             !logged_after.lines().any(|l| l.starts_with("send ")),
             "unreported hc Kimi MUST trigger ZERO hc send calls: {logged_after}"
         );
+    }
+
+    #[test]
+    fn hc_steer_four_states_and_interrupt_turn_outcomes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let send_mode = dir.path().join("send_mode");
+        let intr_mode = dir.path().join("intr_mode");
+        let term_state = dir.path().join("term_status");
+        std::fs::write(&term_state, "idle").unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             sm=$(cat '{}' 2>/dev/null || echo started)\n\
+             im=$(cat '{}' 2>/dev/null || echo stopped)\n\
+             st=$(cat '{}' 2>/dev/null || echo idle)\n\
+             if [ \"$1\" = \"get\" ]; then\n\
+               printf '{{\"address\":\"t3\",\"name\":\"rev\",\"state\":\"live\",\"reported\":true,\"turn\":1,\"pid\":999,\"created_ms\":1700000000001,\"cwd\":\"/tmp\",\"foreground\":{{\"name\":\"claude\",\"cwd\":\"/tmp\"}},\"status\":{{\"app\":\"claude\",\"state\":\"%s\"}},\"labels\":{{\"patmat.name\":\"rev\"}}}}\\n' \"$st\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"send\" ]; then\n\
+               case \"$sm\" in\n\
+                 started) printf '{{\"started\":true,\"status\":\"%s\",\"turn\":2}}\\n' \"$st\"; exit 0 ;;\n\
+                 false) printf '{{\"started\":false,\"status\":\"%s\",\"turn\":1}}\\n' \"$st\"; exit 0 ;;\n\
+                 null) printf '{{\"started\":null,\"turn\":1}}\\n'; exit 0 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"kind\":\"status_mismatch\",\"message\":\"busy\"}}}}\\n' >&2; exit 1 ;;\n\
+                 blocked) printf '{{\"error\":{{\"kind\":\"blocked\",\"message\":\"prompt\"}}}}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             if [ \"$1\" = \"interrupt\" ]; then\n\
+               case \"$im\" in\n\
+                 stopped) printf '{{\"key\":\"esc\",\"outcome\":\"stopped\"}}\\n'; exit 0 ;;\n\
+                 still_working) printf '{{\"key\":\"esc\",\"outcome\":\"still_working\"}}\\n'; exit 0 ;;\n\
+                 exited) printf '{{\"key\":\"esc\",\"outcome\":\"exited\"}}\\n'; exit 0 ;;\n\
+                 unknown) printf '{{\"key\":\"ctrl+c\",\"outcome\":\"unknown\"}}\\n'; exit 0 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"ok\":true}}\\n'\n",
+            send_mode.display(),
+            intr_mode.display(),
+            term_state.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let live = adapter
+            .inspect(
+                &HostAddress {
+                    session: session.clone(),
+                    pane_id: "t3".into(),
+                },
+                0,
+            )
+            .unwrap();
+        let target = VerifiedInstance {
+            instance_id: "i_hc".into(),
+            session,
+            pane_id: "t3".into(),
+            kind: "claude".into(),
+            incarnation: live.incarnation.unwrap(),
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "[pat&mat steer a1] turn=1\nextra".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        // 1. idle + started:true -> injected; working + started:true -> queued.
+        std::fs::write(&send_mode, "started").unwrap();
+        std::fs::write(&term_state, "idle").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Injected
+        );
+        std::fs::write(&term_state, "working").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "working").unwrap().status,
+            SteerStatus::Queued
+        );
+
+        // 2. status_mismatch -> unsupported; started:false & started:null -> unknown; blocked -> Err(Blocked).
+        std::fs::write(&term_state, "idle").unwrap();
+        std::fs::write(&send_mode, "unsupported").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unsupported
+        );
+        std::fs::write(&send_mode, "false").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unknown
+        );
+        std::fs::write(&send_mode, "null").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap().status,
+            SteerStatus::Unknown
+        );
+        std::fs::write(&send_mode, "blocked").unwrap();
+        assert_eq!(
+            adapter.steer(&target, &env_msg, "idle").unwrap_err().code,
+            ErrorCode::Blocked
+        );
+
+        // 3. hc interrupt_turn parses all four real `hc 0.1.23` outcomes.
+        for (mode, expected) in [
+            ("stopped", HostInterruptOutcome::Stopped),
+            ("still_working", HostInterruptOutcome::StillWorking),
+            ("exited", HostInterruptOutcome::Exited),
+            ("unknown", HostInterruptOutcome::Unknown),
+        ] {
+            std::fs::write(&intr_mode, mode).unwrap();
+            let ev = adapter.interrupt_turn(&target).unwrap();
+            assert_eq!(ev.outcome, expected, "hc interrupt mode={mode}");
+        }
     }
 }

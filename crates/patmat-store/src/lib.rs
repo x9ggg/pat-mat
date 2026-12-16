@@ -11,7 +11,9 @@ pub use cards::{
     canonicalize_card_kind,
 };
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
-pub use turns::{ChildTurnCandidate, ManagedTurnRecord};
+pub use turns::{
+    ChildTurnCandidate, ManagedTurnFinalizeResult, ManagedTurnRecord, StopPrepareOutcome,
+};
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
