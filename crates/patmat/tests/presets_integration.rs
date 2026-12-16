@@ -1140,6 +1140,13 @@ fn legacy_daemon_without_presets_capability_fails_closed() {
                             initial_ask_id: None,
                             preset: None,
                             effective_args: Vec::new(),
+                            identity_stage: None,
+                            input_state: None,
+                            blocking_prompt: None,
+                            background_working: None,
+                            update_dialog_skipped: None,
+                            context_injection: None,
+                            after_start: None,
                             warnings: Vec::new(),
                         };
                         RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())

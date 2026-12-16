@@ -16,6 +16,10 @@ use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, classify_hc_terminal_with_status,
     corroborated_reported_agent_kind, is_shell_name, normalize_process_name, recognize_agent_name,
 };
+use patmat_core::readiness::{
+    CodexUpdateSkipPlan, StartupObservation, evaluate_startup_readiness, plan_codex_update_skip,
+};
+use patmat_core::screen::ScreenPromptKind;
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::{Map, Value, json};
 
@@ -724,7 +728,13 @@ impl HostAdapter for HcAdapter {
         let existing_names: Vec<String> = existing.into_iter().filter_map(|a| a.name).collect();
 
         let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
-        let cli_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
+        let mut launch_args = build_spawn_cli_args(HostKind::Hc, &spec.kind, &spec.args);
+        launch_args.extend(spec.context_injection_args.iter().cloned());
+        if let Some(ref prompt) = spec.initial_prompt {
+            if !prompt.is_empty() {
+                launch_args.push(prompt.clone());
+            }
+        }
 
         let label_short = spec
             .short
@@ -789,7 +799,7 @@ impl HostAdapter for HcAdapter {
             }
             argv.push("--");
             argv.push(&spec.kind);
-            for a in &cli_args {
+            for a in &launch_args {
                 argv.push(a.as_str());
             }
 
@@ -925,32 +935,172 @@ impl HostAdapter for HcAdapter {
             ));
         }
 
+        let child_addr = HostAddress {
+            session: session.clone(),
+            pane_id: addr.clone(),
+        };
+
+        // In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
+        // ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
+        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
+        let mut update_dialog_skipped = false;
+        if let Some(ref snap) = screen_snap {
+            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
+                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
+            {
+                if self.send_keys(session, &addr, &keys).is_ok() {
+                    let settle = if self.test_mode {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    thread::sleep(settle);
+                    match self.call_get(session, &addr) {
+                        Ok(refreshed) => {
+                            let refreshed_state =
+                                refreshed.get("state").and_then(Value::as_str).unwrap_or("");
+                            if refreshed_state != "live" {
+                                return Err(spawn_exited_immediately_error(
+                                    HostKind::Hc,
+                                    &spec.kind,
+                                    &addr,
+                                ));
+                            }
+                            final_term = refreshed;
+                        }
+                        Err(e) if e.code == ErrorCode::TargetNotFound => {
+                            return Err(spawn_exited_immediately_error(
+                                HostKind::Hc,
+                                &spec.kind,
+                                &addr,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                    screen_snap = self.read_screen(&child_addr, 40).ok();
+                    let still_update = screen_snap.as_ref().is_some_and(|s| {
+                        s.assess_for_host().prompt_kind == ScreenPromptKind::Update
+                    });
+                    if !still_update {
+                        update_dialog_skipped = true;
+                    }
+                }
+            }
+        }
+
+        // Assess screen with `supports_screen_ansi = false` (hc 0.1.23 plain-text read) and
+        // confirm brief idle stability when the candidate looks input-safe.
+        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
+        let mut brief_idle_confirmed = false;
+        let initial_reported = final_term
+            .get("reported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let initial_status_str = normalize_host_agent_status(
+            final_term
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        );
+        let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
+        if initial_reported && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
+        {
+            let turn1 = final_term.get("turn").and_then(Value::as_i64);
+            let brief_delay = if self.test_mode {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(brief_delay);
+
+            match self.call_get(session, &addr) {
+                Ok(term2) => {
+                    let st2 = term2.get("state").and_then(Value::as_str).unwrap_or("");
+                    if st2 != "live" {
+                        return Err(spawn_exited_immediately_error(
+                            HostKind::Hc,
+                            &spec.kind,
+                            &addr,
+                        ));
+                    }
+                    let snap2 = self.read_screen(&child_addr, 40).ok();
+                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
+                    let rep2 = term2
+                        .get("reported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let status2 = normalize_host_agent_status(
+                        term2
+                            .get("status")
+                            .and_then(Value::as_object)
+                            .and_then(|s| s.get("state"))
+                            .and_then(Value::as_str),
+                    );
+                    let turn2 = term2.get("turn").and_then(Value::as_i64);
+                    let stable = rep2
+                        && (status2 == "idle" || status2 == "done")
+                        && turn2 == turn1
+                        && assess2.is_some_and(|s| s.safe_to_submit());
+                    final_term = term2;
+                    screen_assessment = assess2;
+                    brief_idle_confirmed = stable;
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Hc,
+                        &spec.kind,
+                        &addr,
+                    ));
+                }
+                Err(_) => {
+                    brief_idle_confirmed = false;
+                }
+            }
+        }
+
         let reported = final_term
             .get("reported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let status_state = final_term
-            .get("status")
-            .and_then(Value::as_object)
-            .and_then(|s| s.get("state"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let readiness = if !reported {
-            HostSpawnReadiness::Unknown
-        } else if matches!(status_state, "blocked" | "error") {
-            HostSpawnReadiness::Blocked
-        } else {
-            HostSpawnReadiness::Ready
-        };
+        let host_status = normalize_host_agent_status(
+            final_term
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str),
+        )
+        .to_string();
 
         let child_agent = normalize_hc_terminal(&final_term, current_utc_ms());
+        let identity_verified = child_agent
+            .as_ref()
+            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
+
+        let decision = evaluate_startup_readiness(&StartupObservation {
+            identity_verified,
+            clean_pre_turn1_pending: false,
+            host_reported: reported,
+            host_status,
+            host_launch_blocked: false,
+            screen: screen_assessment,
+            brief_idle_confirmed,
+            update_dialog_skipped,
+        });
 
         Ok(SpawnEvidence {
             pane_id: addr,
             tab_id: None,
             name: started_name,
-            readiness,
+            readiness: HostSpawnReadiness::from(decision.readiness),
+            identity_stage: decision.identity_stage,
+            input_state: decision.input_state,
+            blocking_prompt: decision.blocking_prompt,
+            background_working: decision.background_working,
+            brief_idle_confirmed: decision.brief_idle_confirmed,
+            update_dialog_skipped: decision.update_dialog_skipped,
+            reported,
+            safe_for_post_start_once: decision.safe_for_post_start_once,
             child_agent,
             native_parent,
         })
@@ -1062,9 +1212,178 @@ impl HostAdapter for HcAdapter {
         }
         Ok(())
     }
+
+    fn send_post_start_once(
+        &self,
+        target: &HostAddress,
+        target_label: &str,
+        seq_before: Option<i64>,
+        text: &str,
+    ) -> HostResult<DeliveryEvidence> {
+        let bin = self
+            .bin()
+            .map_err(|e| e.with_delivery(DeliveryCertainty::Failed))?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let out = match run_host_command_checked(
+            bin,
+            &["send", target.pane_id.as_str(), text],
+            &self.exec_env,
+            &extra,
+            None,
+            DELIVERY_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
+            }
+            Err(cmd_err) => {
+                let obs = HcDeliveryObservation::TransportLost {
+                    message: cmd_err.err.message.clone(),
+                };
+                return Ok(DeliveryEvidence {
+                    classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+                });
+            }
+        };
+
+        if out.status != Some(0) {
+            let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
+                let kind = v
+                    .get("error")
+                    .and_then(|e| e.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(out.stderr.trim())
+                    .to_string();
+                match kind {
+                    "blocked" => HcDeliveryObservation::ExplicitBlocked { message: msg },
+                    "" => HcDeliveryObservation::TransportLost { message: msg },
+                    other => HcDeliveryObservation::ExplicitRejected {
+                        host_code: Some(other.to_string()),
+                        message: msg,
+                    },
+                }
+            } else {
+                HcDeliveryObservation::TransportLost {
+                    message: out.stderr.trim().to_string(),
+                }
+            };
+            return Ok(DeliveryEvidence {
+                classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+            });
+        }
+
+        let obs = match serde_json::from_str::<Value>(out.stdout.trim()) {
+            Ok(Value::Object(obj)) if !obj.contains_key("error") && obj.contains_key("started") => {
+                match obj.get("started") {
+                    Some(Value::Bool(true)) => HcDeliveryObservation::SendAccepted {
+                        started: Some(true),
+                        followup: None,
+                    },
+                    Some(Value::Null) => HcDeliveryObservation::SendAccepted {
+                        started: None,
+                        followup: None,
+                    },
+                    Some(Value::Bool(false)) => {
+                        let followup = self.inspect_addr_after_not_started(target, seq_before);
+                        HcDeliveryObservation::SendAccepted {
+                            started: Some(false),
+                            followup: Some(followup),
+                        }
+                    }
+                    _ => HcDeliveryObservation::TransportLost {
+                        message: "hc send returned unexpected started field".into(),
+                    },
+                }
+            }
+            Ok(_) => HcDeliveryObservation::TransportLost {
+                message: "hc send exited 0 without a valid receipt object".into(),
+            },
+            Err(e) => HcDeliveryObservation::TransportLost {
+                message: format!("hc send returned malformed JSON: {e}"),
+            },
+        };
+
+        Ok(DeliveryEvidence {
+            classification: classify_hc_delivery(target_label, &target.pane_id, &obs),
+        })
+    }
 }
 
 impl HcAdapter {
+    fn send_keys(&self, session: &WorkspaceSession, addr: &str, keys: &[&str]) -> HostResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("keys");
+        argv.push(addr);
+        argv.extend(keys.iter().copied());
+        argv.push("--json");
+        let out = self.run_hc(session, &argv, &[], INSPECT_TIMEOUT)?;
+        if out.status != Some(0) {
+            return Err(classify_hc_error(&out.stderr)
+                .with_stage("host")
+                .with_target(addr));
+        }
+        Ok(())
+    }
+
+    fn inspect_addr_after_not_started(
+        &self,
+        target: &HostAddress,
+        turn_before: Option<i64>,
+    ) -> HcFollowupObservation {
+        match self.call_get(&target.session, &target.pane_id) {
+            Ok(term) => {
+                let state = term.get("state").and_then(Value::as_str).unwrap_or("");
+                let live = state == "live";
+                let fg_name = term
+                    .get("foreground")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let prog_name = term
+                    .get("program")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let exited_to_shell = !live || fg_name.or(prog_name).is_some_and(is_shell_name);
+                let observed_status = term
+                    .get("status")
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str)
+                    .map(|s| normalize_host_agent_status(Some(s)).to_string());
+                let turn_after = term.get("turn").and_then(Value::as_i64);
+                HcFollowupObservation {
+                    live: Some(live),
+                    exited_to_shell,
+                    observed_status,
+                    turn_before,
+                    turn_after,
+                    marker_on_screen: None,
+                }
+            }
+            Err(_) => HcFollowupObservation {
+                live: None,
+                exited_to_shell: false,
+                observed_status: None,
+                turn_before,
+                turn_after: None,
+                marker_on_screen: None,
+            },
+        }
+    }
+
     fn inspect_after_not_started(
         &self,
         target: &VerifiedInstance,
@@ -2186,6 +2505,9 @@ printf '{{}}\n'
             short: None,
             role: None,
             args: Vec::new(),
+            context_injection_args: Vec::new(),
+            initial_prompt: None,
+            cli_version: None,
             hc_scope: None,
         };
         let err = adapter.spawn(&parent, &spec).unwrap_err();
