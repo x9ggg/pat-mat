@@ -241,6 +241,29 @@ case "${1:-}" in
     ;;
   get)
     addr=$2
+    if [ -f "$state/hc_flip_on_second_get" ] && [ "$addr" != "t1" ] && [ "$addr" != "t2" ]; then
+      cnt=$(cat "$state/hc_get_cnt_${addr}" 2>/dev/null || echo 0)
+      cnt=$((cnt + 1))
+      printf '%s\n' "$cnt" >"$state/hc_get_cnt_${addr}"
+      if [ "$cnt" -ge 2 ]; then
+        mode=$(cat "$state/hc_flip_on_second_get")
+        case "$mode" in
+          trust)
+            printf '  Folder access\n  /workspace/untrusted-git\n\n  Trust this folder?\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n' >"$state/hc_screen_${addr}"
+            ;;
+          working)
+            tmp=$(mktemp)
+            jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .status.state = "working" else . end)' "$state/terminals.json" >"$tmp"
+            mv "$tmp" "$state/terminals.json"
+            ;;
+          turn1)
+            tmp=$(mktemp)
+            jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .turn = 1 else . end)' "$state/terminals.json" >"$tmp"
+            mv "$tmp" "$state/terminals.json"
+            ;;
+        esac
+      fi
+    fi
     out=$(jq -c --arg a "$addr" '[.result.terminals[] | select(.address == $a)][0] // empty' "$state/terminals.json")
     if [ -z "$out" ]; then
       printf '{"error":{"kind":"not_found","message":"no terminal %s"}}\n' "$addr" >&2
@@ -297,12 +320,15 @@ case "${1:-}" in
       k=${kv%%=*}; v=${kv#*=}
       ljson=$(jq -cn --argjson obj "$ljson" --arg k "$k" --arg v "$v" '$obj + {($k): $v}')
     done
-    status_obj=$(jq -cn --arg k "$kind" '{app:$k, state:"idle"}')
+    st_state=$(cat "$state/hc_spawn_status" 2>/dev/null || echo "idle")
+    rep_val=$(cat "$state/hc_spawn_reported" 2>/dev/null || echo "true")
+    turn_val=$(cat "$state/hc_spawn_turn" 2>/dev/null || echo "0")
+    status_obj=$(jq -cn --arg k "$kind" --arg s "$st_state" '{app:$k, state:$s}')
     tmp=$(mktemp)
     jq --arg a "$addr" --arg n "$name" --arg par "$parent" --arg cwd "$cwd" --arg k "$kind" \
       --argjson st "$status_obj" --argjson lbl "$ljson" --argjson pid "$((3000 + seq))" \
-      --argjson cm "$((1700000000000 + seq))" \
-      '.result.terminals += [{address:$a, name:$n, state:"live", reported:true, turn:0, pid:$pid, created_ms:$cm, parent:$par, cwd:$cwd, program:{name:$k, pid:$pid}, foreground:{name:$k, pid:$pid, cwd:$cwd}, status:$st, labels:$lbl}]' \
+      --argjson cm "$((1700000000000 + seq))" --argjson rep "$rep_val" --argjson turn "$turn_val" \
+      '.result.terminals += [{address:$a, name:$n, state:"live", reported:$rep, turn:$turn, pid:$pid, created_ms:$cm, parent:$par, cwd:$cwd, program:{name:$k, pid:$pid}, foreground:{name:$k, pid:$pid, cwd:$cwd}, status:$st, labels:$lbl}]' \
       "$state/terminals.json" >"$tmp"
     mv "$tmp" "$state/terminals.json"
     printf '{"address":"%s"}\n' "$addr"
@@ -311,7 +337,14 @@ case "${1:-}" in
     exit 0
     ;;
   read)
-    printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+    addr=${2:-}
+    if [ -n "$addr" ] && [ -f "$state/hc_screen_${addr}" ]; then
+      cat "$state/hc_screen_${addr}"
+    elif [ -f "$state/hc_screen" ]; then
+      cat "$state/hc_screen"
+    else
+      printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+    fi
     ;;
   interrupt)
     printf '{"ok":true,"result":{"interrupted":true}}\n'
@@ -2343,6 +2376,301 @@ after_start = { mode = "first_prompt_prefix", text = "[SECRET-AUDIT-PREFIX-MUST-
     let rw_doc: Value = serde_json::from_slice(&r_working.stdout).unwrap();
     assert_eq!(rw_doc["data"]["turn_state"], "active");
     assert_eq!(rw_doc["error"]["code"], "wait_timeout");
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
+    let sb = TurnsSandbox::new();
+    sb.install_mock_hc();
+
+    let real_hc_plain = concat!(
+        "› Ask Codex to do anything\n",
+        "\n",
+        "  GPT-6.3-Astra · Context 0% used · 500K window · low · 5h 90% left · weekly 39% left\n",
+        "  ← for agents · ? for shortcuts                                           ⚠ 2 warnings · f2 to view\n",
+        "[hc] incomplete: older output may be missing\n"
+    );
+    let real_hc_braille = concat!(
+        "›⠁Ask Codex to do anything   ⠈     ⠈    ⠁\n",
+        "     ⠈        ⠂   \n",
+        "  GPT-6.3-Astra · Context 0% used · 500K window · low · 5h 90% left · weekly 39% left\n",
+        "  ← for agents · ? for shortcuts                                           ⚠ 2 warnings · f2 to view\n",
+        "[hc] incomplete: older output may be missing\n"
+    );
+    let real_cjk_tab_queue = concat!(
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n",
+        "› 第一行中文草稿 CANARY_DRAFT\n",
+        "  第二行未发送续行\n",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n",
+        "  GPT-6.3-Astra · Context 0% used · 500K window · low · 5h 92% left · weekly 40% left\n",
+        "  tab to queue message\n",
+        "[hc] incomplete: older output may be missing\n"
+    );
+    let real_codex_trust = concat!(
+        "  Folder access\n",
+        "  /workspace/untrusted-git\n",
+        "\n",
+        "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n",
+        "  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n",
+        "  decision will be saved.\n",
+        "\n",
+        "› 1. Trust and continue\n",
+        "  2. Back to Agent Command Center\n",
+        "\n",
+        "  enter continue · esc back · ⌃c quit\n",
+        "[hc] incomplete: older output may be missing\n"
+    );
+
+    let delivery_count = |pane: &str| -> usize {
+        fs::read_to_string(sb.mock_state.join("hc_deliveries.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["pane"].as_str() == Some(pane))
+            .count()
+    };
+
+    // 1. Fresh isolated `hc` (`reported=true, idle, turn=0`) + real Codex plain placeholder + `[hc] incomplete:`
+    //    -> `spawn --prompt` succeeds and delivers Turn 1!
+    fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
+    let sp_ok = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-codex-ok",
+            "--prompt",
+            "Check Turn 1 on real hc.",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp_ok.status.success(),
+        "fresh turn-0 hc codex spawn --prompt must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_ok.stdout),
+        String::from_utf8_lossy(&sp_ok.stderr)
+    );
+    let ok_doc: Value = serde_json::from_slice(&sp_ok.stdout).unwrap();
+    assert_eq!(ok_doc["data"]["readiness"], "ready");
+    assert_eq!(ok_doc["data"]["input_state"], "unknown");
+    assert_eq!(ok_doc["data"]["stage"], "initial_prompt_delivered");
+    assert_eq!(ok_doc["data"]["initial_delivery"], "delivered");
+    assert_eq!(ok_doc["data"]["initial_turn"], 1);
+    let ok_pane = ok_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(delivery_count(&ok_pane), 1);
+
+    // `peek` on `hc` plain-text placeholder MUST remain honestly `unknown` (`has_placeholder = true`)!
+    let pk_plain = sb.run_hc_as("t1", &["peek", "hc-codex-ok", "--json"], None);
+    assert!(pk_plain.status.success());
+    let pk_plain_doc: Value = serde_json::from_slice(&pk_plain.stdout).unwrap();
+    assert_eq!(pk_plain_doc["data"]["supports_screen_ansi"], false);
+    assert_eq!(pk_plain_doc["data"]["screen"]["input_state"], "unknown");
+    assert_eq!(pk_plain_doc["data"]["screen"]["has_placeholder"], true);
+
+    // `peek` on real Codex Chinese multiline draft with `"tab to queue message"` -> `nonempty` + `multiline_draft = true`!
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{ok_pane}")),
+        real_cjk_tab_queue,
+    )
+    .unwrap();
+    let pk_draft = sb.run_hc_as("t1", &["peek", "hc-codex-ok", "--json"], None);
+    assert!(pk_draft.status.success());
+    let pk_draft_doc: Value = serde_json::from_slice(&pk_draft.stdout).unwrap();
+    assert_eq!(pk_draft_doc["data"]["screen"]["input_state"], "nonempty");
+    assert_eq!(pk_draft_doc["data"]["screen"]["multiline_draft"], true);
+
+    // 2. Fresh isolated `hc` (`turn=0`) + real Codex Braille snowfall animation + `[hc] incomplete:` -> succeeds!
+    fs::write(sb.mock_state.join("hc_screen"), real_hc_braille).unwrap();
+    let sp_braille = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-codex-braille",
+            "--prompt",
+            "Check Braille startup.",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp_braille.status.success(),
+        "fresh turn-0 hc codex Braille spawn --prompt must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_braille.stdout),
+        String::from_utf8_lossy(&sp_braille.stderr)
+    );
+    let br_doc: Value = serde_json::from_slice(&sp_braille.stdout).unwrap();
+    assert_eq!(br_doc["data"]["readiness"], "ready");
+    assert_eq!(br_doc["data"]["stage"], "initial_prompt_delivered");
+    let br_pane = br_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(delivery_count(&br_pane), 1);
+
+    // 3. Strict fail-closed negative matrix (ZERO initial prompt deliveries!):
+    // 3a. `turn > 0` (`turn = 1`) + plain placeholder -> fail closed (`unknown`, exit 6, 0 deliveries).
+    fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
+    fs::write(sb.mock_state.join("hc_spawn_turn"), "1").unwrap();
+    let sp_t1 = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-turn1-deny",
+            "--prompt",
+            "Must not send when turn>0",
+            "--json",
+        ],
+        None,
+    );
+    let _ = fs::remove_file(sb.mock_state.join("hc_spawn_turn"));
+    assert_eq!(sp_t1.status.code(), Some(6));
+    let t1_doc: Value = serde_json::from_slice(&sp_t1.stdout).unwrap();
+    assert_eq!(t1_doc["data"]["readiness"], "unknown");
+    assert_eq!(t1_doc["data"]["stage"], "initial_prompt_failed");
+    assert_eq!(
+        delivery_count(t1_doc["data"]["pane_id"].as_str().unwrap()),
+        0
+    );
+
+    // 3b. `turn = 0` + real user draft mixed with Braille -> `input_busy` (`nonempty`, exit 6, 0 deliveries).
+    fs::write(
+        sb.mock_state.join("hc_screen"),
+        "›⠁请帮我检查登录超时   ⠈\n\n  GPT-6.3-Astra · Context 0% used\n[hc] incomplete: older output may be missing\n",
+    )
+    .unwrap();
+    let sp_draft = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-draft-deny",
+            "--prompt",
+            "Must not overwrite user draft",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp_draft.status.code(), Some(6));
+    let dr_doc: Value = serde_json::from_slice(&sp_draft.stdout).unwrap();
+    assert_eq!(dr_doc["data"]["readiness"], "input_busy");
+    assert_eq!(dr_doc["data"]["input_state"], "nonempty");
+    assert_eq!(dr_doc["data"]["stage"], "initial_prompt_failed");
+    assert_eq!(
+        delivery_count(dr_doc["data"]["pane_id"].as_str().unwrap()),
+        0
+    );
+
+    // 3c. `turn = 0` + real Codex 0.177.3 Folder access directory trust dialog -> `blocked` (`directory_trust`, 0 deliveries).
+    fs::write(sb.mock_state.join("hc_screen"), real_codex_trust).unwrap();
+    let sp_trust = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-trust-deny",
+            "--prompt",
+            "Must not send into trust dialog",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp_trust.status.code(), Some(6));
+    let tr_doc: Value = serde_json::from_slice(&sp_trust.stdout).unwrap();
+    assert_eq!(tr_doc["data"]["readiness"], "blocked");
+    assert_eq!(tr_doc["data"]["blocking_prompt"], "directory_trust");
+    assert_eq!(tr_doc["data"]["stage"], "initial_prompt_failed");
+    assert_eq!(
+        delivery_count(tr_doc["data"]["pane_id"].as_str().unwrap()),
+        0
+    );
+
+    // 3d. `turn = 0` + `reported = false` -> fail closed (`capability_unverified`, exit 12, 0 deliveries).
+    fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
+    fs::write(sb.mock_state.join("hc_spawn_reported"), "false").unwrap();
+    let sp_unrep = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-unrep-deny",
+            "--prompt",
+            "Must not send when unreported",
+            "--json",
+        ],
+        None,
+    );
+    let _ = fs::remove_file(sb.mock_state.join("hc_spawn_reported"));
+    assert_eq!(sp_unrep.status.code(), Some(12));
+    let ur_doc: Value = serde_json::from_slice(&sp_unrep.stdout).unwrap();
+    assert_eq!(ur_doc["error"]["code"], "capability_unverified");
+    assert_eq!(ur_doc["data"]["readiness"], "unknown");
+    assert_eq!(ur_doc["data"]["stage"], "initial_prompt_failed");
+    assert_eq!(
+        delivery_count(ur_doc["data"]["pane_id"].as_str().unwrap()),
+        0
+    );
+
+    // 3e. `turn = 0` + brief-idle flip on 2nd observation (`trust`, `working`, `turn1`) -> fail closed (0 deliveries)!
+    for (flip_mode, name, expected_readiness, expected_code) in [
+        ("trust", "hc-flip-trust", "blocked", 6),
+        ("working", "hc-flip-work", "working", 11),
+        ("turn1", "hc-flip-turn1", "unknown", 6),
+    ] {
+        fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
+        fs::write(sb.mock_state.join("hc_flip_on_second_get"), flip_mode).unwrap();
+        let sp_flip = sb.run_hc_as(
+            "t1",
+            &[
+                "spawn",
+                "codex",
+                "--cwd",
+                "/tmp",
+                "--full-name",
+                name,
+                "--prompt",
+                "Must not send on brief-idle flip",
+                "--json",
+            ],
+            None,
+        );
+        let _ = fs::remove_file(sb.mock_state.join("hc_flip_on_second_get"));
+        assert_eq!(
+            sp_flip.status.code(),
+            Some(expected_code),
+            "flip_mode={flip_mode}"
+        );
+        let fl_doc: Value = serde_json::from_slice(&sp_flip.stdout).unwrap();
+        assert_eq!(
+            fl_doc["data"]["readiness"], expected_readiness,
+            "flip_mode={flip_mode}: {fl_doc}"
+        );
+        assert_eq!(fl_doc["data"]["stage"], "initial_prompt_failed");
+        assert_eq!(
+            delivery_count(fl_doc["data"]["pane_id"].as_str().unwrap()),
+            0,
+            "flip_mode={flip_mode}"
+        );
+    }
 
     sb.stop_daemon();
 }

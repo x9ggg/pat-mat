@@ -1573,6 +1573,11 @@ fn verified_codex_update_skip_vs_unverified_and_strict_security_blocking_dual_ho
             "directory_trust",
         ),
         (
+            "blk-codex-folder-access",
+            "  Folder access\n  /workspace/untrusted-git\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back · ⌃c quit\n",
+            "directory_trust",
+        ),
+        (
             "blk-hook",
             "Pre-tool hook blocked execution.\nWaiting for hook confirmation.\n",
             "hook",

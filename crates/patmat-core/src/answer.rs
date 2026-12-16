@@ -13,7 +13,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, PatmatError};
-use crate::screen::{ScreenAssessment, ScreenPromptKind, strip_ansi_to_indented_lines};
+use crate::screen::{
+    DIRECTORY_TRUST_PHRASES, ScreenAssessment, ScreenPromptKind, strip_ansi_to_indented_lines,
+};
 
 /// Strict allowlist of host key names that daemon-synthesized structured dialog actions may emit
 /// (`herdr agent send-keys` and `hc keys` both support these canonical names, with `esc` as the
@@ -266,6 +268,13 @@ fn bottom_modal_lines(raw_ansi: &str) -> Vec<ModalLine> {
 }
 
 fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static str> {
+    // Collapse whitespace across terminal line wraps so wrapped phrases like
+    // "your trust\ndecision will be saved." are always caught as defense-in-depth.
+    let normalized = combined_lower
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
     let login_phrases = [
         "sign in to",
         "sign in with",
@@ -290,23 +299,14 @@ fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static st
         "keychain",
         "touch id",
     ];
-    if login_phrases.iter().any(|p| combined_lower.contains(p)) {
+    if login_phrases.iter().any(|p| normalized.contains(p)) {
         return Some("auth_or_credential_requires_human");
     }
 
-    let trust_phrases = [
-        "do you trust the files in this folder",
-        "do you trust this folder",
-        "trust this directory",
-        "trust the files in this",
-        "trust this workspace",
-        "trust this project",
-        "yes, trust this",
-        "信任此目录",
-        "信任该目录",
-        "信任此文件夹",
-    ];
-    if trust_phrases.iter().any(|p| combined_lower.contains(p)) {
+    if DIRECTORY_TRUST_PHRASES
+        .iter()
+        .any(|p| normalized.contains(p))
+    {
         return Some("directory_trust_requires_human");
     }
 
@@ -320,7 +320,7 @@ fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static st
         "approve hook",
         "allow this hook",
     ];
-    if hook_phrases.iter().any(|p| combined_lower.contains(p)) {
+    if hook_phrases.iter().any(|p| normalized.contains(p)) {
         return Some("hook_requires_human");
     }
 
@@ -331,7 +331,7 @@ fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static st
         "security confirmation",
         "安全确认",
     ];
-    if security_phrases.iter().any(|p| combined_lower.contains(p)) {
+    if security_phrases.iter().any(|p| normalized.contains(p)) {
         return Some("security_confirmation_requires_human");
     }
 
@@ -946,5 +946,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn codex_0177_folder_access_trust_dialog_requires_human_including_defense_in_depth() {
+        let live_codex_trust = concat!(
+            "  Folder access\n",
+            "  /workspace/untrusted-git\n",
+            "\n",
+            "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n",
+            "  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n",
+            "  decision will be saved.\n",
+            "\n",
+            "› 1. Trust and continue\n",
+            "  2. Back to Agent Command Center\n",
+            "\n",
+            "  enter continue · esc back · ⌃c quit\n"
+        );
+        let assess = assess_screen(live_codex_trust);
+        assert_eq!(assess.prompt_kind, ScreenPromptKind::DirectoryTrust);
+        assert_eq!(
+            analyze_blocking_dialog(live_codex_trust, &assess, "blocked"),
+            DialogAnalysis::RequiresHuman {
+                kind: ScreenPromptKind::DirectoryTrust,
+                reason: "directory_trust_requires_human",
+            }
+        );
+
+        // Defense-in-depth: even if an upstream classifier mislabeled this modal as `Choice`,
+        // `answer::analyze_blocking_dialog` MUST still refuse parent answering!
+        let misclassified_choice = ScreenAssessment {
+            input_state: crate::screen::InputState::Unknown,
+            prompt_kind: ScreenPromptKind::Choice,
+            has_placeholder: false,
+            multiline_draft: false,
+            recognizable: true,
+            active_work: false,
+        };
+        assert_eq!(
+            analyze_blocking_dialog(live_codex_trust, &misclassified_choice, "blocked"),
+            DialogAnalysis::RequiresHuman {
+                kind: ScreenPromptKind::Choice,
+                reason: "directory_trust_requires_human",
+            }
+        );
+
+        // Wrapped-line phrase across newline must also trip defense-in-depth.
+        let wrapped_trust = "  Your trust\n  decision will be saved.\n› 1. Continue\n  2. Back\n";
+        assert_eq!(
+            analyze_blocking_dialog(wrapped_trust, &misclassified_choice, "blocked"),
+            DialogAnalysis::RequiresHuman {
+                kind: ScreenPromptKind::Choice,
+                reason: "directory_trust_requires_human",
+            }
+        );
     }
 }

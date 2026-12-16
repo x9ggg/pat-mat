@@ -1529,6 +1529,10 @@ fn ac1_ac2_human_only_dialogs_never_issue_prompt_id_and_unknown_keeps_retry_safe
             "Do you trust the files in this folder?\n› 1. Yes, trust this\n  2. No\n",
         ),
         (
+            "directory_trust",
+            "  Folder access\n  /workspace/untrusted-git\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back · ⌃c quit\n",
+        ),
+        (
             "hook",
             "Pre-tool hook blocked execution.\n› 1. Retry\n  2. Cancel\n",
         ),
@@ -1541,6 +1545,7 @@ fn ac1_ac2_human_only_dialogs_never_issue_prompt_id_and_unknown_keeps_retry_safe
         fs::write(sb.mock_state.join(format!("screen_{pane}")), screen).unwrap();
         let pk = parse_stdout_json(&sb.run_no_stdin(&["peek", "child-hum", "--json"], &lead_h));
         let blk = &pk["data"]["blocking"];
+        assert_eq!(pk["data"]["screen"]["prompt_kind"], expected_kind);
         assert_eq!(blk["kind"], expected_kind);
         assert_eq!(blk["requires_human"], true, "screen={screen:?}");
         assert_eq!(blk["parent_answerable"], false, "screen={screen:?}");
@@ -1560,6 +1565,45 @@ fn ac1_ac2_human_only_dialogs_never_issue_prompt_id_and_unknown_keeps_retry_safe
                 .contains(&pane)
         );
     }
+
+    // 1b. If an issued approval `prompt_id` drifts onto a real Codex 0.177.3 Folder access
+    //     directory trust modal, `patmat answer` MUST refuse and send ZERO keys!
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        "Do you want to run `make`?\n› 1. Allow once\n  2. Deny\n",
+    )
+    .unwrap();
+    let drift_pid = parse_stdout_json(&sb.run_no_stdin(&["peek", "child-hum", "--json"], &lead_h))
+        ["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane}")),
+        "  Folder access\n  /workspace/untrusted-git\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back · ⌃c quit\n",
+    )
+    .unwrap();
+    let _ = fs::remove_file(sb.mock_state.join("herdr_send_keys.log"));
+    let drift_ans = sb.run_no_stdin(
+        &[
+            "answer",
+            "child-hum",
+            "--prompt-id",
+            &drift_pid,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    );
+    assert!(
+        !drift_ans.status.success(),
+        "answer MUST reject drifted real Codex 0.177.3 folder trust dialog"
+    );
+    assert!(
+        !sb.mock_state.join("herdr_send_keys.log").exists(),
+        "drifted Codex 0.177.3 folder trust dialog MUST send 0 keys"
+    );
 
     // 2. Host key-send transport uncertainty -> `status = unknown`, `retry_safe = false`, exit 7!
     fs::write(

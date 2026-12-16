@@ -25,7 +25,7 @@ use patmat_core::projection::{HC_PROGRESS_LABEL_KEYS, validate_projection_label}
 use patmat_core::readiness::{
     CodexUpdateSkipPlan, StartupObservation, evaluate_startup_readiness, plan_codex_update_skip,
 };
-use patmat_core::screen::ScreenPromptKind;
+use patmat_core::screen::{ScreenAssessment, ScreenPromptKind};
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
 use serde_json::{Map, Value, json};
 
@@ -1089,6 +1089,10 @@ impl HostAdapter for HcAdapter {
 
         // Assess screen with `supports_screen_ansi = false` (hc 0.1.23 plain-text read) and
         // confirm brief idle stability when the candidate looks input-safe.
+        // Only for this freshly spawned isolated terminal (`reported == true`, `idle`/`done`,
+        // `turn == Some(0)`), allow a clean single-line known placeholder (`is_clean_plain_placeholder`)
+        // to enter the brief-idle confirmation check; `turn > 0`, `NonEmpty`, dialogs, active work,
+        // and unrecognized screens stay strictly fail-closed.
         let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
         let mut brief_idle_confirmed = false;
         let initial_reported = final_term
@@ -1103,12 +1107,20 @@ impl HostAdapter for HcAdapter {
                 .and_then(Value::as_str),
         );
         let initial_idle = initial_status_str == "idle" || initial_status_str == "done";
+        let initial_turn = final_term.get("turn").and_then(Value::as_i64);
+        let hc_spawn_screen_safe =
+            |reported: bool, turn: Option<i64>, assess: Option<ScreenAssessment>| -> bool {
+                assess.is_some_and(|s| {
+                    s.safe_to_submit()
+                        || (reported && turn == Some(0) && s.is_clean_plain_placeholder())
+                })
+            };
         if !launch_blocked
             && initial_reported
             && initial_idle
-            && screen_assessment.is_some_and(|s| s.safe_to_submit())
+            && hc_spawn_screen_safe(initial_reported, initial_turn, screen_assessment)
         {
-            let turn1 = final_term.get("turn").and_then(Value::as_i64);
+            let turn1 = initial_turn;
             let brief_delay = if self.test_mode {
                 Duration::from_millis(20)
             } else {
@@ -1143,7 +1155,7 @@ impl HostAdapter for HcAdapter {
                     let stable = rep2
                         && (status2 == "idle" || status2 == "done")
                         && turn2 == turn1
-                        && assess2.is_some_and(|s| s.safe_to_submit());
+                        && hc_spawn_screen_safe(rep2, turn2, assess2);
                     final_term = term2;
                     screen_assessment = assess2;
                     brief_idle_confirmed = stable;
@@ -1165,6 +1177,7 @@ impl HostAdapter for HcAdapter {
             .get("reported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let final_turn = final_term.get("turn").and_then(Value::as_i64);
         let host_status = normalize_host_agent_status(
             final_term
                 .get("status")
@@ -1188,6 +1201,7 @@ impl HostAdapter for HcAdapter {
             screen: screen_assessment,
             brief_idle_confirmed,
             update_dialog_skipped,
+            fresh_hc_placeholder_allowed: reported && final_turn == Some(0),
         });
 
         Ok(SpawnEvidence {

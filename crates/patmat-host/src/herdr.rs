@@ -1241,6 +1241,7 @@ impl HostAdapter for HerdrAdapter {
             screen: screen_assessment,
             brief_idle_confirmed,
             update_dialog_skipped,
+            fresh_hc_placeholder_allowed: false,
         });
 
         Ok(SpawnEvidence {
