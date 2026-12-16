@@ -2,8 +2,13 @@
 //! reconciliation, durable operation admission and retention cleanup (rulings Q8–Q11).
 
 pub mod after_start;
+pub mod cards;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
+pub use cards::{
+    InstanceReconcileStatus, LongTermCardKey, LongTermCardMutation, LongTermCardRecord,
+    canonicalize_card_kind,
+};
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -5054,7 +5059,7 @@ fn restore_private_prev_to_token_at(
     })
 }
 
-fn is_herdr_codex_spawn_upgrade(
+pub(crate) fn is_herdr_codex_spawn_upgrade(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
     old_kind: &str,
