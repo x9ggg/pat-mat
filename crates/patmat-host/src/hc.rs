@@ -42,6 +42,14 @@ use crate::{
     WorkspaceSession,
 };
 
+/// Threshold at or below which `HcAdapter::read_screen` calls `hc read <addr>` without `--lines`.
+///
+/// In `hc 0.1.23`, `hc read --lines N` requests `N` lines of scrollback history *above* the
+/// visible screen (default `0`). Passing `--lines 30`/`40` on a freshly started TUI terminal
+/// (e.g. `codex 0.177.3`) blocks ~11-12s and trips `INSPECT_TIMEOUT` (5s), whereas omitting
+/// `--lines` returns the full visible screen in ~12-19ms without `[hc] incomplete:`.
+const HC_READ_VISIBLE_SCREEN_THRESHOLD: usize = 60;
+
 pub struct HcAdapter {
     exec_env: HostExecEnv,
     limiter: Arc<SubprocessLimiter>,
@@ -228,6 +236,36 @@ impl HcAdapter {
             endpoint,
             host_generation: host_gen,
         })
+    }
+
+    fn parse_hc_read_output(pane_id: &str, out: CmdOutput) -> (HostResult<ScreenSnapshot>, bool) {
+        if out.status == Some(0) {
+            return (
+                Ok(ScreenSnapshot {
+                    host: HostKind::Hc,
+                    pane_id: pane_id.to_string(),
+                    raw_ansi: out.stdout,
+                }),
+                false,
+            );
+        }
+        let op_not_permitted = out.stderr.contains("Operation not permitted");
+        let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
+        if host_kind.is_none() {
+            return (
+                Err(PatmatError::new(
+                    ErrorCode::ReadFailed,
+                    format!("failed to read hc terminal {pane_id}"),
+                )
+                .with_stage("host")
+                .with_host("hc")
+                .with_target(pane_id)),
+                !op_not_permitted,
+            );
+        }
+        let fallback_eligible = !op_not_permitted
+            && should_fallback_hc_scrollback_read_error(host_kind.as_deref(), &err);
+        (Err(err.with_target(pane_id)), fallback_eligible)
     }
 }
 
@@ -1284,31 +1322,35 @@ impl HostAdapter for HcAdapter {
     }
 
     fn read_screen(&self, target: &HostAddress, max_lines: usize) -> HostResult<ScreenSnapshot> {
-        let lines_arg = max_lines.max(1).to_string();
-        let out = self.run_hc(
+        let read_visible_only = || -> HostResult<ScreenSnapshot> {
+            let out = self.run_hc(
+                &target.session,
+                &["read", &target.pane_id],
+                &[],
+                INSPECT_TIMEOUT,
+            )?;
+            Self::parse_hc_read_output(&target.pane_id, out).0
+        };
+
+        if max_lines <= HC_READ_VISIBLE_SCREEN_THRESHOLD {
+            return read_visible_only();
+        }
+
+        let lines_arg = max_lines.to_string();
+        match self.run_hc(
             &target.session,
             &["read", &target.pane_id, "--lines", &lines_arg],
             &[],
             INSPECT_TIMEOUT,
-        )?;
-        if out.status != Some(0) {
-            let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
-            if host_kind.is_none() {
-                return Err(PatmatError::new(
-                    ErrorCode::ReadFailed,
-                    format!("failed to read hc terminal {}", target.pane_id),
-                )
-                .with_stage("host")
-                .with_host("hc")
-                .with_target(&target.pane_id));
-            }
-            return Err(err.with_target(&target.pane_id));
+        ) {
+            Ok(out) => match Self::parse_hc_read_output(&target.pane_id, out) {
+                (Ok(snap), _) => Ok(snap),
+                (Err(_), true) => read_visible_only(),
+                (Err(err), false) => Err(err),
+            },
+            Err(err) if err.message.contains("timed out") => read_visible_only(),
+            Err(err) => Err(err),
         }
-        Ok(ScreenSnapshot {
-            host: HostKind::Hc,
-            pane_id: target.pane_id.clone(),
-            raw_ansi: out.stdout,
-        })
     }
 
     fn interrupt(&self, target: &VerifiedInstance) -> HostResult<()> {
@@ -2453,6 +2495,11 @@ fn extract_hc_incarnation(term: &Value) -> Option<Incarnation> {
     None
 }
 
+fn should_fallback_hc_scrollback_read_error(host_kind: Option<&str>, err: &PatmatError) -> bool {
+    host_kind.is_some_and(|k| k.eq_ignore_ascii_case("timeout"))
+        || err.code == ErrorCode::ReadFailed
+}
+
 fn classify_hc_error(stderr: &str) -> PatmatError {
     classify_hc_error_with_kind(stderr).1
 }
@@ -3213,8 +3260,181 @@ printf '{{"ok":true,"result":{{}}}}\n'
         assert!(!fin_err.retry_safe);
 
         let logged = std::fs::read_to_string(&log_file).unwrap();
-        assert!(logged.contains("read t_err --lines 40"));
+        assert!(
+            logged.lines().any(|line| line == "read t_err"),
+            "max_lines <= 60 must invoke `hc read <addr>` without `--lines`, got:\n{logged}"
+        );
+        assert!(
+            !logged.contains("read t_err --lines"),
+            "max_lines <= 60 must omit `--lines`, got:\n{logged}"
+        );
         assert!(logged.contains("interrupt t_err --timeout 5 --json"));
+    }
+
+    #[test]
+    fn hc_read_screen_omits_lines_for_visible_window_and_falls_back_on_scrollback_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_hc = dir.path().join("hc");
+        let log_file = dir.path().join("hc.log");
+        let mode_file = dir.path().join("read_mode");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ "$1" = "read" ]; then
+  addr="$2"
+  mode=$(cat "{mode}" 2>/dev/null || echo ok)
+  has_lines=0
+  if [ "$3" = "--lines" ]; then
+    has_lines=1
+  fi
+  if [ "$has_lines" = "1" ]; then
+    case "$mode" in
+      ok)
+        printf 'history line 1\nhistory line 2\n› Ask Codex to do anything\n'
+        exit 0
+        ;;
+      sleep_timeout)
+        exec /bin/sleep 10
+        ;;
+      json_timeout)
+        printf '{{"error":{{"kind":"timeout","message":"scrollback timed out"}}}}\n' >&2
+        exit 1
+        ;;
+      json_read_failed)
+        printf '{{"error":{{"kind":"read_failed","message":"scrollback read failed"}}}}\n' >&2
+        exit 1
+        ;;
+      not_found)
+        printf '{{"error":{{"kind":"not_found","message":"no terminal %s"}}}}\n' "$addr" >&2
+        exit 1
+        ;;
+      finished)
+        printf '{{"error":{{"kind":"finished","message":"terminal %s exited"}}}}\n' "$addr" >&2
+        exit 11
+        ;;
+      double_fail_canary)
+        printf 'untyped scrollback boom HC_READ_SECRET_CANARY_904\n' >&2
+        exit 1
+        ;;
+    esac
+  else
+    if [ "$mode" = "double_fail_canary" ]; then
+      printf 'untyped visible boom HC_READ_SECRET_CANARY_904\n' >&2
+      exit 1
+    fi
+    printf '› Ask Codex to do anything\n\n  GPT-6.3-Astra · Context 0%% used\n'
+    exit 0
+  fi
+fi
+printf '{{}}\n'
+"#,
+            log = log_file.display(),
+            mode = mode_file.display()
+        );
+        std::fs::write(&mock_hc, script).unwrap();
+        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: Some(mock_hc),
+        };
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = adapter.resolve_session(None).unwrap();
+        let addr = HostAddress {
+            session,
+            pane_id: "t_vis".into(),
+        };
+
+        // (a) max_lines <= 60 (including default peek=30, spawn=40, boundary=60) omits `--lines`.
+        std::fs::write(&mode_file, "ok").unwrap();
+        for max_lines in [30usize, 40, 60] {
+            std::fs::write(&log_file, "").unwrap();
+            let snap = adapter.read_screen(&addr, max_lines).unwrap();
+            assert!(snap.raw_ansi.contains("Ask Codex to do anything"));
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["read t_vis"],
+                "max_lines={max_lines} must call `hc read t_vis` without `--lines`"
+            );
+        }
+
+        // (b) max_lines > 60 (boundary=61 and explicit history=120) passes `--lines N`.
+        for max_lines in [61usize, 120] {
+            std::fs::write(&log_file, "").unwrap();
+            let snap = adapter.read_screen(&addr, max_lines).unwrap();
+            assert!(snap.raw_ansi.contains("history line 1"));
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec![format!("read t_vis --lines {max_lines}")],
+                "max_lines={max_lines} must pass `--lines {max_lines}`"
+            );
+        }
+
+        // (c1) max_lines > 60 hitting real INSPECT_TIMEOUT falls back once to `hc read <addr>`.
+        std::fs::write(&mode_file, "sleep_timeout").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        let snap_timeout = adapter.read_screen(&addr, 80).unwrap();
+        assert!(snap_timeout.raw_ansi.contains("Ask Codex to do anything"));
+        let logged_timeout = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            logged_timeout.lines().collect::<Vec<_>>(),
+            vec!["read t_vis --lines 80", "read t_vis"],
+            "real subprocess timeout on --lines > 60 must fall back once to `hc read t_vis`"
+        );
+
+        // (c2) Structured hc `timeout` and `read_failed` on `--lines > 60` degrade cleanly too.
+        for mode in ["json_timeout", "json_read_failed"] {
+            std::fs::write(&mode_file, mode).unwrap();
+            std::fs::write(&log_file, "").unwrap();
+            let snap = adapter.read_screen(&addr, 90).unwrap();
+            assert!(snap.raw_ansi.contains("Ask Codex to do anything"));
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["read t_vis --lines 90", "read t_vis"],
+                "mode={mode} must fall back once to `hc read t_vis`"
+            );
+        }
+
+        // (c3) Definite terminal errors (`not_found`, `finished`) must NOT trigger fallback.
+        for (mode, expected_code) in [
+            ("not_found", ErrorCode::TargetNotFound),
+            ("finished", ErrorCode::TargetGone),
+        ] {
+            std::fs::write(&mode_file, mode).unwrap();
+            std::fs::write(&log_file, "").unwrap();
+            let err = adapter.read_screen(&addr, 90).unwrap_err();
+            assert_eq!(err.code, expected_code, "mode={mode}");
+            let logged = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["read t_vis --lines 90"],
+                "mode={mode} must fail immediately without fallback read"
+            );
+        }
+
+        // (c4) Double failure preserves ReadFailed and NEVER leaks raw stderr/screen canary.
+        std::fs::write(&mode_file, "double_fail_canary").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        let double_err = adapter.read_screen(&addr, 90).unwrap_err();
+        assert_eq!(double_err.code, ErrorCode::ReadFailed);
+        assert!(
+            !double_err.message.contains("HC_READ_SECRET_CANARY_904"),
+            "ReadFailed error must never echo untyped stderr/screen text: {}",
+            double_err.message
+        );
+        let logged_double = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            logged_double.lines().collect::<Vec<_>>(),
+            vec!["read t_vis --lines 90", "read t_vis"]
+        );
     }
 
     #[test]
