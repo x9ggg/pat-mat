@@ -665,10 +665,17 @@ pub struct StartupObservation {
     /// In-memory zero-text screen assessment (computed with `assess_screen_for_host`), if screen was read.
     pub screen: Option<ScreenAssessment>,
     /// Whether two consecutive observations separated by the brief idle window agreed that the
-    /// agent is stably idle with an empty input box and unchanged state_change_seq/turn.
+    /// agent is stably idle with an empty input box (or freshly spawned `hc` turn-0 clean plain
+    /// placeholder) and unchanged state_change_seq/turn.
     pub brief_idle_confirmed: bool,
     /// Whether a verified Codex update dialog was safely skipped during startup.
     pub update_dialog_skipped: bool,
+    /// True ONLY for a freshly spawned isolated `hc` terminal (`reported == true`, `idle`/`done`,
+    /// `turn == Some(0)`) where `hc read` strips ANSI SGR (`supports_screen_ansi = false`), so a
+    /// clean single-line known placeholder (`is_clean_plain_placeholder()`) verified across
+    /// brief-idle may enter `Ready` without weakening `peek`, `turn > 0`, `NonEmpty`, dialog, or
+    /// unrecognized-screen fail-closed checks.
+    pub fresh_hc_placeholder_allowed: bool,
 }
 
 /// Deterministic decision produced by [`evaluate_startup_readiness`].
@@ -806,13 +813,19 @@ pub fn evaluate_startup_readiness(obs: &StartupObservation) -> StartupReadinessD
         };
     }
 
-    // 7. Identity verified + host idle/done + input box verified Empty + brief idle confirmed -> Ready!
+    // 7. Identity verified + host idle/done + input box verified Empty (or freshly spawned
+    //    isolated `hc` turn-0 clean plain-text placeholder) + brief idle confirmed -> Ready!
     let host_idle = obs.host_status == "idle" || obs.host_status == "done";
-    if host_idle && input_state == InputState::Empty && obs.brief_idle_confirmed {
+    let fresh_placeholder_safe =
+        obs.fresh_hc_placeholder_allowed && screen.is_some_and(|s| s.is_clean_plain_placeholder());
+    if host_idle
+        && (input_state == InputState::Empty || fresh_placeholder_safe)
+        && obs.brief_idle_confirmed
+    {
         return StartupReadinessDecision {
             identity_stage: StartupIdentityStage::IdentityVerifiedInputSafe,
             readiness: StartupReadinessKind::Ready,
-            input_state: InputState::Empty,
+            input_state,
             blocking_prompt: None,
             background_working: false,
             brief_idle_confirmed: true,
@@ -1452,6 +1465,7 @@ mod tests {
             screen: Some(empty_screen),
             brief_idle_confirmed: true,
             update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: false,
         });
         assert_eq!(
             ready.identity_stage,
@@ -1470,6 +1484,7 @@ mod tests {
             screen: Some(empty_screen),
             brief_idle_confirmed: false,
             update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: false,
         });
         assert_eq!(
             unstable.identity_stage,
@@ -1488,6 +1503,7 @@ mod tests {
             screen: Some(empty_screen),
             brief_idle_confirmed: true,
             update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: false,
         });
         assert_eq!(
             pending.identity_stage,
@@ -1506,12 +1522,128 @@ mod tests {
             screen: Some(empty_screen),
             brief_idle_confirmed: true,
             update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: false,
         });
         assert_eq!(
             unv.identity_stage,
             StartupIdentityStage::IdentityUnverifiable
         );
         assert!(!unv.safe_for_post_start_once);
+
+        // 5. Fresh isolated `hc` turn-0 plain placeholder + brief idle -> Ready (honest `input_state = Unknown`),
+        //    while non-fresh (`fresh_hc_placeholder_allowed = false`), unconfirmed brief-idle,
+        //    NonEmpty draft, blocking dialog, active work, or unrecognized screen stay fail-closed!
+        let hc_plain_screen = assess_screen_for_host(
+            "›⠁Ask Codex to do anything   ⠈     ⠈    ⠁\n\n  GPT-6.3-Astra · Context 0% used\n[hc] incomplete: older output may be missing\n",
+            false,
+        );
+        assert!(hc_plain_screen.is_clean_plain_placeholder());
+
+        let hc_fresh_ready = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: true,
+            host_status: "idle".into(),
+            host_launch_blocked: false,
+            screen: Some(hc_plain_screen),
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: true,
+        });
+        assert_eq!(
+            hc_fresh_ready.identity_stage,
+            StartupIdentityStage::IdentityVerifiedInputSafe
+        );
+        assert_eq!(hc_fresh_ready.readiness, StartupReadinessKind::Ready);
+        assert_eq!(hc_fresh_ready.input_state, InputState::Unknown);
+        assert!(hc_fresh_ready.safe_for_post_start_once);
+
+        // Non-fresh (`turn > 0` or `herdr`) MUST stay fail-closed!
+        let hc_nonfresh = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: true,
+            host_status: "idle".into(),
+            host_launch_blocked: false,
+            screen: Some(hc_plain_screen),
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: false,
+        });
+        assert_eq!(hc_nonfresh.readiness, StartupReadinessKind::Unknown);
+        assert!(!hc_nonfresh.safe_for_post_start_once);
+
+        // Brief idle NOT confirmed MUST stay fail-closed!
+        let hc_fresh_unconfirmed = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: true,
+            host_status: "idle".into(),
+            host_launch_blocked: false,
+            screen: Some(hc_plain_screen),
+            brief_idle_confirmed: false,
+            update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: true,
+        });
+        assert_eq!(
+            hc_fresh_unconfirmed.readiness,
+            StartupReadinessKind::Unknown
+        );
+        assert!(!hc_fresh_unconfirmed.safe_for_post_start_once);
+
+        // Even with `fresh_hc_placeholder_allowed = true`, NonEmpty / Trust / active_work /
+        // unrecognized screens / unreported MUST strictly fail closed!
+        let hc_draft = assess_screen_for_host("›⠁请检查超时问题  ⠈\n  ? for shortcuts\n", false);
+        let d_draft = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: true,
+            host_status: "idle".into(),
+            host_launch_blocked: false,
+            screen: Some(hc_draft),
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: true,
+        });
+        assert_eq!(d_draft.readiness, StartupReadinessKind::InputBusy);
+        assert!(!d_draft.safe_for_post_start_once);
+
+        let hc_trust = assess_screen_for_host(
+            "  Folder access\n  Trust this folder?\n› 1. Trust and continue\n  2. Back\n",
+            false,
+        );
+        let d_trust = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: true,
+            host_status: "idle".into(),
+            host_launch_blocked: false,
+            screen: Some(hc_trust),
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: true,
+        });
+        assert_eq!(d_trust.readiness, StartupReadinessKind::Blocked);
+        assert_eq!(
+            d_trust.blocking_prompt,
+            Some(ScreenPromptKind::DirectoryTrust)
+        );
+        assert!(!d_trust.safe_for_post_start_once);
+
+        let hc_unrec = assess_screen_for_host("Compiling patmat...\n", false);
+        let d_unrec = evaluate_startup_readiness(&StartupObservation {
+            identity_verified: true,
+            clean_pre_turn1_pending: false,
+            host_reported: true,
+            host_status: "idle".into(),
+            host_launch_blocked: false,
+            screen: Some(hc_unrec),
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: true,
+        });
+        assert_eq!(d_unrec.readiness, StartupReadinessKind::Unknown);
+        assert!(!d_unrec.safe_for_post_start_once);
     }
 
     #[test]
@@ -1721,6 +1853,7 @@ mod tests {
             )),
             brief_idle_confirmed: true,
             update_dialog_skipped: false,
+            fresh_hc_placeholder_allowed: false,
         });
         assert_eq!(hc_unreported.readiness, StartupReadinessKind::Unknown);
         assert!(!hc_unreported.safe_for_post_start_once);

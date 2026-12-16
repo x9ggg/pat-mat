@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, PatmatError};
 use crate::evidence::{ManagedTurnOutcome, ManagedTurnState};
-use crate::screen::{ScreenAssessment, ScreenPromptKind};
+use crate::screen::{DIRECTORY_TRUST_PHRASES, ScreenAssessment, ScreenPromptKind};
 
 /// Default tail line count for `patmat peek <child>` / MCP `peek`.
 pub const PEEK_DEFAULT_LINES: usize = 30;
@@ -439,6 +439,7 @@ fn line_matches_prompt_kind(line_lc: &str, trimmed: &str, kind: ScreenPromptKind
     let is_nav = [
         "enter to select",
         "enter to confirm",
+        "enter continue",
         "use arrow keys",
         "↑/↓",
         "up/down to navigate",
@@ -470,19 +471,8 @@ fn line_matches_prompt_kind(line_lc: &str, trimmed: &str, kind: ScreenPromptKind
         ScreenPromptKind::DirectoryTrust => {
             is_choice
                 || is_nav
-                || [
-                    "trust the files",
-                    "trust this folder",
-                    "trust this directory",
-                    "trust this workspace",
-                    "trust this project",
-                    "yes, trust this",
-                    "信任此目录",
-                    "信任该目录",
-                    "信任此文件夹",
-                ]
-                .iter()
-                .any(|n| line_lc.contains(n))
+                || line_lc.contains("trust the files")
+                || DIRECTORY_TRUST_PHRASES.iter().any(|n| line_lc.contains(n))
         }
         ScreenPromptKind::Hook => {
             is_choice

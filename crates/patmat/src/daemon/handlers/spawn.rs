@@ -1262,6 +1262,7 @@ pub fn handle_spawn(
                                 screen: screen_assessment,
                                 brief_idle_confirmed,
                                 update_dialog_skipped: evidence.update_dialog_skipped,
+                                fresh_hc_placeholder_allowed: false,
                             });
                             readiness =
                                 map_spawn_readiness(HostSpawnReadiness::from(decision.readiness));

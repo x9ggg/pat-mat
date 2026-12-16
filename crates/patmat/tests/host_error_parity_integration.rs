@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use patmat_core::envelope::SubjectSource;
 use patmat_core::identity::HostKind;
-use patmat_core::screen::{InputState, ScreenPromptKind, assess_screen};
+use patmat_core::screen::{InputState, ScreenPromptKind, assess_screen_for_host};
 use patmat_proto::{
     AskFromInfo, AskToInfo, DAEMON_CAPABILITIES, GetResultResult, HelloResult, MAX_FRAME_BYTES,
     PROTO_VERSION, ReplyInfo, RequestRecord, RpcError, RpcResponse, SpawnReadiness, SpawnResult,
@@ -1604,10 +1604,16 @@ struct ScreenManifest {
     cases: Vec<ScreenCase>,
 }
 
+fn default_supports_screen_ansi() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct ScreenCase {
     name: String,
     file: String,
+    #[serde(default = "default_supports_screen_ansi")]
+    supports_screen_ansi: bool,
     input_state: InputState,
     prompt_kind: ScreenPromptKind,
     has_placeholder: bool,
@@ -1635,7 +1641,7 @@ fn offline_sanitized_screen_fixtures_manifest_suite() {
             "fixture {} contains personal path",
             case.file
         );
-        let got = assess_screen(&raw);
+        let got = assess_screen_for_host(&raw, case.supports_screen_ansi);
         assert_eq!(
             got.input_state, case.input_state,
             "input_state mismatch for {}",

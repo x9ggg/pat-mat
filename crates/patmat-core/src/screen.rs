@@ -87,6 +87,22 @@ impl ScreenAssessment {
             && !self.active_work
             && self.input_state == InputState::Empty
     }
+
+    /// True ONLY when a plain-text host (`hc`, `supports_screen_ansi = false`) recognized a clean,
+    /// single-line known CLI placeholder with no blocking dialog, no active work, and no multiline
+    /// draft (`input_state == Unknown && has_placeholder`).
+    ///
+    /// Callers MUST restrict this strictly to freshly spawned isolated `hc` terminals
+    /// (`reported == true`, `idle`/`done`, `turn == Some(0)`) confirmed across brief-idle; `peek`,
+    /// `turn > 0`, `NonEmpty`, dialogs, and unrecognized screens MUST remain fail-closed.
+    pub fn is_clean_plain_placeholder(&self) -> bool {
+        self.recognizable
+            && self.prompt_kind == ScreenPromptKind::None
+            && !self.active_work
+            && !self.multiline_draft
+            && self.input_state == InputState::Unknown
+            && self.has_placeholder
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -492,6 +508,27 @@ pub fn assess_screen_for_host(raw_ansi: &str, supports_screen_ansi: bool) -> Scr
     }
 }
 
+/// Shared directory/workspace trust phrases (always human-handled; reused by `answer.rs` defense
+/// in depth and `projection.rs` modal line highlighting so real CLI trust phrasing never drifts).
+pub(crate) const DIRECTORY_TRUST_PHRASES: &[&str] = &[
+    "do you trust the files in this folder",
+    "do you trust this folder",
+    "folder access",
+    "trust this folder",
+    "trust this directory",
+    "trust the files in this",
+    "trust these files",
+    "trust this workspace",
+    "trust this project",
+    "trust and continue",
+    "your trust decision will be saved",
+    "your trust decision",
+    "yes, trust this",
+    "信任此目录",
+    "信任该目录",
+    "信任此文件夹",
+];
+
 fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
     // Inspect the bottom-most 20 non-blank lines (where active prompts/modals render).
     let relevant: Vec<&str> = window
@@ -501,12 +538,15 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
         .take(20)
         .map(|l| l.plain_trimmed.as_str())
         .collect();
+    // Collapse whitespace across terminal line wraps so multi-word phrases like
+    // "Your trust\ndecision will be saved." still match reliably at narrow widths.
     let combined = relevant
         .iter()
         .rev()
         .copied()
+        .flat_map(str::split_whitespace)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join(" ")
         .to_ascii_lowercase();
 
     // 1. Login / authentication prompts (always human-handled).
@@ -536,21 +576,7 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
     }
 
     // 2. Directory / workspace trust prompts (always human-handled).
-    if contains_any(
-        &combined,
-        &[
-            "do you trust the files in this folder",
-            "do you trust this folder",
-            "trust this directory",
-            "trust the files in this",
-            "trust this workspace",
-            "trust this project",
-            "yes, trust this",
-            "信任此目录",
-            "信任该目录",
-            "信任此文件夹",
-        ],
-    ) {
+    if contains_any(&combined, DIRECTORY_TRUST_PHRASES) {
         return ScreenPromptKind::DirectoryTrust;
     }
 
@@ -715,11 +741,29 @@ fn has_active_work_indicator(window: &[ParsedLine]) -> bool {
     false
 }
 
+fn is_braille_char(ch: char) -> bool {
+    ('\u{2800}'..='\u{28FF}').contains(&ch)
+}
+
+fn normalize_placeholder_candidate(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|ch| if is_braille_char(ch) { ' ' } else { ch })
+        .collect();
+    replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
 /// Known single-line placeholder strings rendered dimmed inside coding-agent input boxes.
 /// Used ONLY when `supports_screen_ansi == false` (`hc`) so plain-text placeholders degrade to
 /// `InputState::Unknown` (fail-closed) rather than falsely reporting `Empty` or `NonEmpty`.
+/// Tolerates Codex startup Braille snowfall overlay characters (`U+2800..U+28FF`) occupying blank
+/// cells around or between placeholder words without ever matching arbitrary user drafts.
 fn is_known_plain_text_placeholder(trimmed: &str) -> bool {
-    let lc = trimmed.trim().to_ascii_lowercase();
+    let lc = normalize_placeholder_candidate(trimmed);
     if lc.is_empty() {
         return false;
     }
@@ -793,29 +837,33 @@ fn is_status_bar_line(trimmed: &str) -> bool {
         return true;
     }
     let lc = trimmed.to_ascii_lowercase();
-    contains_any(
-        &lc,
-        &[
-            "for shortcuts",
-            "for agents",
-            "context ",
-            "% used",
-            "% left",
-            "window",
-            "shift+tab",
-            "ctrl+",
-            "esc to ",
-            "bypass permissions",
-            "auto-accept",
-            "plan mode",
-            "accept edits",
-            "tokens",
-            "cost:",
-            "model:",
-            "warning",
-            "f2 to view",
-        ],
-    )
+    lc.starts_with("[hc] incomplete:")
+        || contains_any(
+            &lc,
+            &[
+                "for shortcuts",
+                "for agents",
+                "context ",
+                "% used",
+                "% left",
+                "window",
+                "shift+tab",
+                "ctrl+",
+                "esc to ",
+                "tab to queue",
+                "enter to send",
+                "enter continue",
+                "bypass permissions",
+                "auto-accept",
+                "plan mode",
+                "accept edits",
+                "tokens",
+                "cost:",
+                "model:",
+                "warning",
+                "f2 to view",
+            ],
+        )
 }
 
 fn is_prompt_glyph(ch: char) -> bool {
@@ -841,7 +889,8 @@ fn strip_box_borders(chars: &[StyledChar]) -> &[StyledChar] {
     &chars[start..end]
 }
 
-/// Strip an optional leading prompt glyph (`›`, `❯`, `>`, `»`) if followed by whitespace or end.
+/// Strip an optional leading prompt glyph (`›`, `❯`, `>`, `»`) if followed by whitespace, end of
+/// line, or (for strong TUI glyphs `›`/`❯`/`»`) a Braille startup animation cell (`U+2800..U+28FF`).
 /// Returns `Some(slice_after_prompt)` when a prompt glyph was present.
 fn strip_leading_prompt(chars: &[StyledChar]) -> Option<&[StyledChar]> {
     let mut i = 0usize;
@@ -852,7 +901,10 @@ fn strip_leading_prompt(chars: &[StyledChar]) -> Option<&[StyledChar]> {
         return None;
     }
     let after = i + 1;
-    if after == chars.len() || chars[after].ch.is_whitespace() {
+    if after == chars.len()
+        || chars[after].ch.is_whitespace()
+        || (matches!(chars[i].ch, '›' | '❯' | '»') && is_braille_char(chars[after].ch))
+    {
         Some(&chars[after..])
     } else {
         None
@@ -860,14 +912,21 @@ fn strip_leading_prompt(chars: &[StyledChar]) -> Option<&[StyledChar]> {
 }
 
 /// Inspect styled characters inside an input line (after prompt glyph).
-/// Returns `(has_non_dim_text, has_dim_text)`.
-fn inspect_styled_content(chars: &[StyledChar]) -> (bool, bool) {
+/// Returns `(has_non_dim_text, has_dim_text, has_non_dim_braille)`.
+fn inspect_styled_content(chars: &[StyledChar]) -> (bool, bool, bool) {
     let mut has_user = false;
     let mut has_dim = false;
+    let mut has_braille = false;
     for sc in chars {
         if sc.ch.is_whitespace()
             || matches!(sc.ch, '█' | '▉' | '▊' | '▋' | '▌' | '▍' | '▎' | '▏' | '▕')
         {
+            continue;
+        }
+        if is_braille_char(sc.ch) {
+            if !sc.dimmed {
+                has_braille = true;
+            }
             continue;
         }
         if sc.dimmed {
@@ -876,14 +935,14 @@ fn inspect_styled_content(chars: &[StyledChar]) -> (bool, bool) {
             has_user = true;
         }
     }
-    (has_user, has_dim)
+    (has_user, has_dim, has_braille)
 }
 
 /// Recognize a boxed input region (`╭───╮` / `│ › ... │` / `╰───╯`) near the bottom of the screen.
 fn assess_boxed_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
-    // Allow up to 4 status lines below the box bottom.
+    // Allow up to 7 status/blank lines below the box bottom (including `[hc] incomplete:`).
     let mut bottom_idx = None;
-    let search_floor = window.len().saturating_sub(6);
+    let search_floor = window.len().saturating_sub(8);
     for idx in (search_floor..window.len()).rev() {
         let trimmed = &window[idx].plain_trimmed;
         if is_box_bottom(trimmed) {
@@ -932,8 +991,17 @@ fn assess_boxed_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
         } else {
             interior
         };
-        let (u, d) = inspect_styled_content(content);
-        if u {
+        let (u, d, b) = inspect_styled_content(content);
+        let braille_snowfall_noise = !u
+            && !d
+            && b
+            && ((!has_user_text && has_placeholder)
+                || (user_lines == 1
+                    && plain_parts
+                        .first()
+                        .is_some_and(|p| is_known_plain_text_placeholder(p))));
+        let line_has_user = u || (b && !d && !braille_snowfall_noise);
+        if line_has_user {
             has_user_text = true;
             user_lines += 1;
             let txt: String = content
@@ -967,10 +1035,10 @@ fn assess_boxed_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
 
 /// Recognize a horizontal-rule or bottom-anchored prompt input area (Codex `›`, Claude `❯`, `>`).
 fn assess_ruled_prompt_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
-    // 1. Skip bottom status bar lines (up to 5 lines).
+    // 1. Skip bottom status bar / blank lines (up to 8 lines, including `[hc] incomplete:`).
     let mut cursor = window.len();
     let mut skipped_status = 0usize;
-    while cursor > 0 && skipped_status < 5 {
+    while cursor > 0 && skipped_status < 8 {
         let trimmed = &window[cursor - 1].plain_trimmed;
         if trimmed.is_empty() || is_status_bar_line(trimmed) {
             cursor -= 1;
@@ -1025,12 +1093,15 @@ fn assess_ruled_prompt_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
     }
 
     let first_after = strip_leading_prompt(&window[p_idx].chars)?;
-    let (u0, d0) = inspect_styled_content(first_after);
-    let mut has_user_text = u0;
+    let (u0, d0, b0) = inspect_styled_content(first_after);
+    // Pure non-dim Braille with NO dimmed placeholder (e.g. `› ⠓⠑⠇⠇⠕`) stays fail-closed as user
+    // text, whereas Braille animation particles flanking a dimmed placeholder do not.
+    let first_has_user = u0 || (b0 && !d0);
+    let mut has_user_text = first_has_user;
     let mut has_placeholder = d0;
-    let mut user_lines = usize::from(u0);
+    let mut user_lines = usize::from(first_has_user);
     let mut plain_parts: Vec<String> = Vec::new();
-    if u0 {
+    if first_has_user {
         let txt: String = first_after
             .iter()
             .map(|sc| sc.ch)
@@ -1052,8 +1123,17 @@ fn assess_ruled_prompt_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
             break;
         }
         // Strip optional soft continuation prefix (`…` or `·`) if present on wrapped lines.
-        let (u, d) = inspect_styled_content(&line.chars);
-        if u {
+        let (u, d, b) = inspect_styled_content(&line.chars);
+        let braille_snowfall_noise = !u
+            && !d
+            && b
+            && ((!has_user_text && has_placeholder)
+                || (user_lines == 1
+                    && plain_parts
+                        .first()
+                        .is_some_and(|p| is_known_plain_text_placeholder(p))));
+        let line_has_user = u || (b && !d && !braille_snowfall_noise);
+        if line_has_user {
             has_user_text = true;
             user_lines += 1;
             if !line.plain_trimmed.is_empty() {
@@ -1219,5 +1299,169 @@ mod tests {
         assert_eq!(on_hc.input_state, InputState::Unknown);
         assert!(on_hc.has_placeholder);
         assert!(!on_hc.safe_to_submit());
+    }
+
+    #[test]
+    fn codex_0177_folder_access_trust_dialog_is_directory_trust_not_choice() {
+        let live_codex_trust = concat!(
+            "  Folder access\n",
+            "  /workspace/untrusted-git\n",
+            "\n",
+            "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\n",
+            "  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\n",
+            "  decision will be saved.\n",
+            "\n",
+            "› 1. Trust and continue\n",
+            "  2. Back to Agent Command Center\n",
+            "\n",
+            "  enter continue · esc back · ⌃c quit\n"
+        );
+        for supports_ansi in [true, false] {
+            let a = assess_screen_for_host(live_codex_trust, supports_ansi);
+            assert_eq!(
+                a.prompt_kind,
+                ScreenPromptKind::DirectoryTrust,
+                "supports_ansi={supports_ansi}"
+            );
+            assert_eq!(a.input_state, InputState::Unknown);
+            assert!(a.recognizable);
+            assert!(!a.safe_to_submit());
+        }
+
+        // Wrapped sentence across terminal line break MUST still classify as DirectoryTrust.
+        let wrapped_only = concat!(
+            "  Your trust\n",
+            "  decision will be saved.\n",
+            "› 1. Continue\n",
+            "  2. Back\n"
+        );
+        assert_eq!(
+            assess_screen(wrapped_only).prompt_kind,
+            ScreenPromptKind::DirectoryTrust
+        );
+
+        let folder_access_header = "  Folder access\n  /workspace/repo\n› 1. Continue\n  2. Back\n";
+        assert_eq!(
+            assess_screen(folder_access_header).prompt_kind,
+            ScreenPromptKind::DirectoryTrust
+        );
+    }
+
+    #[test]
+    fn codex_0177_cjk_multiline_draft_with_tab_to_queue_footer_is_nonempty_multiline() {
+        let live_cjk_draft = concat!(
+            "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n",
+            "› 第一行中文草稿 CANARY_DRAFT\n",
+            "  第二行未发送续行\n",
+            "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n",
+            "  GPT-6.3-Astra · Context 0% used · 500K window · low · 5h 92% left · weekly 40% left\n",
+            "  tab to queue message\n"
+        );
+        for supports_ansi in [true, false] {
+            let a = assess_screen_for_host(live_cjk_draft, supports_ansi);
+            assert_eq!(
+                a.input_state,
+                InputState::NonEmpty,
+                "supports_ansi={supports_ansi}"
+            );
+            assert_eq!(a.prompt_kind, ScreenPromptKind::None);
+            assert!(a.multiline_draft, "supports_ansi={supports_ansi}");
+            assert!(a.recognizable, "supports_ansi={supports_ansi}");
+            assert!(!a.safe_to_submit(), "supports_ansi={supports_ansi}");
+        }
+
+        // Same real draft on `hc` with trailing `[hc] incomplete:` notice must stay NonEmpty + multiline!
+        let live_cjk_draft_hc =
+            format!("{live_cjk_draft}[hc] incomplete: older output may be missing\n");
+        let a_hc = assess_screen_for_host(&live_cjk_draft_hc, false);
+        assert_eq!(a_hc.input_state, InputState::NonEmpty);
+        assert!(a_hc.multiline_draft);
+        assert!(a_hc.recognizable);
+        assert!(!a_hc.safe_to_submit());
+    }
+
+    #[test]
+    fn hc_0123_codex_0177_plain_and_braille_placeholders_preserve_fail_closed_and_draft_safety() {
+        // Real `hc 0.1.23` `hc read` on fresh idle `codex 0.177.3` (no ANSI, trailing `[hc] incomplete:`).
+        let hc_plain = concat!(
+            "› Ask Codex to do anything\n",
+            "\n",
+            "  GPT-6.3-Astra · Context 0% used · 500K window · low · 5h 90% left · weekly 39% left\n",
+            "  ← for agents · ? for shortcuts                                           ⚠ 2 warnings · f2 to view\n",
+            "[hc] incomplete: older output may be missing\n"
+        );
+        let a_plain = assess_screen_for_host(hc_plain, false);
+        assert_eq!(a_plain.input_state, InputState::Unknown);
+        assert_eq!(a_plain.prompt_kind, ScreenPromptKind::None);
+        assert!(a_plain.has_placeholder);
+        assert!(!a_plain.multiline_draft);
+        assert!(a_plain.recognizable);
+        assert!(!a_plain.active_work);
+        assert!(!a_plain.safe_to_submit());
+        assert!(a_plain.is_clean_plain_placeholder());
+
+        // Real `codex 0.177.3` startup Braille snowfall animation (`U+2800..U+28FF`) on `hc` plain read.
+        let hc_braille = concat!(
+            "›⠁Ask Codex to do anything   ⠈     ⠈    ⠁\n",
+            "     ⠈        ⠂   \n",
+            "  GPT-6.3-Astra · Context 0% used · 500K window · low · 5h 90% left · weekly 39% left\n",
+            "  ← for agents · ? for shortcuts                                           ⚠ 2 warnings · f2 to view\n",
+            "[hc] incomplete: older output may be missing\n"
+        );
+        let a_braille = assess_screen_for_host(hc_braille, false);
+        assert_eq!(a_braille.input_state, InputState::Unknown);
+        assert_eq!(a_braille.prompt_kind, ScreenPromptKind::None);
+        assert!(a_braille.has_placeholder);
+        assert!(!a_braille.multiline_draft);
+        assert!(a_braille.recognizable);
+        assert!(!a_braille.active_work);
+        assert!(!a_braille.safe_to_submit());
+        assert!(a_braille.is_clean_plain_placeholder());
+
+        // Same Braille snowfall around dimmed placeholder on `herdr` (ANSI preserved) -> Empty & safe!
+        let herdr_braille_dim = concat!(
+            "›⠁\x1b[2mAsk Codex to do anything\x1b[0m   ⠈     ⠈    ⠁\n",
+            "     ⠈        ⠂   \n",
+            "  GPT-6.3-Astra · Context 0% used · 500K window\n",
+            "  ← for agents · ? for shortcuts\n"
+        );
+        let a_herdr = assess_screen_for_host(herdr_braille_dim, true);
+        assert_eq!(a_herdr.input_state, InputState::Empty);
+        assert!(a_herdr.has_placeholder);
+        assert!(!a_herdr.multiline_draft);
+        assert!(a_herdr.safe_to_submit());
+
+        // Real user draft mixed with Braille dots MUST stay NonEmpty (NEVER clean placeholder)!
+        let hc_braille_draft = concat!(
+            "›⠁请帮我检查登录超时问题   ⠈     ⠁\n",
+            "\n",
+            "  GPT-6.3-Astra · Context 0% used · 500K window\n",
+            "[hc] incomplete: older output may be missing\n"
+        );
+        let a_draft = assess_screen_for_host(hc_braille_draft, false);
+        assert_eq!(a_draft.input_state, InputState::NonEmpty);
+        assert!(!a_draft.safe_to_submit());
+        assert!(!a_draft.is_clean_plain_placeholder());
+
+        // Pure Braille characters without any placeholder MUST stay NonEmpty (fail-closed)!
+        let pure_braille = "› ⠓⠑⠇⠇⠕\n  ? for shortcuts\n";
+        for supports_ansi in [true, false] {
+            let a_pb = assess_screen_for_host(pure_braille, supports_ansi);
+            assert_eq!(a_pb.input_state, InputState::NonEmpty);
+            assert!(!a_pb.safe_to_submit());
+            assert!(!a_pb.is_clean_plain_placeholder());
+        }
+
+        // Multiline draft whose first line mimics a placeholder MUST stay NonEmpty + multiline!
+        let multiline_after_ph = concat!(
+            "›⠁Ask Codex to do anything   ⠈\n",
+            "  第二行真实草稿\n",
+            "  ? for shortcuts\n"
+        );
+        let a_ml = assess_screen_for_host(multiline_after_ph, false);
+        assert_eq!(a_ml.input_state, InputState::NonEmpty);
+        assert!(a_ml.multiline_draft);
+        assert!(!a_ml.safe_to_submit());
+        assert!(!a_ml.is_clean_plain_placeholder());
     }
 }
