@@ -2796,7 +2796,10 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
     assert_eq!(count_log_prefix(&log_path, "tab close"), 0);
     assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
 
-    // Case C: Pane disappears from roster -> peer `who` marks pre-turn-1 child ended immediately.
+    // Case C: Pane disappears from roster -> SPEC-W3: a single batch `who` roster miss MUST NOT
+    // prematurely mark a reserved managed sub-agent ended; it transitions its reservation to
+    // `orphan` (keeping quota occupied and `ended_at IS NULL`), and confirmed exit via direct
+    // host `inspect` (or manual `dismiss --reservation`) marks `cid3` ended and releases quota.
     fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_exit1").unwrap();
     let sp3 = sb
         .cmd(&[
@@ -2819,6 +2822,10 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
         .as_str()
         .unwrap()
         .to_string();
+    let res3 = sp3_doc["data"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let pane3 = sp3_doc["data"]["pane_id"].as_str().unwrap().to_string();
 
     let mut agents_doc: Value =
@@ -2831,7 +2838,7 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
     fs::write(sb.mock_state.join("agents.json"), agents_doc.to_string()).unwrap();
 
     let who3 = sb
-        .cmd(&["who", "--json"])
+        .cmd(&["who", "--orphans", "--json"])
         .env("HERDR_ENV", "1")
         .env("HERDR_PANE_ID", "w1:p2")
         .output()
@@ -2845,9 +2852,38 @@ fn herdr_spawn_codex_pre_turn1_terminal_replacement_and_exit_fail_closed() {
                 .unwrap()
                 .unwrap()
                 .ended_at
-                .is_some(),
-            "peer who must immediately mark disappeared pre-turn-1 child ended"
+                .is_none(),
+            "SPEC-W3: single batch peer who roster miss must NOT end reserved pre-turn-1 child"
         );
+        let det3 = store.get_spawn_reservation(&res3).unwrap().unwrap();
+        assert_eq!(det3.record.state.as_str(), "orphan");
+        assert!(det3.record.released_at.is_none());
+    }
+
+    // Direct parent probe (`stop echild`) confirms exit via `adapter.inspect()` (`TargetNotFound`),
+    // ending `cid3` and releasing `res3` atomically.
+    let stop3 = sb
+        .cmd(&["stop", "echild", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("CODEX_THREAD_ID", "uuid-parent")
+        .output()
+        .unwrap();
+    assert_eq!(stop3.status.code(), Some(6));
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        assert!(
+            store
+                .get_instance(&cid3)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some(),
+            "confirmed inspect TargetNotFound must mark disappeared pre-turn-1 child ended"
+        );
+        let det3 = store.get_spawn_reservation(&res3).unwrap().unwrap();
+        assert_eq!(det3.record.state.as_str(), "released");
+        assert!(det3.record.released_at.is_some());
     }
 }
 
@@ -4249,4 +4285,246 @@ fn s3_post_projection_reconcile_failure_and_post_close_semantics() {
         );
         assert_eq!(count_log_prefix(&log_path, "pane close"), 0);
     }
+}
+
+#[test]
+fn spec_w5a_hc_transient_live_dismiss_diagnoses_accurately_and_never_kills_unverified() {
+    let sb = SpawnSandbox::new();
+    sb.install_mock_hc();
+
+    // Seed parent `t1` (alpha) and peer `t2` (beta).
+    let base_terms = json!({
+        "result": {
+            "terminals": [
+                {
+                    "address": "t1", "name": "alpha", "state": "live", "reported": true, "turn": 1,
+                    "pid": 2001, "created_ms": 1700000010001u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "alpha", "patmat.short": "Alpha"}
+                },
+                {
+                    "address": "t2", "name": "beta", "state": "live", "reported": true, "turn": 1,
+                    "pid": 2002, "created_ms": 1700000010002u64, "cwd": "/tmp",
+                    "foreground": {"name": "claude", "cwd": "/tmp"},
+                    "status": {"app": "claude", "state": "idle"},
+                    "labels": {"patmat.name": "beta", "patmat.short": "Beta"}
+                }
+            ]
+        }
+    });
+    fs::write(sb.mock_state.join("terminals.json"), base_terms.to_string()).unwrap();
+
+    // 1. Spawn `hc` sub-agent `hcwork` from parent `t1`.
+    let sp = sb
+        .cmd(&[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hcwork",
+            "--name",
+            "HCWork",
+            "--json",
+        ])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(
+        sp.status.success(),
+        "hc spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_addr = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let res_id = sp_doc["data"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Snapshot the live child record before switching it to foreground shell.
+    let terms_path = sb.mock_state.join("terminals.json");
+    let live_terms_snapshot = fs::read_to_string(&terms_path).unwrap();
+    let hc_log_path = sb.mock_state.join("hc.log");
+
+    // 2. Mask `hcwork` behind a foreground `bash` command (still same `pid` + `created_ms` +
+    //    `program.name = claude`, matching `extract_hc_transient_live` + `collect_preserved_live_panes`).
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["program"] = json!({"name": "claude"});
+                t["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+
+    let kills_before =
+        count_log_prefix(&hc_log_path, "kill ") + count_log_prefix(&hc_log_path, "rm ");
+
+    // 2a. Parent default `dismiss` by full_name, short_label, qualified `name@pane`, and pane_id
+    //     MUST return `child_working` (exit 11), NOT `target_not_found`, with 0 kills!
+    let qualified = format!("hcwork@{child_addr}");
+    for sel in ["hcwork", "HCWork", qualified.as_str(), child_addr.as_str()] {
+        let dis = sb
+            .cmd(&["dismiss", sel, "--json"])
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            dis.status.code(),
+            Some(11),
+            "default dismiss on hc transient_live via {sel} must return exit 11 (child_working): stdout={} stderr={}",
+            String::from_utf8_lossy(&dis.stdout),
+            String::from_utf8_lossy(&dis.stderr)
+        );
+        let d_doc: Value = serde_json::from_slice(&dis.stdout).unwrap();
+        assert_eq!(
+            d_doc["error"]["code"], "child_working",
+            "expected child_working for {sel}, got {d_doc}"
+        );
+    }
+
+    // 2b. Parent `dismiss --force` while live incarnation cannot be verified MUST REFUSE to kill
+    //     (`identity_unverified`, exit 9, 0 host kills)!
+    for sel in ["hcwork", "HCWork", child_addr.as_str()] {
+        let dis_f = sb
+            .cmd(&["dismiss", sel, "--force", "--json"])
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            dis_f.status.code(),
+            Some(9),
+            "dismiss --force on unverified hc transient_live via {sel} must refuse with exit 9: stdout={} stderr={}",
+            String::from_utf8_lossy(&dis_f.stdout),
+            String::from_utf8_lossy(&dis_f.stderr)
+        );
+        let df_doc: Value = serde_json::from_slice(&dis_f.stdout).unwrap();
+        assert_eq!(df_doc["error"]["code"], "identity_unverified");
+        assert_eq!(df_doc["error"]["recovery"], "needs_user");
+    }
+
+    // 2c. Non-parent peer `t2` calling default AND `--force` dismiss on `t1`'s transient child
+    //     MUST fail closed with `not_parent` (exit 9, 0 kills)!
+    for args in [
+        vec!["dismiss", "hcwork", "--json"],
+        vec!["dismiss", "hcwork", "--force", "--json"],
+        vec!["dismiss", "HCWork", "--force", "--json"],
+        vec!["dismiss", child_addr.as_str(), "--force", "--json"],
+    ] {
+        let peer_dis = sb
+            .cmd(&args)
+            .env("HERDR_ENV", "0")
+            .env("HC_TERMINAL_ID", "t2")
+            .output()
+            .unwrap();
+        assert_eq!(
+            peer_dis.status.code(),
+            Some(9),
+            "non-parent dismiss ({args:?}) must fail exit 9: stdout={}",
+            String::from_utf8_lossy(&peer_dis.stdout)
+        );
+        let p_doc: Value = serde_json::from_slice(&peer_dis.stdout).unwrap();
+        assert_eq!(p_doc["error"]["code"], "not_parent");
+    }
+
+    // 3. Negative identity evidence cases (PID reuse / mismatched `created_ms`, swapped CLI kind,
+    //    reverted plain shell) MUST NEVER kill EVEN WITH `--force`!
+    // 3a. Mismatched `created_ms` (PID reuse):
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["created_ms"] = json!(1799999999999u64);
+                t["program"] = json!({"name": "claude"});
+                t["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+    let reuse_dis = sb
+        .cmd(&["dismiss", &child_addr, "--force", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(!reuse_dis.status.success());
+
+    // 3b. Different CLI kind (`codex` instead of `claude`):
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["program"] = json!({"name": "codex"});
+                t["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+    let swap_cli_dis = sb
+        .cmd(&["dismiss", &child_addr, "--force", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(!swap_cli_dis.status.success());
+
+    // 3c. Reverted to plain shell (`program.name = zsh`):
+    {
+        let mut doc: Value = serde_json::from_str(&live_terms_snapshot).unwrap();
+        for t in doc["result"]["terminals"].as_array_mut().unwrap() {
+            if t["address"].as_str() == Some(child_addr.as_str()) {
+                t["reported"] = json!(false);
+                t["status"] = Value::Null;
+                t["program"] = json!({"name": "zsh"});
+                t["foreground"] = json!({"name": "zsh", "pid": 99999, "cwd": "/tmp"});
+            }
+        }
+        fs::write(&terms_path, doc.to_string()).unwrap();
+    }
+    let shell_dis = sb
+        .cmd(&["dismiss", &child_addr, "--force", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(!shell_dis.status.success());
+
+    assert_eq!(
+        count_log_prefix(&hc_log_path, "kill ") + count_log_prefix(&hc_log_path, "rm "),
+        kills_before,
+        "ZERO hc kill/rm calls allowed while child identity is unverified or masked"
+    );
+
+    // 4. Child returns to verified live `claude` (`idle`) -> normal `dismiss` succeeds and frees quota!
+    fs::write(&terms_path, &live_terms_snapshot).unwrap();
+    let ok_dis = sb
+        .cmd(&["dismiss", "hcwork", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t1")
+        .output()
+        .unwrap();
+    assert!(
+        ok_dis.status.success(),
+        "dismiss after foreground command finishes must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_dis.stdout),
+        String::from_utf8_lossy(&ok_dis.stderr)
+    );
+    let store = Store::open_readonly(&sb.state_dir).unwrap();
+    let det = store.get_spawn_reservation(&res_id).unwrap().unwrap();
+    assert_eq!(det.record.state.as_str(), "released");
+    assert!(det.record.released_at.is_some());
 }

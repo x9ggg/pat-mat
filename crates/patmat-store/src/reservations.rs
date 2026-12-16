@@ -732,8 +732,9 @@ impl Store {
         Ok(changed)
     }
 
-    /// Transition `active` reservations whose child instance was marked ended by a roster miss
-    /// (and whose pane is absent from `live_panes`) into `orphan` while keeping `released_at IS NULL`.
+    /// Transition `active` reservations whose child pane is absent from `live_panes` into `orphan`
+    /// while keeping `released_at IS NULL` (without requiring `instances.ended_at IS NOT NULL`,
+    /// because SPEC-W3 preserves live managed sub-agent rows across a single batch roster miss).
     ///
     /// Never auto-kills terminals and never prematurely releases quota on a single roster omission;
     /// surfaces the missing child cleanly in `who --orphans` for manual inspection and release.
@@ -759,13 +760,12 @@ impl Store {
         let candidates: Vec<(String, Option<String>)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT sr.reservation_id, sr.pane_id
+                    "SELECT sr.reservation_id, COALESCE(sr.pane_id, i.pane_id)
                      FROM spawn_reservations sr
                      JOIN instances i ON i.instance_id = sr.child_instance_id
                      WHERE sr.session_id = ?1
                        AND sr.released_at IS NULL
-                       AND sr.state = 'active'
-                       AND i.ended_at IS NOT NULL",
+                       AND sr.state = 'active'",
                 )
                 .map_err(|e| {
                     store_err(
@@ -816,6 +816,65 @@ impl Store {
             )
         })?;
         Ok(marked)
+    }
+
+    /// Restore `orphan` reservations bound to a verified live `child_instance_id` (`ended_at IS NULL`)
+    /// back to `active` when a transiently missing child reappears on the live roster or is
+    /// re-confirmed live via `inspect`.
+    ///
+    /// Unbound orphans (`child_instance_id IS NULL`) and ended instances (`ended_at IS NOT NULL`)
+    /// are never modified.
+    pub fn restore_live_orphan_reservations_active(
+        &mut self,
+        session_id: &str,
+        live_child_instance_ids: &[&str],
+        now_ms: i64,
+    ) -> Result<usize, PatmatError> {
+        if self.schema_version < 2 || live_child_instance_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("restore_live_orphan_reservations_active tx: {e}"),
+                )
+            })?;
+
+        let mut restored = 0usize;
+        for &child_id in live_child_instance_ids {
+            restored += tx
+                .execute(
+                    "UPDATE spawn_reservations
+                     SET state = 'active', updated_at = ?1
+                     WHERE session_id = ?2
+                       AND child_instance_id = ?3
+                       AND state = 'orphan'
+                       AND released_at IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM instances i
+                           WHERE i.instance_id = ?3
+                             AND i.ended_at IS NULL
+                       )",
+                    params![now_ms, session_id, child_id],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("restore orphan reservation active: {e}"),
+                    )
+                })?;
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit restore_live_orphan_reservations_active: {e}"),
+            )
+        })?;
+        Ok(restored)
     }
 
     /// Strictly read-only (`SELECT`-only) snapshot of current concurrency capacity (safe for `me`).
@@ -2138,6 +2197,158 @@ mod tests {
                     || Ok([0xee; 16]),
                 )
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn restore_live_orphan_reservations_only_restores_bound_live_children() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 6_000_000_000i64;
+        let (mut store, sess_id, p1, _p2) = seed_parents(dir.path(), t0);
+        let limits = ConcurrencyConfig::default();
+
+        // 1. Unbound orphan (creating crash -> orphan): MUST NOT be restored to active.
+        let op1 = format_id(IdKind::Operation, [0xa1; 16]);
+        let unbound_res_id = match store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &op1,
+                    parent_instance_id: &p1,
+                    session_id: &sess_id,
+                    canonical_args: b"unbound-orphan",
+                    kind: "claude",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    now_ms: t0,
+                },
+                &limits,
+                || [0xa2; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            _ => unreachable!(),
+        };
+        store
+            .mark_spawn_reservation_state(
+                &unbound_res_id,
+                SpawnReservationState::Orphan,
+                Some("w1:p30"),
+                t0 + 1,
+            )
+            .unwrap();
+
+        // 2. Bound live child -> single roster miss marks orphan while keeping ended_at IS NULL.
+        let op2 = format_id(IdKind::Operation, [0xa3; 16]);
+        let bound_res_id = match store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &op2,
+                    parent_instance_id: &p1,
+                    session_id: &sess_id,
+                    canonical_args: b"bound-orphan",
+                    kind: "claude",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    now_ms: t0 + 2,
+                },
+                &limits,
+                || [0xa4; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            _ => unreachable!(),
+        };
+        let (child, _) = store
+            .commit_spawn_child(
+                &p1,
+                &sess_id,
+                "w1:p31",
+                "claude",
+                &mk_inc("child-live-31"),
+                Some("child31"),
+                &op2,
+                Some("tab31"),
+                t0 + 3,
+                || [0xa5; 16],
+                |_| r#"{"ok":true}"#.into(),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .mark_missing_active_reservations_orphan(&sess_id, &["w1:p1", "w1:p2"], t0 + 4)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_spawn_reservation(&bound_res_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .state,
+            SpawnReservationState::Orphan
+        );
+
+        // Restore live child -> bound reservation returns to Active, unbound stays Orphan.
+        assert_eq!(
+            store
+                .restore_live_orphan_reservations_active(
+                    &sess_id,
+                    &[child.instance_id.as_str()],
+                    t0 + 5,
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_spawn_reservation(&bound_res_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .state,
+            SpawnReservationState::Active
+        );
+        assert_eq!(
+            store
+                .get_spawn_reservation(&unbound_res_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .state,
+            SpawnReservationState::Orphan
+        );
+
+        // 3. If a child instance IS ended (`ended_at IS NOT NULL`) and orphan, restore MUST NOT reactivate it.
+        store
+            .end_instance_and_archive_turns(&child.instance_id, t0 + 6)
+            .unwrap();
+        assert_eq!(
+            store
+                .mark_missing_active_reservations_orphan(&sess_id, &["w1:p1", "w1:p2"], t0 + 7)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .restore_live_orphan_reservations_active(
+                    &sess_id,
+                    &[child.instance_id.as_str()],
+                    t0 + 8,
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .get_spawn_reservation(&bound_res_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .state,
+            SpawnReservationState::Orphan
         );
     }
 }

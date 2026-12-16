@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
 use crate::daemon::handlers::card::load_patmat_config_or_warn;
+use crate::daemon::handlers::me::live_agent_matches_instance;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -77,11 +78,288 @@ fn hc_transient_steer_unsupported_err(selector: &str, pane_id: &str) -> PatmatEr
     ))
 }
 
+/// Determine whether a non-matching live host `inspect` response proves the original child
+/// instance exited or was replaced on the pane (as opposed to a temporarily unverified identity
+/// or `hc` transient foreground command, which must be checked separately).
+pub(crate) fn is_confirmed_absent_or_replaced(
+    host_kind: HostKind,
+    live: &HostAgent,
+    expected_kind: &str,
+) -> bool {
+    if !live.listed || live.kind != expected_kind {
+        return true;
+    }
+    if live.identity_verified && live.incarnation.is_some() {
+        return true;
+    }
+    if host_kind == HostKind::Herdr && herdr_codex_spawn_terminal_incarnation(live).is_some() {
+        return true;
+    }
+    false
+}
+
+/// Conservatively verify a parent-owned live child that was missing from a single `roster_snapshot`
+/// before ever ending the instance, archiving open turns, or releasing its `spawn_reservations` row.
+///
+/// Strict lock hierarchy (SPEC-W3):
+/// - Caller holds ONLY `session_reconcile_lock` and MUST have dropped `store()` before calling.
+/// - Calls `adapter.inspect()` (and on `hc` `!listed`, corroborating `adapter.roster_snapshot()`)
+///   with ZERO `store()` lock and ZERO `instance_lock` held.
+/// - Re-acquires a short `store()` lock ONLY to re-verify parent-child ownership, `ended_at`, and
+///   incarnation identity before committing.
+#[allow(clippy::too_many_arguments)]
+fn verify_absent_child_via_inspect(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    host_kind: HostKind,
+    session: &WorkspaceSession,
+    sess_id: &str,
+    caller_instance_id: &str,
+    selector: &str,
+    action_verb: &str,
+    inst: InstanceRecord,
+    allow_hc_transient_live: bool,
+    now: i64,
+    archived_all: &mut Vec<String>,
+) -> Result<Option<ResolvedLiveChild>, PatmatError> {
+    let addr = HostAddress {
+        session: session.clone(),
+        pane_id: inst.pane_id.clone(),
+    };
+    let live = match adapter.inspect(&addr, now) {
+        Ok(agent) => agent,
+        Err(e) if e.code == ErrorCode::TargetNotFound => {
+            let end_now = now_utc_ms();
+            let mut store = state.store();
+            let still_owned_live =
+                reverify_owned_live_child(&store, &inst, caller_instance_id, sess_id)?;
+            if still_owned_live.is_some() {
+                let mut archived = store.end_instance_archive_turns_and_release_reservation(
+                    &inst.instance_id,
+                    end_now,
+                )?;
+                state.prompts.observe_unblocked(&inst.instance_id, end_now);
+                archived_all.append(&mut archived);
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+
+    // 1. Confirmed same instance is STILL LIVE on host -> preserve instance, turns, and quota!
+    if live_agent_matches_instance(host_kind, &live, &inst) {
+        let sync_now = now_utc_ms();
+        let mut store = state.store();
+        let Some(fresh_inst) =
+            reverify_owned_live_child(&store, &inst, caller_instance_id, sess_id)?
+        else {
+            return Ok(None);
+        };
+        if let Some(child_inc) = live
+            .identity_verified
+            .then(|| live.incarnation.clone())
+            .flatten()
+        {
+            let (child_rec, mut archived) = store.reconcile_instance_with_archived_turns(
+                sess_id,
+                &live.pane_id,
+                &live.kind,
+                &child_inc,
+                live.name.as_deref(),
+                sync_now,
+                random_16,
+            )?;
+            archived_all.append(&mut archived);
+            let _ = store.restore_live_orphan_reservations_active(
+                sess_id,
+                &[child_rec.instance_id.as_str()],
+                sync_now,
+            );
+            return Ok(Some(ResolvedLiveChild {
+                agent: live,
+                incarnation: child_inc,
+                record: child_rec,
+            }));
+        }
+        if let Some(placeholder_inc) = (host_kind == HostKind::Herdr)
+            .then(|| herdr_codex_spawn_terminal_incarnation(&live))
+            .flatten()
+        {
+            if fresh_inst.kind == "codex"
+                && fresh_inst.incarnation_kind == placeholder_inc.kind
+                && fresh_inst.incarnation_value == placeholder_inc.value
+            {
+                let _ = store.restore_live_orphan_reservations_active(
+                    sess_id,
+                    &[fresh_inst.instance_id.as_str()],
+                    sync_now,
+                );
+                return Ok(Some(ResolvedLiveChild {
+                    agent: live,
+                    incarnation: placeholder_inc,
+                    record: fresh_inst,
+                }));
+            }
+        }
+        return Err(PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            format!(
+                "Target {} ({}) lacks verified incarnation evidence (Q11); cannot authorize {action_verb}.",
+                selector, live.pane_id
+            ),
+        )
+        .with_stage("identity")
+        .with_host(host_kind.as_str())
+        .with_target(&live.pane_id));
+    }
+
+    // 2. On `hc`, `!live.listed` may mean a transient foreground shell (`bash`/`cargo test`) OR
+    //    real exit/shell fallback. Corroborate via `roster_snapshot` (NO `store()` lock held!)
+    //    before EVER ending the instance or releasing its reservation.
+    if host_kind == HostKind::Hc && !live.listed {
+        let snap = adapter.roster_snapshot(session, now_utc_ms())?;
+        if let Some(recovered) = snap
+            .agents
+            .iter()
+            .find(|a| live_agent_matches_instance(HostKind::Hc, a, &inst))
+            .cloned()
+        {
+            let sync_now = now_utc_ms();
+            let mut store = state.store();
+            let Some(_fresh_inst) =
+                reverify_owned_live_child(&store, &inst, caller_instance_id, sess_id)?
+            else {
+                return Ok(None);
+            };
+            if let Some(child_inc) = recovered
+                .identity_verified
+                .then(|| recovered.incarnation.clone())
+                .flatten()
+            {
+                let (child_rec, mut archived) = store.reconcile_instance_with_archived_turns(
+                    sess_id,
+                    &recovered.pane_id,
+                    &recovered.kind,
+                    &child_inc,
+                    recovered.name.as_deref(),
+                    sync_now,
+                    random_16,
+                )?;
+                archived_all.append(&mut archived);
+                let _ = store.restore_live_orphan_reservations_active(
+                    sess_id,
+                    &[child_rec.instance_id.as_str()],
+                    sync_now,
+                );
+                return Ok(Some(ResolvedLiveChild {
+                    agent: recovered,
+                    incarnation: child_inc,
+                    record: child_rec,
+                }));
+            }
+        }
+
+        let sync_now = now_utc_ms();
+        let mut store = state.store();
+        let Some(fresh_inst) =
+            reverify_owned_live_child(&store, &inst, caller_instance_id, sess_id)?
+        else {
+            return Ok(None);
+        };
+        let preserved = collect_preserved_live_panes(
+            &store,
+            HostKind::Hc,
+            sess_id,
+            &snap.agents,
+            &snap.transient_live,
+        )?;
+        if preserved.iter().any(|p| p == &fresh_inst.pane_id) {
+            let _ = store.restore_live_orphan_reservations_active(
+                sess_id,
+                &[fresh_inst.instance_id.as_str()],
+                sync_now,
+            );
+            if allow_hc_transient_live {
+                return Ok(Some(build_hc_transient_resolved_child(fresh_inst, live)));
+            }
+            return Err(hc_transient_steer_unsupported_err(
+                selector,
+                &fresh_inst.pane_id,
+            ));
+        }
+
+        // Confirmed absent from live agents and not preserved (exited, dead PID, or replaced).
+        let mut archived = store.end_instance_archive_turns_and_release_reservation(
+            &fresh_inst.instance_id,
+            sync_now,
+        )?;
+        state
+            .prompts
+            .observe_unblocked(&fresh_inst.instance_id, sync_now);
+        archived_all.append(&mut archived);
+        return Ok(None);
+    }
+
+    // 3. Confirmed exited or replaced by another instance on the pane -> end ONLY old instance!
+    if is_confirmed_absent_or_replaced(host_kind, &live, &inst.kind) {
+        let end_now = now_utc_ms();
+        let mut store = state.store();
+        if reverify_owned_live_child(&store, &inst, caller_instance_id, sess_id)?.is_some() {
+            let mut archived = store
+                .end_instance_archive_turns_and_release_reservation(&inst.instance_id, end_now)?;
+            state.prompts.observe_unblocked(&inst.instance_id, end_now);
+            archived_all.append(&mut archived);
+        }
+        return Ok(None);
+    }
+
+    // 4. Listed with same kind but temporarily unverified identity (no conflicting incarnation) ->
+    //    preserve instance, turns, and reservation!
+    Err(PatmatError::new(
+        ErrorCode::IdentityUnverified,
+        format!(
+            "Target {} ({}) lacks verified incarnation evidence (Q11); cannot authorize {action_verb}.",
+            selector, live.pane_id
+        ),
+    )
+    .with_stage("identity")
+    .with_host(host_kind.as_str())
+    .with_target(&live.pane_id))
+}
+
+fn reverify_owned_live_child(
+    store: &patmat_store::Store,
+    original: &InstanceRecord,
+    caller_instance_id: &str,
+    sess_id: &str,
+) -> Result<Option<InstanceRecord>, PatmatError> {
+    let Some(fresh_inst) = store.get_instance(&original.instance_id)? else {
+        return Ok(None);
+    };
+    if fresh_inst.ended_at.is_some()
+        || fresh_inst.session_id != sess_id
+        || fresh_inst.pane_id != original.pane_id
+        || fresh_inst.kind != original.kind
+    {
+        return Ok(None);
+    }
+    let Some(fresh_rel) = store.get_spawn_relation_any(&original.instance_id)? else {
+        return Ok(None);
+    };
+    if fresh_rel.ended_at.is_some()
+        || fresh_rel.parent_instance_id != caller_instance_id
+        || fresh_rel.session_id != sess_id
+    {
+        return Ok(None);
+    }
+    Ok(Some(fresh_inst))
+}
+
 /// Shared parent-only child selector resolution used by `steer` and `stop`.
 ///
-/// Acquires ONLY `session_reconcile_lock` -> brief `store()` (never any instance lock) and returns
-/// any `archived_asks` from reconciliation so the caller wakes blocked waiters immediately after
-/// dropping the session lock.
+/// Acquires ONLY `session_reconcile_lock` -> brief `store()` (never any instance lock, never
+/// holding `store()` across any host subprocess) and returns any `archived_asks` from
+/// reconciliation so the caller wakes blocked waiters immediately after dropping the session lock.
 ///
 /// When `allow_hc_transient_live` is `true` (used by `stop` / `stop --abandon`), an `hc` child
 /// transiently running a foreground shell command (`preserved_panes`) is resolved from its
@@ -163,49 +441,25 @@ pub(crate) fn resolve_live_child_for_parent(
         let by_pane = roster.iter().find(|a| a.pane_id == inst.pane_id).cloned();
         match by_pane {
             Some(agent) => Some(agent),
-            None if preserved_panes.iter().any(|p| p == &inst.pane_id) => {
-                // Transiently hidden behind a foreground command on `hc`: drop `store` BEFORE
-                // calling `adapter.inspect` so SQLite is NEVER held across a host subprocess!
-                let pane_id = inst.pane_id.clone();
-                drop(store);
-                let live = adapter.inspect(
-                    &HostAddress {
-                        session: session.clone(),
-                        pane_id: pane_id.clone(),
-                    },
-                    now,
-                );
-                store = state.store();
-                match live {
-                    Ok(a) if a.identity_verified && a.incarnation.is_some() => Some(a),
-                    Ok(a) if allow_hc_transient_live && host_kind == HostKind::Hc => {
-                        return Ok((
-                            Some(build_hc_transient_resolved_child(inst, a)),
-                            archived_all,
-                        ));
-                    }
-                    Ok(_) => {
-                        return Err(hc_transient_steer_unsupported_err(selector, &pane_id));
-                    }
-                    Err(e) if e.code == ErrorCode::TargetNotFound => {
-                        let mut archived = store
-                            .end_instance_archive_turns_and_release_reservation(
-                                &inst.instance_id,
-                                now,
-                            )?;
-                        state.prompts.observe_unblocked(&inst.instance_id, now);
-                        archived_all.append(&mut archived);
-                        return Ok((None, archived_all));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
             None => {
-                let mut archived = store
-                    .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now)?;
-                state.prompts.observe_unblocked(&inst.instance_id, now);
-                archived_all.append(&mut archived);
-                return Ok((None, archived_all));
+                // Single roster miss: NEVER end instance or release reservation without first
+                // dropping `store()` and verifying live host state via `adapter.inspect()`.
+                drop(store);
+                let resolved = verify_absent_child_via_inspect(
+                    state,
+                    adapter,
+                    host_kind,
+                    session,
+                    sess_id,
+                    caller_instance_id,
+                    selector,
+                    action_verb,
+                    inst,
+                    allow_hc_transient_live,
+                    now,
+                    &mut archived_all,
+                )?;
+                return Ok((resolved, archived_all));
             }
         }
     } else {
@@ -213,87 +467,67 @@ pub(crate) fn resolve_live_child_for_parent(
             Some(agent) => Some(agent),
             None => {
                 // Not on the live host roster: check SQLite for parent-owned ended/vanished child
-                // or `hc` `transient_live` child before checking cross-parent ownership.
+                // or transiently missing / `hc` `transient_live` child before cross-parent check.
                 let owned =
                     store.find_child_instances_for_parent_selector(caller_instance_id, selector)?;
-                if let Some(first) = owned.first() {
-                    if first.is_live && preserved_panes.iter().any(|p| p == &first.pane_id) {
-                        if allow_hc_transient_live && host_kind == HostKind::Hc {
-                            if let Some(inst) = store
-                                .get_instance(&first.child_instance_id)?
-                                .filter(|i| i.ended_at.is_none())
-                            {
-                                let pane_id = inst.pane_id.clone();
-                                drop(store);
-                                let live = adapter.inspect(
-                                    &HostAddress {
-                                        session: session.clone(),
-                                        pane_id,
-                                    },
-                                    now,
-                                );
-                                store = state.store();
-                                match live {
-                                    Ok(a) if a.identity_verified && a.incarnation.is_some() => {
-                                        Some(a)
-                                    }
-                                    Ok(a) => {
-                                        return Ok((
-                                            Some(build_hc_transient_resolved_child(inst, a)),
-                                            archived_all,
-                                        ));
-                                    }
-                                    Err(e) if e.code == ErrorCode::TargetNotFound => {
-                                        let mut archived = store
-                                            .end_instance_archive_turns_and_release_reservation(
-                                                &inst.instance_id,
-                                                now,
-                                            )?;
-                                        state.prompts.observe_unblocked(&inst.instance_id, now);
-                                        archived_all.append(&mut archived);
-                                        return Ok((None, archived_all));
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            } else {
-                                return Ok((None, archived_all));
-                            }
-                        } else {
-                            return Err(hc_transient_steer_unsupported_err(
-                                selector,
-                                &first.pane_id,
-                            ));
-                        }
-                    } else {
-                        if first.is_live {
-                            let mut archived = store
-                                .end_instance_archive_turns_and_release_reservation(
-                                    &first.child_instance_id,
-                                    now,
-                                )?;
-                            state
-                                .prompts
-                                .observe_unblocked(&first.child_instance_id, now);
-                            archived_all.append(&mut archived);
-                        }
+                let live_in_session: Vec<_> = owned
+                    .iter()
+                    .filter(|c| c.is_live && c.session_id == sess_id)
+                    .collect();
+                if live_in_session.len() > 1 {
+                    return Err(PatmatError::new(
+                        ErrorCode::AmbiguousTarget,
+                        format!(
+                            "Multiple sub-agents match \"{selector}\"; specify full name@pane, pane id, or instance_id."
+                        ),
+                    )
+                    .with_stage("resolution")
+                    .with_host(host_kind.as_str())
+                    .with_target(selector));
+                }
+                if let Some(first_live) = live_in_session.first() {
+                    let inst_opt = store
+                        .get_instance(&first_live.child_instance_id)?
+                        .filter(|i| i.ended_at.is_none());
+                    drop(store);
+                    let Some(inst) = inst_opt else {
                         return Ok((None, archived_all));
-                    }
-                } else if host_kind == HostKind::Hc && !preserved_panes.is_empty() {
-                    // Also check unique short label (`tokens.short`) across the parent's own
-                    // transiently-hidden `hc` children (drop `store` across `inspect`!).
-                    let preserved_children: Vec<InstanceRecord> = store
+                    };
+                    let resolved = verify_absent_child_via_inspect(
+                        state,
+                        adapter,
+                        host_kind,
+                        session,
+                        sess_id,
+                        caller_instance_id,
+                        selector,
+                        action_verb,
+                        inst,
+                        allow_hc_transient_live,
+                        now,
+                        &mut archived_all,
+                    )?;
+                    return Ok((resolved, archived_all));
+                } else if !owned.is_empty() {
+                    return Ok((None, archived_all));
+                } else {
+                    // Check unique short label (`tokens.short`) / live name across the parent's
+                    // active children absent from `roster` (including `hc` `preserved_panes`).
+                    // Drop `store()` strictly before any `adapter.inspect()`!
+                    let missing_children: Vec<InstanceRecord> = store
                         .list_active_child_relations_for_parent(caller_instance_id)?
                         .into_iter()
                         .filter(|(rel, inst)| {
                             rel.session_id == sess_id
-                                && preserved_panes.iter().any(|p| p == &inst.pane_id)
+                                && inst.ended_at.is_none()
+                                && !roster.iter().any(|a| a.pane_id == inst.pane_id)
                         })
                         .map(|(_, inst)| inst)
                         .collect();
-                    let mut short_matches: Vec<(InstanceRecord, HostAgent)> = Vec::new();
-                    if !preserved_children.is_empty() {
+                    let mut short_matches: Vec<(InstanceRecord, HostAgent, bool)> = Vec::new();
+                    if !missing_children.is_empty() {
                         drop(store);
-                        for inst in preserved_children {
+                        for inst in missing_children {
                             if let Ok(live) = adapter.inspect(
                                 &HostAddress {
                                     session: session.clone(),
@@ -306,7 +540,14 @@ pub(crate) fn resolve_live_child_for_parent(
                                         == Some(selector);
                                 let matches_name = live.name.as_deref() == Some(selector);
                                 if matches_short || matches_name {
-                                    short_matches.push((inst, live));
+                                    let same_inst =
+                                        live_agent_matches_instance(host_kind, &live, &inst);
+                                    let is_hc_preserved = host_kind == HostKind::Hc
+                                        && !live.listed
+                                        && preserved_panes.iter().any(|p| p == &inst.pane_id);
+                                    if same_inst || is_hc_preserved {
+                                        short_matches.push((inst, live, same_inst));
+                                    }
                                 }
                             }
                         }
@@ -320,21 +561,52 @@ pub(crate) fn resolve_live_child_for_parent(
                             ),
                         )
                         .with_stage("resolution")
-                        .with_host("hc")
+                        .with_host(host_kind.as_str())
                         .with_target(selector));
                     }
-                    if let Some((inst, live)) = short_matches.into_iter().next() {
-                        if live.identity_verified && live.incarnation.is_some() {
-                            Some(live)
+                    if let Some((inst, live, same_inst)) = short_matches.into_iter().next() {
+                        let Some(fresh_inst) =
+                            reverify_owned_live_child(&store, &inst, caller_instance_id, sess_id)?
+                        else {
+                            return Ok((None, archived_all));
+                        };
+                        if same_inst {
+                            if live.identity_verified && live.incarnation.is_some() {
+                                Some(live)
+                            } else if let Some(placeholder_inc) = (host_kind == HostKind::Herdr)
+                                .then(|| herdr_codex_spawn_terminal_incarnation(&live))
+                                .flatten()
+                            {
+                                let _ = store.restore_live_orphan_reservations_active(
+                                    sess_id,
+                                    &[fresh_inst.instance_id.as_str()],
+                                    now_utc_ms(),
+                                );
+                                return Ok((
+                                    Some(ResolvedLiveChild {
+                                        agent: live,
+                                        incarnation: placeholder_inc,
+                                        record: fresh_inst,
+                                    }),
+                                    archived_all,
+                                ));
+                            } else {
+                                Some(live)
+                            }
                         } else if allow_hc_transient_live {
+                            let _ = store.restore_live_orphan_reservations_active(
+                                sess_id,
+                                &[fresh_inst.instance_id.as_str()],
+                                now_utc_ms(),
+                            );
                             return Ok((
-                                Some(build_hc_transient_resolved_child(inst, live)),
+                                Some(build_hc_transient_resolved_child(fresh_inst, live)),
                                 archived_all,
                             ));
                         } else {
                             return Err(hc_transient_steer_unsupported_err(
                                 selector,
-                                &inst.pane_id,
+                                &fresh_inst.pane_id,
                             ));
                         }
                     } else if store.other_parent_owns_child_selector(
@@ -365,34 +637,6 @@ pub(crate) fn resolve_live_child_for_parent(
                         .with_host(host_kind.as_str())
                         .with_target(selector));
                     }
-                } else {
-                    if store.other_parent_owns_child_selector(
-                        caller_instance_id,
-                        sess_id,
-                        selector,
-                    )? {
-                        return Err(PatmatError::new(
-                            ErrorCode::NotParent,
-                            format!(
-                                "{selector} is not a sub-agent you started; only the parent agent that started it can {action_verb} it."
-                            ),
-                        )
-                        .with_stage("authorization")
-                        .with_host(host_kind.as_str())
-                        .with_target(selector)
-                        .with_next_step(format!(
-                            "Only the parent agent that spawned this sub-agent can {action_verb} it."
-                        )));
-                    }
-                    return Err(PatmatError::new(
-                        ErrorCode::TargetNotFound,
-                        format!(
-                            "{selector} is not on the roster. Run patmat who to see who is online."
-                        ),
-                    )
-                    .with_stage("resolution")
-                    .with_host(host_kind.as_str())
-                    .with_target(selector));
                 }
             }
         }
@@ -417,6 +661,11 @@ pub(crate) fn resolve_live_child_for_parent(
             random_16,
         )?;
         archived_all.append(&mut archived);
+        let _ = store.restore_live_orphan_reservations_active(
+            sess_id,
+            &[child_rec.instance_id.as_str()],
+            now,
+        );
         return Ok((
             Some(ResolvedLiveChild {
                 agent: target_agent,
@@ -439,6 +688,11 @@ pub(crate) fn resolve_live_child_for_parent(
                     .get_active_spawn_relation(&inst.instance_id)?
                     .is_some()
             {
+                let _ = store.restore_live_orphan_reservations_active(
+                    sess_id,
+                    &[inst.instance_id.as_str()],
+                    now,
+                );
                 return Ok((
                     Some(ResolvedLiveChild {
                         agent: target_agent,
@@ -1047,7 +1301,17 @@ pub fn handle_steer(
                 .with_request_id(&turn_rec.ask_id),
             ));
         }
-        Err(e) => return Err(fail_op(e)),
+        Err(e) => {
+            let safe_err = sanitize_host_error_for_steer_persistence(
+                &e,
+                host_kind,
+                "inspection",
+                &target_agent.pane_id,
+                &turn_rec.ask_id,
+                &operation_id,
+            );
+            return Err(fail_op(safe_err));
+        }
     };
 
     if !live_child_incarnation_matches(
@@ -1125,18 +1389,22 @@ pub fn handle_steer(
     let steer_ev = adapter
         .steer(&child_verified, &envelope, &live_child.status)
         .map_err(|err| {
-            let enriched = err
-                .with_request_id(&turn_rec.ask_id)
-                .with_operation_id(&operation_id)
-                .normalized();
-            let op_state = if enriched.code == ErrorCode::DeliveryUnknown
-                || enriched.code == ErrorCode::OperationUnknown
+            let safe_err = sanitize_host_error_for_steer_persistence(
+                &err,
+                host_kind,
+                "steer",
+                &child_display,
+                &turn_rec.ask_id,
+                &operation_id,
+            );
+            let op_state = if safe_err.code == ErrorCode::DeliveryUnknown
+                || safe_err.code == ErrorCode::OperationUnknown
             {
                 "unknown"
             } else {
                 "failed"
             };
-            finish_steer_op_err(state, &operation_id, op_state, enriched)
+            finish_steer_op_err(state, &operation_id, op_state, safe_err)
         })?;
 
     // 10. Invalidate any RAM-only `prompt_id` on supplementary steer delivery (MF-1), transition
@@ -1182,57 +1450,68 @@ pub fn handle_steer(
         );
     }
 
+    // X4 zero-persistence boundary: NEVER embed raw/unredacted host error strings (`steer_ev.detail`)
+    // into `operations.outcome_json` or persisted error summaries. Use ONLY controlled error codes
+    // and fixed deterministic summaries.
+    let controlled_host_code = controlled_steer_host_code(steer_ev.host_code.as_deref());
+    let (controlled_message, controlled_err_detail) = controlled_steer_summary(
+        steer_ev.status,
+        host_kind,
+        controlled_host_code,
+        &child_display,
+        turn_rec.turn,
+        &turn_rec.ask_id,
+    );
+
     let structured_error = match steer_ev.status {
         SteerStatus::Injected | SteerStatus::Queued => None,
         SteerStatus::Unsupported => Some(
-            PatmatError::new(ErrorCode::HostUnsupported, steer_ev.detail.clone())
-                .with_stage("steer")
-                .with_host(host_kind.as_str())
-                .with_target(&child_display)
-                .with_request_id(&turn_rec.ask_id)
-                .with_operation_id(&operation_id)
-                .with_recovery(ErrorRecovery::Terminal)
-                .with_retry_safe(false)
-                .with_next_step(format!(
-                    "Wait for {target_input} to reach awaiting_reply, or run `patmat stop {target_input} --turn {}` before starting a new turn with `patmat ask {target_input}`.",
-                    turn_rec.turn
-                ))
-                .normalized(),
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                controlled_err_detail.unwrap_or_else(|| {
+                    format!(
+                        "{} does not support steering {} in its current state.",
+                        host_kind.as_str(),
+                        child_display
+                    )
+                }),
+            )
+            .with_stage("steer")
+            .with_host(host_kind.as_str())
+            .with_target(&child_display)
+            .with_request_id(&turn_rec.ask_id)
+            .with_operation_id(&operation_id)
+            .with_recovery(ErrorRecovery::Terminal)
+            .with_retry_safe(false)
+            .with_next_step(format!(
+                "Wait for {target_input} to reach awaiting_reply, or run `patmat stop {target_input} --turn {}` before starting a new turn with `patmat ask {target_input}`.",
+                turn_rec.turn
+            ))
+            .normalized(),
         ),
         SteerStatus::Unknown => Some(
-            PatmatError::new(ErrorCode::DeliveryUnknown, steer_ev.detail.clone())
-                .with_stage("steer")
-                .with_host(host_kind.as_str())
-                .with_target(&child_display)
-                .with_request_id(&turn_rec.ask_id)
-                .with_operation_id(&operation_id)
-                .with_delivery(DeliveryCertainty::Unknown)
-                .with_recovery(ErrorRecovery::Waitable)
-                .with_retry_safe(false)
-                .with_next_step(format!(
-                    "Check {target_input} or run `patmat result {} --wait` before deciding whether to resend or run `patmat stop {target_input} --turn {}`.",
-                    turn_rec.ask_id, turn_rec.turn
-                ))
-                .normalized(),
-        ),
-    };
-
-    let message = match steer_ev.status {
-        SteerStatus::Injected => format!(
-            "Steered {} [turn {}, ask {}, status=injected].",
-            child_display, turn_rec.turn, turn_rec.ask_id
-        ),
-        SteerStatus::Queued => format!(
-            "Steered {} [turn {}, ask {}, status=queued].",
-            child_display, turn_rec.turn, turn_rec.ask_id
-        ),
-        SteerStatus::Unsupported => format!(
-            "Steer unsupported for {} [turn {}, ask {}, status=unsupported]: {}",
-            child_display, turn_rec.turn, turn_rec.ask_id, steer_ev.detail
-        ),
-        SteerStatus::Unknown => format!(
-            "Steer outcome unknown for {} [turn {}, ask {}, status=unknown]: {}",
-            child_display, turn_rec.turn, turn_rec.ask_id, steer_ev.detail
+            PatmatError::new(
+                ErrorCode::DeliveryUnknown,
+                controlled_err_detail.unwrap_or_else(|| {
+                    format!(
+                        "Steer delivery to {} could not be confirmed; no automatic retry was performed.",
+                        child_display
+                    )
+                }),
+            )
+            .with_stage("steer")
+            .with_host(host_kind.as_str())
+            .with_target(&child_display)
+            .with_request_id(&turn_rec.ask_id)
+            .with_operation_id(&operation_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::Waitable)
+            .with_retry_safe(false)
+            .with_next_step(format!(
+                "Check {target_input} or run `patmat result {} --wait 60` before deciding whether to resend or run `patmat stop {target_input} --turn {}`.",
+                turn_rec.ask_id, turn_rec.turn
+            ))
+            .normalized(),
         ),
     };
 
@@ -1248,7 +1527,7 @@ pub fn handle_steer(
         child_instance_id: child_rec.instance_id,
         child_address: child_display,
         pane_id: target_agent.pane_id,
-        message,
+        message: controlled_message,
         warnings: Vec::new(),
         error: structured_error,
     };
@@ -1270,6 +1549,128 @@ pub fn handle_steer(
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+fn controlled_steer_host_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw {
+        Some("working_steer_unsupported") => Some("working_steer_unsupported"),
+        Some("unsupported") => Some("unsupported"),
+        Some("unimplemented") => Some("unimplemented"),
+        Some("unknown_command") => Some("unknown_command"),
+        Some("steer_unsupported") => Some("steer_unsupported"),
+        Some("not_supported") => Some("not_supported"),
+        Some("status_mismatch") => Some("status_mismatch"),
+        Some("unreported") => Some("unreported"),
+        Some("agent_prompt_stalled") => Some("agent_prompt_stalled"),
+        Some("timeout") => Some("timeout"),
+        Some("transport_lost") => Some("transport_lost"),
+        Some("malformed_receipt") => Some("malformed_receipt"),
+        Some("missing_receipt") => Some("missing_receipt"),
+        Some("started_false") => Some("started_false"),
+        Some("started_null") => Some("started_null"),
+        _ => None,
+    }
+}
+
+fn controlled_steer_summary(
+    status: SteerStatus,
+    host_kind: HostKind,
+    host_code: Option<&'static str>,
+    child_display: &str,
+    turn: i64,
+    ask_id: &str,
+) -> (String, Option<String>) {
+    let code_suffix = host_code.map(|c| format!(" ({c})")).unwrap_or_default();
+    match status {
+        SteerStatus::Injected => (
+            format!("Steered {child_display} [turn {turn}, ask {ask_id}, status=injected]."),
+            None,
+        ),
+        SteerStatus::Queued => (
+            format!("Steered {child_display} [turn {turn}, ask {ask_id}, status=queued]."),
+            None,
+        ),
+        SteerStatus::Unsupported => {
+            let detail = format!(
+                "{} does not support steering {child_display} in its current state{code_suffix}.",
+                host_kind.as_str()
+            );
+            let msg = format!(
+                "Steer unsupported for {child_display} [turn {turn}, ask {ask_id}, status=unsupported]{code_suffix}."
+            );
+            (msg, Some(detail))
+        }
+        SteerStatus::Unknown => {
+            let detail = format!(
+                "Steer delivery to {child_display} could not be confirmed{code_suffix}; no automatic retry was performed."
+            );
+            let msg = format!(
+                "Steer outcome unknown for {child_display} [turn {turn}, ask {ask_id}, status=unknown]{code_suffix}."
+            );
+            (msg, Some(detail))
+        }
+    }
+}
+
+/// Strip raw/unredacted host error messages before persisting `operations.outcome_json`,
+/// preserving ONLY controlled error codes, delivery certainty, recovery/retry flags, and fixed
+/// deterministic summaries (X4 zero-persistence boundary).
+fn sanitize_host_error_for_steer_persistence(
+    err: &PatmatError,
+    host_kind: HostKind,
+    stage: &'static str,
+    target: &str,
+    ask_id: &str,
+    operation_id: &str,
+) -> PatmatError {
+    let fixed_message = match err.code {
+        ErrorCode::Blocked => format!(
+            "{target} is stopped at a confirmation or question prompt (blocked); steer was not delivered on {}.",
+            host_kind.as_str()
+        ),
+        ErrorCode::HostUnsupported => format!(
+            "Host {} does not support this steer request (code={}).",
+            host_kind.as_str(),
+            err.code.as_str()
+        ),
+        ErrorCode::HostUnavailable => format!(
+            "Host {} was unavailable during {stage} (code={}).",
+            host_kind.as_str(),
+            err.code.as_str()
+        ),
+        ErrorCode::DeliveryUnknown | ErrorCode::OperationUnknown => format!(
+            "Steer outcome on {} is unknown (code={}); no automatic retry was performed.",
+            host_kind.as_str(),
+            err.code.as_str()
+        ),
+        ErrorCode::DeliveryFailed => format!(
+            "Steer delivery to {target} failed on {} (code={}).",
+            host_kind.as_str(),
+            err.code.as_str()
+        ),
+        ErrorCode::Busy => format!(
+            "{target} is currently busy on {}; steer was not delivered (code={}).",
+            host_kind.as_str(),
+            err.code.as_str()
+        ),
+        _ => format!(
+            "Steer {stage} failed on {} (code={}).",
+            host_kind.as_str(),
+            err.code.as_str()
+        ),
+    };
+    let mut clean = PatmatError::new(err.code, fixed_message)
+        .with_stage(stage)
+        .with_host(host_kind.as_str())
+        .with_target(target)
+        .with_request_id(ask_id)
+        .with_operation_id(operation_id)
+        .with_recovery(err.recovery)
+        .with_retry_safe(err.retry_safe);
+    if let Some(delivery) = err.delivery {
+        clean = clean.with_delivery(delivery);
+    }
+    clean.normalized()
 }
 
 fn finish_steer_op_err(

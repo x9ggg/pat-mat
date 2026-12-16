@@ -340,18 +340,26 @@ pub fn handle_who(
                 } else if caller.session.host == HostKind::Herdr {
                     // Pre-turn-1 spawned `codex` child (`host_terminal` / `agent_session: null`):
                     // bind it to its existing authoritative SQLite instance so `--mine`, `--peers`,
-                    // and sub-agent isolation stay accurate before turn 1 completes.
+                    // and sub-agent isolation stay accurate before turn 1 completes. If the same
+                    // pane now reports a different `terminal_id` or reverted from an upgraded
+                    // session, end the replaced instance and release its reservation immediately.
                     if let Some(placeholder) = herdr_codex_spawn_terminal_incarnation(a) {
-                        match store.find_live_instance_readonly(
-                            caller.session.host,
-                            &caller.session.endpoint,
-                            &caller.session.host_generation,
-                            &a.pane_id,
-                            &a.kind,
-                            &placeholder,
-                        ) {
-                            Ok(Some(rec)) => {
-                                inst_by_pane.insert(a.pane_id.clone(), rec);
+                        match store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id) {
+                            Ok(Some(existing)) => {
+                                if existing.kind == "codex"
+                                    && existing.incarnation_kind == placeholder.kind
+                                    && existing.incarnation_value == placeholder.value
+                                {
+                                    inst_by_pane.insert(a.pane_id.clone(), existing);
+                                } else if let Ok(mut rep_archived) = store
+                                    .end_instance_archive_turns_and_release_reservation(
+                                        &existing.instance_id,
+                                        now,
+                                    )
+                                {
+                                    state.prompts.observe_unblocked(&existing.instance_id, now);
+                                    archived_asks.append(&mut rep_archived);
+                                }
                             }
                             Ok(None) => {}
                             Err(e) if has_filters => return Err(RpcError::application(&e)),
@@ -383,6 +391,15 @@ pub fn handle_who(
                     }
                 }
             }
+            let live_inst_ids: Vec<&str> = inst_by_pane
+                .values()
+                .map(|r| r.instance_id.as_str())
+                .collect();
+            let _ = store.restore_live_orphan_reservations_active(
+                &sess_rec.session_id,
+                &live_inst_ids,
+                now,
+            );
 
             // Collect eligible Main Agent long-term card restore candidates (Issue #22).
             // Sub-agents (authoritatively verified via `spawn_relations` / `spawn_reservations`)

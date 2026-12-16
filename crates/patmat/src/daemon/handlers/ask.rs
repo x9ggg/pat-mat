@@ -509,6 +509,8 @@ pub fn handle_ask(
         ) {
             archived.append(&mut ended_asks);
         }
+        let _ =
+            store.mark_missing_active_reservations_orphan(&sess_rec.session_id, &live_panes, now);
 
         let (c_inst, mut c_archived) = store
             .reconcile_instance_with_archived_turns(
@@ -542,8 +544,37 @@ pub fn handle_ask(
                     archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
                 }
+            } else if caller.session.host == HostKind::Herdr {
+                if let Some(placeholder) =
+                    patmat_host::herdr::herdr_codex_spawn_terminal_incarnation(a)
+                {
+                    if let Ok(Some(existing)) =
+                        store.get_live_instance_on_pane(&sess_rec.session_id, &a.pane_id)
+                    {
+                        if existing.kind == "codex"
+                            && existing.incarnation_kind == placeholder.kind
+                            && existing.incarnation_value == placeholder.value
+                        {
+                            map.insert(a.pane_id.clone(), existing);
+                        } else if let Ok(mut rep_archived) = store
+                            .end_instance_archive_turns_and_release_reservation(
+                                &existing.instance_id,
+                                now,
+                            )
+                        {
+                            state.prompts.observe_unblocked(&existing.instance_id, now);
+                            archived.append(&mut rep_archived);
+                        }
+                    }
+                }
             }
         }
+        let live_inst_ids: Vec<&str> = map.values().map(|r| r.instance_id.as_str()).collect();
+        let _ = store.restore_live_orphan_reservations_active(
+            &sess_rec.session_id,
+            &live_inst_ids,
+            now,
+        );
         (roster, sess_rec.session_id, c_inst, map, archived)
     };
     for ask_id in archived_asks {
@@ -742,7 +773,7 @@ pub fn handle_ask(
                 .with_target(&parsed.args.to)
                 .with_request_id(&open.ask_id)
                 .with_next_step(format!(
-                    "Inspect or wait for the current turn with `patmat result {} --wait` before sending a follow-up ask.",
+                    "Inspect or wait for the current turn with `patmat result {} --wait 60` before sending a follow-up ask.",
                     open.ask_id
                 )),
             ));
