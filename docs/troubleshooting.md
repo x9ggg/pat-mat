@@ -1,0 +1,149 @@
+# pat&mat Troubleshooting Reference
+
+`patmat doctor` runs 7 diagnostic layers in order and prints a link to this reference whenever any check fails (`!!`), warns (`!`), or returns `unknown` (`??`).
+
+Start by running passive diagnostics (never starts the daemon, never wakes hosts, never incurs model costs):
+
+```bash
+patmat doctor --no-start
+patmat doctor --no-start --json
+```
+
+When you are ready to verify live daemon and host connectivity, run `patmat doctor` (without `--no-start`).
+
+---
+
+## 1. `patmat doctor` Diagnostic Layers
+
+### Layer 1: `install`
+
+- **`patmat` not on `PATH` or duplicate `patmat` binaries**:
+  - Run `patmat install --dry-run` to inspect planned actions, then `patmat install`.
+  - Add `~/.local/bin` to your shell `PATH` and remove stale duplicate `patmat` shims earlier on `PATH`.
+- **`patmat-rs` binary missing or stale**:
+  - Verify build prerequisites (`rustc >= 1.85.0`, `cargo`, `/usr/bin/clang`, `/usr/bin/ar`) or set `PATMAT_BIN` to a prebuilt executable, then re-run `patmat install`.
+- **Skipped user-modified files (skill / pointer / sidebar / cards mod)**:
+  - `patmat install` never overwrites files whose checksum differs from `install-manifest.json`. Inspect the reported path and reconcile manually, or back up and remove the conflicting entry before re-running `patmat install`.
+- **Antigravity sandbox blocks terminal socket**:
+  - Configure ordinary in-host MCP (`patmat mcp`) so Antigravity calls `patmat` over stdio MCP instead of waiting on a blocked sandbox socket.
+
+### Layer 2: `version`
+
+- **`version_changed` (newer / older / prerelease diff)**:
+  - Non-blocking warning (exit `0`). `patmat doctor` compares installed host/CLI versions against its static Phase 1 tested-version baseline table. You can keep using the newer version; run `patmat selftest --client <name> --yes` if you want a live isolated verification.
+- **`version_unverified` / `version_unknown`**:
+  - Non-blocking warning (exit `0`). Matching a historical baseline version alone does not prove live round-trip on this machine, and untested CLIs (`kimi`, `gemini`) or previously blocked/deferred CLIs (`agy`, `claude`, `grok`) honestly report `unverified`.
+- **`client_unsupported` (`dsh` ordinary spawn)**:
+  - Plain pane-input delivery to `dsh` is permanently forbidden and ordinary `patmat spawn dsh` exits `12` (`client_unsupported`). Only isolated ACP selftest (`patmat selftest --client dsh`) is supported for `dsh` CLI.
+- **Shim / binary / daemon version mismatch**:
+  - Run `patmat daemon restart` after upgrading `patmat-rs`.
+
+### Layer 3: `daemon`
+
+- **`daemon_unavailable` (exit `4`)**:
+  - Under `--no-start`, a stopped daemon is expected and non-fatal; run `patmat daemon status` or `patmat doctor` (active mode) to start it.
+  - If startup fails, check `~/.local/state/patmat/logs/daemon.log` (redacted 9-field diagnostics) and verify `~/.local/state/patmat/` is owned by your user with mode `0700` and is not a symlink.
+- **`protocol_mismatch` or `daemon_capability_unsupported` (exit `4` / `12`)**:
+  - The resident daemon was started from an older build. Run `patmat daemon restart`.
+- **`schema_too_new` / `store_corrupt` (exit `10`)**:
+  - `schema_too_new`: The SQLite store was upgraded by a newer `patmat-rs`; upgrade `patmat-rs` rather than downgrading.
+  - `store_corrupt`: Stop the daemon (`patmat daemon stop`), inspect pre-migration backups in `~/.local/state/patmat/backups/`, and restore a clean copy before restarting.
+- **`delivery_unknown` records flagged**:
+  - A past delivery could not be confirmed by the host. Do **not** blindly resend; inspect the request with `patmat result <ask_id>` and check the target pane first.
+
+### Layer 4: `host`
+
+- **`host_unavailable` (exit `4`)**:
+  - Ensure `herdr` or the Herdr app (`hc`) is running and reachable on `PATH`.
+  - Under `--no-start`, stopped host services are reported passively without launching them.
+
+### Layer 5: `identity`
+
+- **`not_in_host` / `missing_pane` (exit `3`)**:
+  - Ordinary commands (`me`, `who`, `card`, `ask`, `reply`, `tell`, `spawn`, `dismiss`) require running inside a `herdr` or Herdr app (`hc`) pane.
+  - From an ordinary macOS terminal outside `herdr`/`hc`, use `patmat manage who|ask|result` instead (requires local Touch ID / password authentication).
+  - If `HERDR_ENV=1` is set manually in a plain terminal without `HERDR_PANE_ID`, unset `HERDR_ENV` or start an actual `herdr` session.
+- **`identity_unverified` / `identity_ambiguous` / `stale_instance` (exit `9`)**:
+  - Run `patmat me` inside the pane to inspect the verified caller incarnation. If the CLI process restarted inside the same pane, re-post your card (`patmat card --name ... --role ... --doing ...`) or start a fresh pane.
+
+### Layer 6: `login`
+
+- **`login_status = "unknown"` (non-blocking warning, exit `0`)**:
+  - `patmat doctor` never calls paid model APIs to probe login state. Verify login interactively in the CLI itself (for example `codex login status` or launching the CLI in a pane).
+
+### Layer 7: `management`
+
+- **Paired Desktop client fails with `auth_denied` / `credential_revoked` (exit `9`) or `tools/list -> []`**:
+  - Confirm the Desktop app config invokes the canonical `patmat-rs` binary path printed by `patmat manage pair` (never the `~/.local/bin/patmat` Bash shim).
+  - Standalone shell or CLI invocations sharing the same config file are intentionally denied (`fail-closed`).
+  - If the Desktop app was updated or its credential was revoked, re-run `patmat manage pair <client-id> --app "<path>"` and restart the Desktop app.
+  - See per-app runbooks: [Claude Desktop](desktop/claude.md), [Antigravity Desktop](desktop/antigravity.md), [Codex Desktop](desktop/codex.md), [DeepSeek Harness Desktop](desktop/deepseek.md).
+
+---
+
+## 2. Common Runtime & Delivery Errors
+
+| Error Code | Exit | Recovery | What Happened & Next Step |
+| :--- | :---: | :--- | :--- |
+| `usage` / `invalid_argument` | `2` | `terminal` | Check syntax with `patmat <subcommand> --help`. Use `--` before values that start with `-` (e.g., `patmat who -- --literal`, `patmat spawn codex -- --model o3`). |
+| `target_not_found` / `ambiguous_target` | `5` | `terminal` / `needs_user` | Run `patmat who` (or `patmat find <query>`) and address the peer by its exact full name or `instance_id`. |
+| `blocked` / `input_not_empty` / `input_state_unknown` | `6` | `needs_user` / `waitable` | The target pane is waiting on a confirmation prompt, has unsent draft text, or its input state could not be verified. Check the target pane before retrying. |
+| `delivery_unknown` | `7` | `waitable` | Delivery to the host could not be confirmed. Check `patmat result <ask_id>` and the target pane before deciding whether to resend. |
+| `wait_timeout` | `8` | `waitable` | The peer has not replied yet; the ask remains open. Poll later with `patmat result <ask_id>` or `patmat result --wait <ask_id>`. |
+| `auth_denied` | `9` | `needs_user` | Local Touch ID / password confirmation was canceled or Desktop provenance verification failed. Retry and approve the system prompt, or check pairing via `patmat manage connections`. |
+| `child_working` | `11` | `waitable` | `patmat dismiss` refuses to close a sub-agent with open work by default. Wait for it to finish, or pass `--force` only when you intentionally want to discard active work. |
+| `already_answered` | `11` | `terminal` | That `ask_id` already has a recorded reply. Read it with `patmat result <ask_id>`. |
+| `client_unsupported` | `12` | `terminal` | Ordinary `spawn dsh` is disabled in Phase 1 (pane-input delivery to `dsh` is forbidden). Use a supported client or `patmat selftest --client dsh`. |
+| `no_reply` / `empty_reply` | `14` | `waitable` / `terminal` | `patmat result --body-only` found no reply yet (`no_reply`) or an empty reply body (`empty_reply`). Run `patmat result <ask_id>` for full status. |
+
+---
+
+## 3. Configuration (`config.toml`), Presets & Retention
+
+- **Invalid `~/.config/patmat/config.toml`**:
+  - Run `patmat presets --validate` (or `patmat presets --validate --json`) to see exact line/column diagnostics.
+  - `patmat` never overwrites or mutates `config.toml` when validation fails.
+  - If `[retention]` contains invalid values, daemon startup logs a redacted warning and falls back to default windows (7 / 7 / 30 / 30 / 90 days, 2 migration backups). See [Privacy, Data Retention, and Cost Boundaries](privacy-and-retention.md#3-configurable-history-retention-retention).
+
+---
+
+## 4. Uninstall & `--purge-data` Issues
+
+- **`patmat uninstall --purge-data` refuses while the daemon is running (`install_failed`, exit `1`)**:
+  - `--purge-data` checks `daemon.lock` before deleting any files so a live daemon cannot race with personal-data deletion. Run:
+    ```bash
+    patmat daemon stop
+    patmat uninstall --purge-data
+    ```
+- **Previewing before deleting**:
+  - Run `patmat uninstall --dry-run` or `patmat uninstall --purge-data --dry-run` first. Both are strictly zero-write and list every retained path under `Left in place:`.
+- **Symlinked `~/.config/patmat` or `~/.local/state/patmat`**:
+  - `--purge-data` unlinks only the symlink and preserves your external dotfiles target directory.
+
+---
+
+## 5. CLI Help, `--` Separator & Stdin Bodies
+
+- Every command and subcommand supports `--help` and `-h` without waking the daemon, blocking on stdin, or prompting for Touch ID:
+  - `patmat help` / `patmat --help`
+  - `patmat <subcommand> --help` (e.g., `patmat ask --help`, `patmat spawn --help`, `patmat uninstall --help`)
+  - `patmat manage <subcommand> --help` (e.g., `patmat manage ask --help`, `patmat manage pair --help`)
+  - `patmat daemon <subcommand> --help`
+- Use `--` to end option parsing before positional values starting with `-`, or to forward extra CLI flags to `patmat spawn <kind> [options] -- <extra cli args...>`.
+- Pass multiline or untrusted message bodies safely via non-TTY stdin using a single-quoted heredoc (`<<'EOF'`):
+  ```bash
+  patmat ask <target> <<'EOF'
+  Goal: Review the diff in crates/patmat/src/install/
+  Context: Checking uninstall --purge-data safety
+  Boundary: Read-only review; do not edit files
+  Return: List any edge cases with file paths
+  EOF
+  ```
+
+## Related Docs
+
+- [Privacy, Data Retention, and Cost Boundaries](privacy-and-retention.md)
+- [Claude Desktop Setup & Security](desktop/claude.md)
+- [Antigravity Desktop Setup & Security](desktop/antigravity.md)
+- [Codex Desktop Setup & Security](desktop/codex.md)
+- [DeepSeek Harness Desktop Setup & Security](desktop/deepseek.md)
