@@ -1266,6 +1266,306 @@ fn collision_fallback_and_restart_hc() {
     run_collision_fallback_and_restart_matrix(false);
 }
 
+fn run_same_pane_restart_leak_regression(use_herdr: bool) {
+    let sb = Sandbox::new();
+    if use_herdr {
+        sb.install_mock_herdr();
+    } else {
+        sb.install_mock_hc();
+    }
+
+    let proj_a = sb.root_path.join("proj-a");
+    let proj_b = sb.root_path.join("proj-b");
+    let proj_c = sb.root_path.join("proj-c");
+    let proj_d = sb.root_path.join("proj-d");
+    let proj_e = sb.root_path.join("proj-e");
+    for d in [&proj_a, &proj_b, &proj_c, &proj_d, &proj_e] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let cwd_a = proj_a.to_str().unwrap();
+    let cwd_b = proj_b.to_str().unwrap();
+    let cwd_c = proj_c.to_str().unwrap();
+    let cwd_d = proj_d.to_str().unwrap();
+    let cwd_e = proj_e.to_str().unwrap();
+
+    let (pa, pb, pc, pd, pe) = if use_herdr {
+        ("w1:p1", "w1:p2", "w1:p3", "w1:p4", "w1:p5")
+    } else {
+        ("t1", "t2", "t3", "t4", "t5")
+    };
+    let env_for = |pane: &str| -> Vec<(&'static str, String)> {
+        if use_herdr {
+            vec![
+                ("HERDR_ENV", "1".into()),
+                ("HERDR_PANE_ID", pane.to_string()),
+            ]
+        } else {
+            vec![
+                ("HERDR_ENV", "0".into()),
+                ("HC_TERMINAL_ID", pane.to_string()),
+            ]
+        }
+    };
+    let ea = env_for(pa);
+    let ea_ref: Vec<(&str, &str)> = ea.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let eb = env_for(pb);
+    let eb_ref: Vec<(&str, &str)> = eb.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let ec = env_for(pc);
+    let ec_ref: Vec<(&str, &str)> = ec.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let ed = env_for(pd);
+    let ed_ref: Vec<(&str, &str)> = ed.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let ee = env_for(pe);
+    let ee_ref: Vec<(&str, &str)> = ee.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // Seed initial incarnations for A1..E1.
+    seed_host_state(
+        &sb,
+        use_herdr,
+        if use_herdr {
+            json!([
+                make_herdr_agent(pa, None, "claude", cwd_a, "sess-a-1", json!({})),
+                make_herdr_agent(pb, None, "claude", cwd_b, "sess-b-1", json!({})),
+                make_herdr_agent(pc, None, "claude", cwd_c, "sess-c-1", json!({})),
+                make_herdr_agent(pd, None, "claude", cwd_d, "sess-d-1", json!({})),
+                make_herdr_agent(pe, None, "claude", cwd_e, "sess-e-1", json!({}))
+            ])
+        } else {
+            json!([
+                make_hc_terminal(pa, "claude", cwd_a, 53001, 1700003001, json!({})),
+                make_hc_terminal(pb, "claude", cwd_b, 53002, 1700003002, json!({})),
+                make_hc_terminal(pc, "claude", cwd_c, 53003, 1700003003, json!({})),
+                make_hc_terminal(pd, "claude", cwd_d, 53004, 1700003004, json!({})),
+                make_hc_terminal(pe, "claude", cwd_e, 53005, 1700003005, json!({}))
+            ])
+        },
+    );
+
+    // Setup A1 (--remember), B1 (--remember), C1 (unremembered full card), D1 (unremembered name only), E1 (unremembered name + doing).
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "card",
+                "--full-name",
+                "payments",
+                "--name",
+                "支付",
+                "--role",
+                "支付网关",
+                "--doing",
+                "旧任务A1",
+                "--remember",
+                "--json"
+            ],
+            &ea_ref,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "card",
+                "--full-name",
+                "billing",
+                "--name",
+                "账单",
+                "--role",
+                "账单核心",
+                "--doing",
+                "旧任务B1",
+                "--remember",
+                "--json"
+            ],
+            &eb_ref,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "card",
+                "--full-name",
+                "secret-oneoff",
+                "--name",
+                "临时",
+                "--role",
+                "临时职责",
+                "--doing",
+                "旧任务C1",
+                "--json"
+            ],
+            &ec_ref,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_no_stdin(
+            &["card", "--full-name", "only-name-oneoff", "--json"],
+            &ed_ref,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        sb.run_no_stdin(
+            &[
+                "card",
+                "--full-name",
+                "ephemeral-e1",
+                "--doing",
+                "旧任务E1",
+                "--json"
+            ],
+            &ee_ref,
+        )
+        .status
+        .success()
+    );
+
+    // Restart ALL five panes in place (new incarnations, while host retains all stale metadata!).
+    let state_file = sb.mock_state.join(if use_herdr {
+        "agents.json"
+    } else {
+        "terminals.json"
+    });
+    let mut host_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    if use_herdr {
+        for (idx, a) in host_doc["result"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            a["agent_session"]["value"] = json!(format!("sess-restarted-{idx}"));
+        }
+    } else {
+        for (idx, t) in host_doc["result"]["terminals"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            t["pid"] = json!(54000 + idx as u32);
+            t["created_ms"] = json!(1700004000i64 + idx as i64);
+        }
+    }
+    fs::write(&state_file, host_doc.to_string()).unwrap();
+
+    // Finding 1: A2 (same-pane restart) runs `card --full-name temp-a2` -> MUST clear stale short/role/doing!
+    let a2_out = sb.run_no_stdin(&["card", "--full-name", "temp-a2", "--json"], &ea_ref);
+    assert!(
+        a2_out.status.success(),
+        "A2 card failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&a2_out.stdout),
+        String::from_utf8_lossy(&a2_out.stderr)
+    );
+    let a2_doc: Value = serde_json::from_slice(&a2_out.stdout).unwrap();
+    assert_eq!(a2_doc["data"]["full_name"], "temp-a2");
+    assert!(
+        a2_doc["data"]["short"].is_null(),
+        "A2 explicit rename after restart MUST clear stale short: {a2_doc}"
+    );
+    assert!(
+        a2_doc["data"]["role"].is_null(),
+        "A2 explicit rename after restart MUST clear stale role: {a2_doc}"
+    );
+    assert!(
+        a2_doc["data"]["doing"].is_null(),
+        "A2 explicit rename after restart MUST clear stale doing: {a2_doc}"
+    );
+
+    // Finding 2: B2 (same-pane restart) runs direct `card --forget` -> MUST wipe stale billing/short/role/doing AND delete long_term_cards!
+    let b2_out = sb.run_no_stdin(&["card", "--forget", "--json"], &eb_ref);
+    assert!(
+        b2_out.status.success(),
+        "B2 forget failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&b2_out.stdout),
+        String::from_utf8_lossy(&b2_out.stderr)
+    );
+    let b2_doc: Value = serde_json::from_slice(&b2_out.stdout).unwrap();
+    assert_eq!(b2_doc["data"]["long_term_card"]["action"], "forgotten");
+    assert_eq!(
+        b2_doc["data"]["full_name"], "proj-b",
+        "B2 direct forget after restart MUST reset stale name to default: {b2_doc}"
+    );
+    assert!(b2_doc["data"]["short"].is_null());
+    assert!(b2_doc["data"]["role"].is_null());
+    assert!(b2_doc["data"]["doing"].is_null());
+
+    // Finding 3 (card path): E2 (same-pane restart, unremembered) runs `card --doing 新任务E2` -> MUST reset stale `ephemeral-e1` to `proj-e`!
+    let e2_out = sb.run_no_stdin(&["card", "--doing", "新任务E2", "--json"], &ee_ref);
+    assert!(e2_out.status.success());
+    let e2_doc: Value = serde_json::from_slice(&e2_out.stdout).unwrap();
+    assert_eq!(
+        e2_doc["data"]["full_name"], "proj-e",
+        "E2 direct card after unremembered restart MUST reset old custom name to default: {e2_doc}"
+    );
+    assert_eq!(e2_doc["data"]["doing"], "新任务E2");
+
+    // Finding 3 (who path) + Finding 2 post-check: `who --json` MUST reset C2 -> `proj-c` (clearing short/role/doing),
+    // D2 -> `proj-d` (even when D1 only had a custom full_name!), and confirm B2 stays clean!
+    let who_out = sb.run_no_stdin(&["who", "--json"], &ea_ref);
+    assert!(who_out.status.success());
+    let arr: Value = serde_json::from_slice(&who_out.stdout).unwrap();
+    let find_pane = |pane: &str| {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pane_id"] == pane)
+            .unwrap()
+            .clone()
+    };
+
+    let b2_live = find_pane(pb);
+    assert_eq!(b2_live["name"], "proj-b");
+    assert!(b2_live["tokens"].get("short").is_none());
+    assert!(b2_live["tokens"].get("role").is_none());
+    assert!(b2_live["tokens"].get("doing").is_none());
+
+    let c2_live = find_pane(pc);
+    assert_eq!(
+        c2_live["name"], "proj-c",
+        "C2 after unremembered restart MUST reset secret-oneoff to default proj-c: {c2_live}"
+    );
+    assert!(c2_live["tokens"].get("short").is_none());
+    assert!(c2_live["tokens"].get("role").is_none());
+    assert!(c2_live["tokens"].get("doing").is_none());
+
+    let d2_live = find_pane(pd);
+    assert_eq!(
+        d2_live["name"], "proj-d",
+        "D2 after unremembered name-only restart MUST reset only-name-oneoff to default proj-d: {d2_live}"
+    );
+    assert!(d2_live["tokens"].get("short").is_none());
+    assert!(d2_live["tokens"].get("role").is_none());
+    assert!(d2_live["tokens"].get("doing").is_none());
+
+    // Confirm SQLite: A1's long-term card (`payments`) stayed intact (was NOT overwritten by A2),
+    // while B1's long-term card (`billing`) was deleted!
+    sb.stop_daemon();
+    let store = Store::open(&sb.state_dir, 9_999_999).unwrap();
+    let key_a = LongTermCardKey::resolve_from_cwd(cwd_a, "claude").unwrap();
+    let key_b = LongTermCardKey::resolve_from_cwd(cwd_b, "claude").unwrap();
+    assert_eq!(
+        store.get_long_term_card(&key_a).unwrap().unwrap().full_name,
+        "payments"
+    );
+    assert!(store.get_long_term_card(&key_b).unwrap().is_none());
+}
+
+#[test]
+fn same_pane_restart_explicit_full_name_forget_and_unremembered_name_reset_herdr() {
+    run_same_pane_restart_leak_regression(true);
+}
+
+#[test]
+fn same_pane_restart_explicit_full_name_forget_and_unremembered_name_reset_hc() {
+    run_same_pane_restart_leak_regression(false);
+}
+
 #[test]
 fn sub_agent_hard_isolation_blocks_remember_forget_and_never_restores() {
     let sb = Sandbox::new();

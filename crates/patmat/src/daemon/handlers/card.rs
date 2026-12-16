@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use patmat_core::address::{
-    auto_name_candidates_with_rule, is_hc_reserved_name, is_valid_full_name, validate_display_name,
+    auto_name_candidates_with_rule, is_hc_reserved_name, validate_display_name,
     validate_full_name_for_host,
 };
 use patmat_core::config::{CardRequirementMode, PatmatConfig, parse_config_toml};
@@ -407,29 +407,35 @@ pub(crate) fn apply_long_term_cards_for_roster(
                     }
                 }
             }
-        } else if is_replaced && (has_doing || has_short || has_role) {
+        } else if is_replaced {
             // Same-pane incarnation replacement with NO remembered long-term card: wipe stale
-            // ephemeral card tokens (`doing`, `short`, `role`) so the new instance never inherits
-            // old state.
+            // ephemeral card tokens (`doing`, `short`, `role`) AND reset any unremembered old
+            // custom `full_name` back to the first conflict-free default auto-name so restarted
+            // instances never inherit old identity or in-progress state (#22).
             let raw_cands = auto_name_candidates_with_rule(
                 cand.cwd.as_deref(),
                 home.as_deref(),
                 &agent.kind,
                 cfg.naming.default_full_name,
             );
+            let avail_cands =
+                filter_available_auto_names(raw_cands, session.host, agents, &agent.pane_id, None);
+            let cur_name = effective_current_name(session.host, &agent);
+            let needs_name_reset =
+                match (cur_name.as_deref(), avail_cands.first().map(String::as_str)) {
+                    (Some(cur), Some(def)) => cur != def,
+                    _ => false,
+                };
+            if !needs_name_reset && !has_doing && !has_short && !has_role {
+                continue;
+            }
             let clear_patch = CardPatch {
                 full_name: None,
-                current_name: effective_current_name(session.host, &agent),
+                current_name: if needs_name_reset { None } else { cur_name },
                 short: has_short.then_some(None),
                 role: has_role.then_some(None),
                 doing: has_doing.then_some(None),
-                auto_name_candidates: filter_available_auto_names(
-                    raw_cands,
-                    session.host,
-                    agents,
-                    &agent.pane_id,
-                    None,
-                ),
+                auto_name_candidates: avail_cands,
                 codex_thread_id: None,
                 now_ms: now,
             };
@@ -755,13 +761,15 @@ pub fn handle_card(
         agent_cwd.and_then(|cwd| LongTermCardKey::resolve_from_cwd(cwd, &live_agent.kind).ok())
     };
 
-    // 10. Fast path: `card --forget` with NO live card field edits only clears `long_term_cards`
-    //     atomically without mutating host pane metadata (and never auto-names an unnamed pane).
+    // 10. Fast path: `card --forget` with NO live card field edits (and NOT a same-pane
+    //     replacement that still needs stale old-instance card cleanup!) only clears
+    //     `long_term_cards` atomically without mutating host pane metadata.
+    let is_replaced = reconcile_status.is_replaced();
     let has_field_updates = validated_full_name.is_some()
         || validated_short.is_some()
         || validated_role.is_some()
         || validated_doing.is_some();
-    if parsed.args.forget && !has_field_updates {
+    if parsed.args.forget && !has_field_updates && !is_replaced {
         let key = ltc_key
             .as_ref()
             .expect("forget requires validated ltc_key for Main Agent");
@@ -850,9 +858,9 @@ pub fn handle_card(
     }
 
     // 11. Determine whether this is a newly observed / restarted Main Agent eligible for
-    //     long-term card auto-restore merge (never for sub-agents or `--forget`).
-    let is_replaced = reconcile_status.is_replaced();
-    let restore_ltc = if !is_sub_agent && !parsed.args.forget {
+    //     long-term card auto-restore merge (never for sub-agents, `--forget`, or explicit
+    //     `--full-name` override).
+    let mut restore_ltc = if !is_sub_agent && !parsed.args.forget && validated_full_name.is_none() {
         let eligible_blank = !has_patmat_card(host_kind, &live_agent) && !has_prior_card_op;
         if is_replaced || eligible_blank {
             if let Some(key) = ltc_key.as_ref() {
@@ -877,12 +885,33 @@ pub fn handle_card(
     };
 
     // Fetch live session roster under `session_reconcile_lock` whenever checking explicit rename
-    // conflicts or auto-restoring a long-term card (NO SQLite lock held).
-    let need_live_roster = validated_full_name.is_some() || restore_ltc.is_some();
+    // conflicts, auto-restoring a long-term card, or resetting a replaced pane's unremembered name
+    // (NO SQLite lock held).
+    // - Explicit `--full-name`: fail CLOSED if live roster inspection fails so a rename can never
+    //   bypass same-session (including `dsh`) duplicate checks.
+    // - Automatic long-term card restore: NEVER blindly claim `ltc.full_name` when live roster
+    //   inspection fails; conservatively skip long-term restore and emit a warning instead.
+    let need_live_roster = validated_full_name.is_some() || restore_ltc.is_some() || is_replaced;
     let live_roster: Vec<HostAgent> = if need_live_roster {
         match adapter.roster(&caller.session, now) {
             Ok(r) => dsh::augment_roster(state, &caller.session, r),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                if validated_full_name.is_some() {
+                    let err = e
+                        .with_stage("card")
+                        .with_host(host_kind.as_str())
+                        .with_operation_id(op_id);
+                    finish_card_error(state, op_id, "failed", &err, now);
+                    return Err(RpcError::application(&err));
+                }
+                if let Some(ltc) = restore_ltc.take() {
+                    warnings.push(format!(
+                        "Could not verify live session roster for long-term card '{}' ({}); skipping automatic long-term card restore.",
+                        ltc.full_name, e.message
+                    ));
+                }
+                Vec::new()
+            }
         }
     } else {
         Vec::new()
@@ -905,7 +934,9 @@ pub fn handle_card(
         }
     }
 
-    // 12. Build CardPatch, applying atomic long-term card restore when eligible and conflict-free.
+    // 12. Build CardPatch, applying atomic long-term card restore when eligible and conflict-free,
+    //     and ALWAYS clearing stale old-instance state (`doing`/`short`/`role` + unremembered
+    //     custom `full_name`) on same-pane incarnation replacement (`is_replaced == true`).
     let home = std::env::var("HOME").ok();
     let raw_auto_cands = auto_name_candidates_with_rule(
         agent_cwd,
@@ -928,67 +959,90 @@ pub fn handle_card(
     let mut restoring_ltc_name: Option<String> = None;
 
     if let Some(ltc) = restore_ltc.as_ref() {
-        if effective_full_name.is_none() {
-            let host_name_ok = validate_full_name_for_host(&ltc.full_name, host_kind).is_ok();
-            let conflict_owner = find_name_conflict(&live_roster, &caller_pane, &ltc.full_name)
-                .map(|o| o.pane_id.clone());
-            if host_name_ok && conflict_owner.is_none() {
-                effective_full_name = Some(ltc.full_name.clone());
-                restoring_ltc_name = Some(ltc.full_name.clone());
-                if effective_short.is_none() {
-                    if ltc.short.is_some() {
-                        effective_short = Some(ltc.short.clone());
-                    } else if is_replaced || has_short_before {
-                        effective_short = Some(None);
-                    }
-                }
-                if effective_role.is_none() {
-                    if ltc.role.is_some() {
-                        effective_role = Some(ltc.role.clone());
-                    } else if is_replaced || has_role_before {
-                        effective_role = Some(None);
-                    }
-                }
-                if effective_doing.is_none() && (is_replaced || has_doing_before) {
-                    effective_doing = Some(None);
-                }
-            } else {
-                // Conflict fallback: never steal the live colleague's name or partially apply the
-                // conflicting long-term card; force a conflict-free default name and warn.
-                effective_current = None;
-                auto_candidates = filter_available_auto_names(
-                    raw_auto_cands.clone(),
-                    host_kind,
-                    &live_roster,
-                    &caller_pane,
-                    Some(&ltc.full_name),
-                );
-                if effective_short.is_none() && (is_replaced || has_short_before) {
+        let host_name_ok = validate_full_name_for_host(&ltc.full_name, host_kind).is_ok();
+        let conflict_owner = find_name_conflict(&live_roster, &caller_pane, &ltc.full_name)
+            .map(|o| o.pane_id.clone());
+        if host_name_ok && conflict_owner.is_none() {
+            effective_full_name = Some(ltc.full_name.clone());
+            restoring_ltc_name = Some(ltc.full_name.clone());
+            if effective_short.is_none() {
+                if ltc.short.is_some() {
+                    effective_short = Some(ltc.short.clone());
+                } else if is_replaced || has_short_before {
                     effective_short = Some(None);
                 }
-                if effective_role.is_none() && (is_replaced || has_role_before) {
+            }
+            if effective_role.is_none() {
+                if ltc.role.is_some() {
+                    effective_role = Some(ltc.role.clone());
+                } else if is_replaced || has_role_before {
                     effective_role = Some(None);
                 }
-                if effective_doing.is_none() && (is_replaced || has_doing_before) {
-                    effective_doing = Some(None);
-                }
-                let reason = if let Some(owner_pane) = conflict_owner {
-                    format!(
-                        "Long-term card name '{}' is already in use by {owner_pane}; using default name instead.",
-                        ltc.full_name
-                    )
-                } else {
-                    format!(
-                        "Long-term card name '{}' is reserved on {}; using default name instead.",
-                        ltc.full_name,
-                        host_kind.as_str()
-                    )
-                };
-                warnings.push(reason);
             }
+            if effective_doing.is_none() && (is_replaced || has_doing_before) {
+                effective_doing = Some(None);
+            }
+        } else {
+            // Conflict fallback: never steal the live colleague's name or partially apply the
+            // conflicting long-term card; force a conflict-free default name and warn.
+            effective_current = None;
+            auto_candidates = filter_available_auto_names(
+                raw_auto_cands.clone(),
+                host_kind,
+                &live_roster,
+                &caller_pane,
+                Some(&ltc.full_name),
+            );
+            if effective_short.is_none() && (is_replaced || has_short_before) {
+                effective_short = Some(None);
+            }
+            if effective_role.is_none() && (is_replaced || has_role_before) {
+                effective_role = Some(None);
+            }
+            if effective_doing.is_none() && (is_replaced || has_doing_before) {
+                effective_doing = Some(None);
+            }
+            let reason = if let Some(owner_pane) = conflict_owner {
+                format!(
+                    "Long-term card name '{}' is already in use by {owner_pane}; using default name instead.",
+                    ltc.full_name
+                )
+            } else {
+                format!(
+                    "Long-term card name '{}' is reserved on {}; using default name instead.",
+                    ltc.full_name,
+                    host_kind.as_str()
+                )
+            };
+            warnings.push(reason);
         }
     } else if is_replaced {
-        // Same-pane incarnation replacement without a long-term card: never inherit stale doing/short/role.
+        // Same-pane incarnation replacement without restoring a long-term card (either none saved,
+        // `--forget`, explicit `--full-name` override, or roster inspection failed):
+        // - NEVER inherit stale `doing`, `short`, or `role` unless explicitly provided in this call.
+        // - If no explicit `--full-name` was given, reset any unremembered custom `full_name` back
+        //   to the first conflict-free default auto-name (avoiding a no-op self-rename when the
+        //   existing pane name already equals that default).
+        if effective_full_name.is_none() {
+            let avail_cands = filter_available_auto_names(
+                raw_auto_cands.clone(),
+                host_kind,
+                &live_roster,
+                &caller_pane,
+                None,
+            );
+            let needs_name_reset = match (
+                effective_current.as_deref(),
+                avail_cands.first().map(String::as_str),
+            ) {
+                (Some(cur), Some(def)) => cur != def,
+                _ => false,
+            };
+            if needs_name_reset {
+                effective_current = None;
+            }
+            auto_candidates = avail_cands;
+        }
         if effective_short.is_none() && has_short_before {
             effective_short = Some(None);
         }
@@ -1145,18 +1199,22 @@ pub fn handle_card(
     let projected_role = token_non_empty(tokens, "role");
     let projected_doing = token_non_empty(tokens, "doing");
 
-    if parsed.args.remember && !is_valid_full_name(&projected_name) {
-        let err = PatmatError::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "Cannot remember long-term card without a valid agent full name (got '{projected_name}'); pass --full-name."
-            ),
-        )
-        .with_stage("validation")
-        .with_host(host_kind.as_str())
-        .with_operation_id(op_id);
-        finish_card_error(state, op_id, "failed", &err, now);
-        return Err(RpcError::application(&err));
+    if parsed.args.remember {
+        if let Err(e) = validate_full_name_for_host(&projected_name, host_kind) {
+            let err = PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Cannot remember long-term card without a valid agent full name for {} (got '{projected_name}'): {}; pass --full-name.",
+                    host_kind.as_str(),
+                    e.message
+                ),
+            )
+            .with_stage("validation")
+            .with_host(host_kind.as_str())
+            .with_operation_id(op_id);
+            finish_card_error(state, op_id, "failed", &err, now);
+            return Err(RpcError::application(&err));
+        }
     }
 
     // 15. Persist updated `current_name`, optional `long_term_cards` mutation (`--remember` or
@@ -1589,5 +1647,195 @@ esac
                 }
             }
         }
+    }
+
+    #[test]
+    fn roster_failure_fails_closed_on_explicit_rename_and_skips_blind_ltc_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let mock_state = tmp.path().join("mock");
+        let repo_dir = tmp.path().join("alpha-proj");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&mock_state).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let sock_path = tmp.path().join("herdr.sock");
+        fs::write(&sock_path, "").unwrap();
+        let canon_sock = fs::canonicalize(&sock_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+
+        let agents = json!({
+            "result": {
+                "agents": [
+                    {
+                        "pane_id": "w1:p1", "name": "alice", "agent": "claude",
+                        "agent_status": "idle", "cwd": "/tmp/other", "terminal_id": "term_1",
+                        "agent_session": {"value": "sess-alice-1"},
+                        "tokens": {"name": "alice"}
+                    },
+                    {
+                        "pane_id": "w1:p2", "name": null, "agent": "claude",
+                        "agent_status": "idle", "cwd": repo_str, "terminal_id": "term_2",
+                        "agent_session": {"value": "sess-fresh-2"},
+                        "tokens": {}
+                    }
+                ]
+            }
+        });
+        fs::write(mock_state.join("agents.json"), agents.to_string()).unwrap();
+
+        // Mock `herdr` where `agent list` fails on the 3rd call (inside `handle_card`'s
+        // `adapter.roster` conflict check after the two `identify_caller` calls).
+        let herdr_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+printf '%s\n' "$*" >>"$state/herdr.log"
+case "${{1:-}}" in
+  session)
+    if [ "${{2:-}}" = list ]; then
+      printf '{{"sessions":[{{"name":"dev","socket_path":"{sock}","running":true,"pid":4242}}]}}\n'
+    fi
+    ;;
+  agent)
+    sub=${{2:-}}; shift 2
+    case "$sub" in
+      list)
+        n=$(cat "$state/list_calls" 2>/dev/null || echo 0)
+        n=$((n + 1))
+        printf '%s\n' "$n" >"$state/list_calls"
+        fail_on=$(cat "$state/fail_list_on" 2>/dev/null || echo 0)
+        if [ "$n" = "$fail_on" ]; then
+          printf '{{"error":{{"code":"unavailable","message":"transient roster failure"}}}}\n' >&2
+          exit 1
+        fi
+        cat "$state/agents.json"
+        ;;
+      get)
+        target=$1
+        jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] | {{result:{{agent:.}}}}' "$state/agents.json"
+        ;;
+      rename)
+        pane=$1 newname=$2
+        tmp=$(mktemp)
+        jq --arg p "$pane" --arg n "$newname" '.result.agents |= map(if .pane_id == $p then .name = $n else . end)' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{{"result":{{"ok":true}}}}\n'
+        ;;
+    esac
+    ;;
+  pane)
+    if [ "${{2:-}}" = report-metadata ]; then
+      pane=$3; shift 3
+      tmp=$(mktemp)
+      cp "$state/agents.json" "$tmp"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --token)
+            kv=$2; k=${{kv%%=*}}; v=${{kv#*=}}
+            jq --arg p "$pane" --arg k "$k" --arg v "$v" '.result.agents |= map(if .pane_id == $p then .tokens = ((.tokens // {{}}) + {{($k): $v}}) else . end)' "$tmp" >"$tmp.2"
+            mv "$tmp.2" "$tmp"
+            shift 2 ;;
+          --clear-token)
+            k=$2
+            jq --arg p "$pane" --arg k "$k" '.result.agents |= map(if .pane_id == $p then del(.tokens[$k]) else . end)' "$tmp" >"$tmp.2"
+            mv "$tmp.2" "$tmp"
+            shift 2 ;;
+          --source|--ttl-ms) shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      mv "$tmp" "$state/agents.json"
+      printf '{{"result":{{"ok":true}}}}\n'
+    fi
+    ;;
+esac
+"#,
+            sock = canon_sock
+        );
+        let herdr_bin = bin_dir.join("herdr");
+        fs::write(&herdr_bin, herdr_script).unwrap();
+        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = make_state(tmp.path(), &bin_dir, &mock_state);
+        {
+            let mut store = state.store();
+            let key = LongTermCardKey::resolve_from_cwd(&repo_str, "claude").unwrap();
+            store
+                .upsert_long_term_card(&key, "custom-saved", Some("长卡"), Some("长期职责"), 1_000)
+                .unwrap();
+        }
+        let peer = PeerCreds {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            pid: Some(std::process::id()),
+        };
+
+        // 1. Explicit rename (`--full-name bob`): MUST FAIL CLOSED when `adapter.roster` errors,
+        //    with ZERO `agent rename` or `report-metadata` calls!
+        fs::write(mock_state.join("list_calls"), "0").unwrap();
+        fs::write(mock_state.join("fail_list_on"), "3").unwrap();
+        let rename_params = serde_json::to_value(OrdinaryParams {
+            operation_id: Some("op_0000000000000000000000000000f401".into()),
+            caller: CallerClaims {
+                host: Some(HostKind::Herdr),
+                pane_id: Some("w1:p1".into()),
+                socket_path: Some(canon_sock.clone()),
+                ..CallerClaims::default()
+            },
+            args: CardArgs {
+                full_name: Some("bob".into()),
+                ..CardArgs::default()
+            },
+        })
+        .unwrap();
+        let err = handle_card(&state, ClientKind::Cli, peer, rename_params)
+            .unwrap_err()
+            .into_patmat_error();
+        assert_eq!(err.code, ErrorCode::HostUnavailable);
+        let log1 = fs::read_to_string(mock_state.join("herdr.log")).unwrap_or_default();
+        assert!(
+            !log1.contains("agent rename") && !log1.contains("report-metadata"),
+            "explicit rename MUST fail closed with zero host mutations on roster error: {log1}"
+        );
+
+        // 2. Auto-restore path (`card --doing work` on fresh blank Main Agent): when `adapter.roster`
+        //    fails, MUST NOT blindly claim `custom-saved`; skips automatic long-term restore with
+        //    warning and falls back to default auto-name (`alpha-proj`).
+        fs::write(mock_state.join("list_calls"), "0").unwrap();
+        fs::write(mock_state.join("fail_list_on"), "3").unwrap();
+        let restore_params = serde_json::to_value(OrdinaryParams {
+            operation_id: Some("op_0000000000000000000000000000f402".into()),
+            caller: CallerClaims {
+                host: Some(HostKind::Herdr),
+                pane_id: Some("w1:p2".into()),
+                socket_path: Some(canon_sock),
+                ..CallerClaims::default()
+            },
+            args: CardArgs {
+                doing: Some("work".into()),
+                ..CardArgs::default()
+            },
+        })
+        .unwrap();
+        let res_val = handle_card(&state, ClientKind::Cli, peer, restore_params).unwrap();
+        let res: CardResult = serde_json::from_value(res_val).unwrap();
+        assert_eq!(
+            res.full_name, "alpha-proj",
+            "must NOT blindly claim long-term name when roster check failed: {res:?}"
+        );
+        assert!(res.short.is_none());
+        assert!(res.role.is_none());
+        assert_eq!(res.doing.as_deref(), Some("work"));
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("custom-saved") && w.contains("skipping automatic")),
+            "expected warning explaining skipped long-term restore: {:?}",
+            res.warnings
+        );
     }
 }

@@ -22,8 +22,8 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::card::{
-    RosterRestoreCandidate, apply_long_term_cards_for_roster, has_patmat_card,
-    has_stale_ephemeral_card_fields,
+    RosterRestoreCandidate, apply_long_term_cards_for_roster, effective_current_name,
+    has_patmat_card, has_stale_ephemeral_card_fields,
 };
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -401,7 +401,11 @@ pub fn handle_who(
                     .and_then(|c| LongTermCardKey::resolve_from_cwd(c, &a.kind).ok())
                     .and_then(|k| store.get_long_term_card(&k).ok().flatten())
                     .filter(|rec| status.is_new() || inst.first_seen_at >= rec.created_at);
-                if ltc.is_some() || (is_replaced && has_stale_ephemeral_card_fields(a)) {
+                if ltc.is_some()
+                    || (is_replaced
+                        && (has_stale_ephemeral_card_fields(a)
+                            || effective_current_name(caller.session.host, a).is_some()))
+                {
                     restore_candidates.push(RosterRestoreCandidate {
                         index: idx,
                         instance: inst.clone(),
