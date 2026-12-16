@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
+use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
 
@@ -824,6 +825,60 @@ fn observe_open_managed_turn(
             };
 
             if !same_inc {
+                // On `hc`, an agent temporarily running a foreground shell (`bash`/`sh`/`zsh`)
+                // returns `listed = false` from `inspect`; corroborate via `roster_snapshot` +
+                // `collect_preserved_live_panes` BEFORE declaring the child exited (#27).
+                if child_sess.host == HostKind::Hc && !live.listed {
+                    let snap = adapter
+                        .roster_snapshot(&addr.session, now_utc_ms())
+                        .map_err(|e| {
+                            PatmatError::new(
+                                ErrorCode::ReadFailed,
+                                format!(
+                                    "Failed to read live status for sub-agent {} while inspecting ask {}: {}",
+                                    ask.to_address, ask.id, e.message
+                                ),
+                            )
+                            .with_stage("result")
+                            .with_host(ask.to_host.as_str())
+                            .with_target(&ask.to_address)
+                            .with_request_id(&ask.id)
+                            .with_operation_id(&ask.operation_id)
+                            .with_retry_safe(true)
+                            .with_next_step(format!(
+                                "Durable turn state is preserved. Retry `patmat result {}` once host access recovers.",
+                                ask.id
+                            ))
+                            .normalized()
+                        })?;
+                    let recovered_live = snap.agents.iter().any(|a| {
+                        a.pane_id == ask.to_pane_id
+                            && a.listed
+                            && a.identity_verified
+                            && a.kind == child_inst.kind
+                            && a.incarnation.as_ref().is_some_and(|inc| {
+                                inc.kind == child_inst.incarnation_kind
+                                    && inc.value == child_inst.incarnation_value
+                            })
+                    });
+                    if recovered_live {
+                        return Ok(None);
+                    }
+                    let preserved = {
+                        let store = state.store();
+                        collect_preserved_live_panes(
+                            &store,
+                            HostKind::Hc,
+                            &ask.to_session_id,
+                            &snap.agents,
+                            &snap.transient_live,
+                        )?
+                    };
+                    if preserved.iter().any(|p| p == &ask.to_pane_id) {
+                        return Ok(None);
+                    }
+                }
+
                 let archived = {
                     let mut store = state.store();
                     let archived =
@@ -837,7 +892,12 @@ fn observe_open_managed_turn(
                 return Ok(archived.1);
             }
 
-            if (live.status == "idle" || live.status == "done")
+            if live.status == "working" && ask.turn_state == Some(ManagedTurnState::AwaitingReply) {
+                let mut store = state.store();
+                if store.mark_turn_active(&ask.id, now_utc_ms())? {
+                    return store.get_ask_record(&ask.id);
+                }
+            } else if (live.status == "idle" || live.status == "done")
                 && (ask.execution == "turn_ended" || ask.execution == "started")
                 && ask.turn_state == Some(ManagedTurnState::Active)
             {

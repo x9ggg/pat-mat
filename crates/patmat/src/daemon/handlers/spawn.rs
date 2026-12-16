@@ -735,14 +735,23 @@ pub fn handle_spawn(
     );
 
     // 7. Atomically commit child instance + authoritative `spawn_relations` row + persisted
-    //    `after_start_states` seeds + completed op under the session reconciliation lock (MF-10).
+    //    `after_start_states` seeds under the session reconciliation lock (MF-10).
+    //    Keep `operations.state = 'pending'` whenever Step 8 (`post_start_once`) or Stage 3
+    //    (initial prompt) still needs to run so concurrent `result --operation <spawn_op_id> --wait`
+    //    waits cleanly instead of seeing a premature `completed` without Turn 1 (#27).
+    let has_follow_up_stages = preset_post_start.is_some() || initial_prompt_spec.is_some();
+    let stage2_op_state = if has_follow_up_stages {
+        "pending"
+    } else {
+        "completed"
+    };
     let commit_now = now_utc_ms();
     let mut final_result: Option<SpawnResult> = None;
     let commit_res = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = state.store();
-        store.commit_spawn_child_with_after_start(
+        store.commit_spawn_child_with_after_start_and_op_state(
             &parent_rec.instance_id,
             &sess_rec.session_id,
             &evidence.pane_id,
@@ -752,6 +761,7 @@ pub fn handle_spawn(
             &operation_id,
             evidence.tab_id.as_deref(),
             &after_start_seeds,
+            stage2_op_state,
             commit_now,
             random_16,
             |child_id| {
@@ -843,6 +853,11 @@ pub fn handle_spawn(
 
     // 8. Execute persisted `after_start` (`post_start_once`) at most once when input-safe, and
     //    handle Q14 Stage 3b `herdr` Codex first-session identity upgrade without relaxing `ask`.
+    let step8_op_state = if initial_prompt_spec.is_some() {
+        "pending"
+    } else {
+        "completed"
+    };
     if let Some(ref post_payload) = preset_post_start {
         let child_id = result.child_instance_id.clone();
         if !evidence.safe_for_post_start_once {
@@ -880,7 +895,7 @@ pub fn handle_spawn(
             let mut store = state.store();
             let _ = store.finish_operation(
                 &operation_id,
-                "completed",
+                step8_op_state,
                 None,
                 Some(&updated_json),
                 now_utc_ms(),
@@ -936,7 +951,7 @@ pub fn handle_spawn(
                 let mut store = state.store();
                 let _ = store.finish_operation(
                     &operation_id,
-                    "completed",
+                    step8_op_state,
                     None,
                     Some(&updated_json),
                     now_utc_ms(),
@@ -1168,6 +1183,17 @@ pub fn handle_spawn(
                     let mut store = state.store();
                     let _ = store.finish_operation(
                         &operation_id,
+                        step8_op_state,
+                        None,
+                        Some(&updated_json),
+                        now_utc_ms(),
+                    );
+                } else if initial_prompt_spec.is_none() {
+                    let updated_json =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+                    let mut store = state.store();
+                    let _ = store.finish_operation(
+                        &operation_id,
                         "completed",
                         None,
                         Some(&updated_json),
@@ -1257,6 +1283,7 @@ fn deliver_initial_prompt_turn1(
                 now_utc_ms(),
             );
         }
+        state.waiters.notify_ask(spawn_operation_id);
     };
 
     let child_delivery_eligible = evidence
@@ -1501,9 +1528,12 @@ fn deliver_initial_prompt_turn1(
             ) {
                 Ok(AskAdmission::Admitted { ask_id }) => ask_id,
                 Ok(AskAdmission::Replay { .. }) => {
+                    drop(store);
+                    persist_spawn_result(result, None);
                     return;
                 }
                 Err(e) => {
+                    drop(store);
                     let err = e
                         .with_host(host_kind.as_str())
                         .with_target(&target_qualified)
@@ -1520,6 +1550,7 @@ fn deliver_initial_prompt_turn1(
             let _ = store.link_spawn_operation_request_id(spawn_operation_id, &ask_id, admit_now);
             ask_id
         };
+        state.waiters.notify_ask(spawn_operation_id);
 
         // Transaction B: claim delivery sending & pending `first_prompt_prefix` atomically.
         let (claimed, claimed_prefix) = {
@@ -1589,13 +1620,18 @@ fn deliver_initial_prompt_turn1(
                 {
                     let mut store = state.store();
                     if claimed_prefix {
-                        let _ = store.finish_after_start_state(
+                        let _ = store.reset_first_prompt_prefix_to_pending(
                             &child_id,
-                            AfterStartMode::FirstPromptPrefix,
-                            AfterStartState::Failed,
                             Some(err.code.as_str()),
                             now_utc_ms(),
                         );
+                        if has_preset_first_prompt {
+                            result.after_start = Some(AfterStartSummary {
+                                mode: AfterStartMode::FirstPromptPrefix,
+                                state: AfterStartState::Pending.as_str().to_string(),
+                                error_code: Some(err.code.as_str().to_string()),
+                            });
+                        }
                     }
                     let _ = store.record_ask_delivery_outcome(
                         &ask_id,
@@ -1802,23 +1838,40 @@ fn deliver_initial_prompt_turn1(
             let mut store = state.store();
             if claimed_prefix {
                 let (as_state, as_err) = match deliv_state {
-                    DeliveryState::Delivered => (AfterStartState::Confirmed, None),
-                    DeliveryState::Failed => (
-                        AfterStartState::Failed,
-                        host_code.as_deref().or(Some("delivery_failed")),
-                    ),
-                    _ => (
-                        AfterStartState::Unknown,
-                        host_code.as_deref().or(Some("delivery_unknown")),
-                    ),
+                    DeliveryState::Delivered => {
+                        let _ = store.finish_after_start_state(
+                            &child_id,
+                            AfterStartMode::FirstPromptPrefix,
+                            AfterStartState::Confirmed,
+                            None,
+                            now_utc_ms(),
+                        );
+                        (AfterStartState::Confirmed, None)
+                    }
+                    DeliveryState::Failed => {
+                        let reason = host_code.as_deref().or(Some("delivery_failed"));
+                        // Definite pre-delivery failure: reset `first_prompt_prefix` back to
+                        // `pending` so explicit Turn-1 retry via `patmat ask` preserves preset
+                        // prefix and degraded sub-agent context (#27).
+                        let _ = store.reset_first_prompt_prefix_to_pending(
+                            &child_id,
+                            reason,
+                            now_utc_ms(),
+                        );
+                        (AfterStartState::Pending, reason)
+                    }
+                    _ => {
+                        let reason = host_code.as_deref().or(Some("delivery_unknown"));
+                        let _ = store.finish_after_start_state(
+                            &child_id,
+                            AfterStartMode::FirstPromptPrefix,
+                            AfterStartState::Unknown,
+                            reason,
+                            now_utc_ms(),
+                        );
+                        (AfterStartState::Unknown, reason)
+                    }
                 };
-                let _ = store.finish_after_start_state(
-                    &child_id,
-                    AfterStartMode::FirstPromptPrefix,
-                    as_state,
-                    as_err,
-                    now_utc_ms(),
-                );
                 if has_preset_first_prompt {
                     result.after_start = Some(AfterStartSummary {
                         mode: AfterStartMode::FirstPromptPrefix,
@@ -1901,10 +1954,10 @@ fn deliver_initial_prompt_turn1(
                 );
                 result.identity_stage = Some(StartupIdentityStage::IdentityVerifiedNotReady);
                 if result.readiness == SpawnReadiness::IdentityPending {
-                    result.readiness = if upgraded.status == "working" {
-                        SpawnReadiness::Working
-                    } else {
-                        SpawnReadiness::Ready
+                    result.readiness = match upgraded.status.as_str() {
+                        "working" => SpawnReadiness::Working,
+                        "blocked" => SpawnReadiness::Blocked,
+                        _ => SpawnReadiness::Unknown,
                     };
                 }
             }

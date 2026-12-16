@@ -294,7 +294,7 @@ case "${1:-}" in
     jq --arg a "$addr" --arg n "$name" --arg par "$parent" --arg cwd "$cwd" --arg k "$kind" \
       --argjson st "$status_obj" --argjson lbl "$ljson" --argjson pid "$((3000 + seq))" \
       --argjson cm "$((1700000000000 + seq))" \
-      '.result.terminals += [{address:$a, name:$n, state:"live", reported:true, turn:0, pid:$pid, created_ms:$cm, parent:$par, cwd:$cwd, foreground:{name:$k, cwd:$cwd}, status:$st, labels:$lbl}]' \
+      '.result.terminals += [{address:$a, name:$n, state:"live", reported:true, turn:0, pid:$pid, created_ms:$cm, parent:$par, cwd:$cwd, program:{name:$k, pid:$pid}, foreground:{name:$k, pid:$pid, cwd:$cwd}, status:$st, labels:$lbl}]' \
       "$state/terminals.json" >"$tmp"
     mv "$tmp" "$state/terminals.json"
     printf '{"address":"%s"}\n' "$addr"
@@ -361,6 +361,17 @@ case "${1:-}" in
         ;;
       get)
         target=$1
+        if [ -f "$state/hold_stage3_get" ] && [ "$target" != "w1:p1" ] && [ "$target" != "w1:p2" ]; then
+          cnt=$(cat "$state/get_cnt_${target}" 2>/dev/null || echo 0)
+          cnt=$((cnt + 1))
+          printf '%s\n' "$cnt" >"$state/get_cnt_${target}"
+          if [ "$cnt" -eq 3 ]; then
+            printf '%s\n' "$target" >"$state/stage3_get_paused"
+            while [ ! -f "$state/release_stage3_get" ]; do
+              sleep 0.05
+            done
+          fi
+        fi
         if [ -f "$state/fail_agent_get_${target}" ] || [ -f "$state/fail_agent_get" ]; then
           printf '{"error":{"code":"io_error","message":"simulated host read error"}}\n' >&2
           exit 1
@@ -392,12 +403,17 @@ case "${1:-}" in
         ;;
       prompt)
         target=$1; text=$2
+        if [ -f "$state/prompt_blocked" ]; then
+          printf '{"error":{"code":"agent_blocked","message":"agent is blocked at a confirmation prompt"}}\n' >&2
+          exit 1
+        fi
         jq -cn --arg p "$target" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
         if [ -f "$state/codex_materialize_on_prompt" ]; then
           uuid=$(cat "$state/codex_materialize_on_prompt")
+          mat_status=$(cat "$state/codex_materialize_status" 2>/dev/null || echo "working")
           tmp=$(mktemp)
-          jq --arg t "$target" --arg u "$uuid" \
-            '.result.agents |= map(if (.pane_id == $t or .name == $t) then .agent_session = {agent:"codex", kind:"id", source:"herdr:codex", value:$u} | .agent_status = "working" | .state_change_seq = ((.state_change_seq // 1) + 1) else . end)' \
+          jq --arg t "$target" --arg u "$uuid" --arg st "$mat_status" \
+            '.result.agents |= map(if (.pane_id == $t or .name == $t) then .agent_session = {agent:"codex", kind:"id", source:"herdr:codex", value:$u} | .agent_status = $st | .state_change_seq = ((.state_change_seq // 1) + 1) else . end)' \
             "$state/agents.json" >"$tmp"
           mv "$tmp" "$state/agents.json"
         fi
@@ -1842,6 +1858,475 @@ fn hc_host_parity_spawn_prompt_multiturn_isolation_and_dismiss() {
     assert_eq!(q2_doc["data"]["turn_state"], "closed");
     assert_eq!(q2_doc["data"]["terminal_outcome"], "exited");
     assert_eq!(q2_doc["data"]["result_status"], "no_reply");
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn verifier_r1_hc_transient_bash_preserves_open_turn_and_allows_reply() {
+    let sb = TurnsSandbox::new();
+    sb.install_mock_hc();
+
+    // 1. Spawn `hc` child with Turn-1 initial prompt.
+    let sp = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hcchild",
+            "--prompt",
+            "Run cargo test inside bash",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp.status.success());
+    let sp_doc: Value = serde_json::from_slice(&sp.stdout).unwrap();
+    let child_addr = sp_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_id = sp_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ask1_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Child temporarily runs foreground `bash` (`pid: 3999`) while `state = "live"` and
+    //    `program = {name: "claude", pid: 3011}` remains intact.
+    let terms_path = sb.mock_state.join("terminals.json");
+    let mut terms_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&terms_path).unwrap()).unwrap();
+    for t in terms_doc["result"]["terminals"].as_array_mut().unwrap() {
+        if t["address"].as_str() == Some(child_addr.as_str()) {
+            t["foreground"] = json!({"name": "bash", "pid": 3999, "cwd": "/tmp"});
+        }
+    }
+    fs::write(&terms_path, terms_doc.to_string()).unwrap();
+
+    // Parent queries `result <ask_id>` while child is in transient bash -> MUST stay `active`
+    // (`exit 0`, NOT falsely `closed(exited)` / `no_reply`!) and `instances.ended_at` stays NULL!
+    let res_during_bash = sb.run_hc_as("t1", &["result", &ask1_id, "--json"], None);
+    assert!(
+        res_during_bash.status.success(),
+        "transient bash MUST NOT mark hc child exited: stdout={} stderr={}",
+        String::from_utf8_lossy(&res_during_bash.stdout),
+        String::from_utf8_lossy(&res_during_bash.stderr)
+    );
+    let during_doc: Value = serde_json::from_slice(&res_during_bash.stdout).unwrap();
+    assert_eq!(during_doc["data"]["turn"], 1);
+    assert_eq!(during_doc["data"]["turn_state"], "active");
+    assert!(during_doc["data"]["terminal_outcome"].is_null());
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let inst = store.get_instance(&child_id).unwrap().unwrap();
+        assert!(
+            inst.ended_at.is_none(),
+            "child instance must NOT be ended during transient foreground shell"
+        );
+    }
+
+    // 3. Child returns to `claude` and commits `reply <ask_id>` -> MUST succeed `exit 0`!
+    let mut terms_doc2: Value =
+        serde_json::from_str(&fs::read_to_string(&terms_path).unwrap()).unwrap();
+    for t in terms_doc2["result"]["terminals"].as_array_mut().unwrap() {
+        if t["address"].as_str() == Some(child_addr.as_str()) {
+            let ppid = t["program"]["pid"].as_i64().unwrap();
+            t["foreground"] = json!({"name": "claude", "pid": ppid, "cwd": "/tmp"});
+            t["status"]["state"] = json!("idle");
+        }
+    }
+    fs::write(&terms_path, terms_doc2.to_string()).unwrap();
+
+    let rep = sb.run_hc_as(
+        &child_addr,
+        &["reply", &ask1_id, "--json"],
+        Some("tests green"),
+    );
+    assert!(
+        rep.status.success(),
+        "reply after transient bash MUST succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep.stdout),
+        String::from_utf8_lossy(&rep.stderr)
+    );
+
+    // 4. Open Turn 2, then confirm REAL exit (`state = "exited"`) DOES archive `closed(exited)`.
+    let ask2 = sb.run_hc_as("t1", &["ask", "hcchild", "--json"], Some("Turn 2"));
+    assert!(ask2.status.success());
+    let ask2_id = serde_json::from_slice::<Value>(&ask2.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut terms_doc3: Value =
+        serde_json::from_str(&fs::read_to_string(&terms_path).unwrap()).unwrap();
+    for t in terms_doc3["result"]["terminals"].as_array_mut().unwrap() {
+        if t["address"].as_str() == Some(child_addr.as_str()) {
+            t["state"] = json!("exited");
+            t["reported"] = json!(false);
+            t["status"] = Value::Null;
+        }
+    }
+    fs::write(&terms_path, terms_doc3.to_string()).unwrap();
+
+    let after_exit = sb.run_hc_as("t1", &["result", &ask2_id, "--json"], None);
+    assert_eq!(after_exit.status.code(), Some(14));
+    let exit_doc: Value = serde_json::from_slice(&after_exit.stdout).unwrap();
+    assert_eq!(exit_doc["data"]["turn_state"], "closed");
+    assert_eq!(exit_doc["data"]["terminal_outcome"], "exited");
+    assert_eq!(exit_doc["data"]["result_status"], "no_reply");
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn verifier_r1_stage3_op_wait_q14_blocked_prefix_retry_and_working_reactivation() {
+    let sb = Arc::new(TurnsSandbox::new());
+
+    // Configure preset with `first_prompt_prefix` for Repro #4.
+    fs::write(
+        sb.config_dir.join("config.toml"),
+        r#"
+[presets.audit]
+scope = "sub"
+kind = "claude"
+role = "auditor"
+after_start = { mode = "first_prompt_prefix", text = "[SECRET-AUDIT-PREFIX-MUST-NOT-DROP]" }
+"#,
+    )
+    .unwrap();
+
+    // --- Repro #2: `result --operation <spawn_op_id> --wait` racing Stage 3 ---
+    fs::write(sb.mock_state.join("hold_stage3_get"), "1").unwrap();
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+    let sb_sp = Arc::clone(&sb);
+    let sp_handle = thread::spawn(move || {
+        sb_sp.run_as(
+            "w1:p1",
+            &[
+                "spawn",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--full-name",
+                "race-child",
+                "--prompt",
+                "Stage 3 race task",
+                "--json",
+            ],
+            None,
+        )
+    });
+
+    // Wait until Stage 3 pauses at `adapter.inspect` (RIGHT AFTER Stage 2 committed!).
+    let pause_marker = sb.mock_state.join("stage3_get_paused");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pause_marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(pause_marker.exists(), "expected Stage 3 inspect pause");
+    let paused_pane = fs::read_to_string(&pause_marker)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Discover the in-flight `spawn` operation_id from SQLite read-only and assert it is STILL `pending`!
+    let spawn_op_id: String = {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let row: (String, String, Option<String>, Option<String>) = store
+            .connection()
+            .query_row(
+                "SELECT operation_id, state, request_id, outcome_json
+                 FROM operations WHERE method = 'spawn' ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row.1, "pending",
+            "Stage 2 MUST keep operations.state='pending' until Stage 3 finishes"
+        );
+        assert!(row.2.is_none());
+        assert!(
+            row.3
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"stage\":\"created\""),
+            "Stage 2 must retain intermediate child address in outcome_json: {:?}",
+            row.3
+        );
+        row.0
+    };
+
+    // Start `result --operation <spawn_op_id> --wait 8` WHILE Stage 3 is still paused!
+    let sb_wait = Arc::clone(&sb);
+    let op_for_wait = spawn_op_id.clone();
+    let wait_handle = thread::spawn(move || {
+        sb_wait.run_as(
+            "w1:p1",
+            &[
+                "result",
+                "--operation",
+                &op_for_wait,
+                "--wait",
+                "8",
+                "--json",
+            ],
+            None,
+        )
+    });
+    thread::sleep(Duration::from_millis(120));
+
+    // Release Stage 3 and let `spawn --prompt` finish delivering Turn 1.
+    fs::write(sb.mock_state.join("release_stage3_get"), "1").unwrap();
+    let sp_out = sp_handle.join().unwrap();
+    assert!(sp_out.status.success());
+    let sp_doc: Value = serde_json::from_slice(&sp_out.stdout).unwrap();
+    let race_ask_id = sp_doc["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(sp_doc["data"]["operation_id"], spawn_op_id);
+
+    // Child replies to Turn 1 -> concurrent `result --operation --wait` MUST return exit 0 with reply!
+    let rep_race = sb.run_as(
+        &paused_pane,
+        &["reply", &race_ask_id, "--json"],
+        Some("stage3 race ok"),
+    );
+    assert!(rep_race.status.success());
+
+    let wait_out = wait_handle.join().unwrap();
+    assert!(
+        wait_out.status.success(),
+        "result --operation --wait racing Stage 3 MUST wait and return reply: stdout={} stderr={}",
+        String::from_utf8_lossy(&wait_out.stdout),
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+    let wait_doc: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_doc["data"]["id"], race_ask_id);
+    assert_eq!(wait_doc["data"]["reply"]["body"], "stage3 race ok");
+
+    let _ = fs::remove_file(sb.mock_state.join("hold_stage3_get"));
+    let _ = fs::remove_file(sb.mock_state.join("release_stage3_get"));
+    let _ = fs::remove_file(&pause_marker);
+    let _ = fs::remove_file(sb.mock_state.join("prompt_marks_working"));
+
+    // --- Repro #3: Q14 Stage 3b `herdr` Codex blocked/idle NEVER blindly reports `Ready` ---
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_q14_blk").unwrap();
+    fs::write(
+        sb.mock_state.join("codex_materialize_on_prompt"),
+        "uuid-q14-blk",
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("codex_materialize_status"), "blocked").unwrap();
+    let sp_q14_blk = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "q14-blk",
+            "--prompt",
+            "Q14 blocked check",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp_q14_blk.status.success());
+    let blk_doc: Value = serde_json::from_slice(&sp_q14_blk.stdout).unwrap();
+    assert_eq!(blk_doc["data"]["readiness"], "blocked");
+    assert_eq!(
+        blk_doc["data"]["identity_stage"],
+        "identity_verified_not_ready"
+    );
+
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "term_q14_idle").unwrap();
+    fs::write(
+        sb.mock_state.join("codex_materialize_on_prompt"),
+        "uuid-q14-idle",
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("codex_materialize_status"), "idle").unwrap();
+    let sp_q14_idle = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "q14-idle",
+            "--prompt",
+            "Q14 idle check",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp_q14_idle.status.success());
+    let idle_doc: Value = serde_json::from_slice(&sp_q14_idle.stdout).unwrap();
+    assert_eq!(
+        idle_doc["data"]["readiness"], "unknown",
+        "unverified Q14 idle upgrade MUST NOT blindly report readiness=ready"
+    );
+    assert_eq!(
+        idle_doc["data"]["identity_stage"],
+        "identity_verified_not_ready"
+    );
+    let _ = fs::remove_file(sb.mock_state.join("spawn_codex_pre_turn1"));
+    let _ = fs::remove_file(sb.mock_state.join("codex_materialize_on_prompt"));
+    let _ = fs::remove_file(sb.mock_state.join("codex_materialize_status"));
+
+    // --- Repro #4: `first_prompt_prefix` preserved on definite `DeliveryState::Failed` retry ---
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+    fs::write(sb.mock_state.join("prompt_blocked"), "1").unwrap();
+    let sp_pref_fail = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "--preset",
+            "audit",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "retryprefix",
+            "--prompt",
+            "first attempt",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp_pref_fail.status.code(), Some(6));
+    let pf_doc: Value = serde_json::from_slice(&sp_pref_fail.stdout).unwrap();
+    assert_eq!(pf_doc["error"]["code"], "blocked");
+    assert_eq!(pf_doc["error"]["retry_safe"], true);
+    assert_eq!(pf_doc["data"]["after_start"]["state"], "pending");
+    let retry_child_id = pf_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let retry_pane = pf_doc["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // Unblock child and explicitly retry Turn 1 via `patmat ask retryprefix`.
+    let _ = fs::remove_file(sb.mock_state.join("prompt_blocked"));
+    let ask_retry = sb.run_as(
+        "w1:p1",
+        &["ask", "retryprefix", "--json"],
+        Some("retry turn 1 body"),
+    );
+    assert!(ask_retry.status.success());
+    let ar_doc: Value = serde_json::from_slice(&ask_retry.stdout).unwrap();
+    assert_eq!(ar_doc["data"]["turn"], 1);
+    let retry_ask1_id = ar_doc["data"]["id"].as_str().unwrap().to_string();
+
+    let retry_deliveries: Vec<Value> = fs::read_to_string(sb.mock_state.join("deliveries"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|d| d["pane"].as_str() == Some(retry_pane.as_str()))
+        .collect();
+    assert_eq!(retry_deliveries.len(), 1);
+    let delivered_t1 = retry_deliveries[0]["text"].as_str().unwrap();
+    assert!(
+        delivered_t1.contains("[SECRET-AUDIT-PREFIX-MUST-NOT-DROP]"),
+        "explicit Turn-1 retry after definite failure MUST preserve first_prompt_prefix: {delivered_t1}"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let rec = store
+            .get_after_start_state(
+                &retry_child_id,
+                patmat_core::config::AfterStartMode::FirstPromptPrefix,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, patmat_store::AfterStartState::Confirmed);
+    }
+
+    // Also verify `DeliveryState::Unknown` (`prompt_stalled`) marks prefix terminal `unknown`!
+    fs::write(sb.mock_state.join("prompt_stalled"), "1").unwrap();
+    let sp_pref_unk = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "--preset",
+            "audit",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "unkprefix",
+            "--prompt",
+            "stalled attempt",
+            "--json",
+        ],
+        None,
+    );
+    let _ = fs::remove_file(sb.mock_state.join("prompt_stalled"));
+    assert_eq!(sp_pref_unk.status.code(), Some(7));
+    let pu_doc: Value = serde_json::from_slice(&sp_pref_unk.stdout).unwrap();
+    assert_eq!(pu_doc["data"]["after_start"]["state"], "unknown");
+    let unk_child_id = pu_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&unk_child_id)
+                .unwrap()
+                .is_none(),
+            "unknown delivery must NEVER reset first_prompt_prefix back to pending"
+        );
+    }
+
+    // --- Repro #5: `awaiting_reply -> active` when child resumes `working` ---
+    // Flip `retryprefix` (`retry_pane`) transiently to `idle` -> `result` sees `awaiting_reply` (exit 14).
+    let agents_path = sb.mock_state.join("agents.json");
+    let mut ag_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
+    for a in ag_doc["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"].as_str() == Some(retry_pane.as_str()) {
+            a["agent_status"] = json!("idle");
+        }
+    }
+    fs::write(&agents_path, ag_doc.to_string()).unwrap();
+
+    let r_idle = sb.run_as("w1:p1", &["result", &retry_ask1_id, "--json"], None);
+    assert_eq!(r_idle.status.code(), Some(14));
+    let ri_doc: Value = serde_json::from_slice(&r_idle.stdout).unwrap();
+    assert_eq!(ri_doc["data"]["turn_state"], "awaiting_reply");
+    assert_eq!(ri_doc["error"]["code"], "no_reply");
+
+    // Child resumes `working` -> `result --wait 1` MUST flip back to `active` and return exit 8 (`wait_timeout`)!
+    let mut ag_doc2: Value =
+        serde_json::from_str(&fs::read_to_string(&agents_path).unwrap()).unwrap();
+    for a in ag_doc2["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"].as_str() == Some(retry_pane.as_str()) {
+            a["agent_status"] = json!("working");
+        }
+    }
+    fs::write(&agents_path, ag_doc2.to_string()).unwrap();
+
+    let r_working = sb.run_as(
+        "w1:p1",
+        &["result", &retry_ask1_id, "--wait", "1", "--json"],
+        None,
+    );
+    assert_eq!(
+        r_working.status.code(),
+        Some(8),
+        "working child must return wait_timeout (exit 8), NOT no_reply (exit 14): stdout={} stderr={}",
+        String::from_utf8_lossy(&r_working.stdout),
+        String::from_utf8_lossy(&r_working.stderr)
+    );
+    let rw_doc: Value = serde_json::from_slice(&r_working.stdout).unwrap();
+    assert_eq!(rw_doc["data"]["turn_state"], "active");
+    assert_eq!(rw_doc["error"]["code"], "wait_timeout");
 
     sb.stop_daemon();
 }

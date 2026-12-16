@@ -825,6 +825,39 @@ impl Store {
         Ok(changed)
     }
 
+    /// Transition an `awaiting_reply` managed turn back to `active` when live observation sees the
+    /// child actively working again (e.g. after transient idle or follow-up steer). Returns
+    /// `Ok(true)` iff updated.
+    pub fn mark_turn_active(&mut self, ask_id: &str, now_ms: i64) -> Result<bool, PatmatError> {
+        if self.schema_version < 2 {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("mark_turn_active tx: {e}")))?;
+        let changed = tx
+            .execute(
+                "UPDATE managed_turns
+                 SET state = 'active', updated_at = ?1
+                 WHERE ask_id = ?2 AND state = 'awaiting_reply'",
+                params![now_ms, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("mark_turn_active update {ask_id}: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("mark_turn_active commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
     /// Transition an `active` or `awaiting_reply` managed turn to `stopping` (used by `#29`).
     pub fn begin_turn_stopping(&mut self, ask_id: &str, now_ms: i64) -> Result<bool, PatmatError> {
         if self.schema_version < 2 {
@@ -1890,6 +1923,137 @@ mod tests {
                     &fx.child.instance_id
                 )
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn verifier_r1_prefix_reset_turn_reactivation_and_pending_spawn_recovery() {
+        let mut fx = setup_fixture();
+        let t0 = fx.t0;
+
+        // 1. `mark_turn_active` transitions `awaiting_reply -> active`, never reopening `closed`/`stopping`.
+        let ask1 = admit_parent_ask(
+            &mut fx,
+            "op_60000000000000000000000000000001",
+            61,
+            "t1",
+            t0 + 10,
+        )
+        .unwrap();
+        assert!(fx.store.mark_turn_awaiting_reply(&ask1, t0 + 11).unwrap());
+        assert_eq!(
+            fx.store
+                .get_managed_turn_by_ask_id(&ask1)
+                .unwrap()
+                .unwrap()
+                .state,
+            ManagedTurnState::AwaitingReply
+        );
+        assert!(fx.store.mark_turn_active(&ask1, t0 + 12).unwrap());
+        assert_eq!(
+            fx.store
+                .get_managed_turn_by_ask_id(&ask1)
+                .unwrap()
+                .unwrap()
+                .state,
+            ManagedTurnState::Active
+        );
+        assert!(fx.store.begin_turn_stopping(&ask1, t0 + 13).unwrap());
+        assert!(!fx.store.mark_turn_active(&ask1, t0 + 14).unwrap());
+        assert!(
+            fx.store
+                .close_managed_turn(&ask1, ManagedTurnOutcome::Interrupted, t0 + 15)
+                .unwrap()
+        );
+        assert!(!fx.store.mark_turn_active(&ask1, t0 + 16).unwrap());
+
+        // 2. `reset_first_prompt_prefix_to_pending` resets `sending -> pending` with `error_code`
+        //    while `Unknown` stays terminal and cannot be reset or re-claimed.
+        let spawn_op_pending = "op_60000000000000000000000000000002";
+        fx.store
+            .reserve_operation(
+                spawn_op_pending,
+                &fx.parent.instance_id,
+                "spawn",
+                b"{}",
+                t0 + 20,
+            )
+            .unwrap();
+        let (child_p, _) = fx
+            .store
+            .commit_spawn_child_with_after_start_and_op_state(
+                &fx.parent.instance_id,
+                &fx.sess.session_id,
+                "w1:p5",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "sess-child-pending".into(),
+                    source: "herdr:claude".into(),
+                },
+                Some("pending-child"),
+                spawn_op_pending,
+                Some("tab-5"),
+                &[crate::NewAfterStartSeed {
+                    mode: patmat_core::config::AfterStartMode::FirstPromptPrefix,
+                    payload: "[PREFIX-STAY]".into(),
+                }],
+                "pending",
+                t0 + 21,
+                || [62u8; 16],
+                |cid| format!(r#"{{"child_instance_id":"{cid}","stage":"created"}}"#),
+            )
+            .unwrap();
+
+        // Claim sending -> reset back to pending after definite failure -> re-claimable!
+        assert!(
+            fx.store
+                .claim_after_start_sending(
+                    &child_p.instance_id,
+                    patmat_core::config::AfterStartMode::FirstPromptPrefix,
+                    t0 + 22,
+                )
+                .unwrap()
+        );
+        assert!(
+            fx.store
+                .reset_first_prompt_prefix_to_pending(
+                    &child_p.instance_id,
+                    Some("agent_blocked"),
+                    t0 + 23,
+                )
+                .unwrap()
+        );
+        let pref = fx
+            .store
+            .get_pending_first_prompt_prefix(&child_p.instance_id)
+            .unwrap()
+            .expect("prefix must remain pending after definite delivery failure");
+        assert_eq!(pref.state, crate::AfterStartState::Pending);
+        assert_eq!(pref.error_code.as_deref(), Some("agent_blocked"));
+
+        // Verify Stage 2 spawn op stayed `pending` before crash, then recovers to `unknown`
+        // preserving Stage 2 `outcome_json` on daemon restart!
+        let op_before = fx.store.get_operation(spawn_op_pending).unwrap().unwrap();
+        assert_eq!(op_before.state, "pending");
+        assert!(
+            op_before
+                .outcome_json
+                .as_deref()
+                .unwrap()
+                .contains(&child_p.instance_id)
+        );
+
+        let reopened = Store::open(fx._dir.path(), t0 + 30).unwrap();
+        let op_after = reopened.get_operation(spawn_op_pending).unwrap().unwrap();
+        assert_eq!(op_after.state, "unknown");
+        assert!(
+            op_after
+                .outcome_json
+                .as_deref()
+                .unwrap()
+                .contains(&child_p.instance_id),
+            "crash recovery must preserve Stage 2 child address in outcome_json"
         );
     }
 }

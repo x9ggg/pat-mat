@@ -520,6 +520,42 @@ impl Store {
         Ok(store)
     }
 
+    /// Open an existing `state.sqlite3` strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+    /// `PRAGMA query_only = ON`) without running migrations or startup recovery — safe to inspect
+    /// alongside a live daemon.
+    pub fn open_readonly(state_dir: &Path) -> Result<Self, PatmatError> {
+        let db_path = state_dir.join("state.sqlite3");
+        let backup_dir = state_dir.join("backups");
+        if let Ok(meta) = fs::symlink_metadata(&db_path) {
+            if meta.file_type().is_symlink() {
+                return Err(PatmatError::new(
+                    ErrorCode::StoreCorrupt,
+                    format!("refusing symlinked database path {}", db_path.display()),
+                )
+                .with_stage("store"));
+            }
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("open_readonly db: {e}")))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("busy_timeout: {e}")))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("query_only pragma: {e}")))?;
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("read user_version: {e}")))?;
+        Ok(Store {
+            conn,
+            db_path,
+            backup_dir,
+            schema_version,
+            credential_recovery_anomalies: Vec::new(),
+        })
+    }
+
     pub fn schema_version(&self) -> i64 {
         self.schema_version
     }
@@ -571,6 +607,21 @@ impl Store {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("recover sending operations: {e}"),
+            )
+        })?;
+        // Phase 2 #27: any `spawn` operation left in `'pending'` across a daemon crash (e.g.
+        // between Stage 2 child commit and Stage 3 initial prompt completion) must recover to
+        // `'unknown'` while retaining its Stage 2 `outcome_json` (child address) and any linked
+        // `request_id` so callers never see a misleading `'completed'` without Turn 1.
+        tx.execute(
+            "UPDATE operations SET state = 'unknown', updated_at = ?1
+             WHERE method = 'spawn' AND state = 'pending'",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover pending spawn operations: {e}"),
             )
         })?;
         tx.execute(
@@ -1325,6 +1376,44 @@ impl Store {
         new_random: impl FnOnce() -> [u8; 16],
         build_outcome_json: impl FnOnce(&str) -> String,
     ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
+        self.commit_spawn_child_with_after_start_and_op_state(
+            parent_instance_id,
+            session_id,
+            child_pane_id,
+            child_kind,
+            child_incarnation,
+            child_name,
+            operation_id,
+            created_tab_id,
+            after_start_seeds,
+            "completed",
+            now_ms,
+            new_random,
+            build_outcome_json,
+        )
+    }
+
+    /// Atomically commit a spawned child instance, authoritative `spawn_relations` row, persisted
+    /// `after_start_states` seeds, and `operations` Stage 2 `outcome_json` with explicit
+    /// `op_state` (`"pending"` when Step 8 `post_start_once` or Stage 3 initial prompt still needs
+    /// to run, or `"completed"` for start-only spawns).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_spawn_child_with_after_start_and_op_state(
+        &mut self,
+        parent_instance_id: &str,
+        session_id: &str,
+        child_pane_id: &str,
+        child_kind: &str,
+        child_incarnation: &Incarnation,
+        child_name: Option<&str>,
+        operation_id: &str,
+        created_tab_id: Option<&str>,
+        after_start_seeds: &[NewAfterStartSeed],
+        op_state: &str,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1418,10 +1507,10 @@ impl Store {
         let outcome_json = build_outcome_json(&child_instance_id);
         validate_persisted_outcome_json(&outcome_json)?;
         tx.execute(
-            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
-            params![outcome_json, now_ms, operation_id],
+            "UPDATE operations SET state = ?1, outcome_json = ?2, updated_at = ?3 WHERE operation_id = ?4",
+            params![op_state, outcome_json, now_ms, operation_id],
         )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete spawn operation: {e}")))?;
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update spawn operation stage 2: {e}")))?;
 
         tx.commit().map_err(|e| {
             store_err(

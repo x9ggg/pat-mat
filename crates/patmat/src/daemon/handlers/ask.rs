@@ -980,7 +980,7 @@ pub fn handle_ask(
     } else {
         &normalized_body
     };
-    let rendered = render_ask_envelope(
+    let rendered = match render_ask_envelope(
         &ask_id,
         &caller_addr,
         &from_desc,
@@ -988,8 +988,39 @@ pub fn handle_ask(
         &stored_subject,
         subject_source,
         final_body,
-    )
-    .map_err(|e| RpcError::application(&e))?;
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = e
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_request_id(&ask_id)
+                .with_operation_id(op_id)
+                .with_delivery(DeliveryState::Failed);
+            let mut store = state.store();
+            if claimed_prefix {
+                let _ = store.reset_first_prompt_prefix_to_pending(
+                    &target_inst.instance_id,
+                    Some(err.code.as_str()),
+                    now_utc_ms(),
+                );
+            }
+            let _ = store.record_ask_delivery_outcome(
+                &ask_id,
+                op_id,
+                DeliveryState::Failed,
+                ExecutionState::Unknown,
+                Some(err.code.as_str()),
+                r#"{"receipt":false}"#,
+                "failed",
+                Some(&err.to_persisted_json().to_string()),
+                now_utc_ms(),
+            );
+            drop(store);
+            state.waiters.notify_ask(&ask_id);
+            return Err(RpcError::application(&err));
+        }
+    };
 
     // 13. External host delivery (ONCE, no SQLite tx held, never auto-retried).
     let seq_before = fresh_target
@@ -1045,18 +1076,21 @@ pub fn handle_ask(
             {
                 let mut store = state.store();
                 if claimed_prefix {
-                    let as_state = if deliv_state == DeliveryState::Failed {
-                        AfterStartState::Failed
+                    if deliv_state == DeliveryState::Failed {
+                        let _ = store.reset_first_prompt_prefix_to_pending(
+                            &target_inst.instance_id,
+                            Some(err.code.as_str()),
+                            now_utc_ms(),
+                        );
                     } else {
-                        AfterStartState::Unknown
-                    };
-                    let _ = store.finish_after_start_state(
-                        &target_inst.instance_id,
-                        AfterStartMode::FirstPromptPrefix,
-                        as_state,
-                        Some(err.code.as_str()),
-                        now_utc_ms(),
-                    );
+                        let _ = store.finish_after_start_state(
+                            &target_inst.instance_id,
+                            AfterStartMode::FirstPromptPrefix,
+                            AfterStartState::Unknown,
+                            Some(err.code.as_str()),
+                            now_utc_ms(),
+                        );
+                    }
                 }
                 if let Err(e) = store.record_ask_delivery_outcome(
                     &ask_id,
@@ -1179,24 +1213,33 @@ pub fn handle_ask(
     {
         let mut store = state.store();
         if claimed_prefix {
-            let (as_state, as_err) = match class.delivery {
-                DeliveryState::Delivered => (AfterStartState::Confirmed, None),
-                DeliveryState::Failed => (
-                    AfterStartState::Failed,
-                    class.host_code.as_deref().or(Some("delivery_failed")),
-                ),
-                _ => (
-                    AfterStartState::Unknown,
-                    class.host_code.as_deref().or(Some("delivery_unknown")),
-                ),
-            };
-            let _ = store.finish_after_start_state(
-                &target_inst.instance_id,
-                AfterStartMode::FirstPromptPrefix,
-                as_state,
-                as_err,
-                now_utc_ms(),
-            );
+            match class.delivery {
+                DeliveryState::Delivered => {
+                    let _ = store.finish_after_start_state(
+                        &target_inst.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        AfterStartState::Confirmed,
+                        None,
+                        now_utc_ms(),
+                    );
+                }
+                DeliveryState::Failed => {
+                    let _ = store.reset_first_prompt_prefix_to_pending(
+                        &target_inst.instance_id,
+                        class.host_code.as_deref().or(Some("delivery_failed")),
+                        now_utc_ms(),
+                    );
+                }
+                _ => {
+                    let _ = store.finish_after_start_state(
+                        &target_inst.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        AfterStartState::Unknown,
+                        class.host_code.as_deref().or(Some("delivery_unknown")),
+                        now_utc_ms(),
+                    );
+                }
+            }
         }
         if let Err(e) = store.record_ask_delivery_outcome(
             &ask_id,

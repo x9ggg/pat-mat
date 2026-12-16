@@ -300,6 +300,52 @@ impl Store {
         })?;
         Ok(changed == 1)
     }
+
+    /// Reset a claimed `sending` `first_prompt_prefix` row back to `pending` when Turn-1 delivery
+    /// definitely failed BEFORE reaching the child (`DeliveryState::Failed` or envelope rendering
+    /// error), preserving `error_code` as the latest diagnostic so an explicit retry (`patmat ask`)
+    /// still attaches the preset prefix / degraded sub-agent context ONCE.
+    ///
+    /// NEVER call on `DeliveryState::Unknown` (which must transition to terminal
+    /// `AfterStartState::Unknown` and never re-send).
+    pub fn reset_first_prompt_prefix_to_pending(
+        &mut self,
+        child_instance_id: &str,
+        error_code: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reset_first_prompt_prefix_to_pending tx: {e}"),
+                )
+            })?;
+        let changed = tx
+            .execute(
+                "UPDATE after_start_states
+                 SET state = 'pending', error_code = ?1, updated_at = ?2
+                 WHERE child_instance_id = ?3
+                   AND mode = 'first_prompt_prefix'
+                   AND state = 'sending'",
+                params![error_code, now_ms, child_instance_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("reset first_prompt_prefix to pending: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("reset_first_prompt_prefix_to_pending commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
+    }
 }
 
 fn decode_after_start_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AfterStartRecord> {
