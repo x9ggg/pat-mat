@@ -889,7 +889,10 @@ fn hybrid_context_injection_native_flags_degradation_and_single_delivery() {
         "must NOT pass -c developer_instructions when user config defines it: {last_inv}"
     );
 
-    // Ask #1 to `deg-codex` includes degraded sub-agent context ONCE; ask #2 does NOT!
+    // Ask #1 to `deg-codex` includes degraded sub-agent context ONCE; ask #2 (after Turn 1 reply)
+    // does NOT!
+    let deg_pane = deg_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let deg_thread = format!("uuid-{deg_pane}");
     let a1 = sb.run_with_stdin(
         &["ask", "deg-codex", "--json"],
         &[
@@ -900,6 +903,18 @@ fn hybrid_context_injection_native_flags_degradation_and_single_delivery() {
         "first task body",
     );
     assert!(a1.status.success());
+    let a1_doc: Value = serde_json::from_slice(&a1.stdout).unwrap();
+    let a1_id = a1_doc["data"]["id"].as_str().unwrap().to_string();
+    let r1 = sb.run_with_stdin(
+        &["reply", &a1_id, "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", &deg_pane),
+            ("CODEX_THREAD_ID", &deg_thread),
+        ],
+        "turn 1 done",
+    );
+    assert!(r1.status.success());
     let a2 = sb.run_with_stdin(
         &["ask", "deg-codex", "--json"],
         &[
@@ -914,7 +929,8 @@ fn hybrid_context_injection_native_flags_degradation_and_single_delivery() {
     let deliveries: Vec<Value> = fs::read_to_string(sb.mock_state.join("deliveries"))
         .unwrap()
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|d| d["pane"].as_str() == Some(deg_pane.as_str()))
         .collect();
     assert_eq!(deliveries.len(), 2);
     let d1 = deliveries[0]["text"].as_str().unwrap();
@@ -1275,6 +1291,7 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
         .as_str()
         .unwrap()
         .to_string();
+    let rec_pane = rec_doc["data"]["pane_id"].as_str().unwrap().to_string();
 
     sb.stop_daemon();
     // Restart daemon via first `ask`: live child's unused `first_prompt_prefix` MUST be preserved
@@ -1289,6 +1306,11 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
         "first post-restart ask",
     );
     assert!(after_restart_1.status.success());
+    let after_restart_1_doc: Value = serde_json::from_slice(&after_restart_1.stdout).unwrap();
+    let after_restart_1_id = after_restart_1_doc["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let first_post_deliv: Value = serde_json::from_str(
         fs::read_to_string(sb.mock_state.join("deliveries"))
             .unwrap()
@@ -1311,6 +1333,14 @@ after_start = {{ mode = "post_start_once", text = "/compact" }}
             .unwrap();
         assert_eq!(rec.state, AfterStartState::Confirmed);
     }
+
+    // Complete Turn 1 so Turn 2 can open after another daemon restart.
+    let rep_restart_1 = sb.run_with_stdin(
+        &["reply", &after_restart_1_id, "--json"],
+        &[("HERDR_ENV", "1"), ("HERDR_PANE_ID", &rec_pane)],
+        "turn 1 finished",
+    );
+    assert!(rep_restart_1.status.success());
 
     // Restart daemon AGAIN and send ask #2 -> prefix is already `confirmed` and MUST NOT repeat!
     sb.stop_daemon();

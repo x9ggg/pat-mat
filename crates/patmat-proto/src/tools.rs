@@ -176,7 +176,7 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "get_result",
-            "description": "Query the current or historical status and final reply of an ask by id or operation_id, with optional bounded waiting.",
+            "description": "Query the current or historical status and final reply of an ask by id, operation_id, or parent-owned sub-agent child (+ optional turn), with optional bounded waiting.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -185,12 +185,23 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "string",
                         "pattern": "^\\S+$",
                         "maxLength": 128,
-                        "description": "Original ask id returned by ask."
+                        "description": "Original ask id returned by ask or spawn."
                     },
                     "operation_id": {
                         "type": "string",
                         "pattern": "^op_[0-9a-f]{32}$",
-                        "description": "Client operation_id when the ask id was not received due to an interrupted request."
+                        "description": "Client operation_id (for ask or spawn) when the ask id was not received due to an interrupted request."
+                    },
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, pane id, or instance_id (parent-owned only) to query a managed turn."
+                    },
+                    "turn": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based managed turn number for child (defaults to latest turn when omitted)."
                     },
                     "wait_seconds": {
                         "type": "integer",
@@ -222,7 +233,7 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "spawn",
-            "description": "Start another CLI as a sub-agent (directly via kind or using a named sub-agent preset); assign its task with ask afterwards.",
+            "description": "Start another CLI as a sub-agent (directly via kind or using a named sub-agent preset), optionally dispatching an initial prompt as managed turn 1 (async by default, or bounded wait via wait_seconds).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -261,6 +272,26 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Extra CLI flags (e.g. model choice; merged after preset flags and checked against the preset safety baseline)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional self-contained initial task prompt delivered as managed turn 1 after startup."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject for the initial prompt (turn 1)."
+                    },
+                    "no_prompt": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly start the sub-agent without dispatching an initial prompt."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the turn-1 reply when prompt is provided (0 = async default, max 3600)."
                     }
                 }
             }
@@ -464,6 +495,14 @@ mod tests {
             "string"
         );
         assert_eq!(
+            get_result["inputSchema"]["properties"]["child"]["type"],
+            "string"
+        );
+        assert_eq!(
+            get_result["inputSchema"]["properties"]["turn"]["type"],
+            "integer"
+        );
+        assert_eq!(
             get_result["inputSchema"]["properties"]["wait_seconds"]["maximum"],
             3600
         );
@@ -471,6 +510,22 @@ mod tests {
         assert_eq!(
             spawn["inputSchema"]["properties"]["preset"]["type"],
             "string"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["prompt"]["type"],
+            "string"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["subject"]["type"],
+            "string"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["no_prompt"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            spawn["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
         );
         assert!(
             spawn["inputSchema"].get("required").is_none(),

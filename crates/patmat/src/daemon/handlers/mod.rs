@@ -10,6 +10,7 @@ pub mod control;
 pub mod dismiss;
 pub mod doctor;
 pub mod get_result;
+pub mod isolation;
 pub mod manage;
 pub mod me;
 pub mod presets;

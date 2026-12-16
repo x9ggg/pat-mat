@@ -3,12 +3,15 @@
 
 pub mod after_start;
 pub mod cards;
+pub mod turns;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
 pub use cards::{
     InstanceReconcileStatus, LongTermCardKey, LongTermCardMutation, LongTermCardRecord,
     canonicalize_card_kind,
 };
+pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
+pub use turns::{ChildTurnCandidate, ManagedTurnRecord};
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -183,6 +186,9 @@ pub struct PersistedAskRecord {
     pub reply: Option<PersistedReplyRecord>,
     pub notification_state: Option<String>,
     pub notification_error: Option<String>,
+    pub turn: Option<i64>,
+    pub turn_state: Option<ManagedTurnState>,
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
 }
 
 /// Persisted operation record from `operations` (used by `result --operation`, rulings Q5, Q16).
@@ -514,6 +520,42 @@ impl Store {
         Ok(store)
     }
 
+    /// Open an existing `state.sqlite3` strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+    /// `PRAGMA query_only = ON`) without running migrations or startup recovery — safe to inspect
+    /// alongside a live daemon.
+    pub fn open_readonly(state_dir: &Path) -> Result<Self, PatmatError> {
+        let db_path = state_dir.join("state.sqlite3");
+        let backup_dir = state_dir.join("backups");
+        if let Ok(meta) = fs::symlink_metadata(&db_path) {
+            if meta.file_type().is_symlink() {
+                return Err(PatmatError::new(
+                    ErrorCode::StoreCorrupt,
+                    format!("refusing symlinked database path {}", db_path.display()),
+                )
+                .with_stage("store"));
+            }
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("open_readonly db: {e}")))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("busy_timeout: {e}")))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("query_only pragma: {e}")))?;
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("read user_version: {e}")))?;
+        Ok(Store {
+            conn,
+            db_path,
+            backup_dir,
+            schema_version,
+            credential_recovery_anomalies: Vec::new(),
+        })
+    }
+
     pub fn schema_version(&self) -> i64 {
         self.schema_version
     }
@@ -565,6 +607,21 @@ impl Store {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("recover sending operations: {e}"),
+            )
+        })?;
+        // Phase 2 #27: any `spawn` operation left in `'pending'` across a daemon crash (e.g.
+        // between Stage 2 child commit and Stage 3 initial prompt completion) must recover to
+        // `'unknown'` while retaining its Stage 2 `outcome_json` (child address) and any linked
+        // `request_id` so callers never see a misleading `'completed'` without Turn 1.
+        tx.execute(
+            "UPDATE operations SET state = 'unknown', updated_at = ?1
+             WHERE method = 'spawn' AND state = 'pending'",
+            params![now_ms],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("recover pending spawn operations: {e}"),
             )
         })?;
         tx.execute(
@@ -637,6 +694,8 @@ impl Store {
                     format!("recover pending after_start_states: {e}"),
                 )
             })?;
+            // Phase 2 #27: recover interrupted managed turns without ever re-sending unknown ones.
+            turns::recover_managed_turns_on_startup_in_tx(&tx, now_ms)?;
             // Phase 2 #31: mark in-flight spawn reservations as orphan for visibility & manual cleanup.
             tx.execute(
                 "UPDATE spawn_reservations
@@ -934,6 +993,57 @@ impl Store {
         now_ms: i64,
         new_random: impl FnOnce() -> [u8; 16],
     ) -> Result<InstanceRecord, PatmatError> {
+        let (rec, _archived) = self.reconcile_instance_with_archived_turns(
+            session_id,
+            pane_id,
+            kind,
+            incarnation,
+            current_name,
+            now_ms,
+            new_random,
+        )?;
+        Ok(rec)
+    }
+
+    /// Reconcile a live agent instance and return any `ask_id`s whose open `managed_turns` were
+    /// archived as `closed(exited)` when a replaced child instance ended on `pane_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_instance_with_archived_turns(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<(InstanceRecord, Vec<String>), PatmatError> {
+        let (rec, _status, archived) = self.reconcile_instance_full(
+            session_id,
+            pane_id,
+            kind,
+            incarnation,
+            current_name,
+            now_ms,
+            new_random,
+        )?;
+        Ok((rec, archived))
+    }
+
+    /// Reconcile a live agent instance returning the `InstanceRecord`, its
+    /// [`InstanceReconcileStatus`] (`Existing`/`Created`/`Replaced`), and any `ask_id`s whose open
+    /// `managed_turns` were archived as `closed(exited)` upon replacement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_instance_full(
+        &mut self,
+        session_id: &str,
+        pane_id: &str,
+        kind: &str,
+        incarnation: &Incarnation,
+        current_name: Option<&str>,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+    ) -> Result<(InstanceRecord, InstanceReconcileStatus, Vec<String>), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -958,7 +1068,8 @@ impl Store {
             .optional()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select instance: {e}")))?;
 
-        let record = match existing {
+        let mut archived_asks = Vec::new();
+        let (record, status) = match existing {
             Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
                 if old_kind == kind
                     && old_inc_kind == incarnation.kind
@@ -969,18 +1080,21 @@ impl Store {
                     params![current_name, now_ms, id],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update instance: {e}")))?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Existing,
+                )
             }
             Some((id, old_kind, old_inc_kind, old_inc_val, first_seen_at))
                 if is_herdr_codex_spawn_upgrade(
@@ -1011,18 +1125,21 @@ impl Store {
                         format!("upgrade spawn instance: {e}"),
                     )
                 })?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Existing,
+                )
             }
             Some((old_id, _, _, _, _)) => {
                 tx.execute(
@@ -1032,6 +1149,12 @@ impl Store {
                 .map_err(|e| {
                     store_err(ErrorCode::StoreFailure, format!("end old instance: {e}"))
                 })?;
+                archived_asks = turns::close_open_turns_for_child_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &old_id,
+                    now_ms,
+                )?;
                 let id = format_id(IdKind::Instance, new_random());
                 tx.execute(
                     "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)
@@ -1039,18 +1162,23 @@ impl Store {
                     params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert replacement instance: {e}")))?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at: now_ms,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at: now_ms,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Replaced {
+                        previous_instance_id: old_id,
+                    },
+                )
             }
             None => {
                 let id = format_id(IdKind::Instance, new_random());
@@ -1060,24 +1188,27 @@ impl Store {
                     params![id, session_id, pane_id, kind, incarnation.kind, incarnation.value, current_name, now_ms, now_ms],
                 )
                 .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert instance: {e}")))?;
-                InstanceRecord {
-                    instance_id: id,
-                    session_id: session_id.to_string(),
-                    pane_id: pane_id.to_string(),
-                    kind: kind.to_string(),
-                    incarnation_kind: incarnation.kind.clone(),
-                    incarnation_value: incarnation.value.clone(),
-                    current_name: current_name.map(str::to_string),
-                    first_seen_at: now_ms,
-                    last_seen_at: now_ms,
-                    ended_at: None,
-                }
+                (
+                    InstanceRecord {
+                        instance_id: id,
+                        session_id: session_id.to_string(),
+                        pane_id: pane_id.to_string(),
+                        kind: kind.to_string(),
+                        incarnation_kind: incarnation.kind.clone(),
+                        incarnation_value: incarnation.value.clone(),
+                        current_name: current_name.map(str::to_string),
+                        first_seen_at: now_ms,
+                        last_seen_at: now_ms,
+                        ended_at: None,
+                    },
+                    InstanceReconcileStatus::Created,
+                )
             }
         };
 
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit instance: {e}")))?;
-        Ok(record)
+        Ok((record, status, archived_asks))
     }
 
     /// Mark any live instances in `session_id` whose `pane_id` is not in `live_panes` as ended
@@ -1088,42 +1219,8 @@ impl Store {
         live_panes: &[&str],
         now_ms: i64,
     ) -> Result<usize, PatmatError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end missing tx: {e}")))?;
-
-        let current_live: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT instance_id, pane_id FROM instances WHERE session_id = ?1 AND ended_at IS NULL")
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("select live instances: {e}")))?;
-            let rows = stmt
-                .query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("query live instances: {e}"),
-                    )
-                })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
-                store_err(ErrorCode::StoreFailure, format!("read live instances: {e}"))
-            })?
-        };
-
-        let mut ended = 0usize;
-        for (instance_id, pane_id) in current_live {
-            if !live_panes.iter().any(|&p| p == pane_id) {
-                tx.execute(
-                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
-                    params![now_ms, instance_id],
-                )
-                .map_err(|e| store_err(ErrorCode::StoreFailure, format!("mark ended: {e}")))?;
-                ended += 1;
-            }
-        }
-
-        tx.commit()
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit end missing: {e}")))?;
+        let (ended, _archived) =
+            self.mark_missing_instances_ended_and_archive_turns(session_id, live_panes, now_ms)?;
         Ok(ended)
     }
 
@@ -1279,6 +1376,44 @@ impl Store {
         new_random: impl FnOnce() -> [u8; 16],
         build_outcome_json: impl FnOnce(&str) -> String,
     ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
+        self.commit_spawn_child_with_after_start_and_op_state(
+            parent_instance_id,
+            session_id,
+            child_pane_id,
+            child_kind,
+            child_incarnation,
+            child_name,
+            operation_id,
+            created_tab_id,
+            after_start_seeds,
+            "completed",
+            now_ms,
+            new_random,
+            build_outcome_json,
+        )
+    }
+
+    /// Atomically commit a spawned child instance, authoritative `spawn_relations` row, persisted
+    /// `after_start_states` seeds, and `operations` Stage 2 `outcome_json` with explicit
+    /// `op_state` (`"pending"` when Step 8 `post_start_once` or Stage 3 initial prompt still needs
+    /// to run, or `"completed"` for start-only spawns).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_spawn_child_with_after_start_and_op_state(
+        &mut self,
+        parent_instance_id: &str,
+        session_id: &str,
+        child_pane_id: &str,
+        child_kind: &str,
+        child_incarnation: &Incarnation,
+        child_name: Option<&str>,
+        operation_id: &str,
+        created_tab_id: Option<&str>,
+        after_start_seeds: &[NewAfterStartSeed],
+        op_state: &str,
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1289,12 +1424,42 @@ impl Store {
                 )
             })?;
 
-        // End any stale live instance previously recorded at `(session_id, child_pane_id)`.
+        // End any stale live instance previously recorded at `(session_id, child_pane_id)` and
+        // archive any open managed turns on it as `closed(exited)`.
+        let stale_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT instance_id FROM instances WHERE session_id = ?1 AND pane_id = ?2 AND ended_at IS NULL",
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("select stale child pane instance: {e}"),
+                    )
+                })?;
+            let rows = stmt
+                .query_map(params![session_id, child_pane_id], |row| row.get(0))
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("query stale child pane instance: {e}"),
+                    )
+                })?;
+            rows.collect::<Result<Vec<String>, _>>().map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("read stale child pane instance: {e}"),
+                )
+            })?
+        };
         tx.execute(
             "UPDATE instances SET ended_at = ?1 WHERE session_id = ?2 AND pane_id = ?3 AND ended_at IS NULL",
             params![now_ms, session_id, child_pane_id],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end stale child pane instance: {e}")))?;
+        for stale_id in stale_ids {
+            turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, &stale_id, now_ms)?;
+        }
 
         let child_instance_id = format_id(IdKind::Instance, new_random());
         tx.execute(
@@ -1342,10 +1507,10 @@ impl Store {
         let outcome_json = build_outcome_json(&child_instance_id);
         validate_persisted_outcome_json(&outcome_json)?;
         tx.execute(
-            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
-            params![outcome_json, now_ms, operation_id],
+            "UPDATE operations SET state = ?1, outcome_json = ?2, updated_at = ?3 WHERE operation_id = ?4",
+            params![op_state, outcome_json, now_ms, operation_id],
         )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete spawn operation: {e}")))?;
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("update spawn operation stage 2: {e}")))?;
 
         tx.commit().map_err(|e| {
             store_err(
@@ -1629,41 +1794,12 @@ impl Store {
         outcome_json: &str,
         now_ms: i64,
     ) -> Result<(), PatmatError> {
-        validate_persisted_outcome_json(outcome_json)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("end_spawn_relation tx: {e}"),
-                )
-            })?;
-
-        tx.execute(
-            "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id = ?2 AND ended_at IS NULL",
-            params![now_ms, child_instance_id],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end spawn_relation: {e}")))?;
-
-        tx.execute(
-            "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
-            params![now_ms, child_instance_id],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
-
-        tx.execute(
-            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
-            params![outcome_json, now_ms, dismiss_operation_id],
-        )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("complete dismiss operation: {e}")))?;
-
-        tx.commit().map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("end_spawn_relation commit: {e}"),
-            )
-        })?;
+        let _archived = self.end_spawn_relation_and_archive_turns(
+            child_instance_id,
+            dismiss_operation_id,
+            outcome_json,
+            now_ms,
+        )?;
         Ok(())
     }
 
@@ -1781,6 +1917,9 @@ impl Store {
             )
             .with_stage("admission"));
         }
+
+        // ADR 0006: enforce single-layer sub-agent isolation atomically before admitting a notice.
+        turns::enforce_notice_isolation_in_tx(&tx, from_instance_id, to_instance_id)?;
 
         // Q14: allocate unique message ID in the shared deliveries namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
@@ -2135,6 +2274,10 @@ impl Store {
             }
         }
 
+        // ADR 0006 + Issue #27: enforce centralized single-layer isolation and single-open-turn
+        // constraints atomically inside Transaction A BEFORE inserting operations/asks.
+        let pending_turn = turns::prepare_managed_turn_in_tx(&tx, self.schema_version, req)?;
+
         // Q14: allocate unique ask ID in the shared message namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
         for _ in 0..3 {
@@ -2221,6 +2364,10 @@ impl Store {
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert ask delivery: {e}")))?;
 
+        if let Some(ref pending) = pending_turn {
+            turns::insert_managed_turn_in_tx(&tx, &ask_id, pending, req.now_ms)?;
+        }
+
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_ask: {e}")))?;
 
@@ -2286,6 +2433,11 @@ impl Store {
                     format!("update failed ask expiry: {e}"),
                 )
             })?;
+            turns::release_failed_undelivered_turn_in_tx(&tx, self.schema_version, ask_id)?;
+        } else if delivery_state == DeliveryState::Delivered
+            && execution_state == ExecutionState::TurnEnded
+        {
+            turns::mark_turn_awaiting_reply_in_tx(&tx, self.schema_version, ask_id, now_ms)?;
         }
 
         tx.execute(
@@ -2380,7 +2532,7 @@ impl Store {
         }
 
         // 2. Load the ask (or classify missing ID as expired / legacy_unlinked / unknown_id).
-        let Some(mut ask) = load_ask_in_conn(&tx, req.ask_id)? else {
+        let Some(mut ask) = load_ask_in_conn(&tx, self.schema_version, req.ask_id)? else {
             let has_tombstone: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM expired_tombstones WHERE id = ?1)",
@@ -2609,6 +2761,16 @@ impl Store {
             .with_operation_id(req.operation_id));
         }
 
+        // 7b. If this ask belongs to a managed turn, atomically close it as `closed(answered|refused)`
+        //     or reject late replies after `closed(interrupted|exited|abandoned)` (rolling back tx).
+        let closed_turn = turns::close_managed_turn_on_reply_in_tx(
+            &tx,
+            self.schema_version,
+            req.ask_id,
+            req.kind,
+            req.now_ms,
+        )?;
+
         // 8. Recalculate answered ask retention (30 days from saved_at, Q10).
         let answered_expires_at = req.now_ms.saturating_add(RETENTION_ANSWERED_MS);
         tx.execute(
@@ -2667,6 +2829,11 @@ impl Store {
         });
         ask.notification_state = Some(notif_state);
         ask.notification_error = notif_error;
+        if let Some(mt) = closed_turn {
+            ask.turn = Some(mt.turn);
+            ask.turn_state = Some(mt.state);
+            ask.terminal_outcome = mt.terminal_outcome;
+        }
 
         Ok(ReplyCommitOutcome::Committed(Box::new(ask)))
     }
@@ -2876,14 +3043,9 @@ impl Store {
             })
     }
 
-    /// Mark a single instance row as ended if it is still live.
+    /// Mark a single instance row as ended if it is still live, archiving any open managed turns.
     pub fn end_instance(&mut self, instance_id: &str, now_ms: i64) -> Result<(), PatmatError> {
-        self.conn
-            .execute(
-                "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
-                params![now_ms, instance_id],
-            )
-            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
+        let _archived = self.end_instance_and_archive_turns(instance_id, now_ms)?;
         Ok(())
     }
 
@@ -2918,7 +3080,7 @@ impl Store {
     /// Read-only lookup of a persisted ask alongside its delivery, reply, and notification state
     /// (shared by #8 and #9 `get_result`).
     pub fn get_ask_record(&self, ask_id: &str) -> Result<Option<PersistedAskRecord>, PatmatError> {
-        load_ask_in_conn(&self.conn, ask_id)
+        load_ask_in_conn(&self.conn, self.schema_version, ask_id)
     }
 
     /// Read-only lookup of an operation row by `operation_id` (rulings Q5, Q16).
@@ -2968,7 +3130,7 @@ impl Store {
                 )
             })?;
         match ask_id {
-            Some(id) => load_ask_in_conn(&self.conn, &id),
+            Some(id) => load_ask_in_conn(&self.conn, self.schema_version, &id),
             None => Ok(None),
         }
     }
@@ -4188,9 +4350,10 @@ impl Store {
 
 fn load_ask_in_conn(
     conn: &Connection,
+    schema_version: i64,
     ask_id: &str,
 ) -> Result<Option<PersistedAskRecord>, PatmatError> {
-    let row_opt = conn
+    let mut row_opt = conn
         .query_row(
             "SELECT
                 a.id, a.operation_id, a.from_type, a.from_id, a.from_connection_id,
@@ -4268,11 +4431,21 @@ fn load_ask_in_conn(
                     reply,
                     notification_state: row.get(29)?,
                     notification_error: row.get(30)?,
+                    turn: None,
+                    turn_state: None,
+                    terminal_outcome: None,
                 })
             },
         )
         .optional()
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("load ask {ask_id}: {e}")))?;
+    if let Some(ref mut rec) = row_opt {
+        let (turn, turn_state, terminal_outcome) =
+            turns::load_managed_turn_summary_in_conn(conn, schema_version, ask_id)?;
+        rec.turn = turn;
+        rec.turn_state = turn_state;
+        rec.terminal_outcome = terminal_outcome;
+    }
     Ok(row_opt)
 }
 
@@ -8959,14 +9132,14 @@ mod tests {
             AskAdmission::Admitted { ask_id } => ask_id,
             _ => panic!("expected admitted"),
         };
-        store
-            .connection()
-            .execute(
-                "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
-                 VALUES (?1, ?2, ?3, 1, 'closed', 'answered', ?4, ?4, ?4)",
-                params![ask_id, child1_id, parent_id, t0 + 1_200],
-            )
-            .unwrap();
+        let mt = store.get_managed_turn_by_ask_id(&ask_id).unwrap().unwrap();
+        assert_eq!(mt.turn, 1);
+        assert_eq!(mt.state, ManagedTurnState::Active);
+        assert!(
+            store
+                .close_managed_turn(&ask_id, ManagedTurnOutcome::Answered, t0 + 1_200)
+                .unwrap()
+        );
         store
             .connection()
             .execute(

@@ -3038,6 +3038,8 @@ fn run_manage_ask(args: &[String]) -> i32 {
         args: GetResultArgs {
             id: Some(ask_id.clone()),
             operation_id: None,
+            child: None,
+            turn: None,
             wait_seconds: wait_secs,
         },
     };
@@ -3185,6 +3187,8 @@ fn run_manage_result(args: &[String]) -> i32 {
     let get_args = GetResultArgs {
         id,
         operation_id,
+        child: None,
+        turn: None,
         wait_seconds: wait_seconds.unwrap_or(0),
     };
 
