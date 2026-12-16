@@ -1045,6 +1045,7 @@ pub fn handle_peek(
                     allowed_actions,
                     screen_fingerprint,
                     host_seq: extract_host_seq(&live_child.raw),
+                    read_lines,
                     force_new_generation: false,
                 },
                 sync_now,

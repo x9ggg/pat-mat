@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, PatmatError};
-use crate::screen::{ScreenAssessment, ScreenPromptKind, strip_ansi_to_plain_lines};
+use crate::screen::{ScreenAssessment, ScreenPromptKind, strip_ansi_to_indented_lines};
 
 /// Strict allowlist of host key names that daemon-synthesized structured dialog actions may emit
 /// (`herdr agent send-keys` and `hc keys` both support these canonical names, with `esc` as the
@@ -207,7 +207,12 @@ pub fn analyze_blocking_dialog(
         };
     }
 
-    let combined_lower = relevant.join("\n").to_ascii_lowercase();
+    let combined_lower = relevant
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
     if let Some(reason) = detect_human_only_security_phrase(&combined_lower) {
         return DialogAnalysis::RequiresHuman { kind, reason };
     }
@@ -229,7 +234,7 @@ pub fn analyze_blocking_dialog(
         if idx > 0 {
             canonical_material.push(b'\n');
         }
-        canonical_material.extend_from_slice(line.as_bytes());
+        canonical_material.extend_from_slice(line.text.as_bytes());
     }
 
     DialogAnalysis::ParentAnswerable(ParsedAnswerableDialog {
@@ -240,14 +245,21 @@ pub fn analyze_blocking_dialog(
     })
 }
 
-/// Extract the bottom-most 20 non-blank ANSI-stripped lines in top-to-bottom order (matching
-/// `screen::detect_blocking_prompt`).
-fn bottom_modal_lines(raw_ansi: &str) -> Vec<String> {
-    let mut lines: Vec<String> = strip_ansi_to_plain_lines(raw_ansi)
+#[derive(Clone, Debug)]
+struct ModalLine {
+    indent: usize,
+    text: String,
+}
+
+/// Extract the bottom-most 20 non-blank ANSI-stripped lines with leading indentation preserved in
+/// top-to-bottom order (matching `screen::detect_blocking_prompt`).
+fn bottom_modal_lines(raw_ansi: &str) -> Vec<ModalLine> {
+    let mut lines: Vec<ModalLine> = strip_ansi_to_indented_lines(raw_ansi)
         .into_iter()
         .rev()
-        .filter(|l| !l.is_empty())
+        .filter(|(_, l)| !l.is_empty())
         .take(20)
+        .map(|(indent, text)| ModalLine { indent, text })
         .collect();
     lines.reverse();
     lines
@@ -326,10 +338,72 @@ fn detect_human_only_security_phrase(combined_lower: &str) -> Option<&'static st
     None
 }
 
+/// Maximum wrapped continuation lines allowed between two strictly consecutive numbered options
+/// (`N` and `N + 1`) before refusing to bridge across them (fail-closed as `RequiresHuman`).
+const MAX_WRAPPED_OPTION_CONTINUATIONS: usize = 4;
+
 #[derive(Clone, Debug)]
 struct NumberedOption {
     number: usize,
     has_cursor: bool,
+}
+
+#[derive(Clone, Debug)]
+struct NumberedOptionGroup {
+    options: Vec<NumberedOption>,
+    start_idx: usize,
+    end_idx: usize,
+}
+
+fn starts_with_menu_cursor(trimmed: &str) -> bool {
+    trimmed.starts_with('›') || trimmed.starts_with('❯') || trimmed.starts_with('>')
+}
+
+fn is_box_or_rule_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('╭')
+        || trimmed.starts_with('╰')
+        || trimmed.starts_with('┌')
+        || trimmed.starts_with('└')
+        || trimmed.starts_with('├')
+        || trimmed.starts_with('┤')
+        || trimmed.starts_with('─')
+        || trimmed.starts_with('━')
+        || trimmed.starts_with('═')
+    {
+        return true;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '-' | '_' | '=' | '─' | '━' | '═' | '·' | ' '))
+}
+
+fn is_menu_footer_hint(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("enter to confirm")
+        || lower.contains("enter to select")
+        || lower.contains("esc to cancel")
+        || lower.contains("press enter")
+        || lower.contains("use arrow keys")
+        || lower.contains("↑/↓")
+}
+
+fn is_menu_hard_boundary(line: &ModalLine, base_opt_indent: usize) -> bool {
+    let trimmed = line.text.as_str();
+    if starts_with_menu_cursor(trimmed)
+        || is_box_or_rule_line(trimmed)
+        || is_menu_footer_hint(trimmed)
+    {
+        return true;
+    }
+    // An unindented / same-indent question line (`Do you want to ...?`) starts a new prompt
+    // section rather than continuing a wrapped option label.
+    if line.indent <= base_opt_indent && trimmed.ends_with('?') {
+        return true;
+    }
+    false
 }
 
 fn parse_numbered_option_line(trimmed: &str) -> Option<NumberedOption> {
@@ -361,36 +435,97 @@ fn parse_numbered_option_line(trimmed: &str) -> Option<NumberedOption> {
 }
 
 fn parse_structured_action_plans(
-    relevant: &[String],
+    relevant: &[ModalLine],
     combined_lower: &str,
 ) -> Result<Vec<ActionKeyPlan>, &'static str> {
-    // 1. Extract the bottom-most contiguous numbered option group (`>= 2` distinct digits 1..=9).
+    // 1. Extract the bottom-most contiguous strictly consecutive numbered option group (`>= 2`
+    //    options), allowing up to `MAX_WRAPPED_OPTION_CONTINUATIONS` non-boundary wrapped lines
+    //    between option `N` and option `N + 1` (e.g. long approval paths wrapped onto a second
+    //    indented line before `❯ 3. No`).
     let mut current_group: Vec<NumberedOption> = Vec::new();
-    let mut last_valid_group: Vec<NumberedOption> = Vec::new();
+    let mut current_start_idx: usize = 0;
+    let mut current_end_idx: usize = 0;
+    let mut current_base_indent: usize = 0;
+    let mut pending_continuations: usize = 0;
+    let mut last_valid_group: Option<NumberedOptionGroup> = None;
 
-    for line in relevant {
-        if let Some(opt) = parse_numbered_option_line(line) {
-            let duplicate = current_group.iter().any(|o| o.number == opt.number);
-            if duplicate {
+    for (idx, line) in relevant.iter().enumerate() {
+        if let Some(opt) = parse_numbered_option_line(&line.text) {
+            let extends_current = !current_group.is_empty()
+                && pending_continuations <= MAX_WRAPPED_OPTION_CONTINUATIONS
+                && opt.number == current_group.last().map(|o| o.number + 1).unwrap_or(0);
+            if extends_current {
+                current_group.push(opt);
+                current_end_idx = idx;
+                pending_continuations = 0;
+            } else {
                 if current_group.len() >= 2 {
-                    last_valid_group = std::mem::take(&mut current_group);
+                    last_valid_group = Some(NumberedOptionGroup {
+                        options: std::mem::take(&mut current_group),
+                        start_idx: current_start_idx,
+                        end_idx: current_end_idx,
+                    });
                 } else {
                     current_group.clear();
                 }
+                current_start_idx = idx;
+                current_end_idx = idx;
+                current_base_indent = line.indent;
+                pending_continuations = 0;
+                current_group.push(opt);
             }
-            current_group.push(opt);
-        } else if current_group.len() >= 2 {
-            last_valid_group = std::mem::take(&mut current_group);
-        } else {
-            current_group.clear();
+        } else if !current_group.is_empty() {
+            if is_menu_hard_boundary(line, current_base_indent)
+                || pending_continuations >= MAX_WRAPPED_OPTION_CONTINUATIONS
+            {
+                if current_group.len() >= 2 {
+                    last_valid_group = Some(NumberedOptionGroup {
+                        options: std::mem::take(&mut current_group),
+                        start_idx: current_start_idx,
+                        end_idx: current_end_idx,
+                    });
+                } else {
+                    current_group.clear();
+                }
+                pending_continuations = 0;
+            } else {
+                pending_continuations += 1;
+            }
         }
     }
     if current_group.len() >= 2 {
-        last_valid_group = current_group;
+        last_valid_group = Some(NumberedOptionGroup {
+            options: current_group,
+            start_idx: current_start_idx,
+            end_idx: current_end_idx,
+        });
     }
 
-    if last_valid_group.len() >= 2 {
-        let cursor_indices: Vec<usize> = last_valid_group
+    if let Some(group) = last_valid_group {
+        // Fail-closed invariant 1: option numbers MUST be strictly consecutive `1..=N`.
+        // Partial / scrolled-off menus (e.g. `2. ...`, `3. ...`) MUST stay human-handled.
+        let consecutive_from_one = group
+            .options
+            .iter()
+            .enumerate()
+            .all(|(i, o)| o.number == i + 1);
+        if !consecutive_from_one {
+            return Err("unstructured_prompt_layout");
+        }
+
+        // Fail-closed invariant 2: NO numbered option or cursor-prefixed menu item may appear
+        // after `group.end_idx` (prevents silently dropping a trailing `❯ 3. No` or `❯ Other...`
+        // and mis-keying a cursor menu as cursorless).
+        for trailing in &relevant[group.end_idx + 1..] {
+            if parse_numbered_option_line(&trailing.text).is_some()
+                || starts_with_menu_cursor(&trailing.text)
+            {
+                return Err("unstructured_prompt_layout");
+            }
+        }
+
+        let cursor_indices: Vec<usize> = group
+            .options
             .iter()
             .enumerate()
             .filter(|(_, o)| o.has_cursor)
@@ -399,10 +534,18 @@ fn parse_structured_action_plans(
         if cursor_indices.len() > 1 {
             return Err("ambiguous_menu_cursor");
         }
+        // Fail-closed invariant 3: if no numbered option holds the cursor, reject when the line
+        // immediately preceding `1.` itself starts with a menu cursor (e.g. `❯ Custom` above `1.`).
+        if cursor_indices.is_empty()
+            && group.start_idx > 0
+            && starts_with_menu_cursor(&relevant[group.start_idx - 1].text)
+        {
+            return Err("unstructured_prompt_layout");
+        }
 
-        let mut plans = Vec::with_capacity(last_valid_group.len() + 1);
+        let mut plans = Vec::with_capacity(group.options.len() + 1);
         if let Some(&cursor_idx) = cursor_indices.first() {
-            for (idx, opt) in last_valid_group.iter().enumerate() {
+            for (idx, opt) in group.options.iter().enumerate() {
                 let mut keys: Vec<String> = match idx.cmp(&cursor_idx) {
                     std::cmp::Ordering::Greater => {
                         vec!["down".to_string(); idx - cursor_idx]
@@ -417,7 +560,7 @@ fn parse_structured_action_plans(
                 });
             }
         } else {
-            for opt in &last_valid_group {
+            for opt in &group.options {
                 let digit = opt.number.to_string();
                 plans.push(ActionKeyPlan {
                     action: digit.clone(),
@@ -430,6 +573,15 @@ fn parse_structured_action_plans(
             keys: vec!["esc".to_string()],
         });
         return Ok(plans);
+    }
+
+    // Fail closed if a partial/broken cursor-numbered option appeared without forming a complete
+    // menu (do not accidentally fall through to `[y/n]`).
+    if relevant
+        .iter()
+        .any(|l| parse_numbered_option_line(&l.text).is_some_and(|o| o.has_cursor))
+    {
+        return Err("unstructured_prompt_layout");
     }
 
     // 2. Fallback: explicit inline `[y/n/a]` or `[y/n]` / `(y/n)` confirmation prompts.
@@ -661,5 +813,138 @@ mod tests {
             parsed.plan_keys_for_choice("3").unwrap(),
             vec!["down", "down", "enter"]
         );
+    }
+
+    #[test]
+    fn wrapped_multiline_option_preserves_trailing_cursor_and_computes_up_navigation() {
+        let screen = concat!(
+            "Do you want to make this edit to README.md?\n",
+            "  1. Yes\n",
+            "  2. Yes, and don't ask again for edits in\n",
+            "     /tmp/repo/subdir\n",
+            "❯ 3. No\n",
+            "Enter to confirm · Esc to cancel\n"
+        );
+        let assess = assess_screen(screen);
+        let DialogAnalysis::ParentAnswerable(parsed) =
+            analyze_blocking_dialog(screen, &assess, "blocked")
+        else {
+            panic!("expected wrapped multiline option menu to be ParentAnswerable");
+        };
+        assert_eq!(parsed.prompt_kind, ScreenPromptKind::Choice);
+        assert_eq!(parsed.allowed_actions, vec!["1", "2", "3", "cancel"]);
+        assert_eq!(
+            parsed.plan_keys_for_choice("1").unwrap(),
+            vec!["up", "up", "enter"]
+        );
+        assert_eq!(
+            parsed.plan_keys_for_choice("2").unwrap(),
+            vec!["up", "enter"]
+        );
+        assert_eq!(parsed.plan_keys_for_choice("3").unwrap(), vec!["enter"]);
+        assert_eq!(parsed.plan_keys_for_choice("cancel").unwrap(), vec!["esc"]);
+
+        // Also verify wrapped final option text stays intact.
+        let wrapped_last = concat!(
+            "Do you want to run `git commit`?\n",
+            "❯ 1. Yes\n",
+            "  2. No, and tell Claude what to do\n",
+            "     differently (esc)\n",
+            "Enter to confirm · Esc to cancel\n"
+        );
+        let DialogAnalysis::ParentAnswerable(p_last) =
+            analyze_blocking_dialog(wrapped_last, &assess_screen(wrapped_last), "blocked")
+        else {
+            panic!("expected wrapped final option menu to be ParentAnswerable");
+        };
+        assert_eq!(p_last.allowed_actions, vec!["1", "2", "cancel"]);
+        assert_eq!(p_last.plan_keys_for_choice("1").unwrap(), vec!["enter"]);
+        assert_eq!(
+            p_last.plan_keys_for_choice("2").unwrap(),
+            vec!["down", "enter"]
+        );
+    }
+
+    #[test]
+    fn unparseable_excessively_wrapped_or_partial_menus_fail_closed_as_requires_human() {
+        // 1. Excessively wrapped (> 4 continuation lines) before `❯ 3. No`: MUST fail closed,
+        //    NEVER silently drop `❯ 3. No` and mis-key `[1, 2]` as cursorless!
+        let too_many_wraps = concat!(
+            "Do you want to make this edit to README.md?\n",
+            "  1. Yes\n",
+            "  2. Yes, and don't ask again for edits in\n",
+            "     line-1\n",
+            "     line-2\n",
+            "     line-3\n",
+            "     line-4\n",
+            "     line-5\n",
+            "❯ 3. No\n",
+            "Enter to confirm · Esc to cancel\n"
+        );
+        assert!(matches!(
+            analyze_blocking_dialog(too_many_wraps, &assess_screen(too_many_wraps), "blocked"),
+            DialogAnalysis::RequiresHuman {
+                reason: "unstructured_prompt_layout",
+                ..
+            }
+        ));
+
+        // 2. Non-numbered cursor item after numbered options (`❯ Other...`): MUST fail closed.
+        let trailing_cursor = concat!(
+            "Do you want to run `cargo test`?\n",
+            "  1. Allow once\n",
+            "  2. Allow for this session\n",
+            "❯ Other (type custom response)\n"
+        );
+        assert!(matches!(
+            analyze_blocking_dialog(trailing_cursor, &assess_screen(trailing_cursor), "blocked"),
+            DialogAnalysis::RequiresHuman {
+                reason: "unstructured_prompt_layout",
+                ..
+            }
+        ));
+
+        // 3. Partial scrolled-off menu starting at `2.` instead of `1.`: MUST fail closed.
+        let non_one_based = concat!(
+            "Do you want to run `cargo test`?\n",
+            "  2. Allow for this session\n",
+            "❯ 3. Deny\n"
+        );
+        assert!(matches!(
+            analyze_blocking_dialog(non_one_based, &assess_screen(non_one_based), "blocked"),
+            DialogAnalysis::RequiresHuman {
+                reason: "unstructured_prompt_layout",
+                ..
+            }
+        ));
+
+        // 4. Non-consecutive numbering (`1.` then `3.` skipping `2.`): MUST fail closed.
+        let skipped_number = concat!(
+            "Do you want to run `cargo test`?\n",
+            "  1. Allow once\n",
+            "❯ 3. Deny\n"
+        );
+        assert!(matches!(
+            analyze_blocking_dialog(skipped_number, &assess_screen(skipped_number), "blocked"),
+            DialogAnalysis::RequiresHuman {
+                reason: "unstructured_prompt_layout",
+                ..
+            }
+        ));
+
+        // 5. Non-numbered cursor right above cursorless options: MUST fail closed.
+        let leading_cursor = concat!(
+            "Do you want to run `cargo test`?\n",
+            "❯ Custom option\n",
+            "  1. Allow once\n",
+            "  2. Deny\n"
+        );
+        assert!(matches!(
+            analyze_blocking_dialog(leading_cursor, &assess_screen(leading_cursor), "blocked"),
+            DialogAnalysis::RequiresHuman {
+                reason: "unstructured_prompt_layout",
+                ..
+            }
+        ));
     }
 }

@@ -219,15 +219,30 @@ case "${1:-}" in
         printf '{"result":{"ok":true,"agent_status":"working"}}\n'
         ;;
       read)
-        target=$1
+        target=$1; shift
+        read_lines=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --lines) read_lines=$2; shift 2 ;;
+            *) shift ;;
+          esac
+        done
         if [ -f "$state/read_fail_${target}" ]; then
           printf '{"error":{"code":"read_failed","message":"screen read failed"}}\n' >&2
           exit 1
         fi
+        src=""
         if [ -f "$state/screen_${target}" ]; then
-          cat "$state/screen_${target}"
+          src="$state/screen_${target}"
         elif [ -f "$state/screen" ]; then
-          cat "$state/screen"
+          src="$state/screen"
+        fi
+        if [ -n "$src" ]; then
+          if [ -n "$read_lines" ]; then
+            tail -n "$read_lines" "$src"
+          else
+            cat "$src"
+          fi
         else
           printf '› \n'
         fi
@@ -250,6 +265,10 @@ case "${1:-}" in
             ;;
           gone)
             printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2
+            exit 1
+            ;;
+          reject_canary)
+            printf '{"error":{"code":"pane_closed","message":"pane closed HOST_ERR_SCREEN_CANARY_LEAK_777"}}\n' >&2
             exit 1
             ;;
         esac
@@ -288,9 +307,15 @@ case "${1:-}" in
         tab_id="tab-${seq}"
         sess_val="sess-${pane}-${name}-${seq}"
         tmp=$(mktemp)
-        jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg sv "$sess_val" \
-          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:("term_" + $p + "_" + $sv), state_change_seq:1, agent_session:{agent:$k, source:("herdr:" + $k), kind:"id", value:$sv}, tokens:{}}]' \
-          "$state/agents.json" >"$tmp"
+        if [ "$kind" = "codex" ] && [ -f "$state/spawn_codex_pre_turn1" ]; then
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg sv "$sess_val" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"blocked", cwd:"/tmp", tab_id:$tab, terminal_id:("term_pre1_" + $p + "_" + $sv), state_change_seq:1, agent_session:null, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        else
+          jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg sv "$sess_val" \
+            '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:("term_" + $p + "_" + $sv), state_change_seq:1, agent_session:{agent:$k, source:("herdr:" + $k), kind:"id", value:$sv}, tokens:{}}]' \
+            "$state/agents.json" >"$tmp"
+        fi
         mv "$tmp" "$state/agents.json"
         printf '{"result":{"ok":true}}\n'
         ;;
@@ -411,13 +436,24 @@ case "${1:-}" in
     printf '%s\n' "$out"
     ;;
   read)
-    addr=$2
+    addr=$2; shift 2
+    read_lines=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --lines) read_lines=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
     if [ -f "$state/hc_read_fail_${addr}" ]; then
       printf '{"error":{"kind":"read_failed","message":"hc read failed"}}\n' >&2
       exit 1
     fi
     if [ -f "$state/hc_screen_${addr}" ]; then
-      cat "$state/hc_screen_${addr}"
+      if [ -n "$read_lines" ]; then
+        tail -n "$read_lines" "$state/hc_screen_${addr}"
+      else
+        cat "$state/hc_screen_${addr}"
+      fi
     else
       printf '› \n'
     fi
@@ -434,6 +470,16 @@ case "${1:-}" in
       shift
     done
     printf '%s %s\n' "$addr" "${keys_args[*]}" >>"$state/hc_keys.log"
+    hc_mode=$(cat "$state/hc_keys_mode_${addr}" 2>/dev/null || echo ok)
+    if [ -f "$state/hc_keys_mode_${addr}" ]; then
+      rm -f "$state/hc_keys_mode_${addr}"
+    fi
+    case "$hc_mode" in
+      reject_canary)
+        printf '{"error":{"kind":"finished","message":"terminal exited HOST_ERR_SCREEN_CANARY_LEAK_777"}}\n' >&2
+        exit 11
+        ;;
+    esac
     if [ -f "$state/hc_read_fail_after_keys_${addr}" ]; then
       : >"$state/hc_read_fail_${addr}"
       rm -f "$state/hc_read_fail_after_keys_${addr}"
@@ -2343,4 +2389,591 @@ fn concurrent_race_same_prompt_id_and_idempotent_operation_replay() {
     // Strictly 2 total send-keys calls across the entire test (1 for Choice + 1 for Update).
     let keys_log_final = fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap();
     assert_eq!(keys_log_final.lines().count(), 2);
+}
+
+#[test]
+fn r1_1_wrapped_multiline_option_navigates_up_and_excessive_wrap_fails_closed() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "wrap-c",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Edit README.md",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let pane = parse_stdout_json(&sp)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.set_herdr_status(&pane, "blocked", true);
+
+    // 1. Wrapped option 2 + `❯ 3. No`: MUST recognize all 3 options with cursor on 3, so
+    //    `--choice 1` sends `up up enter` (NEVER mis-keyed as cursorless `1 enter`!).
+    let wrapped_modal = concat!(
+        "Do you want to make this edit to README.md?\n",
+        "  1. Yes\n",
+        "  2. Yes, and don't ask again for edits in\n",
+        "     /tmp/repo/subdir\n",
+        "❯ 3. No\n",
+        "Enter to confirm · Esc to cancel\n"
+    );
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), wrapped_modal).unwrap();
+
+    let pk = parse_stdout_json(&sb.run_no_stdin(&["peek", "wrap-c", "--json"], &lead));
+    let blk = &pk["data"]["blocking"];
+    assert_eq!(blk["parent_answerable"], true);
+    assert_eq!(blk["requires_human"], false);
+    assert_eq!(blk["allowed_actions"], json!(["1", "2", "3", "cancel"]));
+    let pid = blk["prompt_id"].as_str().unwrap().to_string();
+
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Applying edit...\nWorking…\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+
+    let ans = sb.run_no_stdin(
+        &[
+            "answer",
+            "wrap-c",
+            "--prompt-id",
+            &pid,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        ans.status.code(),
+        Some(0),
+        "wrapped multiline option answer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans.stdout),
+        String::from_utf8_lossy(&ans.stderr)
+    );
+    assert_eq!(parse_stdout_json(&ans)["data"]["status"], "unblocked");
+    let sent = fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap();
+    assert_eq!(
+        sent.trim(),
+        format!("{pane} up up enter"),
+        "cursor on option 3 after wrapped option 2 MUST emit `up up enter`, never `1 enter`"
+    );
+
+    // 2. Excessively wrapped (> 4 continuation lines) before `❯ 3. No`: MUST fail closed as
+    //    `requires_human = true`, `parent_answerable = false`, `prompt_id = null`.
+    sb.set_herdr_status(&pane, "blocked", true);
+    let excessive_wrap = concat!(
+        "Do you want to make this edit to README.md?\n",
+        "  1. Yes\n",
+        "  2. Yes, and don't ask again for edits in\n",
+        "     /tmp/repo/a\n",
+        "     /tmp/repo/b\n",
+        "     /tmp/repo/c\n",
+        "     /tmp/repo/d\n",
+        "     /tmp/repo/e\n",
+        "❯ 3. No\n",
+        "Enter to confirm · Esc to cancel\n"
+    );
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), excessive_wrap).unwrap();
+    let pk_fail = parse_stdout_json(&sb.run_no_stdin(&["peek", "wrap-c", "--json"], &lead));
+    let blk_fail = &pk_fail["data"]["blocking"];
+    assert_eq!(blk_fail["requires_human"], true);
+    assert_eq!(blk_fail["parent_answerable"], false);
+    assert!(
+        blk_fail.get("prompt_id").is_none() || blk_fail["prompt_id"].is_null(),
+        "unparseable wrapped menu with trailing cursor MUST NEVER issue prompt_id: {blk_fail}"
+    );
+}
+
+#[test]
+fn r1_2_herdr_codex_pre_turn1_spawn_terminal_dialog_answered_without_identity_unverified() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("codex");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    // Simulate a freshly spawned `herdr` Codex child stopped at a startup Update dialog BEFORE
+    // Turn-1 `agent_session` exists (`herdr:spawn_terminal` placeholder incarnation).
+    fs::write(sb.mock_state.join("spawn_codex_pre_turn1"), "1").unwrap();
+    let update_modal = concat!(
+        "Update available! 0.177.3 -> 0.178.0\n",
+        "› 1. Update now\n",
+        "  2. Skip\n",
+        "Enter to confirm · Esc to cancel\n"
+    );
+    fs::write(sb.mock_state.join("screen"), update_modal).unwrap();
+
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "codex",
+            "--full-name",
+            "codex-pre1",
+            "--cwd",
+            "/tmp",
+            "--no-prompt",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        sp.status.code(),
+        Some(0),
+        "spawn codex pre-turn-1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp.stdout),
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_json = parse_stdout_json(&sp);
+    let pane = sp_json["data"]["pane_id"].as_str().unwrap().to_string();
+
+    // Confirm mock roster genuinely has `agent_session: null` (`identity_verified == false`).
+    let agents_raw: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    let codex_row = agents_raw["result"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["pane_id"] == pane)
+        .unwrap();
+    assert!(codex_row["agent_session"].is_null());
+
+    // `peek` issues a one-time `prompt_id` on the pre-Turn-1 `herdr:spawn_terminal` Codex child.
+    let pk = parse_stdout_json(&sb.run_no_stdin(&["peek", "codex-pre1", "--json"], &lead));
+    let blk = &pk["data"]["blocking"];
+    assert_eq!(blk["kind"], "update");
+    assert_eq!(blk["parent_answerable"], true);
+    assert_eq!(blk["allowed_actions"], json!(["1", "2", "cancel"]));
+    let pid = blk["prompt_id"].as_str().unwrap().to_string();
+
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "› \n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "idle",
+    )
+    .unwrap();
+
+    // `answer` MUST accept the matching `herdr:spawn_terminal` placeholder and unblock Codex
+    // instead of rejecting with `identity_unverified`!
+    let ans = sb.run_no_stdin(
+        &[
+            "answer",
+            "codex-pre1",
+            "--prompt-id",
+            &pid,
+            "--choice",
+            "2",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        ans.status.code(),
+        Some(0),
+        "pre-turn-1 herdr codex answer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans.stdout),
+        String::from_utf8_lossy(&ans.stderr)
+    );
+    assert_eq!(parse_stdout_json(&ans)["data"]["status"], "unblocked");
+    let sent = fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap();
+    assert_eq!(sent.trim(), format!("{pane} down enter"));
+
+    // Safety invariant: if the pane's `terminal_id` is replaced by another pre-Turn-1 Codex,
+    // `peek`/`answer` MUST NOT accept the replaced pane!
+    sb.set_herdr_status(&pane, "blocked", true);
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), update_modal).unwrap();
+    let pk2 = parse_stdout_json(&sb.run_no_stdin(&["peek", "codex-pre1", "--json"], &lead));
+    let pid2 = pk2["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut replaced: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for a in replaced["result"]["agents"].as_array_mut().unwrap() {
+        if a["pane_id"] == pane {
+            a["terminal_id"] = json!("term_replaced_other");
+        }
+    }
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        serde_json::to_string_pretty(&replaced).unwrap(),
+    )
+    .unwrap();
+    let ans_replaced = sb.run_no_stdin(
+        &[
+            "answer",
+            "codex-pre1",
+            "--prompt-id",
+            &pid2,
+            "--choice",
+            "2",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_ne!(ans_replaced.status.code(), Some(0));
+    let sent_after = fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap();
+    assert_eq!(
+        sent_after.lines().count(),
+        1,
+        "replaced terminal_id MUST NEVER receive keys"
+    );
+}
+
+#[test]
+fn r1_3_tall_terminal_peek_lines_propagates_to_answer_pre_send_and_readback() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_herdr();
+    sb.seed_herdr_peers();
+
+    let lead = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "tall-c",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Run tests",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let pane = parse_stdout_json(&sp)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.set_herdr_status(&pane, "blocked", true);
+
+    // 6-line approval modal + 29 trailing blank lines = 35 lines total!
+    // Reading only the last 32 lines truncates the top 3 lines of the modal (`Do you want to run...`
+    // and options 1..2), so `answer` MUST reuse the `read_lines` window recorded by `peek --lines 50`!
+    let mut tall_modal_1 = String::from(concat!(
+        "Do you want to run `cargo test --workspace`?\n",
+        "  1. Allow once\n",
+        "  2. Allow for this session\n",
+        "❯ 3. Deny\n",
+        "Enter to select · Esc to cancel\n",
+        "Claude Code\n"
+    ));
+    for _ in 0..29 {
+        tall_modal_1.push('\n');
+    }
+    fs::write(sb.mock_state.join(format!("screen_{pane}")), &tall_modal_1).unwrap();
+
+    // Verify that `peek --lines 50` sees the full 6-line modal and issues a `prompt_id`.
+    let pk1 =
+        parse_stdout_json(&sb.run_no_stdin(&["peek", "tall-c", "--lines", "50", "--json"], &lead));
+    let blk1 = &pk1["data"]["blocking"];
+    assert_eq!(blk1["kind"], "approval");
+    assert_eq!(blk1["parent_answerable"], true);
+    assert_eq!(blk1["allowed_actions"], json!(["1", "2", "3", "cancel"]));
+    let pid1 = blk1["prompt_id"].as_str().unwrap().to_string();
+
+    // After first answer, transition into a chained SECOND tall modal (6 lines + 29 blank lines)
+    // to verify BOTH pre-send `read_screen` AND post-send read-back `read_screen` use `read_lines = 51`!
+    let mut tall_modal_2 = String::from(concat!(
+        "Do you want to run `cargo clippy --workspace`?\n",
+        "› 1. Allow once\n",
+        "  2. Allow for this session\n",
+        "  3. Deny\n",
+        "Enter to select · Esc to cancel\n",
+        "Claude Code\n"
+    ));
+    for _ in 0..29 {
+        tall_modal_2.push('\n');
+    }
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        &tall_modal_2,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "blocked",
+    )
+    .unwrap();
+
+    let ans1 = sb.run_no_stdin(
+        &[
+            "answer",
+            "tall-c",
+            "--prompt-id",
+            &pid1,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        ans1.status.code(),
+        Some(0),
+        "tall terminal answer #1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans1.stdout),
+        String::from_utf8_lossy(&ans1.stderr)
+    );
+    let ans1_json = parse_stdout_json(&ans1);
+    assert_eq!(ans1_json["data"]["status"], "still_blocked");
+    assert_eq!(ans1_json["data"]["blocking"]["kind"], "approval");
+    assert_eq!(ans1_json["data"]["blocking"]["parent_answerable"], true);
+    let pid2 = ans1_json["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Now answer the chained tall modal using `pid2` (also preserving `read_lines = 51`!).
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{pane}")),
+        "Running clippy...\nWorking…\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{pane}")),
+        "working",
+    )
+    .unwrap();
+
+    let ans2 = sb.run_no_stdin(
+        &[
+            "answer",
+            "tall-c",
+            "--prompt-id",
+            &pid2,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead,
+    );
+    assert_eq!(
+        ans2.status.code(),
+        Some(0),
+        "tall terminal chained answer #2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans2.stdout),
+        String::from_utf8_lossy(&ans2.stderr)
+    );
+    assert_eq!(parse_stdout_json(&ans2)["data"]["status"], "unblocked");
+
+    let sent = fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap();
+    let lines: Vec<&str> = sent.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], format!("{pane} up up enter"));
+    assert_eq!(lines[1], format!("{pane} enter"));
+}
+
+#[test]
+fn r1_4_host_rejected_stderr_canary_zero_persistence_on_herdr_and_hc() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_dummy_cli("codex");
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.seed_herdr_peers();
+    sb.seed_hc_peers();
+
+    let canary = "HOST_ERR_SCREEN_CANARY_LEAK_777";
+    let mcp_log = sb.mock_state.join("mcp_reject_canary.log");
+    let mcp_log_str = mcp_log.to_string_lossy().into_owned();
+
+    // 1. `herdr` CLI path: mock `send-keys` returns structured rejection embedding `canary` in
+    //    `error.message`. Must fail cleanly (`target_gone`, exit 6) and NEVER echo or persist `canary`!
+    let lead_h = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let sp_h = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "rej-herdr",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Work.",
+            "--json",
+        ],
+        &lead_h,
+    );
+    let h_pane = parse_stdout_json(&sp_h)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.set_herdr_status(&h_pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{h_pane}")),
+        "Do you want to run `make`?\n› 1. Allow once\n  2. Deny\n",
+    )
+    .unwrap();
+    let h_pid = parse_stdout_json(&sb.run_no_stdin(&["peek", "rej-herdr", "--json"], &lead_h))
+        ["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("send_keys_mode_{h_pane}")),
+        "reject_canary",
+    )
+    .unwrap();
+    let h_ans = sb.run_no_stdin(
+        &[
+            "answer",
+            "rej-herdr",
+            "--prompt-id",
+            &h_pid,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    );
+    assert_eq!(h_ans.status.code(), Some(6));
+    let h_stdout = String::from_utf8_lossy(&h_ans.stdout);
+    let h_stderr = String::from_utf8_lossy(&h_ans.stderr);
+    assert_eq!(parse_stdout_json(&h_ans)["error"]["code"], "target_gone");
+    assert!(
+        !h_stdout.contains(canary) && !h_stderr.contains(canary),
+        "herdr Rejected error leaked raw host stderr canary! stdout={h_stdout} stderr={h_stderr}"
+    );
+
+    // 2. `hc` MCP path: mock `hc keys` returns structured rejection embedding `canary` in
+    //    `error.message`. Must fail cleanly (`target_gone`) and NEVER echo or persist `canary`!
+    let lead_hc = [
+        ("HERDR_ENV", "0"),
+        ("HC_TERMINAL_ID", "t1"),
+        ("PATMAT_MCP_LOG", mcp_log_str.as_str()),
+    ];
+    let sp_hc = sb.run_no_stdin(
+        &[
+            "spawn",
+            "codex",
+            "--full-name",
+            "rej-hc",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Work.",
+            "--json",
+        ],
+        &lead_hc,
+    );
+    let hc_pane = parse_stdout_json(&sp_hc)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.set_hc_status(&hc_pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{hc_pane}")),
+        "Do you want to run `make`?\n› 1. Allow once\n  2. Deny\n",
+    )
+    .unwrap();
+    let hc_pid = sb.mcp_call(&lead_hc, "peek", json!({"child": "rej-hc"}))["result"]
+        ["structuredContent"]["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("hc_keys_mode_{hc_pane}")),
+        "reject_canary",
+    )
+    .unwrap();
+    let hc_ans = sb.mcp_call(
+        &lead_hc,
+        "answer",
+        json!({"child": "rej-hc", "prompt_id": hc_pid, "choice": "1"}),
+    );
+    assert_eq!(hc_ans["result"]["isError"], true);
+    assert_eq!(
+        hc_ans["result"]["structuredContent"]["error"]["code"],
+        "target_gone"
+    );
+    let hc_resp_raw = serde_json::to_string(&hc_ans).unwrap();
+    assert!(
+        !hc_resp_raw.contains(canary),
+        "hc MCP Rejected error leaked raw host stderr canary: {hc_resp_raw}"
+    );
+
+    // 3. Stop daemon, take online SQLite backup (`VACUUM INTO`), verify `operations` recorded
+    //    both failed `answer` ops with fixed safe messages, and byte-scan EVERY file under
+    //    `state_dir` (SQLite, WAL, SHM, logs, backups) + `PATMAT_MCP_LOG`!
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead_h);
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        let backup_dir = sb.state_dir.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let backup_path = backup_dir.join("verify-reject-canary-backup.sqlite3");
+        let backup_str = backup_path.to_string_lossy().into_owned();
+        store
+            .connection()
+            .execute("VACUUM INTO ?1", [backup_str.as_str()])
+            .expect("SQLite backup should succeed");
+
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT state, outcome_json FROM operations WHERE method = 'answer'")
+            .unwrap();
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 2, "expected 2 failed answer rows");
+        for (st, outcome) in &rows {
+            assert_eq!(st, "failed");
+            let parsed: Value = serde_json::from_str(outcome.as_deref().unwrap()).unwrap();
+            assert_eq!(parsed["code"], "target_gone");
+            assert_eq!(parsed["message"], "answer failed (target_gone)");
+            assert!(parsed["target"].is_null());
+            assert!(
+                !outcome.as_deref().unwrap().contains(canary),
+                "operations.outcome_json must never contain host stderr canary"
+            );
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_all_files(&sb.state_dir, &mut files);
+    if mcp_log.exists() {
+        files.push(mcp_log);
+    }
+    assert!(
+        files
+            .iter()
+            .any(|p| p.file_name().and_then(|s| s.to_str()) == Some("state.sqlite3")),
+        "state.sqlite3 must be scanned"
+    );
+    for file in &files {
+        let raw = fs::read(file).unwrap();
+        assert!(
+            !bytes_contain(&raw, canary.as_bytes()),
+            "ZERO-PERSISTENCE VIOLATION: host stderr canary {canary} found in {}",
+            file.display()
+        );
+    }
 }

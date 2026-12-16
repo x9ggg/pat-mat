@@ -10,6 +10,7 @@ use std::time::Duration;
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, format_id};
+use patmat_core::projection::PEEK_MAX_LINES;
 use patmat_core::screen::ScreenPromptKind;
 use patmat_host::HostAdapter;
 use patmat_host::hc::HcAdapter;
@@ -241,6 +242,9 @@ pub struct PromptBinding {
     pub screen_fingerprint: String,
     /// Host monotonic state counter (`state_change_seq` on `herdr`, `turn` on `hc`) when issued.
     pub host_seq: Option<i64>,
+    /// Bounded `read_screen` line window that observed this prompt (reused by `answer` so tall
+    /// terminals peeked with `--lines N` never truncate the modal on pre-send/readback).
+    pub read_lines: usize,
     pub issued_at: i64,
     pub expires_at: i64,
 }
@@ -256,6 +260,7 @@ pub struct IssuePromptRequest {
     pub allowed_actions: Vec<String>,
     pub screen_fingerprint: String,
     pub host_seq: Option<i64>,
+    pub read_lines: usize,
     /// Force incrementing `prompt_generation` even when the dialog text is identical (e.g.
     /// `still_blocked` after answering a consecutive identical dialog).
     pub force_new_generation: bool,
@@ -428,6 +433,7 @@ impl PromptRegistry {
             allowed_actions: req.allowed_actions,
             screen_fingerprint: req.screen_fingerprint,
             host_seq: req.host_seq,
+            read_lines: req.read_lines.clamp(32, PEEK_MAX_LINES + 1),
             issued_at: now_ms,
             expires_at,
         };
@@ -439,6 +445,25 @@ impl PromptRegistry {
             },
         );
         binding
+    }
+
+    /// Return the bounded `read_lines` window recorded when `prompt_id` was issued, strictly gated
+    /// on matching `(parent_instance_id, child_instance_id)` so non-owners learn nothing.
+    pub fn read_lines_hint(
+        &self,
+        prompt_id: &str,
+        parent_instance_id: &str,
+        child_instance_id: &str,
+    ) -> Option<usize> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.by_id.get(prompt_id)?;
+        if entry.binding.parent_instance_id == parent_instance_id
+            && entry.binding.child_instance_id == child_instance_id
+        {
+            Some(entry.binding.read_lines)
+        } else {
+            None
+        }
     }
 
     /// Record that `child_instance_id` is no longer at a parent-answerable blocking dialog
@@ -878,6 +903,7 @@ mod tests {
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
                 screen_fingerprint: "fp_a1".into(),
                 host_seq: Some(10),
+                read_lines: 51,
                 force_new_generation: false,
             },
             now,
@@ -886,6 +912,19 @@ mod tests {
         );
         assert_eq!(p_a1.prompt_generation, 1);
         assert_eq!(p_a1.expires_at, now + 5_000);
+        assert_eq!(p_a1.read_lines, 51);
+        assert_eq!(
+            reg.read_lines_hint(&p_a1.prompt_id, "i_parent", "i_child_a"),
+            Some(51)
+        );
+        assert_eq!(
+            reg.read_lines_hint(&p_a1.prompt_id, "i_other_parent", "i_child_a"),
+            None
+        );
+        assert_eq!(
+            reg.read_lines_hint(&p_a1.prompt_id, "i_parent", "i_child_b"),
+            None
+        );
 
         let p_b1 = reg.issue(
             IssuePromptRequest {
@@ -897,6 +936,7 @@ mod tests {
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
                 screen_fingerprint: "fp_b1".into(),
                 host_seq: Some(20),
+                read_lines: 32,
                 force_new_generation: false,
             },
             now,
@@ -1019,6 +1059,7 @@ mod tests {
                 allowed_actions: vec!["1".into(), "cancel".into()],
                 screen_fingerprint: "fp_a2".into(),
                 host_seq: Some(11),
+                read_lines: 32,
                 force_new_generation: true,
             },
             now + 400,

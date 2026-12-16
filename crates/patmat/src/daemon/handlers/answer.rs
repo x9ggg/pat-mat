@@ -27,10 +27,11 @@ use patmat_core::evidence::ManagedTurnState;
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, format_id, is_id};
 use patmat_core::projection::{
-    PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, WaitingOn, derive_waiting_on,
+    PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, WaitingOn, derive_waiting_on,
     extract_peek_lines_and_blocking,
 };
 use patmat_core::screen::{InputState, ScreenPromptKind};
+use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::{DialogKeySendOutcome, HostAddress, HostAgent, VerifiedInstance};
 use patmat_proto::{
     AnswerArgs, AnswerResult, ClientKind, HumanHandoffPath, OrdinaryParams, PeekBlockingPrompt,
@@ -76,7 +77,20 @@ struct PersistedAnswerOutcome {
 }
 
 fn finish_answer_error(state: &DaemonState, op_id: &str, err: &PatmatError, now_ms: i64) {
-    let err_json = err.to_persisted_json().to_string();
+    // Zero-persistence defense-in-depth (#30): NEVER persist dynamic host stderr, target strings,
+    // next_step prose, or untrusted error messages into `operations.outcome_json`. Only persist a
+    // fixed message derived exclusively from the closed `ErrorCode` enum plus allowlisted scalar
+    // metadata (`stage`, `host`, `operation_id`, `retry_safe = false`).
+    let mut safe = PatmatError::new(err.code, format!("answer failed ({})", err.code.as_str()))
+        .with_operation_id(op_id)
+        .with_retry_safe(false);
+    if let Some(stage) = err.stage.as_deref() {
+        safe = safe.with_stage(stage);
+    }
+    if let Some(host) = err.host.as_deref() {
+        safe = safe.with_host(host);
+    }
+    let err_json = safe.normalized().to_persisted_json().to_string();
     let mut store = state.store();
     let _ = store.finish_operation(op_id, "failed", None, Some(&err_json), now_ms);
 }
@@ -703,11 +717,25 @@ pub fn handle_answer(
         finish_answer_error(state, &op_id, &err, now_utc_ms());
         return Err(RpcError::application(&err));
     }
-    let Some(verified_inc) = fresh_child
+    let verified_inc = fresh_child
         .identity_verified
         .then(|| fresh_child.incarnation.clone())
         .flatten()
-    else {
+        .or_else(|| {
+            if caller.session.host == HostKind::Herdr
+                && child_inst.kind == "codex"
+                && child_inst.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND
+                && !child_inst.incarnation_value.is_empty()
+            {
+                herdr_codex_spawn_terminal_incarnation(&fresh_child).filter(|inc| {
+                    inc.kind == child_inst.incarnation_kind
+                        && inc.value == child_inst.incarnation_value
+                })
+            } else {
+                None
+            }
+        });
+    let Some(verified_inc) = verified_inc else {
         let err = PatmatError::new(
             ErrorCode::IdentityUnverified,
             format!(
@@ -724,7 +752,12 @@ pub fn handle_answer(
         return Err(RpcError::application(&err));
     };
 
-    let snap_before = match adapter.read_screen(&child_addr, 32) {
+    let read_lines = state
+        .prompts
+        .read_lines_hint(prompt_id, &caller_inst.instance_id, &child_inst.instance_id)
+        .unwrap_or(PEEK_DEFAULT_LINES.max(32))
+        .clamp(32, PEEK_MAX_LINES + 1);
+    let snap_before = match adapter.read_screen(&child_addr, read_lines) {
         Ok(s) => s,
         Err(e) => {
             let err = if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
@@ -934,7 +967,7 @@ pub fn handle_answer(
             readback_pair = None;
             break;
         }
-        let Ok(snap_after) = adapter.read_screen(&child_addr, PEEK_DEFAULT_LINES.max(32)) else {
+        let Ok(snap_after) = adapter.read_screen(&child_addr, read_lines) else {
             readback_pair = None;
             break;
         };
@@ -1074,6 +1107,7 @@ pub fn handle_answer(
                         allowed_actions: parsed_next.allowed_actions,
                         screen_fingerprint: fp_next,
                         host_seq: extract_host_seq(&agent_after.raw),
+                        read_lines,
                         force_new_generation: true,
                     },
                     readback_now,
