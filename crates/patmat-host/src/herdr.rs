@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use patmat_core::DOING_TTL_MS;
 use patmat_core::address::validate_full_name;
+use patmat_core::answer::validate_dialog_keys;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{HerdrDeliveryObservation, SteerStatus, classify_herdr_delivery};
 use patmat_core::host::{
@@ -31,10 +32,10 @@ use crate::process::{
     run_host_command_checked,
 };
 use crate::{
-    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostInterruptOutcome, HostResult, HostSpawnReadiness,
-    InterruptEvidence, ProgressProjectionPatch, ScreenSnapshot, SpawnEvidence, SpawnSpec,
-    SteerEvidence, VerifiedInstance, WorkspaceSession,
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
+    Envelope, HostAdapter, HostAddress, HostAgent, HostInterruptOutcome, HostResult,
+    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, ScreenSnapshot, SpawnEvidence,
+    SpawnSpec, SteerEvidence, VerifiedInstance, WorkspaceSession,
 };
 
 pub struct HerdrAdapter {
@@ -1406,6 +1407,137 @@ impl HostAdapter for HerdrAdapter {
         )
         .map_err(|boxed| boxed.1.with_stage("host").with_target(&target.pane_id))?;
         Ok(())
+    }
+
+    fn send_dialog_keys(
+        &self,
+        target: &VerifiedInstance,
+        keys: &[String],
+    ) -> HostResult<DialogKeySendOutcome> {
+        validate_dialog_keys(keys)?;
+        let bin = match self.bin() {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        e.code,
+                        format!(
+                            "herdr rejected structured dialog key delivery ({})",
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() {
+            extra.push(("HERDR_SOCKET_PATH", &target.session.endpoint));
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("agent");
+        argv.push("send-keys");
+        argv.push(&target.pane_id);
+        for k in keys {
+            argv.push(k.as_str());
+        }
+        let out = match run_host_command_checked(
+            bin,
+            &argv,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        cmd_err.err.code,
+                        format!(
+                            "herdr rejected structured dialog key delivery ({})",
+                            cmd_err.err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+            Err(_) => {
+                return Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "herdr structured key delivery timed out or lost transport before receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+
+        if out.status == Some(0) {
+            let trimmed = out.stdout.trim();
+            if trimmed.is_empty() {
+                return Ok(DialogKeySendOutcome::Sent);
+            }
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.get("error").is_none() => Ok(DialogKeySendOutcome::Sent),
+                _ => Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "herdr agent send-keys exited 0 without a valid receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                )),
+            };
+        }
+
+        let (host_code, err) = classify_herdr_error_with_code(&out.stderr);
+        if let Some(ref code) = host_code {
+            let lc = code.to_ascii_lowercase();
+            if !matches!(lc.as_str(), "timeout" | "unavailable" | "host_unavailable") {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        err.code,
+                        format!(
+                            "herdr rejected structured dialog key delivery ({})",
+                            err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("herdr")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        }
+        Ok(DialogKeySendOutcome::Unknown(
+            PatmatError::new(
+                ErrorCode::OperationUnknown,
+                "herdr structured key delivery returned an uncertain error; inspect target before retrying.",
+            )
+            .with_stage("answer")
+            .with_host("herdr")
+            .with_target(&target.pane_id)
+            .with_retry_safe(false)
+            .normalized(),
+        ))
     }
 
     fn interrupt_turn(&self, target: &VerifiedInstance) -> HostResult<InterruptEvidence> {
@@ -3571,6 +3703,118 @@ printf '{{"result":{{"ok":true}}}}\n'
         assert!(lines[1].contains("--clear-token instance_id"));
         assert!(lines[1].contains("--clear-token progress"));
         assert!(lines[1].contains("--clear-token progress_rev"));
+    }
+
+    #[test]
+    fn herdr_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("herdr.log");
+        let mode_file = dir.path().join("mode");
+        let bin = dir.path().join("herdr");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+mode=$(cat '{}' 2>/dev/null || echo ok)
+case "$mode" in
+  ok) printf '{{"result":{{"ok":true}}}}\n'; exit 0 ;;
+  gone) printf '{{"error":{{"code":"pane_closed","message":"pane closed HOST_ERR_SCREEN_CANARY_LEAK_777"}}}}\n' >&2; exit 1 ;;
+  malformed) printf 'not-json\n'; exit 0 ;;
+  transport) printf 'broken pipe\n' >&2; exit 1 ;;
+esac
+"#,
+            log_file.display(),
+            mode_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = VerifiedInstance {
+            instance_id: "i_c1".into(),
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: String::new(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "w1:p9".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "sess-1".into(),
+                source: "herdr".into(),
+            },
+        };
+
+        // 1. Disallowed key fails BEFORE spawning subprocess.
+        assert!(
+            adapter
+                .send_dialog_keys(&target, &["ctrl+c".to_string()])
+                .is_err()
+        );
+        assert!(!log_file.exists());
+
+        // 2. Sent outcome.
+        std::fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            adapter
+                .send_dialog_keys(&target, &["down".into(), "enter".into()])
+                .unwrap(),
+            DialogKeySendOutcome::Sent
+        );
+
+        // 3. Explicit host rejection -> Rejected(TargetGone) with zero raw host stderr echo.
+        std::fs::write(&mode_file, "gone").unwrap();
+        match adapter.send_dialog_keys(&target, &["esc".into()]).unwrap() {
+            DialogKeySendOutcome::Rejected(err) => {
+                assert_eq!(err.code, ErrorCode::TargetGone);
+                assert!(
+                    !err.message.contains("HOST_ERR_SCREEN_CANARY_LEAK_777"),
+                    "Rejected error must never echo raw host stderr message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        // 4. Malformed receipt on exit 0 -> Unknown(retry_safe=false).
+        std::fs::write(&mode_file, "malformed").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        // 5. Unstructured transport failure -> Unknown(retry_safe=false).
+        std::fs::write(&mode_file, "transport").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("agent send-keys w1:p9 down enter"));
+        assert!(logged.contains("agent send-keys w1:p9 esc"));
     }
 
     #[test]

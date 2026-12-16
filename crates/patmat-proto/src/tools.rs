@@ -31,7 +31,7 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
 }
 
 /// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets`
-/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` = 14 tools).
+/// + Phase 2 #28 `peek` + Phase 2 #29 `steer`/`stop` + Phase 2 #30 `answer` = 15 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -412,6 +412,34 @@ pub fn ordinary_mcp_tools() -> Value {
             }
         },
         {
+            "name": "answer",
+            "description": "Answer a parent-answerable blocking dialog on a sub-agent you started using the one-time prompt_id and structured choice from peek (never exposes raw keys; login, directory trust, and hooks stay human-handled).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child", "prompt_id", "choice"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, unique label, pane id, or instance_id (parent-owned only)."
+                    },
+                    "prompt_id": {
+                        "type": "string",
+                        "pattern": "^prm_[0-9a-f]{32}$",
+                        "description": "Short-lived one-time prompt_id issued in daemon memory by peek or a previous still_blocked answer."
+                    },
+                    "choice": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32,
+                        "description": "Structured action from the prompt's allowed_actions (e.g. \"1\", \"2\", \"yes\", \"no\", \"always\", \"cancel\"). Raw key sequences are forbidden."
+                    }
+                }
+            }
+        },
+        {
             "name": "doctor",
             "description": "Run layered pat&mat diagnostics (install, version, daemon, host, identity, login, management) without calling paid models.",
             "inputSchema": {
@@ -531,10 +559,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_tools_include_me_list_presets_peek_doctor_get_result_and_exclude_dsh() {
+    fn ordinary_tools_include_me_list_presets_peek_answer_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 14);
+        assert_eq!(arr.len(), 15);
         let steer = arr.iter().find(|t| t["name"] == "steer").unwrap();
         assert_eq!(steer["inputSchema"]["additionalProperties"], false);
         assert_eq!(steer["inputSchema"]["required"], json!(["child", "body"]));
@@ -706,6 +734,35 @@ mod tests {
         assert_eq!(
             peek["inputSchema"]["properties"]["lines"]["default"],
             PEEK_DEFAULT_LINES
+        );
+
+        let answer = arr.iter().find(|t| t["name"] == "answer").unwrap();
+        assert_eq!(answer["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            answer["inputSchema"]["required"],
+            json!(["child", "prompt_id", "choice"])
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["child"]["type"],
+            "string"
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["prompt_id"]["pattern"],
+            "^prm_[0-9a-f]{32}$"
+        );
+        assert_eq!(
+            answer["inputSchema"]["properties"]["choice"]["type"],
+            "string"
+        );
+        assert!(
+            answer["inputSchema"]["properties"].get("keys").is_none(),
+            "MCP answer tool MUST NOT expose unrestricted raw keys"
+        );
+        assert!(
+            answer["inputSchema"]["properties"]
+                .get("raw_keys")
+                .is_none(),
+            "MCP answer tool MUST NOT expose raw_keys"
         );
     }
 

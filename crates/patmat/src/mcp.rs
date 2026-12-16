@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use patmat::desktop::{ConversationKey, profile_for_client};
 use patmat_core::VERSION;
+use patmat_core::answer::normalize_structured_choice;
 use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
@@ -31,15 +32,15 @@ use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
-    AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_STOP_TIMEOUT_SECONDS,
-    MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs, ReplyArgs, RequestRecord,
-    SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs, management_mcp_tools, ordinary_mcp_tools,
-    rpc_code,
+    AnswerArgs, AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
+    MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
+    ReplyArgs, RequestRecord, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
+    management_mcp_tools, ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_ask, call_card, call_dismiss, call_get_result, call_peek, call_presets,
+    call_answer, call_ask, call_card, call_dismiss, call_get_result, call_peek, call_presets,
     call_release_reservation, call_reply, call_spawn, call_steer, call_stop, call_tell,
     durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
     format_who_output, lookup_durable_ask_record,
@@ -77,6 +78,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "stop",
     "dismiss",
     "peek",
+    "answer",
     "doctor",
     "list_presets",
 ];
@@ -760,6 +762,7 @@ enum ParsedTool {
     Dismiss(DismissArgs),
     ReleaseReservation(ReleaseReservationArgs),
     Peek(PeekArgs),
+    Answer(AnswerArgs),
     Doctor {
         no_start: bool,
     },
@@ -1954,6 +1957,54 @@ fn parse_tool_arguments(
             };
             Ok(ParsedTool::Peek(PeekArgs { child, lines }))
         }
+        "answer" => {
+            const ALLOWED: &[&str] = &["child", "prompt_id", "choice"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("answer: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let prompt_id = match map.get("prompt_id").and_then(Value::as_str) {
+                Some(s) if is_id(IdKind::Prompt, s.trim()) => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidId,
+                        "answer requires a valid string \"prompt_id\" (prm_<32 hex>)",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let raw_choice = match map.get("choice").and_then(Value::as_str) {
+                Some(s) => s,
+                None => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "answer requires a non-empty string \"choice\" from peek allowed_actions",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let choice = normalize_structured_choice(raw_choice)?;
+            Ok(ParsedTool::Answer(AnswerArgs {
+                child,
+                prompt_id,
+                choice,
+            }))
+        }
         "doctor" => {
             let mut no_start = false;
             for (k, v) in map {
@@ -2495,6 +2546,20 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             }
             Err(err) => ToolOutcome::err(&err),
         },
+        ParsedTool::Answer(args) => {
+            match call_answer(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = res.render_text();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    if let Some(ref err) = res.error {
+                        ToolOutcome::err_with_data(format!("{text}\n{}", err.cli_text()), data, err)
+                    } else {
+                        ToolOutcome::ok(text, data, res.warnings)
+                    }
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
         ParsedTool::Doctor { no_start } => {
             let report = run_doctor(&DoctorOptions {
                 no_start,

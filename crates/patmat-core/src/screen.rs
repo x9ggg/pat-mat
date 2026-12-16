@@ -326,6 +326,24 @@ pub(crate) fn strip_ansi_to_plain_lines(raw_ansi: &str) -> Vec<String> {
         .collect()
 }
 
+/// Strip ANSI styling into `(leading_indent_cols, plain_trimmed)` pairs strictly in memory so
+/// dialog menu parsing can distinguish indented wrapped option continuations from unindented
+/// prompt boundaries (never persisted).
+pub(crate) fn strip_ansi_to_indented_lines(raw_ansi: &str) -> Vec<(usize, String)> {
+    parse_ansi_lines(raw_ansi)
+        .lines
+        .into_iter()
+        .map(|l| {
+            let indent = l
+                .chars
+                .iter()
+                .take_while(|sc| sc.ch.is_whitespace())
+                .count();
+            (indent, l.plain_trimmed)
+        })
+        .collect()
+}
+
 /// Classify a terminal screen snapshot into tri-state input readiness + blocking prompt category
 /// assuming ANSI styling is preserved (`herdr`).
 ///

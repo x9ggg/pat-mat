@@ -1,6 +1,7 @@
 //! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
+use patmat_core::answer::AnswerStatus;
 use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
 use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, SteerStatus, StopStatus};
@@ -49,6 +50,7 @@ pub enum Method {
     Dismiss,
     ReleaseReservation,
     Peek,
+    Answer,
     Presets,
     Doctor,
     DaemonStatus,
@@ -79,6 +81,7 @@ impl Method {
         Method::Dismiss,
         Method::ReleaseReservation,
         Method::Peek,
+        Method::Answer,
         Method::Presets,
         Method::Doctor,
         Method::DaemonStatus,
@@ -109,6 +112,7 @@ impl Method {
             Method::Dismiss => "dismiss",
             Method::ReleaseReservation => "release_reservation",
             Method::Peek => "peek",
+            Method::Answer => "answer",
             Method::Presets => "presets",
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
@@ -308,6 +312,9 @@ pub mod capability {
     /// Daemon supports read-only bounded `peek` (`Method::Peek`), monotonic compact sub-agent
     /// progress projections (`card_projections`), and unified progress display (`#28`).
     pub const PEEK_AND_PROGRESS_V1: &str = "peek.progress.v1";
+    /// Daemon supports parent-only structured sub-agent dialog answering (`Method::Answer`) with
+    /// ephemeral in-memory one-time `prompt_id` issuance in `peek` and zero persistence (`#30`).
+    pub const MANAGED_ANSWER_V1: &str = "managed.answer.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -328,6 +335,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::STOP_V1,
     capability::SPAWN_RESERVATIONS_V1,
     capability::PEEK_AND_PROGRESS_V1,
+    capability::MANAGED_ANSWER_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1496,9 +1504,24 @@ pub struct PeekArgs {
     pub lines: Option<usize>,
 }
 
-/// Structured blocking-dialog classification returned by `peek` (Phase 2 #28; reserved for #30).
-/// Deliberately omits `#30`'s in-memory `prompt_id` / `allowed_actions` while preserving a clean
-/// extension point for `#30`.
+/// Host-specific instructions for handing a blocked sub-agent prompt directly to the human user
+/// (Phase 2 #30).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanHandoffPath {
+    pub host: HostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub pane_id: String,
+    pub address: String,
+    pub summary: String,
+    pub inspect_command: String,
+}
+
+/// Structured blocking-dialog classification returned by `peek` and `still_blocked` `answer`
+/// responses (Phase 2 #28 & #30).
+///
+/// `prompt_id`, `prompt_generation`, `allowed_actions`, and `expires_at` live strictly in daemon
+/// memory and are populated ONLY when `parent_answerable == true && !requires_human`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeekBlockingPrompt {
     pub kind: ScreenPromptKind,
@@ -1509,6 +1532,16 @@ pub struct PeekBlockingPrompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_end: Option<usize>,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_handoff: Option<HumanHandoffPath>,
 }
 
 /// Ephemeral in-memory response returned by IPC `peek` (Phase 2 #28).
@@ -1615,11 +1648,152 @@ impl PeekResult {
                 if blk.requires_human { "yes" } else { "no" },
                 if blk.parent_answerable { "yes" } else { "no" }
             ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                let exp = blk
+                    .expires_at
+                    .map(|ts| format!("  |  expires_at={ts}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                ));
+            }
+            if let Some(ref hh) = blk.human_handoff {
+                out.push(format!("human_handoff: {}", hh.summary));
+            }
         }
         out.push("---".to_string());
         if self.lines.is_empty() {
             out.push("(screen empty)".to_string());
         } else {
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for parent-only structured sub-agent dialog answering (`Method::Answer`, Phase 2 #30).
+/// Deliberately accepts ONLY structured `prompt_id` + `choice` (never unrestricted raw `--keys`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerArgs {
+    /// Sub-agent target owned by the caller (`full_name`, `full_name@pane`, unique short label,
+    /// `pane_id`, or `instance_id`).
+    pub child: String,
+    /// Short-lived one-time prompt credential issued in daemon memory by `peek` or a previous
+    /// `still_blocked` `answer` response (`prm_<32 hex>`).
+    pub prompt_id: String,
+    /// Structured choice token from the prompt's `allowed_actions` (`1`..=`9`, `yes`, `no`,
+    /// `always`, `cancel`).
+    pub choice: String,
+}
+
+/// Ephemeral response returned by IPC `answer` (Phase 2 #30).
+/// Screen lines and dialog details are NEVER persisted to SQLite, WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub child_instance_id: String,
+    pub parent_instance_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    pub prompt_kind: ScreenPromptKind,
+    pub prompt_generation: u64,
+    pub status: AnswerStatus,
+    pub retry_safe: bool,
+    pub host_status: String,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenAssessment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub human_handoff: HumanHandoffPath,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl AnswerResult {
+    /// Human-readable summary for CLI and MCP `answer`.
+    pub fn render_text(&self) -> String {
+        let turn_part = match self.turn {
+            Some(t) => format!("  |  turn {t}"),
+            None => String::new(),
+        };
+        let mut out = vec![
+            format!(
+                "answer: {} ({}, {})  |  status={}  |  retry_safe={}{}",
+                self.address,
+                self.kind,
+                self.host_status,
+                self.status.as_str(),
+                self.retry_safe,
+                turn_part
+            ),
+            format!("summary: {}", self.summary),
+        ];
+        if self.status == AnswerStatus::Unblocked {
+            if let Some(ref ask_id) = self.ask_id {
+                out.push(format!(
+                    "next: resume waiting with `patmat result {ask_id} --wait <seconds>`"
+                ));
+            }
+        }
+        if let Some(ref blk) = self.blocking {
+            let range = match (blk.line_start, blk.line_end) {
+                (Some(s), Some(e)) if s == e => format!(" (line {s})"),
+                (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+                _ => String::new(),
+            };
+            out.push(format!(
+                "blocking: {} at {}{}  |  requires_human={}  parent_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                range,
+                if blk.requires_human { "yes" } else { "no" },
+                if blk.parent_answerable { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                let exp = blk
+                    .expires_at
+                    .map(|ts| format!("  |  expires_at={ts}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                ));
+            }
+        }
+        if self.status != AnswerStatus::Unblocked {
+            out.push(format!("human_handoff: {}", self.human_handoff.summary));
+        }
+        if !self.lines.is_empty() {
+            out.push("---".to_string());
             out.extend(self.lines.iter().cloned());
         }
         out.join("\n")
@@ -2297,6 +2471,18 @@ mod tests {
                 line_start: Some(1),
                 line_end: Some(2),
                 location: "bottom_modal".into(),
+                prompt_id: Some("prm_0123456789abcdef0123456789abcdef".into()),
+                prompt_generation: Some(1),
+                allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                expires_at: Some(1_700_000_125_000),
+                human_handoff: Some(HumanHandoffPath {
+                    host: HostKind::Herdr,
+                    session_name: Some("default".into()),
+                    pane_id: "w1:p9".into(),
+                    address: "worker@w1:p9".into(),
+                    summary: "Switch to herdr session 'default' pane w1:p9 (worker@w1:p9) to handle this prompt directly.".into(),
+                    inspect_command: "herdr agent read w1:p9".into(),
+                }),
             }),
             summary: "turn 2 active (5s), blocked: approval at lines 1-2, waiting on parent".into(),
             requested_lines: 30,
@@ -2316,5 +2502,85 @@ mod tests {
         assert!(text.contains("peek: worker@w1:p9 \"审查\""));
         assert!(text.contains("blocking: approval at bottom_modal (lines 1-2)"));
         assert!(text.contains("requires_human=no  parent_answerable=yes"));
+        assert!(text.contains("prompt_id: prm_0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn answer_protocol_types_reject_raw_keys_and_advertise_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::MANAGED_ANSWER_V1));
+        assert_eq!(Method::parse("answer"), Some(Method::Answer));
+
+        // AnswerArgs rejects unknown fields including `keys` (deny_unknown_fields).
+        assert!(
+            serde_json::from_str::<AnswerArgs>(
+                r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1","keys":["enter"]}"#
+            )
+            .is_err()
+        );
+        let args: AnswerArgs = serde_json::from_str(
+            r#"{"child":"worker","prompt_id":"prm_0123456789abcdef0123456789abcdef","choice":"1"}"#,
+        )
+        .unwrap();
+        assert_eq!(args.child, "worker");
+        assert_eq!(args.choice, "1");
+
+        let res = AnswerResult {
+            operation_id: "op_0123456789abcdef0123456789abcdef".into(),
+            host: HostKind::Hc,
+            session: SessionSummary {
+                host: HostKind::Hc,
+                name: Some("app".into()),
+                endpoint: Some("/tmp/hc.sock".into()),
+            },
+            child_instance_id: "i_child".into(),
+            parent_instance_id: "i_parent".into(),
+            pane_id: "t7".into(),
+            full_name: Some("worker".into()),
+            address: "worker@t7".into(),
+            kind: "codex".into(),
+            turn: Some(1),
+            turn_state: Some(ManagedTurnState::Active),
+            ask_id: Some("lead-0123456789abcdef0123456789abcdef".into()),
+            prompt_kind: ScreenPromptKind::Approval,
+            prompt_generation: 1,
+            status: AnswerStatus::StillBlocked,
+            retry_safe: false,
+            host_status: "blocked".into(),
+            waiting_on: WaitingOn::Parent,
+            progress: None,
+            screen: None,
+            blocking: Some(PeekBlockingPrompt {
+                kind: ScreenPromptKind::Approval,
+                requires_human: false,
+                parent_answerable: true,
+                line_start: Some(1),
+                line_end: Some(2),
+                location: "bottom_modal".into(),
+                prompt_id: Some("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                prompt_generation: Some(2),
+                allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
+                expires_at: Some(1_700_000_240_000),
+                human_handoff: None,
+            }),
+            human_handoff: HumanHandoffPath {
+                host: HostKind::Hc,
+                session_name: None,
+                pane_id: "t7".into(),
+                address: "worker@t7".into(),
+                summary: "Switch to terminal t7 (worker@t7) in the Herdr app to handle this prompt directly.".into(),
+                inspect_command: "hc read t7".into(),
+            },
+            summary: "still_blocked: approval at lines 1-2".into(),
+            lines: vec!["Do you want to run cmd2?".into(), "› 1. Allow once".into()],
+            warnings: Vec::new(),
+            error: None,
+        };
+        let encoded = serde_json::to_string(&res).unwrap();
+        let decoded: AnswerResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, res);
+        let text = res.render_text();
+        assert!(text.contains("status=still_blocked"));
+        assert!(text.contains("prm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(text.contains("human_handoff:"));
     }
 }

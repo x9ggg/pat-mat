@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use patmat_core::DOING_TTL_MS;
 use patmat_core::address::{is_hc_reserved_name, validate_full_name_for_host};
+use patmat_core::answer::validate_dialog_keys;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{
     HcDeliveryObservation, HcFollowupObservation, SteerStatus, classify_hc_delivery,
@@ -34,10 +35,11 @@ use crate::process::{
     process_start_time_and_ppid, run_host_command, run_host_command_checked,
 };
 use crate::{
-    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostInterruptOutcome, HostResult, HostSpawnReadiness,
-    InterruptEvidence, ProgressProjectionPatch, RosterSnapshot, ScreenSnapshot, SpawnEvidence,
-    SpawnSpec, SteerEvidence, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
+    Envelope, HostAdapter, HostAddress, HostAgent, HostInterruptOutcome, HostResult,
+    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, RosterSnapshot, ScreenSnapshot,
+    SpawnEvidence, SpawnSpec, SteerEvidence, TransientLiveAgent, VerifiedInstance,
+    WorkspaceSession,
 };
 
 pub struct HcAdapter {
@@ -1597,6 +1599,139 @@ impl HostAdapter for HcAdapter {
             detail,
             observed_working,
         })
+    }
+
+    fn send_dialog_keys(
+        &self,
+        target: &VerifiedInstance,
+        keys: &[String],
+    ) -> HostResult<DialogKeySendOutcome> {
+        validate_dialog_keys(keys)?;
+        let bin = match self.bin() {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        e.code,
+                        format!(
+                            "hc rejected structured dialog key delivery ({})",
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let mut argv: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        argv.push("keys");
+        argv.push(&target.pane_id);
+        for k in keys {
+            argv.push(k.as_str());
+        }
+        argv.push("--json");
+
+        let out = match run_host_command_checked(
+            bin,
+            &argv,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) {
+            Ok(o) => o,
+            Err(cmd_err) if !cmd_err.dispatched => {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        cmd_err.err.code,
+                        format!(
+                            "hc rejected structured dialog key delivery ({})",
+                            cmd_err.err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+            Err(_) => {
+                return Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "hc structured key delivery timed out or lost transport before receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        };
+
+        if out.status == Some(0) {
+            let trimmed = out.stdout.trim();
+            if trimmed.is_empty() {
+                return Ok(DialogKeySendOutcome::Sent);
+            }
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.get("error").is_none() => Ok(DialogKeySendOutcome::Sent),
+                _ => Ok(DialogKeySendOutcome::Unknown(
+                    PatmatError::new(
+                        ErrorCode::OperationUnknown,
+                        "hc keys exited 0 without a valid receipt; inspect target before retrying.",
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                )),
+            };
+        }
+
+        let (host_kind, err) = classify_hc_error_with_kind(&out.stderr);
+        if let Some(ref kind) = host_kind {
+            let lc = kind.to_ascii_lowercase();
+            if !matches!(lc.as_str(), "timeout" | "unavailable" | "host_unavailable") {
+                return Ok(DialogKeySendOutcome::Rejected(
+                    PatmatError::new(
+                        err.code,
+                        format!(
+                            "hc rejected structured dialog key delivery ({})",
+                            err.code.as_str()
+                        ),
+                    )
+                    .with_stage("answer")
+                    .with_host("hc")
+                    .with_target(&target.pane_id)
+                    .with_retry_safe(false)
+                    .normalized(),
+                ));
+            }
+        }
+        Ok(DialogKeySendOutcome::Unknown(
+            PatmatError::new(
+                ErrorCode::OperationUnknown,
+                "hc structured key delivery returned an uncertain error; inspect target before retrying.",
+            )
+            .with_stage("answer")
+            .with_host("hc")
+            .with_target(&target.pane_id)
+            .with_retry_safe(false)
+            .normalized(),
+        ))
     }
 
     fn send_post_start_once(
@@ -3425,6 +3560,113 @@ printf '{{}}\n'
         assert_eq!(norm_exp.raw["tokens"]["instance_id"], "i_old");
         assert!(norm_exp.raw["tokens"].get("progress").is_none());
         assert!(norm_exp.raw["tokens"].get("turn").is_none());
+    }
+
+    #[test]
+    fn hc_send_dialog_keys_enforces_allowlist_and_distinguishes_sent_rejected_unknown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("hc.log");
+        let mode_file = dir.path().join("mode");
+        let bin = dir.path().join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+mode=$(cat '{}' 2>/dev/null || echo ok)
+case "$mode" in
+  ok) printf '{{"ok":true}}\n'; exit 0 ;;
+  finished) printf '{{"error":{{"kind":"finished","message":"terminal exited HOST_ERR_SCREEN_CANARY_LEAK_777"}}}}\n' >&2; exit 11 ;;
+  malformed) printf 'not-json\n'; exit 0 ;;
+  transport) printf 'socket closed\n' >&2; exit 1 ;;
+esac
+"#,
+            log_file.display(),
+            mode_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = VerifiedInstance {
+            instance_id: "i_hc1".into(),
+            session: WorkspaceSession {
+                host: HostKind::Hc,
+                session_name: "app".into(),
+                endpoint: "default".into(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "t9".into(),
+            kind: "codex".into(),
+            incarnation: Incarnation {
+                kind: "proc".into(),
+                value: "1:1".into(),
+                source: "hc".into(),
+            },
+        };
+
+        assert!(
+            adapter
+                .send_dialog_keys(&target, &["raw;rm".to_string()])
+                .is_err()
+        );
+        assert!(!log_file.exists());
+
+        std::fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            adapter
+                .send_dialog_keys(&target, &["down".into(), "enter".into()])
+                .unwrap(),
+            DialogKeySendOutcome::Sent
+        );
+
+        std::fs::write(&mode_file, "finished").unwrap();
+        match adapter.send_dialog_keys(&target, &["esc".into()]).unwrap() {
+            DialogKeySendOutcome::Rejected(err) => {
+                assert_eq!(err.code, ErrorCode::TargetGone);
+                assert!(
+                    !err.message.contains("HOST_ERR_SCREEN_CANARY_LEAK_777"),
+                    "Rejected error must never echo raw hc stderr message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        std::fs::write(&mode_file, "malformed").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        std::fs::write(&mode_file, "transport").unwrap();
+        match adapter
+            .send_dialog_keys(&target, &["enter".into()])
+            .unwrap()
+        {
+            DialogKeySendOutcome::Unknown(err) => {
+                assert_eq!(err.code, ErrorCode::OperationUnknown);
+                assert!(!err.retry_safe);
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("keys t9 down enter --json"));
+        assert!(logged.contains("keys t9 esc --json"));
     }
 
     #[test]

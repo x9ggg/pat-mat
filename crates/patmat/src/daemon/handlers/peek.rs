@@ -13,8 +13,10 @@
 //!   and NEVER holds `store()` across any host subprocess call.
 
 use patmat_core::DOING_TTL_MS;
+use patmat_core::answer::{DialogAnalysis, analyze_blocking_dialog};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::ManagedTurnState;
+use patmat_core::identity::HostKind;
 use patmat_core::projection::{
     HERDR_PROGRESS_TOKEN_KEYS, PEEK_MAX_BYTES, PEEK_MAX_LINES, WaitingOn, derive_waiting_on,
     extract_peek_lines_and_blocking, format_compact_progress_label, format_peek_summary,
@@ -23,17 +25,72 @@ use patmat_core::projection::{
 use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_host::{HostAdapter, HostAddress, HostAgent, ProgressProjectionPatch, WorkspaceSession};
 use patmat_proto::{
-    ClientKind, OrdinaryParams, PeekArgs, PeekBlockingPrompt, PeekResult, ProgressProjectionInfo,
-    RpcError, SessionSummary, rpc_code,
+    ClientKind, HumanHandoffPath, OrdinaryParams, PeekArgs, PeekBlockingPrompt, PeekResult,
+    ProgressProjectionInfo, RpcError, SessionSummary, rpc_code,
 };
 use patmat_store::{InstanceRecord, ProjectionUpdateOutcome, Store};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::me::live_agent_matches_instance;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
-use crate::daemon::state::DaemonState;
+use crate::daemon::state::{DaemonState, IssuePromptRequest, effective_prompt_ttl_ms};
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
+
+/// Compute lowercase SHA-256 hex digest strictly in memory (used for RAM-only prompt fingerprints).
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    patmat_core::ids::hex(&digest)
+}
+
+/// Extract host monotonic state counter (`state_change_seq` on `herdr`, `turn` on `hc`) from a
+/// live host-normalized agent payload.
+pub(crate) fn extract_host_seq(raw_agent: &Value) -> Option<i64> {
+    raw_agent
+        .get("state_change_seq")
+        .or_else(|| raw_agent.get("turn"))
+        .and_then(Value::as_i64)
+}
+
+/// Build canonical host-specific human jump-in guidance for a sub-agent pane/terminal (#30).
+pub(crate) fn build_human_handoff_path(
+    session: &WorkspaceSession,
+    pane_id: &str,
+    address: &str,
+) -> HumanHandoffPath {
+    match session.host {
+        HostKind::Herdr => {
+            let sess_label = if session.session_name.is_empty() {
+                "default"
+            } else {
+                session.session_name.as_str()
+            };
+            HumanHandoffPath {
+                host: HostKind::Herdr,
+                session_name: Some(sess_label.to_string()),
+                pane_id: pane_id.to_string(),
+                address: address.to_string(),
+                summary: format!(
+                    "Switch to herdr session '{sess_label}' pane {pane_id} ({address}) to handle this prompt directly."
+                ),
+                inspect_command: format!("herdr agent read {pane_id}"),
+            }
+        }
+        HostKind::Hc => HumanHandoffPath {
+            host: HostKind::Hc,
+            session_name: None,
+            pane_id: pane_id.to_string(),
+            address: address.to_string(),
+            summary: format!(
+                "Switch to terminal {pane_id} ({address}) in the Herdr app to handle this prompt directly."
+            ),
+            inspect_command: format!("hc read {pane_id}"),
+        },
+    }
+}
 
 /// True when `raw_agent["tokens"]` carries any daemon-projected progress token.
 pub(crate) fn has_any_progress_tokens(raw_agent: &Value) -> bool {
@@ -461,7 +518,7 @@ pub(crate) fn scrub_stale_progress_with_lock(
     let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
 }
 
-fn live_child_matches_selector(
+pub(crate) fn live_child_matches_selector(
     selector: &str,
     child_inst: &InstanceRecord,
     live: &HostAgent,
@@ -491,7 +548,7 @@ fn live_child_matches_selector(
         .is_some_and(|s| s == selector)
 }
 
-fn live_agent_matches_any_selector(selector: &str, live: &HostAgent) -> bool {
+pub(crate) fn live_agent_matches_any_selector(selector: &str, live: &HostAgent) -> bool {
     if let Some((want_name, want_pane)) = selector.split_once('@') {
         if !want_name.is_empty() && !want_pane.is_empty() {
             return live.pane_id == want_pane && live.name.as_deref() == Some(want_name);
@@ -879,13 +936,28 @@ pub fn handle_peek(
 
     let caps = adapter.capabilities();
     let screen = snap.assess_for_host();
-    let extracted = extract_peek_lines_and_blocking(
+    let mut extracted = extract_peek_lines_and_blocking(
         &snap.raw_ansi,
         requested_lines,
         PEEK_MAX_BYTES,
         &screen,
         &live_child.status,
     );
+    let dialog_analysis = analyze_blocking_dialog(&snap.raw_ansi, &screen, &live_child.status);
+    let answerable_meta = match dialog_analysis {
+        DialogAnalysis::ParentAnswerable(parsed) => {
+            let fingerprint = sha256_hex_bytes(&parsed.canonical_material);
+            Some((parsed.prompt_kind, parsed.allowed_actions, fingerprint))
+        }
+        DialogAnalysis::RequiresHuman { .. } => {
+            if let Some(ref mut blk) = extracted.blocking {
+                blk.requires_human = true;
+                blk.parent_answerable = false;
+            }
+            None
+        }
+        DialogAnalysis::NotBlocked => None,
+    };
     drop(snap);
 
     // 6. Synchronize monotonic compact progress projection (strictly allowlisted metadata ONLY).
@@ -902,7 +974,7 @@ pub fn handle_peek(
         sync_now,
     );
 
-    let (turn, turn_state, terminal_outcome, ask_id, elapsed_ms, waiting_on) = match &progress {
+    let (turn, turn_state, terminal_outcome, ask_id, elapsed_ms, mut waiting_on) = match &progress {
         Some(p) => (
             (p.turn > 0).then_some(p.turn),
             p.turn_state,
@@ -931,26 +1003,13 @@ pub fn handle_peek(
             (t, ts, out, aid, el, wo)
         }
     };
-
-    let summary = format_peek_summary(
-        turn,
-        turn_state,
-        terminal_outcome,
-        elapsed_ms,
-        &live_child.status,
-        waiting_on,
-        extracted.blocking.as_ref(),
-        &screen,
-    );
-
-    let blocking = extracted.blocking.map(|b| PeekBlockingPrompt {
-        kind: b.kind,
-        requires_human: b.requires_human,
-        parent_answerable: b.parent_answerable,
-        line_start: b.line_start,
-        line_end: b.line_end,
-        location: b.location,
-    });
+    if extracted
+        .blocking
+        .as_ref()
+        .is_some_and(|b| b.requires_human)
+    {
+        waiting_on = WaitingOn::User;
+    }
 
     let full_name = live_child
         .name
@@ -968,6 +1027,78 @@ pub fn handle_peek(
         Some(n) => format!("{n}@{}", live_child.pane_id),
         None => live_child.pane_id.clone(),
     };
+    let handoff = build_human_handoff_path(&caller.session, &live_child.pane_id, &address);
+
+    // 7. RAM-only one-time `prompt_id` issuance (#30): ONLY when `parent_answerable == true` and
+    //    `!requires_human`. Human-only dialogs (login/trust/hook/security) or unblocked screens
+    //    NEVER receive a `prompt_id` and immediately invalidate any stale ones for this child.
+    let issued_prompt =
+        if let Some((prompt_kind, allowed_actions, screen_fingerprint)) = answerable_meta {
+            let ttl_ms = effective_prompt_ttl_ms(&state.paths);
+            Some(state.prompts.issue(
+                IssuePromptRequest {
+                    parent_instance_id: caller_inst.instance_id.clone(),
+                    child_instance_id: child_inst.instance_id.clone(),
+                    turn,
+                    ask_id: ask_id.clone(),
+                    prompt_kind,
+                    allowed_actions,
+                    screen_fingerprint,
+                    host_seq: extract_host_seq(&live_child.raw),
+                    read_lines,
+                    force_new_generation: false,
+                },
+                sync_now,
+                ttl_ms,
+                random_16(),
+            ))
+        } else {
+            state
+                .prompts
+                .observe_unblocked(&child_inst.instance_id, sync_now);
+            None
+        };
+
+    let summary = format_peek_summary(
+        turn,
+        turn_state,
+        terminal_outcome,
+        elapsed_ms,
+        &live_child.status,
+        waiting_on,
+        extracted.blocking.as_ref(),
+        &screen,
+    );
+
+    let blocking = extracted.blocking.map(|b| {
+        let (prompt_id, prompt_generation, allowed_actions, expires_at) =
+            if b.parent_answerable && !b.requires_human {
+                match issued_prompt {
+                    Some(binding) => (
+                        Some(binding.prompt_id),
+                        Some(binding.prompt_generation),
+                        binding.allowed_actions,
+                        Some(binding.expires_at),
+                    ),
+                    None => (None, None, Vec::new(), None),
+                }
+            } else {
+                (None, None, Vec::new(), None)
+            };
+        PeekBlockingPrompt {
+            kind: b.kind,
+            requires_human: b.requires_human,
+            parent_answerable: b.parent_answerable,
+            line_start: b.line_start,
+            line_end: b.line_end,
+            location: b.location,
+            prompt_id,
+            prompt_generation,
+            allowed_actions,
+            expires_at,
+            human_handoff: Some(handoff),
+        }
+    });
 
     let mut warnings = Vec::new();
     if !caps.supports_screen_ansi

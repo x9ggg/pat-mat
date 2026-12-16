@@ -39,6 +39,8 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           close a sub-agent you started, or manually release an unreleased orphan reservation without killing any terminal
   patmat peek <child> [--lines N] [--json]
                                           read-only bounded screen preview and blocking/progress status for a sub-agent you started (default 30 lines, never persisted)
+  patmat answer <child> --prompt-id ID --choice ACTION [--json]
+                                          answer a parent-answerable blocking dialog on a sub-agent using a one-time prompt_id from peek (never persisted; login/trust/hook stay human-handled)
   patmat presets [--scope main|sub|all] [--validate] [--json]
                                           list and validate Main Agent and sub-agent launch presets (~/.config/patmat/config.toml)
   patmat manage <who|ask|result|pair|connections|revoke>
@@ -240,6 +242,13 @@ cmd_peek() {
   local bin
   bin=$(resolve_rust_bin)
   exec "$bin" peek "$@"
+}
+
+cmd_answer() {
+  # Phase 2 #30: parent-only structured dialog answering with in-memory one-time prompt_id.
+  local bin
+  bin=$(resolve_rust_bin)
+  exec "$bin" answer "$@"
 }
 
 cmd_presets() {
@@ -1065,6 +1074,7 @@ main() {
     stop) cmd_stop "$@" ;;
     dismiss) cmd_dismiss "$@" ;;
     peek) cmd_peek "$@" ;;
+    answer) cmd_answer "$@" ;;
     presets) cmd_presets "$@" ;;
     manage) cmd_manage "$@" ;;
     mcp) cmd_mcp "$@" ;;

@@ -277,6 +277,19 @@ pub struct CloseEvidence {
     pub closed_tab_id: Option<String>,
 }
 
+/// Structured outcome of sending a daemon-synthesized dialog key sequence to a verified host
+/// target (`herdr agent send-keys` / `hc keys`, Phase 2 Issue #30).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogKeySendOutcome {
+    /// Host confirmed the structured key sequence was accepted (`status == 0` with valid receipt).
+    Sent,
+    /// Host explicitly rejected key delivery before applying it (e.g. `target_gone`, `busy`).
+    Rejected(PatmatError),
+    /// Key dispatch started but receipt was lost or timed out; caller MUST return `unknown` with
+    /// `retry_safe = false`.
+    Unknown(PatmatError),
+}
+
 /// Structured host observation returned by [`HostAdapter::interrupt_turn`] (#29).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostInterruptOutcome {
@@ -413,6 +426,21 @@ pub trait HostAdapter: Send + Sync {
         Err(PatmatError::new(
             ErrorCode::CapabilityUnverified,
             "interrupt not enabled on this adapter",
+        )
+        .with_stage("host")
+        .with_host(self.host_kind().as_str()))
+    }
+
+    /// Send a daemon-synthesized allowlisted structured key sequence (`herdr agent send-keys` /
+    /// `hc keys`) to a verified target instance for parent-only dialog answering (Phase 2 #30).
+    fn send_dialog_keys(
+        &self,
+        _target: &VerifiedInstance,
+        _keys: &[String],
+    ) -> HostResult<DialogKeySendOutcome> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "structured dialog key delivery not enabled on this adapter",
         )
         .with_stage("host")
         .with_host(self.host_kind().as_str()))
