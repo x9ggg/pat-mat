@@ -15,6 +15,7 @@ use patmat_core::host::{
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, is_shell_name, recognize_agent_name,
 };
+use patmat_core::projection::{HERDR_PROGRESS_TOKEN_KEYS, validate_projection_label};
 use patmat_core::readiness::{
     CodexUpdateSkipPlan, PaneBusyDecision, StartupObservation, evaluate_startup_readiness,
     plan_codex_update_skip, verify_herdr_pane_busy_can_retry,
@@ -30,8 +31,8 @@ use crate::process::{
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, ScreenSnapshot, SpawnEvidence,
-    SpawnSpec, VerifiedInstance, WorkspaceSession,
+    HostAddress, HostAgent, HostResult, HostSpawnReadiness, ProgressProjectionPatch,
+    ScreenSnapshot, SpawnEvidence, SpawnSpec, VerifiedInstance, WorkspaceSession,
 };
 
 pub struct HerdrAdapter {
@@ -517,6 +518,79 @@ impl HostAdapter for HerdrAdapter {
             },
             card.now_ms,
         )
+    }
+
+    fn project_progress(
+        &self,
+        target: &HostAddress,
+        patch: &ProgressProjectionPatch,
+    ) -> HostResult<()> {
+        if !patch.clear_only {
+            if let Some(lbl) = patch.label.as_deref().filter(|s| !s.is_empty()) {
+                validate_projection_label(lbl)?;
+            }
+        }
+
+        let mut meta_args: Vec<String> = vec![
+            "pane".into(),
+            "report-metadata".into(),
+            target.pane_id.clone(),
+            "--source".into(),
+            "patmat".into(),
+        ];
+
+        if patch.clear_only {
+            for &key in HERDR_PROGRESS_TOKEN_KEYS {
+                meta_args.push("--clear-token".into());
+                meta_args.push(key.into());
+            }
+        } else {
+            meta_args.push("--token".into());
+            meta_args.push(format!("instance_id={}", patch.instance_id));
+            meta_args.push("--token".into());
+            meta_args.push(format!("progress_rev={}", patch.revision));
+            meta_args.push("--token".into());
+            meta_args.push(format!("progress_at={}", patch.updated_at));
+            if patch.turn > 0 {
+                meta_args.push("--token".into());
+                meta_args.push(format!("turn={}", patch.turn));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("turn".into());
+            }
+            if let Some(lbl) = patch.label.as_deref().filter(|s| !s.is_empty()) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("progress={lbl}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("progress".into());
+            }
+            if let Some(ts) = patch.turn_state.as_deref().filter(|s| !s.is_empty()) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("turn_state={ts}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("turn_state".into());
+            }
+            if let Some(wo) = patch.waiting_on.as_deref().filter(|s| !s.is_empty()) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("waiting_on={wo}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("waiting_on".into());
+            }
+            if let Some(sa) = patch.turn_started_at.filter(|&v| v > 0) {
+                meta_args.push("--token".into());
+                meta_args.push(format!("turn_started_at={sa}"));
+            } else {
+                meta_args.push("--clear-token".into());
+                meta_args.push("turn_started_at".into());
+            }
+        }
+
+        let arg_refs: Vec<&str> = meta_args.iter().map(String::as_str).collect();
+        self.call(Some(&target.session), &arg_refs)?;
+        Ok(())
     }
 
     fn deliver(
@@ -3175,5 +3249,87 @@ printf '{{"result":{{"ok":true}}}}\n'
         assert!(!start_line.contains("-m"));
         assert!(!start_line.contains("--yolo"));
         assert!(!start_line.contains("--auto"));
+    }
+
+    #[test]
+    fn herdr_project_progress_writes_clears_and_rejects_screen_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("herdr.log");
+        let bin = dir.path().join("herdr");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"result\":{{\"ok\":true}}}}\\n'\n",
+            log_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = HostAddress {
+            session: WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: "default".into(),
+                endpoint: String::new(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "w1:p9".into(),
+        };
+
+        // 1. Rejects non-allowlisted screen text BEFORE executing subprocess.
+        let bad = ProgressProjectionPatch {
+            instance_id: "i_abc".into(),
+            turn: 1,
+            revision: 1,
+            label: Some("fatal: SECRET_SCREEN_LINE".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("child".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_001_000,
+            clear_only: false,
+        };
+        assert!(adapter.project_progress(&target, &bad).is_err());
+        assert!(!log_file.exists(), "invalid label must never invoke herdr");
+
+        // 2. Valid compact progress writes all tokens in one report-metadata call.
+        let good = ProgressProjectionPatch {
+            instance_id: "i_abc".into(),
+            turn: 2,
+            revision: 5,
+            label: Some("T2 · blocked (approval)".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("parent".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_005_000,
+            clear_only: false,
+        };
+        adapter.project_progress(&target, &good).unwrap();
+
+        // 3. Clear patch scrubs every progress token on terminal reuse.
+        adapter
+            .project_progress(&target, &ProgressProjectionPatch::clear(1_700_000_009_000))
+            .unwrap();
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("--token instance_id=i_abc"));
+        assert!(lines[0].contains("--token progress_rev=5"));
+        assert!(lines[0].contains("--token turn=2"));
+        assert!(lines[0].contains("--token progress=T2 · blocked (approval)"));
+        assert!(lines[0].contains("--token waiting_on=parent"));
+        assert!(lines[1].contains("--clear-token instance_id"));
+        assert!(lines[1].contains("--clear-token progress"));
+        assert!(lines[1].contains("--clear-token progress_rev"));
     }
 }

@@ -1133,7 +1133,7 @@ pub fn handle_ask(
     );
 
     let (turn, turn_state) = match admitted_turn {
-        Some(mt) if class.delivery != DeliveryState::Failed => {
+        Some(ref mt) if class.delivery != DeliveryState::Failed => {
             let st = if class.delivery == DeliveryState::Delivered
                 && class.execution == ExecutionState::TurnEnded
             {
@@ -1272,6 +1272,28 @@ pub fn handle_ask(
 
     // Wake any waiters observing this ask (e.g. queried by operation_id while delivery finished).
     state.waiters.notify_ask(&ask_id);
+
+    // Phase 2 #28: immediately project updated monotonic turn progress for managed sub-agent asks
+    // under the already-held per-instance target lock (zero SQLite lock across host call).
+    if admitted_turn.is_some() && target_guard.is_some() {
+        let proj_status = match class.execution {
+            ExecutionState::Blocked => "blocked",
+            ExecutionState::Started => "working",
+            ExecutionState::TurnEnded => "idle",
+            ExecutionState::Unknown => fresh_target.status.as_str(),
+        };
+        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+            state,
+            adapter,
+            &caller.session,
+            &target_inst.instance_id,
+            &fresh_target.pane_id,
+            proj_status,
+            None,
+            None,
+            now_utc_ms(),
+        );
+    }
 
     match response_result {
         Ok(res) => serde_json::to_value(res)

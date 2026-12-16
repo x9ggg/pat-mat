@@ -24,13 +24,22 @@ pub const CODEX_MCP_ENV_VARS: &[&str] = &[
     "HC_SCOPE",
 ];
 
+/// Legacy Phase 1 `[ui.sidebar.agents]` block (before `$progress` token was added in #28).
+pub const LEGACY_SIDEBAR_CONFIG_TEXT: &str = "\
+[ui.sidebar.agents]
+rows = [
+  [\"state_icon\", { token = \"$short\", bold = true }, { token = \"workspace\", bold = false }, \"machine\"],
+  [\"agent\", \"$role\"],
+  [\"$doing\"],
+]";
+
 /// Canonical `[ui.sidebar.agents]` block appended to `~/.config/herdr/config.toml`.
 pub const SIDEBAR_CONFIG_TEXT: &str = "\
 [ui.sidebar.agents]
 rows = [
   [\"state_icon\", { token = \"$short\", bold = true }, { token = \"workspace\", bold = false }, \"machine\"],
   [\"agent\", \"$role\"],
-  [\"$doing\"],
+  [\"$progress\", \"$doing\"],
 ]";
 
 /// Supported CLI metadata shared by `install`, `uninstall`, and `doctor`.
@@ -1583,13 +1592,27 @@ pub struct SidebarInspection {
     pub has_short: bool,
     pub has_role: bool,
     pub has_doing: bool,
+    pub has_progress: bool,
     pub is_default: bool,
+    pub is_legacy_default: bool,
+    pub has_legacy_sidebar_table: bool,
+    pub legacy_tokens: Vec<String>,
     pub section_sha256: Option<String>,
 }
 
 impl SidebarInspection {
+    /// True when the core Phase 1 card tokens (`$short`, `$role`, `$doing`) are all present.
     pub fn has_all_tokens(&self) -> bool {
         self.has_short && self.has_role && self.has_doing
+    }
+
+    /// True when the sidebar has all Phase 2 tokens (`$short`, `$role`, `$doing`, `$progress`)
+    /// with zero legacy sidebar table or `$patmat.*` token remnants (#28).
+    pub fn has_phase2_progress(&self) -> bool {
+        self.has_all_tokens()
+            && self.has_progress
+            && !self.has_legacy_sidebar_table
+            && self.legacy_tokens.is_empty()
     }
 
     pub fn missing_tokens(&self) -> Vec<&'static str> {
@@ -1636,22 +1659,37 @@ pub fn inspect_herdr_sidebar(src: &str) -> Result<SidebarInspection, ConfigParse
     let doc = parse_toml(src)?;
     let path = &["ui", "sidebar", "agents"];
     let has_section = doc.has_table_or_dotted(path);
+    let has_legacy_sidebar_table = doc.has_table_or_dotted(&["sidebar", "agents"])
+        || doc.get_in_table(&["ui", "sidebar"], "rows").is_some();
     let mut tokens = HashSet::new();
     if let Some(rows_val) = doc.get_in_table(path, "rows") {
         collect_sidebar_tokens(rows_val, &mut tokens);
     }
+    let mut legacy_tokens: Vec<String> = tokens
+        .iter()
+        .filter(|t| t.starts_with("$patmat."))
+        .cloned()
+        .collect();
+    legacy_tokens.sort();
     let section_raw = doc.section_raw_text(src, path);
     let section_sha256 = section_raw.map(normalized_section_sha256);
     let is_default = section_sha256
         .as_deref()
         .is_some_and(|sha| sha == normalized_section_sha256(SIDEBAR_CONFIG_TEXT));
+    let is_legacy_default = section_sha256
+        .as_deref()
+        .is_some_and(|sha| sha == normalized_section_sha256(LEGACY_SIDEBAR_CONFIG_TEXT));
 
     Ok(SidebarInspection {
         has_section,
         has_short: tokens.contains("$short"),
         has_role: tokens.contains("$role"),
         has_doing: tokens.contains("$doing"),
+        has_progress: tokens.contains("$progress"),
         is_default,
+        is_legacy_default,
+        has_legacy_sidebar_table,
+        legacy_tokens,
         section_sha256,
     })
 }
@@ -1673,18 +1711,25 @@ pub fn patch_herdr_sidebar_install(
 ) -> Result<SidebarInstallPatch, ConfigParseError> {
     let existing = src.unwrap_or("");
     let info = inspect_herdr_sidebar(existing)?;
-    if info.has_all_tokens() {
+    if info.has_all_tokens() && !info.is_legacy_default {
         return Ok(SidebarInstallPatch::Ready {
             section_sha256: info.section_sha256,
         });
     }
-    if info.has_section {
+    if info.has_section && !info.is_legacy_default {
         return Ok(SidebarInstallPatch::CustomTodo);
     }
 
-    let mut out = String::with_capacity(existing.len() + SIDEBAR_CONFIG_TEXT.len() + 3);
-    out.push_str(existing);
-    if !existing.trim().is_empty() {
+    let base = if info.is_legacy_default {
+        remove_toml_table_section(existing, &["ui", "sidebar", "agents"])?
+            .unwrap_or_else(|| existing.to_string())
+    } else {
+        existing.to_string()
+    };
+
+    let mut out = String::with_capacity(base.len() + SIDEBAR_CONFIG_TEXT.len() + 3);
+    out.push_str(&base);
+    if !base.trim().is_empty() {
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -1717,7 +1762,7 @@ pub fn patch_herdr_sidebar_uninstall(
     if !owned_by_installer {
         return Ok(TomlUninstallPatch::PreservedPreexisting);
     }
-    if !info.is_default {
+    if !info.is_default && !info.is_legacy_default {
         return Ok(TomlUninstallPatch::PreservedCustom);
     }
     if let (Some(expected), Some(actual)) = (manifest_section_sha, info.section_sha256.as_deref()) {
@@ -2322,6 +2367,50 @@ network_access = false
             patch_herdr_sidebar_uninstall(custom, Some(&section_sha256), true).unwrap(),
             TomlUninstallPatch::PreservedCustom
         );
+
+        // Phase 2 #28: legacy Phase 1 default sidebar is detected and cleanly upgraded to include
+        // `$progress` while preserving surrounding TOML; custom Phase 1 sidebars stay untouched.
+        let legacy_file = format!("[ui]\ntheme = \"dark\"\n\n{LEGACY_SIDEBAR_CONFIG_TEXT}\n");
+        let linfo = inspect_herdr_sidebar(&legacy_file).unwrap();
+        assert!(linfo.has_all_tokens());
+        assert!(!linfo.has_progress);
+        assert!(linfo.is_legacy_default);
+        assert!(!linfo.has_phase2_progress());
+
+        let upgraded = patch_herdr_sidebar_install(Some(&legacy_file)).unwrap();
+        let SidebarInstallPatch::Wrote {
+            new_content: up_content,
+            ..
+        } = upgraded
+        else {
+            panic!("expected legacy default sidebar upgrade to return Wrote");
+        };
+        assert!(up_content.contains("theme = \"dark\""));
+        let up_info = inspect_herdr_sidebar(&up_content).unwrap();
+        assert!(up_info.has_phase2_progress());
+        assert!(up_info.is_default);
+
+        // Custom sidebar with $short/$role/$doing (no $progress) is NOT overwritten on install.
+        let custom_p1 = "[ui.sidebar.agents]\nrows = [[\"state_icon\", \"$short\", \"$role\", \"$doing\", \"custom\"]]\n";
+        let cp1 = inspect_herdr_sidebar(custom_p1).unwrap();
+        assert!(cp1.has_all_tokens());
+        assert!(!cp1.has_progress);
+        assert!(!cp1.is_legacy_default);
+        assert!(matches!(
+            patch_herdr_sidebar_install(Some(custom_p1)).unwrap(),
+            SidebarInstallPatch::Ready { .. }
+        ));
+
+        // Legacy `[sidebar.agents]` table and `$patmat.*` tokens are explicitly flagged.
+        let legacy_tbl = "[sidebar.agents]\nrows = [[\"$short\"]]\n";
+        let lt_info = inspect_herdr_sidebar(legacy_tbl).unwrap();
+        assert!(!lt_info.has_section);
+        assert!(lt_info.has_legacy_sidebar_table);
+
+        let legacy_tok = "[ui.sidebar.agents]\nrows = [[\"$short\", \"$role\", \"$doing\", \"$patmat.progress\"]]\n";
+        let ltok_info = inspect_herdr_sidebar(legacy_tok).unwrap();
+        assert_eq!(ltok_info.legacy_tokens, vec!["$patmat.progress"]);
+        assert!(!ltok_info.has_phase2_progress());
     }
 
     #[test]

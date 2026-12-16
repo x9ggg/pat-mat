@@ -3,6 +3,7 @@
 
 pub mod after_start;
 pub mod cards;
+pub mod projections;
 pub mod reservations;
 pub mod turns;
 
@@ -12,6 +13,7 @@ pub use cards::{
     canonicalize_card_kind,
 };
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
+pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,

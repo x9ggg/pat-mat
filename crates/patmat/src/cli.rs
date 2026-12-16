@@ -14,16 +14,17 @@ use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatErro
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
 use patmat_core::presets::{PresetScopeFilter, render_presets_text};
+use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
 use patmat_core::roster::{
     RosterNoMatchReport, RosterScope, RosterSearchCandidateSummary, RosterSearchEntry,
     render_who_filtered_text, render_who_lines_with_session,
 };
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams,
-    PresetsParams, PresetsResult, ReleaseReservationArgs, ReleaseReservationResult, ReplyArgs,
-    ReplyResult, RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult,
-    capability,
+    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PeekArgs,
+    PeekResult, PresetsParams, PresetsResult, ProgressProjectionInfo, ReleaseReservationArgs,
+    ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
+    TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -40,6 +41,7 @@ const REPLY_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
+const PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
 const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
@@ -119,7 +121,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -137,6 +139,7 @@ pub fn run(args: &[String]) -> i32 {
         "tell" => run_tell(&args[1..]),
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
+        "peek" => run_peek(&args[1..]),
         "presets" => run_presets(&args[1..]),
         "manage" => crate::manage::run_manage(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
@@ -377,6 +380,11 @@ pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
                 duplicate_name: m.duplicate_name,
                 match_kind: m.match_kind,
                 matched_fields: m.matched_fields.clone(),
+                progress_text: m
+                    .progress
+                    .as_ref()
+                    .map(ProgressProjectionInfo::render_compact)
+                    .filter(|s| !s.is_empty()),
             })
             .collect();
         let no_match = res.no_match.as_ref().map(|nm| RosterNoMatchReport {
@@ -1555,6 +1563,150 @@ fn run_dismiss(args: &[String]) -> i32 {
                     err.exit_code
                 }
             }
+        }
+    }
+}
+
+pub(crate) fn call_peek(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: PeekArgs,
+) -> Result<PeekResult, PatmatError> {
+    validate_peek_lines(args.lines)?;
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::PEEK_AND_PROGRESS_V1, "peek")?;
+    let params = OrdinaryParams {
+        operation_id: None,
+        caller: claims,
+        args,
+    };
+    client.call_with_timeout("peek", &params, PEEK_IPC_TIMEOUT)
+}
+
+fn parse_cli_peek(args: &[String]) -> Result<Option<(PeekArgs, bool)>, PatmatError> {
+    let mut child: Option<String> = None;
+    let mut lines: Option<usize> = None;
+    let mut as_json = false;
+    let mut positional_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only {
+            match arg {
+                "--" => {
+                    positional_only = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => return Ok(None),
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--lines" => {
+                    let Some(raw) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "peek: --lines requires an integer value",
+                        )
+                        .with_stage("input")
+                        .with_next_step("Run `patmat peek --help` for usage."));
+                    };
+                    let parsed = raw.parse::<usize>().map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek: --lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES} (got '{raw}')"
+                            ),
+                        )
+                        .with_stage("input")
+                    })?;
+                    validate_peek_lines(Some(parsed))?;
+                    lines = Some(parsed);
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--lines=") => {
+                    let raw = &s["--lines=".len()..];
+                    let parsed = raw.parse::<usize>().map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek: --lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES} (got '{raw}')"
+                            ),
+                        )
+                        .with_stage("input")
+                    })?;
+                    validate_peek_lines(Some(parsed))?;
+                    lines = Some(parsed);
+                    i += 1;
+                    continue;
+                }
+                s if s.starts_with('-') => {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("peek: unknown argument {s}"),
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat peek --help` for usage."));
+                }
+                _ => {}
+            }
+        }
+        if child.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat peek <child> [--lines N] [--json]",
+            )
+            .with_stage("input")
+            .with_next_step("Run `patmat peek --help` for usage."));
+        }
+        child = Some(arg.to_string());
+        i += 1;
+    }
+    let Some(child) = child.filter(|s| !s.trim().is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat peek <child> [--lines N] [--json]",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat peek --help` for usage."));
+    };
+    Ok(Some((PeekArgs { child, lines }, as_json)))
+}
+
+fn run_peek(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (spec, as_json) = match parse_cli_peek(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("peek");
+            return 0;
+        }
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    match call_peek(ClientKind::Cli, None, spec) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", res.render_text());
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
         }
     }
 }
@@ -3146,7 +3298,7 @@ fn print_subcommand_help(cmd: &str) {
 usage: patmat <subcommand> [options]
 
 Subcommands:
-  me, who, find, card, ask, reply, result, tell, spawn, dismiss, presets,
+  me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets,
   manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
 
 Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
@@ -3402,6 +3554,29 @@ Examples:
 Common failures:
   exit 9 (not_parent)       Only the parent agent that spawned this sub-agent may dismiss it
   exit 11 (child_working)   Sub-agent is still working; wait for it or pass `--force`",
+
+        "peek" => "\
+usage: patmat peek <child> [--lines N] [--json] [--help]
+
+Read a bounded trailing screen preview and blocking/progress status for a sub-agent you started.
+Strictly read-only: never writes to `operations` and never persists screen text to SQLite, WAL,
+logs, or backups.
+
+Options:
+  --lines N   Number of trailing screen lines to return (default 30, range 1..=200; capped at 32 KiB)
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<child>`
+  -h, --help  Show this help message
+
+Examples:
+  patmat peek review-codex
+  patmat peek review-codex --lines 50 --json
+
+Common failures:
+  exit 2 (usage)            Missing `<child>` or `--lines` outside 1..=200
+  exit 5 (target_not_found) No live sub-agent owned by this parent matches `<child>`
+  exit 9 (not_authorized)   Only the spawning parent agent inside a host may peek its own sub-agent
+  exit 12 (daemon_capability_unsupported) Running daemon lacks `peek.progress.v1`; restart daemon",
 
         "presets" => "\
 usage: patmat presets [--scope main|sub|all] [--validate] [--json] [--help]
@@ -3984,6 +4159,8 @@ mod tests {
         assert!(parse_cli_presets(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_spawn(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_dismiss(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_peek(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_peek(&s(&["-h"])).unwrap().is_none());
         assert!(parse_cli_result(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_reply(&s(&["--help"])).unwrap().is_none());
 
@@ -4017,6 +4194,13 @@ mod tests {
             }
             CliDismissTarget::Child(_) => panic!("expected reservation dismiss target"),
         }
+
+        let (peek_after, peek_json) = parse_cli_peek(&s(&["--lines", "12", "--", "--help"]))
+            .unwrap()
+            .unwrap();
+        assert!(!peek_json);
+        assert_eq!(peek_after.child, "--help");
+        assert_eq!(peek_after.lines, Some(12));
 
         let (result_after, _) =
             parse_cli_result(&s(&["--", "web-0123456789abcdef0123456789abcdef"]))

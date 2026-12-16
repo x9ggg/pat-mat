@@ -13,6 +13,7 @@ pub mod host;
 pub mod identity;
 pub mod ids;
 pub mod presets;
+pub mod projection;
 pub mod readiness;
 pub mod roster;
 pub mod screen;
@@ -26,6 +27,10 @@ pub use config::{
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 pub use evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use host::HostCapabilities;
+pub use projection::{
+    MAX_PROJECTION_LABEL_BYTES, PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, PEEK_MIN_LINES,
+    WaitingOn,
+};
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
 };

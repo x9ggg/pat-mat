@@ -13,6 +13,7 @@ pub mod get_result;
 pub mod isolation;
 pub mod manage;
 pub mod me;
+pub mod peek;
 pub mod presets;
 pub mod reply;
 pub mod reservations;
@@ -82,6 +83,7 @@ pub fn dispatch(
         Method::ReleaseReservation => {
             reservations::handle_release_reservation(state, peer, req.params)
         }
+        Method::Peek => peek::handle_peek(state, client_kind, peer, req.params),
         Method::Presets => presets::handle_presets(state, client_kind, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, client_kind, peer, req.params),
         Method::ManageAuthorize => {

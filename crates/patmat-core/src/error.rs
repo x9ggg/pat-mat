@@ -805,6 +805,11 @@ pub const FORBIDDEN_PERSISTED_KEYS: &[&str] = &[
     "last_output",
     "preview",
     "preview_lines",
+    "redacted_preview",
+    "peek_lines",
+    "raw_ansi",
+    "excerpt",
+    "lines",
     "raw_lines",
     "redacted_lines",
     "redacted_text",
@@ -1236,6 +1241,10 @@ mod tests {
             r#"{"dialog_input":"allow"}"#,
             r#"{"last_output":"fatal: token=xyz"}"#,
             r#"{"draft":"中文草稿"}"#,
+            r#"{"lines":["secret screen line"]}"#,
+            r#"{"raw_ansi":"\u001b[31msecret\u001b[0m"}"#,
+            r#"{"redacted_preview":"[redacted]"}"#,
+            r#"{"peek_lines":["line1"]}"#,
         ] {
             assert!(
                 validate_persisted_outcome_json(bad).is_err(),

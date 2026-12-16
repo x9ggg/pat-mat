@@ -487,7 +487,7 @@ fn check_install_layer(
         );
     }
 
-    // herdr sidebar config (strict TOML parse + partial-token degradation detection)
+    // herdr sidebar config (strict TOML parse + partial-token degradation + Phase 2 legacy migration detection #28)
     if herdr_bin.is_some() {
         let cfg = std::env::var("HERDR_CONFIG_PATH")
             .ok()
@@ -497,7 +497,7 @@ fn check_install_layer(
         let resolved_cfg = fs::canonicalize(&cfg).unwrap_or_else(|_| cfg.clone());
         match fs::read_to_string(&cfg) {
             Ok(content) => match inspect_herdr_sidebar(&content) {
-                Ok(info) if info.has_all_tokens() => {
+                Ok(info) if info.has_phase2_progress() => {
                     let style = if info.is_default { "default" } else { "custom" };
                     checks.push(
                         DoctorCheck::new(
@@ -505,12 +505,106 @@ fn check_install_layer(
                             "herdr_sidebar",
                             CheckStatus::Pass,
                             format!(
-                                "sidebar is configured ({style}) to show $short / $role / $doing ({})",
+                                "sidebar is configured ({style}) to show $short / $role / $doing / $progress ({})",
                                 cfg.display()
                             ),
                         )
                         .with_path(cfg.to_string_lossy().into_owned())
                         .with_target(resolved_cfg.to_string_lossy().into_owned()),
+                    );
+                }
+                Ok(info) if info.has_all_tokens() => {
+                    let (code, reason, msg, next) = if info.has_legacy_sidebar_table
+                        || !info.legacy_tokens.is_empty()
+                    {
+                        let mut details = Vec::new();
+                        if info.has_legacy_sidebar_table {
+                            details.push(
+                                "legacy [sidebar.agents] / [ui.sidebar].rows table".to_string(),
+                            );
+                        }
+                        if !info.legacy_tokens.is_empty() {
+                            details.push(format!(
+                                "legacy $patmat.* tokens ({})",
+                                info.legacy_tokens.join(", ")
+                            ));
+                        }
+                        if !info.has_progress {
+                            details.push("missing $progress".to_string());
+                        }
+                        (
+                            "sidebar_legacy_remnant",
+                            "legacy_sidebar_config",
+                            format!(
+                                "herdr sidebar contains legacy remnants: {} ({})",
+                                details.join("; "),
+                                cfg.display()
+                            ),
+                            format!(
+                                "Remove legacy [sidebar.agents]/[ui.sidebar].rows and $patmat.* tokens in {}, ensure [ui.sidebar.agents] includes $short, $role, $doing, $progress, then run herdr server reload-config.",
+                                cfg.display()
+                            ),
+                        )
+                    } else {
+                        let style = if info.is_legacy_default {
+                            "legacy Phase 1 default"
+                        } else {
+                            "custom"
+                        };
+                        let next_step = if info.is_legacy_default {
+                            format!(
+                                "Run patmat install to migrate [ui.sidebar.agents] in {} to include $progress, then run herdr server reload-config.",
+                                cfg.display()
+                            )
+                        } else {
+                            format!(
+                                "Add $progress to [ui.sidebar.agents] rows in {} to show sub-agent turn progress, then run herdr server reload-config.",
+                                cfg.display()
+                            )
+                        };
+                        (
+                            "sidebar_legacy",
+                            "missing_progress_token",
+                            format!(
+                                "sidebar ({style}) shows $short / $role / $doing but lacks $progress for sub-agent progress ({})",
+                                cfg.display()
+                            ),
+                            next_step,
+                        )
+                    };
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "herdr_sidebar",
+                            CheckStatus::Warn,
+                            msg,
+                        )
+                        .with_code(code)
+                        .with_reason(reason)
+                        .with_path(cfg.to_string_lossy().into_owned())
+                        .with_target(resolved_cfg.to_string_lossy().into_owned())
+                        .with_next_step(next),
+                    );
+                }
+                Ok(info) if !info.has_section && info.has_legacy_sidebar_table => {
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "herdr_sidebar",
+                            CheckStatus::Fail,
+                            format!(
+                                "legacy herdr sidebar table ([sidebar.agents] or [ui.sidebar].rows) found without [ui.sidebar.agents] ({})",
+                                cfg.display()
+                            ),
+                        )
+                        .with_code("sidebar_legacy_section")
+                        .with_reason("legacy_sidebar_table")
+                        .with_path(cfg.to_string_lossy().into_owned())
+                        .with_target(resolved_cfg.to_string_lossy().into_owned())
+                        .with_next_step(format!(
+                            "Migrate legacy sidebar rows to [ui.sidebar.agents] with $short, $role, $doing, $progress in {} (or run patmat install), then run herdr server reload-config.",
+                            cfg.display()
+                        )),
                     );
                 }
                 Ok(info) if info.has_section => {
@@ -559,7 +653,7 @@ fn check_install_layer(
                         .with_path(cfg.to_string_lossy().into_owned())
                         .with_target(resolved_cfg.to_string_lossy().into_owned())
                         .with_next_step(format!(
-                            "Add $short (after state_icon), $role, $doing to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
+                            "Add $short (after state_icon), $role, $doing, $progress to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
                             cfg.display()
                         )),
                     );
@@ -594,7 +688,7 @@ fn check_install_layer(
                     .with_code("sidebar_unconfigured")
                     .with_path(cfg.to_string_lossy().into_owned())
                     .with_next_step(format!(
-                        "Add $short (after state_icon), $role, $doing to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
+                        "Add $short (after state_icon), $role, $doing, $progress to [ui.sidebar.agents] rows in {}, or run patmat install, then run herdr server reload-config.",
                         cfg.display()
                     )),
                 );

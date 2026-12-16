@@ -1121,7 +1121,7 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         serde_json::from_str(line.trim()).unwrap()
     };
 
-    // 1. `initialize` + `tools/list` (11 tools: Phase 1 9 tools + #21 `me` + #23 `list_presets`).
+    // 1. `initialize` + `tools/list` (12 tools: Phase 1 9 tools + #21 `me` + #23 `list_presets` + #28 `peek`).
     send_line(
         &mut mcp_in,
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
@@ -1135,7 +1135,7 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let list_resp = read_json(&mut mcp_out);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 12);
 
     // 2. Non-blocking wait: start `get_result{id: id_a, wait_seconds: 20}` (id=10), then
     //    IMMEDIATELY send `ping` (id=11) and `who` (id=12). Both MUST answer BEFORE id=10!
@@ -1834,6 +1834,7 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
             "get_result",
             "list_presets",
             "me",
+            "peek",
             "reply",
             "spawn",
             "tell",

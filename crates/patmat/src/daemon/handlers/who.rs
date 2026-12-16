@@ -14,9 +14,9 @@ use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_i
 use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
 use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
-    ClientKind, OrdinaryParams, RpcError, SessionSummary, SpawnCapacitySummary,
-    SpawnReservationSummary, WhoArgs, WhoCandidateSummary, WhoMatch, WhoNoMatchInfo, WhoResult,
-    rpc_code,
+    ClientKind, OrdinaryParams, ProgressProjectionInfo, RpcError, SessionSummary,
+    SpawnCapacitySummary, SpawnReservationSummary, WhoArgs, WhoCandidateSummary, WhoMatch,
+    WhoNoMatchInfo, WhoResult, rpc_code,
 };
 use patmat_store::{InstanceReconcileStatus, InstanceRecord, LongTermCardKey, Store};
 use serde_json::Value;
@@ -25,6 +25,10 @@ use crate::daemon::dsh;
 use crate::daemon::handlers::card::{
     RosterRestoreCandidate, apply_long_term_cards_for_roster, effective_current_name,
     has_patmat_card, has_stale_ephemeral_card_fields, load_patmat_config_or_warn,
+};
+use crate::daemon::handlers::peek::{
+    apply_projection_tokens_to_raw, has_any_progress_tokens, scrub_stale_progress_with_lock,
+    sync_subagent_progress_with_lock,
 };
 use crate::daemon::handlers::reservations::{to_capacity_summary, to_reservation_summary};
 use crate::daemon::state::DaemonState;
@@ -231,7 +235,7 @@ pub fn handle_who(
         })
     });
     let (
-        agents,
+        mut agents,
         meta_by_pane,
         caller_instance_id,
         caller_is_sub_agent,
@@ -446,24 +450,25 @@ pub fn handle_who(
                 }
             }
 
-            if has_filters {
-                let rels = store
-                    .list_active_spawn_relations_in_session(&sess_rec.session_id)
-                    .map_err(|e| RpcError::application(&e))?;
-                for (rel, _) in &rels {
-                    if let Some(pane) = inst_by_pane.values().find_map(|rec| {
-                        (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
-                    }) {
-                        parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
-                    } else if let Some(parent_rec) = store
-                        .get_instance(&rel.parent_instance_id)
-                        .map_err(|e| RpcError::application(&e))?
-                    {
-                        parent_pane_by_inst
-                            .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
+            let rels_res = store.list_active_spawn_relations_in_session(&sess_rec.session_id);
+            match rels_res {
+                Ok(rels) => {
+                    for (rel, _) in &rels {
+                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                            (rec.instance_id == rel.parent_instance_id).then(|| rec.pane_id.clone())
+                        }) {
+                            parent_pane_by_inst.insert(rel.parent_instance_id.clone(), pane);
+                        } else if let Ok(Some(parent_rec)) =
+                            store.get_instance(&rel.parent_instance_id)
+                        {
+                            parent_pane_by_inst
+                                .insert(rel.parent_instance_id.clone(), parent_rec.pane_id);
+                        }
                     }
+                    active_relations = rels;
                 }
-                active_relations = rels;
+                Err(e) if has_filters => return Err(RpcError::application(&e)),
+                Err(_) => {}
             }
         }
         drop(store);
@@ -575,6 +580,51 @@ pub fn handle_who(
         ));
     }
 
+    // 4. Phase 2 #28: AFTER releasing `session_reconcile_lock` (preserving Level 1 -> Level 3 lock
+    //    hierarchy), synchronize daemon-owned monotonic compact progress projections one-way for
+    //    live sub-agents and scrub stale progress tokens left behind on reused Main Agent panes.
+    let mut progress_by_pane: HashMap<String, ProgressProjectionInfo> = HashMap::new();
+    for agent in &mut agents {
+        let Some(meta) = meta_by_pane.get(&agent.pane_id) else {
+            continue;
+        };
+        if meta.is_sub_agent {
+            let Some(inst_id) = meta.instance_id.as_deref() else {
+                continue;
+            };
+            if let Some(proj) = sync_subagent_progress_with_lock(
+                state,
+                adapter,
+                &caller.session,
+                inst_id,
+                &agent.pane_id,
+                &agent.status,
+                None,
+                Some(&agent.raw),
+                now,
+            ) {
+                apply_projection_tokens_to_raw(&mut agent.raw, Some(&proj));
+                progress_by_pane.insert(agent.pane_id.clone(), proj);
+            } else if has_any_progress_tokens(&agent.raw) {
+                apply_projection_tokens_to_raw(&mut agent.raw, None);
+            }
+        } else if has_any_progress_tokens(&agent.raw) {
+            let lock_key = meta
+                .instance_id
+                .as_deref()
+                .unwrap_or(agent.pane_id.as_str());
+            scrub_stale_progress_with_lock(
+                state,
+                adapter,
+                &caller.session,
+                lock_key,
+                &agent.pane_id,
+                now,
+            );
+            apply_projection_tokens_to_raw(&mut agent.raw, None);
+        }
+    }
+
     let raw_agents: Vec<Value> = agents.into_iter().map(|a| a.raw).collect();
 
     let result = if !has_filters {
@@ -622,27 +672,31 @@ pub fn handle_who(
         let matches: Vec<WhoMatch> = outcome
             .entries
             .into_iter()
-            .map(|e| WhoMatch {
-                pane_id: e.pane_id,
-                full_name: e.full_name,
-                short: e.short,
-                qualified_address: e.qualified_address,
-                session_address: e.session_address,
-                agent: e.kind,
-                status: e.status,
-                cwd: e.cwd,
-                role: e.role,
-                doing: e.doing,
-                agent_role: if e.is_sub_agent {
-                    "sub_agent".to_string()
-                } else {
-                    "main".to_string()
-                },
-                parent_pane_id: e.parent_pane_id,
-                is_me: e.is_me,
-                duplicate_name: e.duplicate_name,
-                match_kind: e.match_kind,
-                matched_fields: e.matched_fields,
+            .map(|e| {
+                let progress = progress_by_pane.get(&e.pane_id).cloned();
+                WhoMatch {
+                    pane_id: e.pane_id,
+                    full_name: e.full_name,
+                    short: e.short,
+                    qualified_address: e.qualified_address,
+                    session_address: e.session_address,
+                    agent: e.kind,
+                    status: e.status,
+                    cwd: e.cwd,
+                    role: e.role,
+                    doing: e.doing,
+                    agent_role: if e.is_sub_agent {
+                        "sub_agent".to_string()
+                    } else {
+                        "main".to_string()
+                    },
+                    parent_pane_id: e.parent_pane_id,
+                    is_me: e.is_me,
+                    duplicate_name: e.duplicate_name,
+                    match_kind: e.match_kind,
+                    matched_fields: e.matched_fields,
+                    progress,
+                }
             })
             .collect();
         let no_match = outcome.no_match.map(|nm| WhoNoMatchInfo {
