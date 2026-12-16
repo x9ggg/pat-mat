@@ -114,28 +114,32 @@ impl InstallEnv {
         if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
             if let Ok(raw) = std::env::var("PATMAT_CONFIG_DIR") {
                 if !raw.is_empty() {
-                    let cand = crate::paths::normalize_tmp_path(Path::new(&raw));
-                    if !cand.is_absolute() || crate::paths::is_real_user_patmat_path(&cand) {
-                        return Err(PatmatError::new(
-                            ErrorCode::InvalidArgument,
-                            "PATMAT_TEST_MODE=1 refuses relative or production PATMAT_CONFIG_DIR",
-                        )
-                        .with_stage("install"));
-                    }
-                    patmat_config_dir = cand;
+                    patmat_config_dir = crate::paths::normalize_tmp_path(Path::new(&raw));
                 }
             }
             if let Ok(raw) = std::env::var("PATMAT_STATE_DIR") {
                 if !raw.is_empty() {
-                    let cand = crate::paths::normalize_tmp_path(Path::new(&raw));
-                    if !cand.is_absolute() || crate::paths::is_real_user_patmat_path(&cand) {
-                        return Err(PatmatError::new(
-                            ErrorCode::InvalidArgument,
-                            "PATMAT_TEST_MODE=1 refuses relative or production PATMAT_STATE_DIR",
-                        )
-                        .with_stage("install"));
-                    }
-                    patmat_state_dir = cand;
+                    patmat_state_dir = crate::paths::normalize_tmp_path(Path::new(&raw));
+                }
+            }
+            // Unconditionally guard ALL resolved patmat config/state/install_state paths under
+            // PATMAT_TEST_MODE=1 (including defaults derived from real HOME and explicit
+            // PATMAT_INSTALL_STATE_DIR) so tests can never read or mutate real user directories.
+            for (label, cand) in [
+                ("PATMAT_CONFIG_DIR", patmat_config_dir.as_path()),
+                ("PATMAT_STATE_DIR", patmat_state_dir.as_path()),
+                ("PATMAT_INSTALL_STATE_DIR", install_state_dir.as_path()),
+            ] {
+                let norm = crate::paths::normalize_tmp_path(cand);
+                if !norm.is_absolute() || crate::paths::is_real_user_patmat_path(&norm) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "PATMAT_TEST_MODE=1 refuses relative or production {label}: {}",
+                            cand.display()
+                        ),
+                    )
+                    .with_stage("install"));
                 }
             }
         }
@@ -2899,22 +2903,24 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         active_client_ids.push(client.client_id.clone());
         pairing_items.push(format!("{} ({})", client.client_id, client.display_name));
     }
-    // Also surface any `<client_id>.cred` files in `credentials/` if DB was missing or unreadable.
+    // Also surface any `<client_id>.token` (or legacy `.cred`/`.key`) files in `credentials/` if DB
+    // was missing or unreadable, ignoring hidden dotfiles and `.tmp`/`.prev` scratch files.
     if !db_snap.db_readable {
         if let Ok(rd) = fs::read_dir(&cred_dir) {
             let mut cred_names: Vec<String> = rd
                 .flatten()
                 .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                .filter(|n| !n.starts_with('.') && !n.ends_with(".prev"))
+                .filter(|n| !n.starts_with('.') && !n.ends_with(".prev") && !n.ends_with(".tmp"))
                 .collect();
             cred_names.sort();
             for name in cred_names {
                 let cid = name
-                    .strip_suffix(".cred")
+                    .strip_suffix(".token")
+                    .or_else(|| name.strip_suffix(".cred"))
                     .or_else(|| name.strip_suffix(".key"))
                     .unwrap_or(&name)
                     .to_string();
-                if seen_clients.insert(cid.clone()) {
+                if !cid.is_empty() && seen_clients.insert(cid.clone()) {
                     active_client_ids.push(cid.clone());
                     pairing_items.push(format!("{cid} (credential file present)"));
                 }

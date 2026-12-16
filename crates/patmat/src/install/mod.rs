@@ -1558,29 +1558,63 @@ fn verify_purge_preconditions(
     }
 
     let lock_path = env.patmat_state_dir.join("daemon.lock");
-    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-        if meta.file_type().is_file() {
-            if let Ok(file) = OpenOptions::new()
+    match fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                "personal:daemon_lock",
+                Some(lock_path),
+                format!(
+                    "cannot inspect daemon.lock ({e}); refusing `patmat uninstall --purge-data` fail-closed"
+                ),
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    "daemon.lock is a symlink or non-regular file; refusing `patmat uninstall --purge-data` fail-closed"
+                        .to_string(),
+                ));
+            }
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&lock_path)
-            {
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc != 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                        return Err((
-                            "personal:daemon_running",
-                            Some(lock_path),
-                            "patmat daemon is currently running; stop it with `patmat daemon stop` before running `patmat uninstall --purge-data`".to_string(),
-                        ));
-                    }
-                } else {
-                    unsafe {
-                        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-                    }
+                .map_err(|e| {
+                    (
+                        "personal:daemon_lock",
+                        Some(lock_path.clone()),
+                        format!(
+                            "cannot open daemon.lock to verify daemon is stopped ({e}); fix permissions or stop the daemon before running `patmat uninstall --purge-data`"
+                        ),
+                    )
+                })?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err((
+                        "personal:daemon_running",
+                        Some(lock_path),
+                        "patmat daemon is currently running; stop it with `patmat daemon stop` before running `patmat uninstall --purge-data`"
+                            .to_string(),
+                    ));
                 }
+                return Err((
+                    "personal:daemon_lock",
+                    Some(lock_path),
+                    format!(
+                        "cannot lock daemon.lock to verify daemon is stopped ({err}); refusing `patmat uninstall --purge-data` fail-closed"
+                    ),
+                ));
+            }
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
             }
         }
     }
@@ -1643,9 +1677,14 @@ fn build_failure(
         pending_steps,
     };
 
+    // Only persist `recovery-manifest.json` when disk side effects actually occurred (a backup
+    // directory exists or at least one step was applied). Pre-flight rejections before any write
+    // MUST remain strictly zero-write and never create `install_state_dir` or recovery files.
     if let Some(dir) = backups.run_dir() {
         let _ = recovery.save_to_dir(dir);
-    } else if ensure_private_install_dir(&env.install_state_dir).is_ok() {
+    } else if !applied_steps.is_empty()
+        && ensure_private_install_dir(&env.install_state_dir).is_ok()
+    {
         let _ = recovery.save_to_dir(&env.install_state_dir);
     }
 

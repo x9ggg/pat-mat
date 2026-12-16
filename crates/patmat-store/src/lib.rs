@@ -4367,42 +4367,25 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
         s.push("-wal");
         PathBuf::from(s)
     };
-    let shm_path = {
-        let mut s = db_path.as_os_str().to_os_string();
-        s.push("-shm");
-        PathBuf::from(s)
-    };
     let wal_has_data = fs::symlink_metadata(&wal_path)
         .map(|m| m.file_type().is_file() && m.len() > 0)
         .unwrap_or(false);
-    let shm_exists = fs::symlink_metadata(&shm_path).is_ok();
 
-    let conn_res = if !wal_has_data {
-        let uri = sqlite_immutable_ro_uri(&db_path);
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    } else if shm_exists {
-        Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    } else {
+    // Strictly zero-write inspection: ALWAYS open via `?mode=ro&immutable=1` so SQLite never
+    // creates or mmaps/mutates `-shm` or `-wal` (even when uncheckpointed WAL+SHM already exist).
+    if wal_has_data {
         snap.warning = Some(
             "uncheckpointed state.sqlite3-wal detected; counts reflect main database pages only (zero-write inspection)"
                 .to_string(),
         );
-        let uri = sqlite_immutable_ro_uri(&db_path);
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    };
+    }
+    let uri = sqlite_immutable_ro_uri(&db_path);
+    let conn_res = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    );
 
     let conn = match conn_res {
         Ok(c) => c,
@@ -9946,5 +9929,117 @@ mod tests {
         assert!(!corrupt_snap.db_readable);
         assert!(corrupt_snap.warning.is_some());
         assert_eq!(fs::read(&corrupt_db).unwrap(), b"not-a-sqlite-file");
+    }
+
+    #[test]
+    fn inspect_personal_data_readonly_leaves_uncheckpointed_wal_and_shm_bytes_and_mtime_untouched()
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDir::new().unwrap();
+        let t0: i64 = 1_700_000_000_000;
+        let store = Store::open(dir.path(), t0).unwrap();
+        // Checkpoint one long-term card into main DB pages first.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p1', '/p1', 'codex', 'alpha', 'dev', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        // Write another row so -wal is non-empty and -shm exists while open.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p2', '/p2', 'claude', 'beta', 'review', ?1, ?1)",
+                params![t0 + 1],
+            )
+            .unwrap();
+
+        let db_path = dir.path().join("state.sqlite3");
+        let wal_path = dir.path().join("state.sqlite3-wal");
+        let shm_path = dir.path().join("state.sqlite3-shm");
+        assert!(db_path.is_file());
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+        assert!(shm_path.is_file());
+
+        // Helper capturing (bytes, mtime_sec, mtime_nsec).
+        let stat_file = |p: &Path| {
+            let meta = fs::symlink_metadata(p).unwrap();
+            (fs::read(p).unwrap(), meta.mtime(), meta.mtime_nsec())
+        };
+
+        // 1. Live uncheckpointed WAL+SHM while daemon/store handle is open.
+        let before_live = (
+            stat_file(&db_path),
+            stat_file(&wal_path),
+            stat_file(&shm_path),
+        );
+        let snap_live = inspect_personal_data_readonly(dir.path());
+        let after_live = (
+            stat_file(&db_path),
+            stat_file(&wal_path),
+            stat_file(&shm_path),
+        );
+        assert!(snap_live.db_exists);
+        assert!(snap_live.db_readable);
+        assert_eq!(snap_live.long_term_cards.len(), 1);
+        assert!(
+            snap_live
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("uncheckpointed state.sqlite3-wal")),
+            "expected honest uncheckpointed WAL warning, got: {:?}",
+            snap_live.warning
+        );
+        assert_eq!(before_live.0, after_live.0, "state.sqlite3 must not change");
+        assert_eq!(
+            before_live.1, after_live.1,
+            "state.sqlite3-wal must not change"
+        );
+        assert_eq!(
+            before_live.2, after_live.2,
+            "state.sqlite3-shm must not change (bytes or mtime)"
+        );
+
+        // 2. Crash-leftover uncheckpointed WAL+SHM with read-only `-shm` (0444).
+        let crash_dir = TempDir::new().unwrap();
+        let crash_db = crash_dir.path().join("state.sqlite3");
+        let crash_wal = crash_dir.path().join("state.sqlite3-wal");
+        let crash_shm = crash_dir.path().join("state.sqlite3-shm");
+        fs::copy(&db_path, &crash_db).unwrap();
+        fs::copy(&wal_path, &crash_wal).unwrap();
+        fs::copy(&shm_path, &crash_shm).unwrap();
+        fs::set_permissions(&crash_shm, fs::Permissions::from_mode(0o444)).unwrap();
+        drop(store);
+
+        let before_crash = (
+            stat_file(&crash_db),
+            stat_file(&crash_wal),
+            stat_file(&crash_shm),
+        );
+        let snap_crash = inspect_personal_data_readonly(crash_dir.path());
+        let after_crash = (
+            stat_file(&crash_db),
+            stat_file(&crash_wal),
+            stat_file(&crash_shm),
+        );
+        assert!(snap_crash.db_exists);
+        assert!(snap_crash.db_readable);
+        assert!(
+            snap_crash
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("uncheckpointed state.sqlite3-wal"))
+        );
+        assert_eq!(before_crash.0, after_crash.0);
+        assert_eq!(before_crash.1, after_crash.1);
+        assert_eq!(before_crash.2, after_crash.2);
     }
 }

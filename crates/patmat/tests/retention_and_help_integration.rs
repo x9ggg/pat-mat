@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -1085,16 +1085,18 @@ fn uninstall_preserves_personal_data_emits_left_in_place_upgrade_preserves_and_p
     );
 
     // 8. Live-daemon fail-closed guard: exclusive flock on daemon.lock blocks `--purge-data`
-    //    BEFORE deleting any installer or personal files.
+    //    BEFORE deleting any installer or personal files AND writes ZERO files (no recovery-manifest.json).
+    let lock_path = sb.state_dir.join("daemon.lock");
     let lock_file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(sb.state_dir.join("daemon.lock"))
+        .open(&lock_path)
         .unwrap();
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     assert_eq!(rc, 0, "failed to acquire test flock on daemon.lock");
 
+    let before_blocked_purge = snapshot_tree(&sb.home_dir);
     let blocked_purge = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
     assert!(!blocked_purge.status.success());
     let blocked_json: Value = serde_json::from_slice(&blocked_purge.stdout).unwrap();
@@ -1107,14 +1109,63 @@ fn uninstall_preserves_personal_data_emits_left_in_place_upgrade_preserves_and_p
         "expected daemon-stop guidance, got: {blocked_json}"
     );
     assert!(
-        sb.home_dir.join(".local/bin/patmat").exists(),
-        "live-daemon block must abort BEFORE removing installer artifacts"
+        !sb.state_dir.join("recovery-manifest.json").exists(),
+        "pre-flight rejection must NEVER write recovery-manifest.json"
     );
-    assert!(sb.config_dir.join("config.toml").is_file());
-    assert!(sb.state_dir.join("state.sqlite3").is_file());
+    assert_eq!(
+        before_blocked_purge,
+        snapshot_tree(&sb.home_dir),
+        "live-daemon pre-flight rejection MUST leave filesystem 100% untouched"
+    );
 
-    // Release flock and run real `uninstall --purge-data`.
+    // Release flock; verify chmod 000 daemon.lock and symlink daemon.lock BOTH fail closed with
+    // zero deletions and zero recovery-manifest.json written.
     drop(lock_file);
+
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let before_chmod000 = snapshot_tree(&sb.home_dir);
+    let chmod000_purge = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+    let after_chmod000 = snapshot_tree(&sb.home_dir);
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        !chmod000_purge.status.success(),
+        "unreadable chmod 000 daemon.lock MUST fail closed"
+    );
+    let chmod000_json: Value = serde_json::from_slice(&chmod000_purge.stdout).unwrap();
+    assert_eq!(chmod000_json["error"]["code"], "install_failed");
+    assert_eq!(
+        chmod000_json["data"]["recovery_manifest"]["failed_step"],
+        "personal:daemon_lock"
+    );
+    assert_eq!(
+        before_chmod000, after_chmod000,
+        "chmod 000 daemon.lock rejection MUST leave filesystem 100% untouched"
+    );
+
+    fs::remove_file(&lock_path).unwrap();
+    let fake_lock_target = sb._root.path().join("fake-lock-target");
+    fs::write(&fake_lock_target, b"lock").unwrap();
+    symlink(&fake_lock_target, &lock_path).unwrap();
+    let before_symlock = snapshot_tree(&sb.home_dir);
+    let symlock_purge = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+    assert!(
+        !symlock_purge.status.success(),
+        "symlink daemon.lock MUST fail closed"
+    );
+    let symlock_json: Value = serde_json::from_slice(&symlock_purge.stdout).unwrap();
+    assert_eq!(symlock_json["error"]["code"], "install_failed");
+    assert_eq!(
+        symlock_json["data"]["recovery_manifest"]["failed_step"],
+        "personal:daemon_lock"
+    );
+    assert_eq!(
+        before_symlock,
+        snapshot_tree(&sb.home_dir),
+        "symlink daemon.lock rejection MUST leave filesystem 100% untouched"
+    );
+    fs::remove_file(&lock_path).unwrap();
+
+    // Now run real `uninstall --purge-data`.
     let purged = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
     assert!(
         purged.status.success(),
@@ -1156,8 +1207,9 @@ fn uninstall_preserves_personal_data_emits_left_in_place_upgrade_preserves_and_p
         "external dotfiles target MUST NEVER be deleted when following symlinks"
     );
 
-    // 10. Real-HOME isolation under PATMAT_TEST_MODE=1: pointing PATMAT_CONFIG_DIR at the real
-    //     user's ~/.config/patmat must fail closed without touching anything.
+    // 10. Real-HOME isolation under PATMAT_TEST_MODE=1: pointing PATMAT_CONFIG_DIR,
+    //     PATMAT_INSTALL_STATE_DIR, OR default real HOME at the real user's ~/.config/patmat or
+    //     ~/.local/state/patmat MUST fail closed with zero disk mutations.
     let real_home = std::env::var("HOME").unwrap_or_default();
     if !real_home.is_empty() {
         let real_cfg = PathBuf::from(&real_home).join(".config/patmat");
@@ -1177,6 +1229,159 @@ fn uninstall_preserves_personal_data_emits_left_in_place_upgrade_preserves_and_p
                 .unwrap_or_default()
                 .contains("PATMAT_TEST_MODE=1"),
             "expected PATMAT_TEST_MODE=1 refusal reason, got: {guard_json}"
+        );
+
+        let real_state = PathBuf::from(&real_home).join(".local/state/patmat");
+        let guard_inst_state = sb.run(
+            &["uninstall", "--purge-data", "--json"],
+            &[("PATMAT_INSTALL_STATE_DIR", real_state.to_str().unwrap())],
+        );
+        assert!(
+            !guard_inst_state.status.success(),
+            "PATMAT_TEST_MODE=1 MUST refuse real user PATMAT_INSTALL_STATE_DIR"
+        );
+        let guard_inst_json: Value = serde_json::from_slice(&guard_inst_state.stdout).unwrap();
+        assert_eq!(guard_inst_json["error"]["code"], "invalid_argument");
+
+        // Unset explicit PATMAT_*_DIR overrides with HOME=<real_home>: default HOME-derived paths
+        // MUST ALSO fail closed immediately before any reads/writes.
+        let guard_real_home = Command::new(sb.patmat_bin())
+            .args(["uninstall", "--purge-data", "--json"])
+            .env_clear()
+            .env("HOME", &real_home)
+            .env("PATH", sb.path_env())
+            .env("PATMAT_TEST_MODE", "1")
+            .env("PATMAT_SHIM_PATH", &sb.shim_path)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            !guard_real_home.status.success(),
+            "PATMAT_TEST_MODE=1 with default real HOME MUST fail closed"
+        );
+        let guard_rh_json: Value = serde_json::from_slice(&guard_real_home.stdout).unwrap();
+        assert_eq!(guard_rh_json["error"]["code"], "invalid_argument");
+    }
+}
+
+#[test]
+fn uninstall_dry_run_preserves_uncheckpointed_wal_shm_and_strips_token_suffix_in_cred_fallback() {
+    // Part A: Uncheckpointed WAL + SHM MUST have zero byte and zero mtime changes under
+    // `patmat uninstall --dry-run --json`.
+    let sb = RetentionSandbox::new();
+    sb.install_mock_tools();
+    let now = now_epoch_ms();
+    let store = Store::open(&sb.state_dir, now).unwrap();
+    store
+        .connection()
+        .execute(
+            &format!(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p1', '/p1', 'codex', 'keeper', 'dev', {now}, {now})"
+            ),
+            [],
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            &format!(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p2', '/p2', 'claude', 'unflushed', 'dev', {now}, {now})"
+            ),
+            [],
+        )
+        .unwrap();
+
+    let db_path = sb.state_dir.join("state.sqlite3");
+    let wal_path = sb.state_dir.join("state.sqlite3-wal");
+    let shm_path = sb.state_dir.join("state.sqlite3-shm");
+    assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+    assert!(shm_path.is_file());
+
+    let stat_file = |p: &Path| {
+        let meta = fs::symlink_metadata(p).unwrap();
+        (
+            sha256_bytes(&fs::read(p).unwrap()),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        )
+    };
+    let before = (
+        stat_file(&db_path),
+        stat_file(&wal_path),
+        stat_file(&shm_path),
+    );
+    let dry = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+    assert!(dry.status.success());
+    let after = (
+        stat_file(&db_path),
+        stat_file(&wal_path),
+        stat_file(&shm_path),
+    );
+    assert_eq!(before.0, after.0, "state.sqlite3 must not mutate");
+    assert_eq!(before.1, after.1, "state.sqlite3-wal must not mutate");
+    assert_eq!(
+        before.2, after.2,
+        "state.sqlite3-shm bytes and mtime MUST NOT mutate under uninstall --dry-run"
+    );
+    drop(store);
+
+    // Part B: Missing DB and corrupt DB credential fallback MUST strip `.token` (and `.cred`/`.key`),
+    // ignore `.tmp`/`.prev`/dotfiles, and emit valid `patmat manage revoke claude-desktop`.
+    for corrupt_db in [false, true] {
+        let sb_cred = RetentionSandbox::new();
+        sb_cred.install_mock_tools();
+        if corrupt_db {
+            fs::write(sb_cred.state_dir.join("state.sqlite3"), b"corrupt-db").unwrap();
+        }
+        let creds_dir = sb_cred.state_dir.join("credentials");
+        fs::create_dir_all(&creds_dir).unwrap();
+        fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for fname in [
+            "claude-desktop.token",
+            "codex-desktop.cred",
+            "claude-desktop.token.tmp",
+            "claude-desktop.token.prev",
+            ".hidden.token",
+        ] {
+            let p = creds_dir.join(fname);
+            fs::write(&p, b"secret-placeholder\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let out = sb_cred.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let pairing = doc["data"]["left_in_place"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["category"] == "active_management_pairings")
+            .expect("missing active_management_pairings entry");
+        let items: Vec<&str> = pairing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                "claude-desktop (credential file present)",
+                "codex-desktop (credential file present)",
+            ],
+            "corrupt_db={corrupt_db}: unexpected credential fallback items: {items:?}"
+        );
+        let next_step = pairing["next_step"].as_str().unwrap_or_default();
+        assert!(
+            next_step.contains("patmat manage revoke claude-desktop")
+                && !next_step.contains("claude-desktop.token"),
+            "corrupt_db={corrupt_db}: invalid revoke hint: {next_step}"
         );
     }
 }
