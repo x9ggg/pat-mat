@@ -307,34 +307,60 @@ impl RuntimePaths {
         Ok(())
     }
 
-    /// Verify an existing socket path is not a symlink and belongs to our effective UID.
+    /// Verify an existing socket path is not a symlink and belongs to our effective UID, ensuring
+    /// `runtime_dir` exists with mode `0700` first.
     pub fn verify_socket_path_safe(&self) -> Result<(), PatmatError> {
         ensure_private_dir(&self.runtime_dir, self.uid)?;
-        if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
-            if meta.file_type().is_symlink() {
-                return Err(PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!(
-                        "refusing symlinked socket path {}",
-                        self.socket_path.display()
-                    ),
-                )
-                .with_stage("daemon"));
-            }
-            if meta.uid() != self.uid {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "socket {} is owned by uid {}, expected {}",
-                        self.socket_path.display(),
-                        meta.uid(),
-                        self.uid
-                    ),
-                )
-                .with_stage("daemon"));
-            }
-        }
+        let _ = self.verify_existing_socket_entry_safe()?;
         Ok(())
+    }
+
+    /// Verify an existing runtime directory and socket path strictly read-only without creating
+    /// directories, changing permissions, or opening lock files.
+    ///
+    /// Returns `Ok(false)` when either `runtime_dir` or `socket_path` does not exist; returns
+    /// `Ok(true)` when both exist and pass symlink, type, ownership, and permission checks.
+    pub fn verify_existing_socket_path_safe(&self) -> Result<bool, PatmatError> {
+        if !verify_existing_private_dir(&self.runtime_dir, self.uid)? {
+            return Ok(false);
+        }
+        self.verify_existing_socket_entry_safe()
+    }
+
+    fn verify_existing_socket_entry_safe(&self) -> Result<bool, PatmatError> {
+        match fs::symlink_metadata(&self.socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PatmatError::new(
+                        ErrorCode::DaemonUnavailable,
+                        format!(
+                            "refusing symlinked socket path {}",
+                            self.socket_path.display()
+                        ),
+                    )
+                    .with_stage("daemon"));
+                }
+                if meta.uid() != self.uid {
+                    return Err(PatmatError::new(
+                        ErrorCode::AuthDenied,
+                        format!(
+                            "socket {} is owned by uid {}, expected {}",
+                            self.socket_path.display(),
+                            meta.uid(),
+                            self.uid
+                        ),
+                    )
+                    .with_stage("daemon"));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(PatmatError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("cannot inspect socket {}: {e}", self.socket_path.display()),
+            )
+            .with_stage("daemon")),
+        }
     }
 }
 
@@ -408,8 +434,14 @@ pub fn open_private_lock_file(path: &Path, uid: u32) -> Result<File, PatmatError
     Ok(file)
 }
 
-/// Ensure a directory exists, is not a symlink, is owned by `uid`, and has mode `0700`.
-pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
+/// Verify an existing directory strictly read-only without creating directories, changing
+/// permissions, or opening lock files.
+///
+/// - Returns `Ok(false)` when `path` does not exist.
+/// - Returns `Ok(true)` when `path` exists, is not a symlink, is a directory, belongs to `uid`,
+///   and has no group/world permission bits set (`0700`).
+/// - Rejects symlinks, non-directories, wrong UID, unsafe permissions, and other metadata errors.
+pub fn verify_existing_private_dir(path: &Path, uid: u32) -> Result<bool, PatmatError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -452,40 +484,46 @@ pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
                 .with_stage("daemon")
                 .with_next_step(format!("Run chmod 0700 \"{}\".", path.display())));
             }
-            Ok(())
+            Ok(true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                if !parent.exists() {
-                    let mut pb = DirBuilder::new();
-                    pb.recursive(true).mode(0o700);
-                    pb.create(parent).map_err(|err| {
-                        PatmatError::new(
-                            ErrorCode::DaemonUnavailable,
-                            format!("failed to create parent {}: {err}", parent.display()),
-                        )
-                        .with_stage("daemon")
-                    })?;
-                }
-            }
-            let mut db = DirBuilder::new();
-            db.mode(0o700);
-            match db.create(path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Concurrent directory creation race -> re-verify ownership & mode.
-                    ensure_private_dir(path, uid)
-                }
-                Err(err) => Err(PatmatError::new(
-                    ErrorCode::DaemonUnavailable,
-                    format!("failed to create {}: {err}", path.display()),
-                )
-                .with_stage("daemon")),
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(PatmatError::new(
             ErrorCode::DaemonUnavailable,
             format!("cannot inspect {}: {e}", path.display()),
+        )
+        .with_stage("daemon")),
+    }
+}
+
+/// Ensure a directory exists, is not a symlink, is owned by `uid`, and has mode `0700`.
+pub fn ensure_private_dir(path: &Path, uid: u32) -> Result<(), PatmatError> {
+    if verify_existing_private_dir(path, uid)? {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            let mut pb = DirBuilder::new();
+            pb.recursive(true).mode(0o700);
+            pb.create(parent).map_err(|err| {
+                PatmatError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!("failed to create parent {}: {err}", parent.display()),
+                )
+                .with_stage("daemon")
+            })?;
+        }
+    }
+    let mut db = DirBuilder::new();
+    db.mode(0o700);
+    match db.create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Concurrent directory creation race -> re-verify ownership & mode.
+            ensure_private_dir(path, uid)
+        }
+        Err(err) => Err(PatmatError::new(
+            ErrorCode::DaemonUnavailable,
+            format!("failed to create {}: {err}", path.display()),
         )
         .with_stage("daemon")),
     }
@@ -663,6 +701,137 @@ mod tests {
         assert_eq!(
             validate_sun_path(&long_path).unwrap_err().code,
             ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn verify_existing_private_dir_is_readonly_and_strict() {
+        let dir = TempDir::new().unwrap();
+        let uid = effective_uid();
+
+        // Missing directory (including nested missing parent) -> Ok(false) with ZERO creation.
+        let missing_parent = dir.path().join("missing-parent");
+        let missing = missing_parent.join("runtime");
+        assert!(!verify_existing_private_dir(&missing, uid).unwrap());
+        assert!(!missing.exists(), "must not create missing target dir");
+        assert!(
+            !missing_parent.exists(),
+            "must not create missing parent dir"
+        );
+
+        // Valid 0700 directory -> Ok(true).
+        let valid = dir.path().join("valid");
+        fs::create_dir(&valid).unwrap();
+        fs::set_permissions(&valid, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_existing_private_dir(&valid, uid).unwrap());
+
+        // Symlink to valid directory -> DaemonUnavailable.
+        let link = dir.path().join("dir-link");
+        symlink(&valid, &link).unwrap();
+        assert_eq!(
+            verify_existing_private_dir(&link, uid).unwrap_err().code,
+            ErrorCode::DaemonUnavailable
+        );
+
+        // Dangling symlink -> DaemonUnavailable (not treated as missing).
+        let dangling = dir.path().join("dangling-link");
+        symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        assert_eq!(
+            verify_existing_private_dir(&dangling, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::DaemonUnavailable
+        );
+
+        // Regular file -> DaemonUnavailable.
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(
+            verify_existing_private_dir(&file, uid).unwrap_err().code,
+            ErrorCode::DaemonUnavailable
+        );
+
+        // Non-directory parent (ENOTDIR) -> DaemonUnavailable (not treated as missing).
+        let under_file = file.join("child");
+        assert_eq!(
+            verify_existing_private_dir(&under_file, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::DaemonUnavailable
+        );
+
+        // Unsafe permissions -> AuthDenied and permissions remain unchanged (no chmod).
+        let open_dir = dir.path().join("open");
+        fs::create_dir(&open_dir).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            verify_existing_private_dir(&open_dir, uid)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthDenied
+        );
+        let mode_after = fs::symlink_metadata(&open_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode_after, 0o755,
+            "read-only verification must never chmod existing directory"
+        );
+    }
+
+    #[test]
+    fn verify_existing_socket_path_safe_is_readonly_and_rejects_unsafe_paths() {
+        let dir = TempDir::new().unwrap();
+        let uid = effective_uid();
+        let mk_paths = |runtime_dir: PathBuf| -> RuntimePaths {
+            let state_dir = dir.path().join("state");
+            RuntimePaths {
+                daemon_lock: state_dir.join("daemon.lock"),
+                spawn_lock: state_dir.join("spawn.lock"),
+                log_dir: state_dir.join("logs"),
+                backups_dir: state_dir.join("backups"),
+                credentials_dir: state_dir.join("credentials"),
+                config_dir: state_dir.join("config"),
+                socket_path: runtime_dir.join("d.sock"),
+                state_dir,
+                runtime_dir,
+                test_mode: true,
+                uid,
+            }
+        };
+
+        // Missing runtime dir -> Ok(false), zero creation.
+        let absent_rt = dir.path().join("absent-rt");
+        let p_absent = mk_paths(absent_rt.clone());
+        assert!(!p_absent.verify_existing_socket_path_safe().unwrap());
+        assert!(!absent_rt.exists());
+        assert!(!p_absent.state_dir.exists());
+
+        // Existing valid 0700 runtime dir, missing socket -> Ok(false).
+        let valid_rt = dir.path().join("valid-rt");
+        fs::create_dir(&valid_rt).unwrap();
+        fs::set_permissions(&valid_rt, fs::Permissions::from_mode(0o700)).unwrap();
+        let p_valid = mk_paths(valid_rt.clone());
+        assert!(!p_valid.verify_existing_socket_path_safe().unwrap());
+        assert!(!p_valid.socket_path.exists());
+
+        // Symlinked socket (including dangling symlink) -> DaemonUnavailable.
+        symlink(dir.path().join("elsewhere.sock"), &p_valid.socket_path).unwrap();
+        assert_eq!(
+            p_valid.verify_existing_socket_path_safe().unwrap_err().code,
+            ErrorCode::DaemonUnavailable
+        );
+
+        // Unsafe runtime dir perms -> AuthDenied.
+        let bad_rt = dir.path().join("bad-rt");
+        fs::create_dir(&bad_rt).unwrap();
+        fs::set_permissions(&bad_rt, fs::Permissions::from_mode(0o750)).unwrap();
+        let p_bad = mk_paths(bad_rt);
+        assert_eq!(
+            p_bad.verify_existing_socket_path_safe().unwrap_err().code,
+            ErrorCode::AuthDenied
         );
     }
 

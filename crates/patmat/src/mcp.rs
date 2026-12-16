@@ -7,13 +7,15 @@
 //! Concurrency & ordering invariants:
 //! - Stdout carries ONLY compact newline-delimited JSON-RPC 2.0 frames, serialized via a `Mutex`.
 //! - Fast / non-waiting calls run synchronously in arrival order so pipelined sequences
-//!   (`spawn` -> `dismiss`, Codex `thread-A` -> `thread-B` -> `thread-A`) stay deterministic.
-//! - Long-running waits (`ask{wait_seconds > 0}`, `get_result{wait_seconds > 0}`) run on bounded
-//!   worker threads (`MAX_CONCURRENT_MCP_WAITS`), keeping `ping`, `tools/list`, `who`, `reply`, and
-//!   `notifications/cancelled` completely unblocked.
+//!   (e.g. Codex `thread-A` -> `thread-B` -> `thread-A` on `who`) stay deterministic.
+//! - Long-running operations (`ask{wait_seconds > 0}`, `get_result{wait_seconds > 0}`, all valid
+//!   `spawn` calls with or without `prompt`, and `stop`) run on bounded worker threads
+//!   (`MAX_CONCURRENT_MCP_WAITS`), keeping `ping`, `tools/list`, `me`, `who`, `reply`,
+//!   `list_presets`, and `notifications/cancelled` completely unblocked.
 //! - Client cancellation (`notifications/cancelled`) or client death (`STDOUT_FILENO` closed after
-//!   stdin EOF) cancels every active [`CancelToken`] immediately, closing the daemon IPC stream so
-//!   the daemon unregisters its waiter without cancelling the underlying ask.
+//!   stdin EOF) cancels every active [`CancelToken`] immediately, closing the daemon IPC wait
+//!   stream so the daemon unregisters its waiter without cancelling the underlying ask or
+//!   duplicating an in-flight spawn.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -235,15 +237,21 @@ impl InFlightWaits {
     }
 }
 
-struct StdoutSink {
-    writer: Mutex<BufWriter<io::Stdout>>,
+struct StdoutSink<W: Write = io::Stdout> {
+    writer: Mutex<BufWriter<W>>,
     log_path: Option<String>,
 }
 
-impl StdoutSink {
+impl StdoutSink<io::Stdout> {
     fn new(log_path: Option<String>) -> Self {
+        Self::with_writer(io::stdout(), log_path)
+    }
+}
+
+impl<W: Write> StdoutSink<W> {
+    fn with_writer(writer: W, log_path: Option<String>) -> Self {
         StdoutSink {
-            writer: Mutex::new(BufWriter::new(io::stdout())),
+            writer: Mutex::new(BufWriter::new(writer)),
             log_path,
         }
     }
@@ -292,6 +300,91 @@ impl StdoutSink {
     fn log(&self, entry: &RedactedLogEntry<'_>) {
         if let Some(path) = self.log_path.as_deref().filter(|s| !s.is_empty()) {
             append_redacted_log(Path::new(path), false, entry);
+        }
+    }
+}
+
+fn dispatch_async_call_with<W, F>(
+    sink: &Arc<StdoutSink<W>>,
+    inflight: &Arc<InFlightWaits>,
+    workers: &mut Vec<JoinHandle<()>>,
+    id: Value,
+    start: Instant,
+    call: ToolCall,
+    spawn_worker: F,
+) -> bool
+where
+    W: Write + Send + 'static,
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+{
+    let tool_name = call.name();
+    let log_method = format!("tools/call:{tool_name}");
+    let key = canonical_id_key(&id);
+    let token = match inflight.register(&key) {
+        Ok(t) => t,
+        Err(err) => {
+            let outcome = ToolOutcome::err(&err);
+            let resp = outcome.to_rpc_response(id);
+            return sink.send(
+                &resp,
+                &log_method,
+                None,
+                None,
+                outcome.error_code.as_deref(),
+                Some(start.elapsed().as_millis() as u64),
+            );
+        }
+    };
+    // Reap any finished worker handles before spawning a new one.
+    workers.retain(|h| !h.is_finished());
+
+    let sink_c = Arc::clone(sink);
+    let inflight_c = Arc::clone(inflight);
+    let worker_key = key.clone();
+    let worker_id = id.clone();
+    let worker_log_method = log_method.clone();
+    let handle = spawn_worker(Box::new(move || {
+        let outcome = execute_tool_call(call, Some(&token));
+        inflight_c.unregister(&worker_key);
+        // Per MCP 2025-06-18, do not emit a response for a cancelled request.
+        if token.is_cancelled() {
+            return;
+        }
+        let resp = outcome.to_rpc_response(worker_id);
+        let _ = sink_c.send(
+            &resp,
+            &worker_log_method,
+            outcome.request_id.as_deref(),
+            outcome.operation_id.as_deref(),
+            outcome.error_code.as_deref(),
+            Some(start.elapsed().as_millis() as u64),
+        );
+    }));
+    match handle {
+        Ok(h) => {
+            workers.push(h);
+            true
+        }
+        Err(spawn_err) => {
+            inflight.unregister(&key);
+            let err = PatmatError::new(
+                ErrorCode::InternalError,
+                format!("failed to start async MCP worker for {tool_name}: {spawn_err}"),
+            )
+            .with_stage("mcp")
+            .with_recovery(ErrorRecovery::Waitable)
+            .with_retry_safe(true)
+            .with_next_step("Wait briefly and retry the tool call.");
+            let outcome = ToolOutcome::err(&err);
+            let resp = outcome.to_rpc_response(id);
+            sink.send(
+                &resp,
+                &log_method,
+                outcome.request_id.as_deref(),
+                outcome.operation_id.as_deref(),
+                outcome.error_code.as_deref(),
+                Some(start.elapsed().as_millis() as u64),
+            )
         }
     }
 }
@@ -407,117 +500,73 @@ pub fn run_stdio(mode: McpMode) -> i32 {
                     break;
                 }
             }
-            Some("tools/call") => {
-                match prepare_tool_call(&mode, &mut mgmt_session, &params) {
-                    PreparedCall::RpcError { code, message, tag } => {
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": code, "message": message },
-                        });
-                        if !sink.send(
-                            &resp,
-                            "tools/call",
-                            None,
-                            None,
-                            Some(tag),
-                            Some(start.elapsed().as_millis() as u64),
-                        ) {
-                            break;
-                        }
-                    }
-                    PreparedCall::ImmediateOutcome { tool_name, outcome } => {
-                        let log_method = format!("tools/call:{tool_name}");
-                        let resp = outcome.to_rpc_response(id);
-                        if !sink.send(
-                            &resp,
-                            &log_method,
-                            outcome.request_id.as_deref(),
-                            outcome.operation_id.as_deref(),
-                            outcome.error_code.as_deref(),
-                            Some(start.elapsed().as_millis() as u64),
-                        ) {
-                            break;
-                        }
-                    }
-                    PreparedCall::Sync(call) => {
-                        let log_method = format!("tools/call:{}", call.name());
-                        let outcome = execute_tool_call(call, None);
-                        if matches!(
-                            outcome.error_code.as_deref(),
-                            Some("credential_revoked" | "auth_denied")
-                        ) {
-                            mgmt_session = None;
-                        }
-                        let resp = outcome.to_rpc_response(id);
-                        if !sink.send(
-                            &resp,
-                            &log_method,
-                            outcome.request_id.as_deref(),
-                            outcome.operation_id.as_deref(),
-                            outcome.error_code.as_deref(),
-                            Some(start.elapsed().as_millis() as u64),
-                        ) {
-                            break;
-                        }
-                    }
-                    PreparedCall::AsyncWait(call) => {
-                        let key = canonical_id_key(&id);
-                        let token = match inflight.register(&key) {
-                            Ok(t) => t,
-                            Err(err) => {
-                                let outcome = ToolOutcome::err(&err);
-                                let log_method = format!("tools/call:{}", call.name());
-                                let resp = outcome.to_rpc_response(id);
-                                if !sink.send(
-                                    &resp,
-                                    &log_method,
-                                    None,
-                                    None,
-                                    outcome.error_code.as_deref(),
-                                    Some(start.elapsed().as_millis() as u64),
-                                ) {
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-                        // Reap any finished worker handles before spawning a new one.
-                        workers.retain(|h| !h.is_finished());
-
-                        let sink_c = Arc::clone(&sink);
-                        let inflight_c = Arc::clone(&inflight);
-                        let worker_key = key.clone();
-                        let handle =
-                            thread::Builder::new()
-                                .name("mcp-wait".into())
-                                .spawn(move || {
-                                    let log_method = format!("tools/call:{}", call.name());
-                                    let outcome = execute_tool_call(call, Some(&token));
-                                    inflight_c.unregister(&worker_key);
-                                    // Per MCP 2025-06-18, do not emit a response for a cancelled request.
-                                    if token.is_cancelled() {
-                                        return;
-                                    }
-                                    let resp = outcome.to_rpc_response(id);
-                                    let _ = sink_c.send(
-                                        &resp,
-                                        &log_method,
-                                        outcome.request_id.as_deref(),
-                                        outcome.operation_id.as_deref(),
-                                        outcome.error_code.as_deref(),
-                                        Some(start.elapsed().as_millis() as u64),
-                                    );
-                                });
-                        match handle {
-                            Ok(h) => workers.push(h),
-                            Err(_) => {
-                                inflight.unregister(&key);
-                            }
-                        }
+            Some("tools/call") => match prepare_tool_call(&mode, &mut mgmt_session, &params) {
+                PreparedCall::RpcError { code, message, tag } => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": code, "message": message },
+                    });
+                    if !sink.send(
+                        &resp,
+                        "tools/call",
+                        None,
+                        None,
+                        Some(tag),
+                        Some(start.elapsed().as_millis() as u64),
+                    ) {
+                        break;
                     }
                 }
-            }
+                PreparedCall::ImmediateOutcome { tool_name, outcome } => {
+                    let log_method = format!("tools/call:{tool_name}");
+                    let resp = outcome.to_rpc_response(id);
+                    if !sink.send(
+                        &resp,
+                        &log_method,
+                        outcome.request_id.as_deref(),
+                        outcome.operation_id.as_deref(),
+                        outcome.error_code.as_deref(),
+                        Some(start.elapsed().as_millis() as u64),
+                    ) {
+                        break;
+                    }
+                }
+                PreparedCall::Sync(call) => {
+                    let log_method = format!("tools/call:{}", call.name());
+                    let outcome = execute_tool_call(call, None);
+                    if matches!(
+                        outcome.error_code.as_deref(),
+                        Some("credential_revoked" | "auth_denied")
+                    ) {
+                        mgmt_session = None;
+                    }
+                    let resp = outcome.to_rpc_response(id);
+                    if !sink.send(
+                        &resp,
+                        &log_method,
+                        outcome.request_id.as_deref(),
+                        outcome.operation_id.as_deref(),
+                        outcome.error_code.as_deref(),
+                        Some(start.elapsed().as_millis() as u64),
+                    ) {
+                        break;
+                    }
+                }
+                PreparedCall::AsyncWait(call) => {
+                    if !dispatch_async_call_with(
+                        &sink,
+                        &inflight,
+                        &mut workers,
+                        id,
+                        start,
+                        call,
+                        |job| thread::Builder::new().name("mcp-wait".into()).spawn(job),
+                    ) {
+                        break;
+                    }
+                }
+            },
             other => {
                 let resp = json!({
                     "jsonrpc": "2.0",
@@ -957,16 +1006,7 @@ fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -
         }
     };
 
-    let is_wait = matches!(
-        parsed,
-        ParsedTool::Ask { wait_seconds, .. } if wait_seconds > 0
-    ) || matches!(
-        parsed,
-        ParsedTool::GetResult(ref a) if a.wait_seconds > 0
-    ) || matches!(
-        parsed,
-        ParsedTool::Spawn { ref args, wait_seconds } if args.prompt.is_some() || wait_seconds > 0
-    ) || matches!(parsed, ParsedTool::Stop(_));
+    let is_wait = is_async_ordinary_tool(&parsed);
 
     let call = ToolCall::Ordinary(OrdinaryToolCall {
         name: tool_name,
@@ -979,6 +1019,17 @@ fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -
     } else {
         PreparedCall::Sync(call)
     }
+}
+
+fn is_async_ordinary_tool(parsed: &ParsedTool) -> bool {
+    matches!(
+        parsed,
+        ParsedTool::Ask { wait_seconds, .. } if *wait_seconds > 0
+    ) || matches!(
+        parsed,
+        ParsedTool::GetResult(a) if a.wait_seconds > 0
+    ) || matches!(parsed, ParsedTool::Spawn { .. })
+        || matches!(parsed, ParsedTool::Stop(_))
 }
 
 fn parse_mcp_wait_seconds(tool: &str, v: &Value) -> Result<u64, PatmatError> {
@@ -2412,6 +2463,12 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             Err(err) => ToolOutcome::err(&err),
         },
         ParsedTool::Spawn { args, wait_seconds } => {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return ToolOutcome::err(
+                    &PatmatError::new(ErrorCode::IpcError, "spawn cancelled by client")
+                        .with_stage("mcp"),
+                );
+            }
             let res = match call_spawn(ClientKind::Mcp, call.thread_override.clone(), args) {
                 Ok(r) => r,
                 Err(err) => return ToolOutcome::err(&err),
@@ -2950,5 +3007,134 @@ mod tests {
         // Management MCP MUST reject steer & stop.
         assert!(parse_management_tool_arguments("steer", Map::new()).is_err());
         assert!(parse_management_tool_arguments("stop", Map::new()).is_err());
+    }
+
+    #[test]
+    fn all_valid_spawn_variants_route_to_async_worker() {
+        // 1. Plain `spawn` without `prompt` or `wait_seconds`.
+        let mut plain = Map::new();
+        plain.insert("kind".into(), json!("claude"));
+        let parsed_plain = parse_tool_arguments("spawn", plain).unwrap();
+        assert!(
+            is_async_ordinary_tool(&parsed_plain),
+            "no-prompt spawn must route through async worker"
+        );
+
+        // 2. Explicit `no_prompt: true`.
+        let mut explicit_no_prompt = Map::new();
+        explicit_no_prompt.insert("kind".into(), json!("claude"));
+        explicit_no_prompt.insert("no_prompt".into(), json!(true));
+        let parsed_no_prompt = parse_tool_arguments("spawn", explicit_no_prompt).unwrap();
+        assert!(
+            is_async_ordinary_tool(&parsed_no_prompt),
+            "spawn with no_prompt=true must route through async worker"
+        );
+
+        // 3. Preset-only `spawn` without `prompt`.
+        let mut preset_only = Map::new();
+        preset_only.insert("preset".into(), json!("review"));
+        let parsed_preset = parse_tool_arguments("spawn", preset_only).unwrap();
+        assert!(
+            is_async_ordinary_tool(&parsed_preset),
+            "preset-only spawn without prompt must route through async worker"
+        );
+
+        // 4. `spawn` with `prompt` (with and without `wait_seconds`).
+        let mut with_prompt = Map::new();
+        with_prompt.insert("kind".into(), json!("codex"));
+        with_prompt.insert("prompt".into(), json!("audit this"));
+        let parsed_prompt = parse_tool_arguments("spawn", with_prompt).unwrap();
+        assert!(is_async_ordinary_tool(&parsed_prompt));
+
+        // 5. Lightweight tools remain synchronous.
+        assert!(!is_async_ordinary_tool(&ParsedTool::Me));
+        let parsed_presets = parse_tool_arguments("list_presets", Map::new()).unwrap();
+        assert!(!is_async_ordinary_tool(&parsed_presets));
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dispatch_async_call_sends_structured_error_and_unregisters_on_thread_spawn_failure() {
+        let buf = SharedBuf::default();
+        let sink = Arc::new(StdoutSink::with_writer(buf.clone(), None));
+        let inflight = Arc::new(InFlightWaits::default());
+        let mut workers = Vec::new();
+
+        let mut sp = Map::new();
+        sp.insert("kind".into(), json!("claude"));
+        let parsed = parse_tool_arguments("spawn", sp).unwrap();
+        let call = ToolCall::Ordinary(OrdinaryToolCall {
+            name: "spawn",
+            thread_override: Some("thread-A".into()),
+            parsed,
+        });
+
+        let ok = dispatch_async_call_with(
+            &sink,
+            &inflight,
+            &mut workers,
+            json!(77),
+            Instant::now(),
+            call,
+            |_job| {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN",
+                ))
+            },
+        );
+        assert!(ok, "sink write must succeed after worker spawn failure");
+        assert!(
+            workers.is_empty(),
+            "failed spawn must not push worker handle"
+        );
+        assert_eq!(
+            inflight.active_count(),
+            0,
+            "failed worker spawn must unregister inflight request slot"
+        );
+
+        let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly 1 JSON-RPC error frame");
+        let resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 77);
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(resp["result"]["structuredContent"]["ok"], false);
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "internal_error"
+        );
+        assert_eq!(resp["result"]["structuredContent"]["error"]["stage"], "mcp");
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["recovery"],
+            "waitable"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["retry_safe"],
+            true
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("spawn") && text.contains("simulated EAGAIN"),
+            "unexpected error text: {text}"
+        );
     }
 }
