@@ -745,7 +745,10 @@ enum ParsedTool {
     Reply(ReplyArgs),
     GetResult(GetResultArgs),
     Tell(TellArgs),
-    Spawn(SpawnArgs),
+    Spawn {
+        args: SpawnArgs,
+        wait_seconds: u64,
+    },
     Dismiss(DismissArgs),
     Doctor {
         no_start: bool,
@@ -947,6 +950,9 @@ fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -
     ) || matches!(
         parsed,
         ParsedTool::GetResult(ref a) if a.wait_seconds > 0
+    ) || matches!(
+        parsed,
+        ParsedTool::Spawn { ref args, wait_seconds } if args.prompt.is_some() || wait_seconds > 0
     );
 
     let call = ToolCall::Ordinary(OrdinaryToolCall {
@@ -1316,6 +1322,8 @@ fn parse_tool_arguments(
         "get_result" => {
             let mut id: Option<String> = None;
             let mut operation_id: Option<String> = None;
+            let mut child: Option<String> = None;
+            let mut turn: Option<i64> = None;
             let mut wait_seconds: u64 = 0;
             for (k, v) in map {
                 match k.as_str() {
@@ -1341,6 +1349,44 @@ fn parse_tool_arguments(
                             .with_stage("mcp"));
                         }
                     },
+                    "child" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.trim().is_empty() => child = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "get_result: child must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "turn" => match v {
+                        Value::Null => {}
+                        Value::Number(n) => {
+                            let Some(u) = n.as_u64() else {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "get_result: turn must be an integer >= 1",
+                                )
+                                .with_stage("mcp"));
+                            };
+                            if u == 0 || u > i64::MAX as u64 {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "get_result: turn must be an integer >= 1",
+                                )
+                                .with_stage("mcp"));
+                            }
+                            turn = Some(u as i64);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "get_result: turn must be an integer >= 1",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     "wait_seconds" => {
                         wait_seconds = parse_mcp_wait_seconds("get_result", &v)?;
                     }
@@ -1353,30 +1399,45 @@ fn parse_tool_arguments(
                     }
                 }
             }
-            match (id.as_deref(), operation_id.as_deref()) {
-                (Some(req_id), None) => {
-                    validate_opaque_id(req_id)?;
-                }
-                (None, Some(op_id)) => {
-                    if !is_id(IdKind::Operation, op_id) {
-                        return Err(PatmatError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("get_result: invalid operation_id {op_id}"),
-                        )
-                        .with_stage("mcp"));
-                    }
-                }
-                (Some(_), Some(_)) => {
+            if turn.is_some() && child.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "get_result: \"turn\" requires \"child\"",
+                )
+                .with_stage("mcp"));
+            }
+            let selector_count = usize::from(id.is_some())
+                + usize::from(operation_id.is_some())
+                + usize::from(child.is_some());
+            if selector_count == 0 {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "get_result requires one of \"id\", \"operation_id\", or \"child\"",
+                )
+                .with_stage("mcp"));
+            }
+            if selector_count > 1 {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "get_result accepts only one of \"id\", \"operation_id\", or \"child\"",
+                )
+                .with_stage("mcp"));
+            }
+            if let Some(req_id) = id.as_deref() {
+                validate_opaque_id(req_id)?;
+            } else if let Some(op_id) = operation_id.as_deref() {
+                if !is_id(IdKind::Operation, op_id) {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "get_result accepts either \"id\" or \"operation_id\", not both",
+                        format!("get_result: invalid operation_id {op_id}"),
                     )
                     .with_stage("mcp"));
                 }
-                (None, None) => {
+            } else if let Some(child_sel) = child.as_deref() {
+                if child_sel.starts_with('-') || child_sel.contains('\0') {
                     return Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "get_result requires either \"id\" or \"operation_id\"",
+                        format!("get_result: invalid child selector {child_sel}"),
                     )
                     .with_stage("mcp"));
                 }
@@ -1384,6 +1445,8 @@ fn parse_tool_arguments(
             Ok(ParsedTool::GetResult(GetResultArgs {
                 id,
                 operation_id,
+                child,
+                turn,
                 wait_seconds,
             }))
         }
@@ -1436,8 +1499,19 @@ fn parse_tool_arguments(
             Ok(ParsedTool::Tell(TellArgs { to, body }))
         }
         "spawn" => {
-            const ALLOWED: &[&str] =
-                &["kind", "preset", "name", "full_name", "cwd", "role", "args"];
+            const ALLOWED: &[&str] = &[
+                "kind",
+                "preset",
+                "name",
+                "full_name",
+                "cwd",
+                "role",
+                "args",
+                "prompt",
+                "subject",
+                "no_prompt",
+                "wait_seconds",
+            ];
             for k in map.keys() {
                 if !ALLOWED.contains(&k.as_str()) {
                     return Err(PatmatError::new(
@@ -1473,6 +1547,44 @@ fn parse_tool_arguments(
             let full_name = opt_str("full_name")?;
             let cwd = opt_str("cwd")?;
             let role = opt_str("role")?;
+            let prompt = opt_str("prompt")?;
+            let subject = opt_str("subject")?;
+            let no_prompt = match map.get("no_prompt") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "spawn: no_prompt must be a boolean",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let wait_seconds = match map.get("wait_seconds") {
+                None | Some(Value::Null) => 0,
+                Some(v) => parse_mcp_wait_seconds("spawn", v)?,
+            };
+            if no_prompt && prompt.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn: cannot combine \"no_prompt\" with \"prompt\"",
+                )
+                .with_stage("mcp"));
+            }
+            if subject.is_some() && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn: \"subject\" requires \"prompt\"",
+                )
+                .with_stage("mcp"));
+            }
+            if wait_seconds > 0 && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "spawn: \"wait_seconds\" > 0 requires \"prompt\"",
+                )
+                .with_stage("mcp"));
+            }
             let cli_args = match map.get("args") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(arr)) => {
@@ -1497,15 +1609,21 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             };
-            Ok(ParsedTool::Spawn(SpawnArgs {
-                kind,
-                preset,
-                name,
-                full_name,
-                cwd,
-                role,
-                args: cli_args,
-            }))
+            Ok(ParsedTool::Spawn {
+                args: SpawnArgs {
+                    kind,
+                    preset,
+                    name,
+                    full_name,
+                    cwd,
+                    role,
+                    args: cli_args,
+                    prompt,
+                    subject,
+                    no_prompt,
+                },
+                wait_seconds,
+            })
         }
         "dismiss" => {
             const ALLOWED: &[&str] = &["full_name", "force"];
@@ -1707,7 +1825,16 @@ fn parse_management_tool_arguments(
             })
         }
         "get_result" => match parse_tool_arguments("get_result", map)? {
-            ParsedTool::GetResult(args) => Ok(ParsedManagementTool::GetResult(args)),
+            ParsedTool::GetResult(args) => {
+                if args.child.is_some() || args.turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "get_result: management clients do not support \"child\" or \"turn\"; query by \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+                Ok(ParsedManagementTool::GetResult(args))
+            }
             _ => unreachable!(),
         },
         _ => Err(PatmatError::new(
@@ -1759,6 +1886,8 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
             let get_args = GetResultArgs {
                 id: Some(ask_res.record.id.clone()),
                 operation_id: None,
+                child: None,
+                turn: None,
                 wait_seconds,
             };
             run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
@@ -1862,12 +1991,34 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                     let err = err.normalized();
                     // MF-19a / F9 / Q20 L1862: Match CLI `--json` parity by attaching the durable
                     // `RequestRecord` in `structuredContent.data` on exit 6/7 persisted failures.
+                    // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when
+                    // `wait_seconds > 0` hits `delivery_unknown`, continue observing late explicit
+                    // replies without resending (ordinary peer asks preserve Phase 1 ruling #221).
                     if let Some(record) = lookup_durable_ask_record(
                         ClientKind::Mcp,
-                        call.thread_override,
+                        call.thread_override.clone(),
                         &err,
                         cancel,
                     ) {
+                        if wait_seconds > 0
+                            && err.code == ErrorCode::DeliveryUnknown
+                            && record.turn.is_some()
+                        {
+                            let get_args = GetResultArgs {
+                                id: Some(record.id.clone()),
+                                operation_id: None,
+                                child: None,
+                                turn: None,
+                                wait_seconds,
+                            };
+                            return run_mcp_get_result(
+                                call.thread_override,
+                                get_args,
+                                Some(&record),
+                                Vec::new(),
+                                cancel,
+                            );
+                        }
                         let data = serde_json::to_value(&record).unwrap_or(Value::Null);
                         let text = format!("{}\n{}", record.render_text(), err.cli_text());
                         return ToolOutcome::err_with_data(text, data, &err);
@@ -1883,6 +2034,8 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             let get_args = GetResultArgs {
                 id: Some(ask_res.record.id.clone()),
                 operation_id: None,
+                child: None,
+                turn: None,
                 wait_seconds,
             };
             run_mcp_get_result(
@@ -1912,14 +2065,72 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             }
             Err(err) => ToolOutcome::err(&err),
         },
-        ParsedTool::Spawn(args) => match call_spawn(ClientKind::Mcp, call.thread_override, args) {
-            Ok(res) => {
-                let text = append_mcp_warnings(res.message.clone(), &res.warnings);
+        ParsedTool::Spawn { args, wait_seconds } => {
+            let res = match call_spawn(ClientKind::Mcp, call.thread_override.clone(), args) {
+                Ok(r) => r,
+                Err(err) => return ToolOutcome::err(&err),
+            };
+            if wait_seconds == 0 {
                 let data = serde_json::to_value(&res).unwrap_or(Value::Null);
-                ToolOutcome::ok(text, data, res.warnings)
+                if let Some(ref stage_err) = res.initial_prompt_error {
+                    let err = stage_err.clone().normalized();
+                    let text = append_mcp_warnings(
+                        format!("{}\n{}", res.message, err.cli_text()),
+                        &res.warnings,
+                    );
+                    return ToolOutcome::err_with_data(text, data, &err);
+                }
+                let text = append_mcp_warnings(res.message.clone(), &res.warnings);
+                return ToolOutcome::ok(text, data, res.warnings);
             }
-            Err(err) => ToolOutcome::err(&err),
-        },
+            if let Some(ref stage_err) = res.initial_prompt_error {
+                if stage_err.code != ErrorCode::DeliveryUnknown {
+                    let err = stage_err.clone().normalized();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    let text = append_mcp_warnings(
+                        format!("{}\n{}", res.message, err.cli_text()),
+                        &res.warnings,
+                    );
+                    return ToolOutcome::err_with_data(text, data, &err);
+                }
+            }
+            let Some(ask_id) = res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
+                let err = PatmatError::new(
+                    ErrorCode::NoReply,
+                    format!(
+                        "Spawned {}, but no initial ask ID was returned to wait on.",
+                        res.full_name
+                    ),
+                )
+                .with_stage("spawn")
+                .with_host(res.host.as_str())
+                .with_target(&res.pane_id)
+                .with_operation_id(&res.operation_id)
+                .with_recovery(ErrorRecovery::Terminal)
+                .with_retry_safe(false)
+                .normalized();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                return ToolOutcome::err_with_data(
+                    format!("{}\n{}", res.message, err.cli_text()),
+                    data,
+                    &err,
+                );
+            };
+            let get_args = GetResultArgs {
+                id: Some(ask_id),
+                operation_id: None,
+                child: None,
+                turn: None,
+                wait_seconds,
+            };
+            run_mcp_get_result(
+                call.thread_override,
+                get_args,
+                res.initial_ask.as_ref(),
+                res.warnings,
+                cancel,
+            )
+        }
         ParsedTool::Dismiss(args) => {
             match call_dismiss(ClientKind::Mcp, call.thread_override, args) {
                 Ok(res) => {
@@ -2158,10 +2369,53 @@ mod tests {
         assert!(parse_tool_arguments("spawn", Map::new()).is_err());
         let mut preset_only = Map::new();
         preset_only.insert("preset".into(), json!("review"));
-        let Ok(ParsedTool::Spawn(spawn_args)) = parse_tool_arguments("spawn", preset_only) else {
+        let Ok(ParsedTool::Spawn {
+            args: spawn_args, ..
+        }) = parse_tool_arguments("spawn", preset_only)
+        else {
             panic!("expected ParsedTool::Spawn");
         };
         assert_eq!(spawn_args.kind, "");
         assert_eq!(spawn_args.preset.as_deref(), Some("review"));
+
+        // #27: spawn prompt/subject/no_prompt/wait_seconds & get_result child/turn validation.
+        let mut sp_prompt = Map::new();
+        sp_prompt.insert("kind".into(), json!("claude"));
+        sp_prompt.insert("prompt".into(), json!("run audit"));
+        sp_prompt.insert("subject".into(), json!("Audit"));
+        sp_prompt.insert("wait_seconds".into(), json!(10));
+        let Ok(ParsedTool::Spawn {
+            args: sp_args,
+            wait_seconds,
+        }) = parse_tool_arguments("spawn", sp_prompt)
+        else {
+            panic!("expected ParsedTool::Spawn");
+        };
+        assert_eq!(sp_args.prompt.as_deref(), Some("run audit"));
+        assert_eq!(sp_args.subject.as_deref(), Some("Audit"));
+        assert_eq!(wait_seconds, 10);
+
+        let mut bad_sp = Map::new();
+        bad_sp.insert("kind".into(), json!("claude"));
+        bad_sp.insert("no_prompt".into(), json!(true));
+        bad_sp.insert("prompt".into(), json!("conflict"));
+        assert!(parse_tool_arguments("spawn", bad_sp).is_err());
+
+        let mut bad_wait = Map::new();
+        bad_wait.insert("kind".into(), json!("claude"));
+        bad_wait.insert("wait_seconds".into(), json!(5));
+        assert!(parse_tool_arguments("spawn", bad_wait).is_err());
+
+        let mut child_res = Map::new();
+        child_res.insert("child".into(), json!("reviewer"));
+        child_res.insert("turn".into(), json!(2));
+        let Ok(ParsedTool::GetResult(gr)) = parse_tool_arguments("get_result", child_res.clone())
+        else {
+            panic!("expected ParsedTool::GetResult");
+        };
+        assert_eq!(gr.child.as_deref(), Some("reviewer"));
+        assert_eq!(gr.turn, Some(2));
+        // Management MCP get_result MUST reject child/turn.
+        assert!(parse_management_tool_arguments("get_result", child_res).is_err());
     }
 }

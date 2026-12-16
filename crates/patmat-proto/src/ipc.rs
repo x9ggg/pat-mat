@@ -3,6 +3,7 @@
 
 use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
+use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
 use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
@@ -271,9 +272,13 @@ pub mod capability {
     /// hybrid non-intrusive context injection, verified Codex update-dialog skip, and persisted
     /// `after_start_states` (#24).
     pub const SPAWN_READINESS_V1: &str = "spawn.readiness.v1";
-    /// Reserved capability for Phase 2 `#27` (`spawn` with initial prompt & `initial_ask_id`).
-    /// Not advertised until `#27` lands; clients requiring `spawn --wait` fail closed until then.
+    /// Daemon supports `spawn` with initial prompt (`--prompt` / non-empty stdin / MCP `prompt`),
+    /// `--no-prompt`, three-stage async lifecycle, and Turn-1 creation (`#27`).
     pub const SPAWN_INITIAL_PROMPT: &str = "spawn.initial_prompt.v1";
+    /// Daemon supports ADR 0006 single-layer sub-agent isolation, `managed_turns` monotonic turn
+    /// tracking, `result --child [--turn N]`, and `--wait` late-reply observation on
+    /// `delivery_unknown` (`#27`).
+    pub const MANAGED_TURNS_V1: &str = "managed.turns.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -287,6 +292,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::NAMING_CARD_POLICY,
     capability::PRESETS_V1,
     capability::SPAWN_READINESS_V1,
+    capability::SPAWN_INITIAL_PROMPT,
+    capability::MANAGED_TURNS_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -782,6 +789,19 @@ pub struct RequestRecord {
     pub reply: Option<ReplyInfo>,
     pub notification: Option<String>,
     pub timed_out: bool,
+    /// Monotonic 1-based managed turn number when this ask targets a parent's sub-agent (#27; ADR 0006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    /// Managed turn lifecycle state (`active` / `awaiting_reply` / `stopping` / `closed`, #27; ADR 0006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    /// Terminal outcome once `turn_state == closed` (`answered` / `refused` / `interrupted` / `exited` / `abandoned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    /// Distinct result classification separating `answered`, `refused`, `no_reply`, `empty_reply`,
+    /// `read_failed`, and `interrupted` (#27 AC3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_status: Option<String>,
 }
 
 /// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
@@ -797,9 +817,13 @@ pub struct AskResult {
 impl AskResult {
     /// Baseline one-line confirmation printed by `patmat ask` when delivery is confirmed.
     pub fn cli_line(&self) -> String {
+        let turn_suffix = match self.record.turn {
+            Some(turn) => format!(" [turn {turn}]"),
+            None => String::new(),
+        };
         format!(
-            "Delivered ask {} → {}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
-            self.record.id, self.to_brief, self.record.id
+            "Delivered ask {} → {}{}. The reply will come back into this conversation as a new message starting with \"[pat&mat reply {}]\".",
+            self.record.id, self.to_brief, turn_suffix, self.record.id
         )
     }
 }
@@ -852,7 +876,7 @@ impl ReplyResult {
 /// Maximum bounded wait duration in seconds (rulings Q16).
 pub const MAX_WAIT_SECONDS: u64 = 3_600;
 
-/// Arguments for the `get_result` IPC method (Issue #9; rulings Q5, Q16, Q17, Q20).
+/// Arguments for the `get_result` IPC method (Issue #9 & Phase 2 #27; rulings Q5, Q16, Q17, Q20).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetResultArgs {
@@ -860,8 +884,22 @@ pub struct GetResultArgs {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Sub-agent selector (`instance_id`, `full_name`, `full_name@pane`, or `pane_id`) for
+    /// parent-owned managed-turn queries (`managed.turns.v1`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<String>,
+    /// Optional 1-based managed turn number (`--turn N`); defaults to the latest turn when omitted (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
     #[serde(default)]
     pub wait_seconds: u64,
+}
+
+impl GetResultArgs {
+    /// True when this query relies on Phase 2 #27 managed-turn selectors (`managed.turns.v1`).
+    pub fn requires_managed_turns_cap(&self) -> bool {
+        self.child.is_some() || self.turn.is_some()
+    }
 }
 
 /// Result returned by the `get_result` IPC method (Issue #9; rulings Q16, Q17, Q20).
@@ -900,6 +938,19 @@ impl RequestRecord {
                 self.delivery, self.execution, self.answer, self.acceptance, notif
             ),
         ];
+        if let Some(turn) = self.turn {
+            let mut turn_line = format!("turn: {turn}");
+            if let Some(ts) = self.turn_state {
+                turn_line.push_str(&format!("  turn_state: {}", ts.as_str()));
+            }
+            if let Some(out) = self.terminal_outcome {
+                turn_line.push_str(&format!("  terminal_outcome: {}", out.as_str()));
+            }
+            if let Some(ref rs) = self.result_status {
+                turn_line.push_str(&format!("  result_status: {rs}"));
+            }
+            lines.push(turn_line);
+        }
         if let Some(reply) = &self.reply {
             lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));
             lines.push(reply.body.clone());
@@ -926,7 +977,7 @@ pub struct DaemonStatusResult {
     pub capabilities: Vec<String>,
 }
 
-/// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23).
+/// Arguments for the `spawn` RPC method (rulings Q24, Q25 & Phase 2 #23, #27).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnArgs {
@@ -946,6 +997,47 @@ pub struct SpawnArgs {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Optional initial task prompt to dispatch as managed turn 1 (`spawn.initial_prompt.v1`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Optional single-line subject for the Turn-1 initial ask (`spawn.initial_prompt.v1`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Explicit opt-out of initial prompt (`--no-prompt`, `spawn.initial_prompt.v1`, #27).
+    /// Omitted on wire when `false` for Phase 1 daemon compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_prompt: bool,
+}
+
+impl SpawnArgs {
+    /// True when this call uses Phase 2 #27 initial-prompt flags (`spawn.initial_prompt.v1`).
+    pub fn requires_initial_prompt_cap(&self) -> bool {
+        self.prompt.is_some() || self.subject.is_some() || self.no_prompt
+    }
+}
+
+/// Three-stage lifecycle status of a `spawn` operation (Phase 2 #27; ADR 0006):
+/// `admitted` (`operation_id`) -> `created` (`child_instance_id`) -> initial prompt conclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnStage {
+    Admitted,
+    Created,
+    InitialPromptDelivered,
+    InitialPromptFailed,
+    InitialPromptUnknown,
+}
+
+impl SpawnStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpawnStage::Admitted => "admitted",
+            SpawnStage::Created => "created",
+            SpawnStage::InitialPromptDelivered => "initial_prompt_delivered",
+            SpawnStage::InitialPromptFailed => "initial_prompt_failed",
+            SpawnStage::InitialPromptUnknown => "initial_prompt_unknown",
+        }
+    }
 }
 
 /// Observed readiness after spawning a child agent (rulings Q24 & Phase 2 #24).
@@ -988,6 +1080,22 @@ pub struct SpawnResult {
     /// Optional initial ask ID when the daemon supports `spawn.initial_prompt.v1` (#27).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_ask_id: Option<String>,
+    /// Three-stage lifecycle outcome (`created` / `initial_prompt_delivered` / `initial_prompt_failed` / `initial_prompt_unknown`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<SpawnStage>,
+    /// Managed turn number for the initial prompt (`Some(1)` when Turn 1 was admitted and remains open/delivered, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_turn: Option<i64>,
+    /// Delivery certainty of the initial prompt (`delivered` / `failed` / `unknown`, #27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_delivery: Option<String>,
+    /// Durable Turn-1 `RequestRecord` when an initial prompt was admitted (#27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ask: Option<RequestRecord>,
+    /// Structured error when the child was created (Stage 2 succeeded) but Turn-1 initial prompt
+    /// failed or ended with uncertain delivery (Stage 3, #27). Child address is preserved above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt_error: Option<PatmatError>,
     /// Preset name applied during spawn, if `--preset` was used (#23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
@@ -1488,7 +1596,15 @@ mod tests {
         assert!(populated.supports(capability::HOST_ERROR_PARITY));
         assert!(populated.supports(capability::PRESETS_V1));
         assert!(populated.supports(capability::SPAWN_READINESS_V1));
-        assert!(!populated.supports(capability::SPAWN_INITIAL_PROMPT));
+        assert!(populated.supports(capability::SPAWN_INITIAL_PROMPT));
+        assert!(populated.supports(capability::MANAGED_TURNS_V1));
+
+        // Legacy daemon without `managed.turns.v1` must fail closed on `result --child`.
+        let turns_err = legacy
+            .require_capability(capability::MANAGED_TURNS_V1, "result --child")
+            .unwrap_err();
+        assert_eq!(turns_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(turns_err.exit_code, 12);
 
         // Legacy daemon without `presets.v1` must fail closed on presets / spawn --preset.
         let presets_err = legacy
@@ -1497,17 +1613,26 @@ mod tests {
         assert_eq!(presets_err.code, ErrorCode::DaemonCapabilityUnsupported);
         assert_eq!(presets_err.exit_code, 12);
 
-        // Plain Phase 1 SpawnArgs omits `preset` on the wire so old daemons still accept it.
+        // Plain Phase 1 SpawnArgs & GetResultArgs omit Phase 2 fields on the wire so old daemons still accept them.
         let plain_spawn = SpawnArgs {
             kind: "codex".into(),
             ..SpawnArgs::default()
         };
-        assert!(
-            serde_json::to_value(&plain_spawn)
-                .unwrap()
-                .get("preset")
-                .is_none()
-        );
+        let plain_spawn_json = serde_json::to_value(&plain_spawn).unwrap();
+        assert!(plain_spawn_json.get("preset").is_none());
+        assert!(plain_spawn_json.get("prompt").is_none());
+        assert!(plain_spawn_json.get("subject").is_none());
+        assert!(plain_spawn_json.get("no_prompt").is_none());
+        assert!(!plain_spawn.requires_initial_prompt_cap());
+
+        let plain_get = GetResultArgs {
+            id: Some("web-0123456789abcdef0123456789abcdef".into()),
+            ..GetResultArgs::default()
+        };
+        let plain_get_json = serde_json::to_value(&plain_get).unwrap();
+        assert!(plain_get_json.get("child").is_none());
+        assert!(plain_get_json.get("turn").is_none());
+        assert!(!plain_get.requires_managed_turns_cap());
 
         // PresetsParams rejects unknown fields.
         assert!(serde_json::from_str::<PresetsParams>(r#"{"scope":"sub","extra":1}"#).is_err());

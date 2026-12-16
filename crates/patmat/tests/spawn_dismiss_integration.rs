@@ -1182,7 +1182,9 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     )
     .unwrap();
 
-    // Part A: `manage ask` enters delivery first -> `dismiss` waits -> sees working -> rejects!
+    // Part A: ADR 0006 blocks `manage ask mchild` with exit 9 (`not_authorized`) and 0 deliveries;
+    //         legitimate parent `ask mchild` enters delivery first -> `dismiss` waits on unified
+    //         `instance_id` lock -> sees working -> rejects with `child_working` (exit 11)!
     let sp_m = sb
         .cmd(&[
             "spawn",
@@ -1200,17 +1202,32 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         .unwrap();
     assert!(sp_m.status.success());
 
+    let blocked_mgr =
+        sb.run_with_stdin(&["manage", "ask", "mchild", "--json"], &[], "audit schema");
+    assert_eq!(blocked_mgr.status.code(), Some(9));
+    let blocked_mgr_doc: Value = serde_json::from_slice(&blocked_mgr.stdout).unwrap();
+    assert_eq!(blocked_mgr_doc["error"]["code"], "not_authorized");
+
     fs::write(sb.mock_state.join("gate_prompt"), "1").unwrap();
     fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
 
-    let sb_mgr = Arc::clone(&sb);
+    let sb_parent = Arc::clone(&sb);
+    let sock_for_ask = canon_sock.clone();
     let mgr_handle = thread::spawn(move || {
-        sb_mgr.run_with_stdin(&["manage", "ask", "mchild", "--json"], &[], "audit schema")
+        sb_parent.run_with_stdin(
+            &["ask", "mchild", "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("HERDR_SOCKET_PATH", &sock_for_ask),
+            ],
+            "audit schema",
+        )
     });
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
         Duration::from_secs(5),
-        "manage ask entering gated prompt",
+        "parent ask entering gated prompt",
     );
 
     let log_path = sb.mock_state.join("herdr.log");
@@ -1258,10 +1275,9 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     let _ = fs::remove_file(sb.mock_state.join("release_prompt"));
     let _ = fs::remove_file(sb.mock_state.join("prompt_marks_working"));
 
-    // Part B: `reply` notification shares the same mutual exclusion with `dismiss`!
-    // Spawn `rchild` (`w1:p92`), have `rchild` ask `peer` (`w1:p2`), then gate `dismiss rchild`
-    // while `peer` replies to `rchild` -> reply commits, notification waits on `rchild`'s
-    // `instance_id` lock, and once `dismiss` completes, notification is SKIPPED (0 deliveries)!
+    // Part B: ADR 0006 rejects new outbound `rchild -> ask peer` with exit 9 (`not_authorized`),
+    // while historical legitimate asks STILL accept `reply`, AND `reply` notification shares the
+    // unified `instance_id` lock exclusion with `dismiss` (0 deliveries after dismiss)!
     let sp_r = sb
         .cmd(&[
             "spawn",
@@ -1280,8 +1296,14 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     assert!(sp_r.status.success());
     let sp_r_doc: Value = serde_json::from_slice(&sp_r.stdout).unwrap();
     let rchild_pane = sp_r_doc["data"]["pane_id"].as_str().unwrap().to_string();
+    let rchild_inst_id = sp_r_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session_id = sp_r_doc["data"]["session_id"].as_str().unwrap().to_string();
 
-    let ask_out = sb.run_with_stdin(
+    // New outbound ask from sub-agent `rchild` MUST be rejected (ADR 0006, exit 9).
+    let blocked_child_ask = sb.run_with_stdin(
         &["ask", "peer", "--json"],
         &[
             ("HERDR_ENV", "1"),
@@ -1290,13 +1312,51 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         ],
         "please confirm",
     );
-    assert!(
-        ask_out.status.success(),
-        "child ask failed: {}",
-        String::from_utf8_lossy(&ask_out.stdout)
-    );
-    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
-    let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(blocked_child_ask.status.code(), Some(9));
+    let blocked_child_doc: Value = serde_json::from_slice(&blocked_child_ask.stdout).unwrap();
+    assert_eq!(blocked_child_doc["error"]["code"], "not_authorized");
+
+    // Seed a pre-existing historical ask from `rchild` -> `peer` directly in SQLite (simulating
+    // a pre-upgrade ask) so we verify BOTH AC1 (historical `reply` preserved) AND F6 (`reply`
+    // notification shares `rchild`'s unified `instance_id` lock with `dismiss`).
+    let _who_peer = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &canon_sock)
+        .output()
+        .unwrap();
+    let ask_id = "rchild-11112222333344445555666677778888".to_string();
+    {
+        let store = Store::open(&sb.state_dir, 0).unwrap();
+        let peer_inst = store
+            .get_live_instance_on_pane(&session_id, "w1:p2")
+            .unwrap()
+            .expect("peer instance reconciled");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let hist_op = "op_f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6";
+        let expires_ms = now_ms + 86_400_000;
+        let from_addr = format!("rchild@{rchild_pane}");
+        let peer_id = &peer_inst.instance_id;
+        store
+            .connection()
+            .execute_batch(&format!(
+                "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
+                 VALUES ('{hist_op}', '{rchild_inst_id}', 'ask', 'hist', 'completed', '{ask_id}', NULL, {now_ms}, {now_ms});
+                 INSERT INTO asks (
+                    id, operation_id, from_type, from_id, from_connection_id, from_conversation_id,
+                    from_address, from_session_id, from_pane_id, to_instance_id, to_session_id,
+                    to_pane_id, to_address, subject, subject_source, body, created_at, expires_at,
+                    execution, execution_evidence_json, acceptance
+                 ) VALUES ('{ask_id}', '{hist_op}', 'agent', '{rchild_inst_id}', NULL, NULL, '{from_addr}', '{session_id}', '{rchild_pane}', '{peer_id}', '{session_id}', 'w1:p2', 'peer@w1:p2', 'hist', 'explicit', 'please confirm', {now_ms}, {expires_ms}, 'started', NULL, 'unverified');
+                 INSERT INTO deliveries (message_id, operation_id, message_kind, target_instance_id, state, host_code, evidence_json, started_at, finished_at)
+                 VALUES ('{ask_id}', '{hist_op}', 'ask', '{peer_id}', 'delivered', NULL, NULL, {now_ms}, {now_ms});"
+            ))
+            .unwrap();
+    }
 
     // Clear prior deliveries so we can assert ZERO notification deliveries to `rchild`.
     let _ = fs::remove_file(sb.mock_state.join("deliveries"));

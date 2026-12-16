@@ -22,6 +22,7 @@ pub use config::{
     CardConfig, CardRequirementMode, DefaultFullNameRule, NamingConfig, PatmatConfig,
 };
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
+pub use evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use host::HostCapabilities;
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,

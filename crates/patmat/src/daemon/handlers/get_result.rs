@@ -1,22 +1,30 @@
 //! `get_result` IPC handler: bounded wait and historical result query
-//! (Issue #9; rulings Q1, Q5, Q7, Q10, Q12, Q16, Q17, Q18, Q20).
+//! (Issue #9 & Phase 2 Issue #27; rulings Q1, Q5, Q7, Q10, Q12, Q16, Q17, Q18, Q20; ADR 0006).
 //!
 //! Strictly observational: NEVER triggers host deliveries, notifications, or follow-up work.
-//! Enforces Q16 caller authorization, separates delivery/execution/answer/acceptance/notification
-//! dimensions, releases all SQLite/host resources while waiting, and unregisters waiters cleanly
-//! on completion, timeout, client disconnect, or daemon shutdown.
+//! Enforces Q16 & ADR 0006 caller authorization, supports `<ask_id>`, `--operation <op_id>`
+//! (for both `ask` and `spawn` operations), and `--child <name|instance_id> [--turn N]` with
+//! multi-historical-instance disambiguation, separates `no_reply` / `empty_reply` /
+//! `read_failed` / `refused` / `interrupted`, allows `--wait` to keep observing late replies on
+//! `delivery_unknown`, and unregisters waiters cleanly on completion, timeout, client disconnect,
+//! or daemon shutdown.
 
 use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant};
 
-use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
-use patmat_core::evidence::{GUIDANCE_FAILED, GUIDANCE_UNKNOWN};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
+use patmat_core::evidence::{
+    GUIDANCE_FAILED, GUIDANCE_UNKNOWN, ManagedTurnOutcome, ManagedTurnState,
+};
+use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id, is_legacy_ask_id, validate_opaque_id};
+use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
+use patmat_host::{HostAdapter, HostAddress, WorkspaceSession};
 use patmat_proto::{
     ClientKind, GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, RpcError,
-    rpc_code,
+    SpawnResult, rpc_code,
 };
-use patmat_store::PersistedAskRecord;
+use patmat_store::{PersistedAskRecord, PersistedReplyRecord};
 use serde_json::Value;
 
 use crate::daemon::dsh;
@@ -25,6 +33,21 @@ use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
 
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
+const MANAGED_TURN_LIVE_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+
+enum LookupMode<'a> {
+    AskId(&'a str),
+    OperationId(&'a str),
+    Child {
+        selector: &'a str,
+        turn: Option<i64>,
+    },
+}
+
+enum ResolvedInitial {
+    Ask(Box<PersistedAskRecord>),
+    PendingSpawnOp(String),
+}
 
 pub fn handle_get_result(
     state: &DaemonState,
@@ -56,40 +79,74 @@ pub fn handle_get_result(
 
     let lookup_id = args.id.as_deref().filter(|s| !s.is_empty());
     let lookup_op = args.operation_id.as_deref().filter(|s| !s.is_empty());
-    match (lookup_id, lookup_op) {
-        (Some(id), None) => {
-            validate_opaque_id(id).map_err(|e| RpcError::application(&e))?;
-        }
-        (None, Some(op_id)) => {
-            if !is_id(IdKind::Operation, op_id) {
-                return Err(RpcError::application(
-                    &PatmatError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("invalid operation_id: {op_id}"),
-                    )
-                    .with_stage("input"),
-                ));
-            }
-        }
-        (Some(_), Some(_)) => {
-            return Err(RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    "get_result accepts either id or operation_id, not both",
-                )
-                .with_stage("input"),
-            ));
-        }
-        (None, None) => {
-            return Err(RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    "get_result requires either id or operation_id",
-                )
-                .with_stage("input"),
-            ));
-        }
+    let lookup_child = args.child.as_deref().filter(|s| !s.is_empty());
+    let selector_count = usize::from(lookup_id.is_some())
+        + usize::from(lookup_op.is_some())
+        + usize::from(lookup_child.is_some());
+    if selector_count == 0 {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "get_result requires one of id, operation_id, or child",
+            )
+            .with_stage("input"),
+        ));
     }
+    if selector_count > 1 {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "get_result accepts only one of id, operation_id, or child",
+            )
+            .with_stage("input"),
+        ));
+    }
+    if args.turn.is_some() && lookup_child.is_none() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "--turn can only be used together with --child",
+            )
+            .with_stage("input"),
+        ));
+    }
+    if args.turn.is_some_and(|t| t <= 0) {
+        return Err(RpcError::application(
+            &PatmatError::new(ErrorCode::InvalidArgument, "--turn must be >= 1")
+                .with_stage("input"),
+        ));
+    }
+
+    let lookup_mode = if let Some(id) = lookup_id {
+        validate_opaque_id(id).map_err(|e| RpcError::application(&e))?;
+        LookupMode::AskId(id)
+    } else if let Some(op_id) = lookup_op {
+        if !is_id(IdKind::Operation, op_id) {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid operation_id: {op_id}"),
+                )
+                .with_stage("input"),
+            ));
+        }
+        LookupMode::OperationId(op_id)
+    } else {
+        let sel = lookup_child.expect("validated selector_count == 1").trim();
+        if sel.is_empty() || sel.starts_with('-') || sel.contains('\0') {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid child selector: {sel}"),
+                )
+                .with_stage("input"),
+            ));
+        }
+        LookupMode::Child {
+            selector: sel,
+            turn: args.turn,
+        }
+    };
 
     let Some(host_kind) = parsed.caller.host else {
         return Err(RpcError::application(
@@ -147,11 +204,11 @@ pub fn handle_get_result(
     };
 
     // 2. Look up caller's matching live session & instance read-only first to avoid redundant
-    //    `F_FULLFSYNC` write transactions on every `get_result` call; only upsert/reconcile when
-    //    not yet recorded or changed.
-    let (caller_instance_id, initial_ask) = {
-        let mut store = state.store();
-        let caller_inst = match store
+    //    `F_FULLFSYNC` write transactions on every `get_result` call; only acquire
+    //    `session_reconcile_lock` and upsert/reconcile when not yet recorded or changed.
+    let existing_caller = {
+        let store = state.store();
+        store
             .find_matching_live_instance(
                 caller.session.host,
                 &caller.session.session_name,
@@ -163,9 +220,14 @@ pub fn handle_get_result(
                 caller_agent.name.as_deref(),
             )
             .map_err(|e| RpcError::application(&e))?
-        {
-            Some(existing) => existing,
-            None => {
+    };
+    let caller_inst = match existing_caller {
+        Some(existing) => existing,
+        None => {
+            let (inst, archived) = {
+                let sess_lock = state.session_reconcile_lock(&caller.session);
+                let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = state.store();
                 let sess_rec = store
                     .upsert_workspace_session(
                         caller.session.host,
@@ -177,7 +239,7 @@ pub fn handle_get_result(
                     )
                     .map_err(|e| RpcError::application(&e))?;
                 store
-                    .reconcile_instance(
+                    .reconcile_instance_with_archived_turns(
                         &sess_rec.session_id,
                         &caller_pane,
                         &caller_agent.kind,
@@ -187,15 +249,22 @@ pub fn handle_get_result(
                         random_16,
                     )
                     .map_err(|e| RpcError::application(&e))?
+            };
+            for ask_id in archived {
+                state.waiters.notify_ask(&ask_id);
             }
-        };
+            inst
+        }
+    };
 
-        let ask = match (lookup_id, lookup_op) {
-            (Some(id), None) => match store
+    let (caller_instance_id, resolved_initial) = {
+        let store = state.store();
+        let resolved = match lookup_mode {
+            LookupMode::AskId(id) => match store
                 .get_ask_record(id)
                 .map_err(|e| RpcError::application(&e))?
             {
-                Some(rec) => rec,
+                Some(rec) => ResolvedInitial::Ask(Box::new(rec)),
                 None => {
                     return Err(RpcError::application(&classify_missing_id(
                         &store,
@@ -204,78 +273,44 @@ pub fn handle_get_result(
                     )));
                 }
             },
-            (None, Some(op_id)) => match store
-                .get_ask_by_operation(op_id)
-                .map_err(|e| RpcError::application(&e))?
-            {
-                Some(rec) => rec,
-                None => {
-                    let op_opt = store
-                        .get_operation(op_id)
-                        .map_err(|e| RpcError::application(&e))?;
-                    let Some(op) = op_opt else {
-                        return Err(RpcError::application(
-                            &PatmatError::new(
-                                ErrorCode::OperationUnknown,
-                                format!("no durable ask record found for operation {op_id}."),
-                            )
-                            .with_stage("request")
-                            .with_host(host_kind.as_str())
-                            .with_operation_id(op_id)
-                            .with_delivery(DeliveryCertainty::Unknown)
-                            .with_next_step(
-                                "Check the target with `patmat who` before deciding whether to resend.",
-                            ),
-                        ));
-                    };
-                    if op.principal_id != caller_inst.instance_id {
-                        return Err(RpcError::application(
-                            &PatmatError::new(
-                                ErrorCode::NotAuthorized,
-                                format!("caller is not authorized to query operation {op_id}."),
-                            )
-                            .with_stage("auth")
-                            .with_host(host_kind.as_str())
-                            .with_operation_id(op_id),
-                        ));
-                    }
-                    if op.method == "ask" {
-                        if let Some(rid) = op.request_id.as_deref() {
-                            if store.has_expired_tombstone(rid).unwrap_or(false) {
-                                return Err(RpcError::application(
-                                    &PatmatError::new(
-                                        ErrorCode::RequestExpired,
-                                        format!("ask {rid} (operation {op_id}) has expired."),
-                                    )
-                                    .with_stage("request")
-                                    .with_host(host_kind.as_str())
-                                    .with_request_id(rid)
-                                    .with_operation_id(op_id),
-                                ));
-                            }
-                        }
-                    }
-                    return Err(RpcError::application(
-                        &PatmatError::new(
-                            ErrorCode::OperationUnknown,
-                            format!(
-                                "operation {op_id} has no durable ask record (method={}, state={}).",
-                                op.method, op.state
-                            ),
-                        )
-                        .with_stage("request")
-                        .with_host(host_kind.as_str())
-                        .with_operation_id(op_id)
-                        .with_delivery(DeliveryCertainty::Unknown)
-                        .with_next_step(
-                            "Check the target with `patmat who` before deciding whether to resend.",
-                        ),
-                    ));
-                }
-            },
-            _ => unreachable!(),
+            LookupMode::OperationId(op_id) => resolve_by_operation(
+                &store,
+                op_id,
+                &caller_inst.instance_id,
+                host_kind.as_str(),
+                args.wait_seconds,
+            )
+            .map_err(|e| RpcError::application(&e))?,
+            LookupMode::Child { selector, turn } => {
+                let ask = resolve_by_child_turn(
+                    &store,
+                    &caller_inst.instance_id,
+                    &caller_inst.session_id,
+                    selector,
+                    turn,
+                    host_kind.as_str(),
+                )
+                .map_err(|e| RpcError::application(&e))?;
+                ResolvedInitial::Ask(Box::new(ask))
+            }
         };
-        (caller_inst.instance_id, ask)
+        (caller_inst.instance_id, resolved)
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(args.wait_seconds);
+
+    // 2b. If querying an in-flight `spawn` operation (`state == 'pending'`) with `--wait > 0`,
+    //     wait until the spawn finishes or creates Turn 1 before switching to the ask wait loop.
+    let mut initial_ask = match resolved_initial {
+        ResolvedInitial::Ask(rec) => *rec,
+        ResolvedInitial::PendingSpawnOp(spawn_op_id) => wait_for_pending_spawn_op(
+            state,
+            &spawn_op_id,
+            &caller_instance_id,
+            host_kind.as_str(),
+            peer_fd,
+            deadline,
+        )?,
     };
 
     // 3. Enforce Q16 caller visibility/access control (never leak subject/body/reply on failure).
@@ -297,18 +332,37 @@ pub fn handle_get_result(
         ));
     }
 
-    // 4. Evaluate immediate completion (answered/refused, definitely failed, uncertain delivery, or no wait).
+    // 3b. For open managed turns without a committed reply, probe live child status once so we
+    //     promptly detect child exit/replacement (`closed(exited)` -> `no_reply`), `turn_ended`
+    //     idle (`awaiting_reply` -> `no_reply`), or host read failure (`read_failed`, exit 6).
+    if should_probe_open_managed_turn(&initial_ask) {
+        match observe_open_managed_turn(state, adapter, &initial_ask) {
+            Ok(Some(updated)) => initial_ask = updated,
+            Ok(None) => {}
+            Err(read_err) => {
+                let mut record = persisted_to_request_record(&initial_ask);
+                record.result_status = Some("read_failed".to_string());
+                return serialize_result(GetResultResult {
+                    record,
+                    error: Some(read_err),
+                });
+            }
+        }
+    }
+
+    // 4. Evaluate immediate completion.
     if let Some(ready) = evaluate_immediate(&initial_ask, args.wait_seconds) {
         return serialize_result(ready);
     }
 
-    // 5. Bounded wait (wait_seconds > 0 and ask is still pending with non-failed/non-unknown delivery).
+    // 5. Bounded wait (`wait_seconds > 0` and ask is open — including `delivery == "unknown"` so
+    //    late explicit replies after e.g. `agent_prompt_stalled` are observed without resending!).
     //    Release all DB/host locks; acquire a waiter slot leaving RESERVED_CONTROL_SLOTS free (Q1).
     let ask_id = initial_ask.id.clone();
     let sub = state
         .enter_ask_wait(&ask_id)
         .map_err(|e| RpcError::application(&e))?;
-    let deadline = Instant::now() + Duration::from_secs(args.wait_seconds);
+    let mut last_live_probe = Instant::now();
 
     loop {
         if state.is_stopping() {
@@ -331,7 +385,7 @@ pub fn handle_get_result(
         // Snapshot epoch BEFORE reading SQLite so any commit racing with the read bumps the epoch
         // and prevents missing the wakeup (rulings Q16 race-free subscription).
         let seen_epoch = sub.epoch();
-        let latest = {
+        let mut latest = {
             let store = state.store();
             match store
                 .get_ask_record(&ask_id)
@@ -348,8 +402,31 @@ pub fn handle_get_result(
             }
         };
 
-        if let Some(ready) = evaluate_terminal(&latest) {
+        if let Some(ready) = evaluate_terminal(&latest, true) {
             return serialize_result(ready);
+        }
+
+        if should_probe_open_managed_turn(&latest)
+            && last_live_probe.elapsed() >= MANAGED_TURN_LIVE_PROBE_INTERVAL
+        {
+            last_live_probe = Instant::now();
+            match observe_open_managed_turn(state, adapter, &latest) {
+                Ok(Some(updated)) => {
+                    latest = updated;
+                    if let Some(ready) = evaluate_terminal(&latest, true) {
+                        return serialize_result(ready);
+                    }
+                }
+                Ok(None) => {}
+                Err(read_err) => {
+                    let mut record = persisted_to_request_record(&latest);
+                    record.result_status = Some("read_failed".to_string());
+                    return serialize_result(GetResultResult {
+                        record,
+                        error: Some(read_err),
+                    });
+                }
+            }
         }
 
         if is_peer_disconnected(peer_fd) {
@@ -365,7 +442,24 @@ pub fn handle_get_result(
         if remaining.is_zero() {
             let mut record = persisted_to_request_record(&latest);
             record.timed_out = true;
+            if latest.turn_state == Some(ManagedTurnState::AwaitingReply) {
+                return serialize_result(GetResultResult {
+                    record,
+                    error: Some(no_reply_error(&latest, false)),
+                });
+            }
             let deliv_cert = parse_delivery_certainty(&latest.delivery);
+            let next_step = if latest.delivery == "unknown" {
+                format!(
+                    "{GUIDANCE_UNKNOWN} The request remains open; re-check with `patmat result {} --wait` before deciding whether to resend.",
+                    latest.id
+                )
+            } else {
+                format!(
+                    "The request remains open; run `patmat result {}` later to retrieve the reply.",
+                    latest.id
+                )
+            };
             let mut err = PatmatError::new(
                 ErrorCode::WaitTimeout,
                 format!(
@@ -378,12 +472,12 @@ pub fn handle_get_result(
             .with_target(&latest.to_address)
             .with_request_id(&latest.id)
             .with_operation_id(&latest.operation_id)
-            .with_next_step(format!(
-                "The request remains open; run `patmat result {}` later to retrieve the reply.",
-                latest.id
-            ));
+            .with_next_step(next_step);
             if let Some(cert) = deliv_cert {
                 err = err.with_delivery(cert);
+            }
+            if latest.delivery == "unknown" {
+                err = err.with_retry_safe(false);
             }
             return serialize_result(GetResultResult {
                 record,
@@ -395,10 +489,415 @@ pub fn handle_get_result(
     }
 }
 
-/// Evaluate states that complete a wait (final answer/refusal, definite failure, uncertain delivery).
+fn resolve_by_operation(
+    store: &patmat_store::Store,
+    op_id: &str,
+    caller_instance_id: &str,
+    host: &str,
+    wait_seconds: u64,
+) -> Result<ResolvedInitial, PatmatError> {
+    if let Some(rec) = store.get_ask_by_operation(op_id)? {
+        return Ok(ResolvedInitial::Ask(Box::new(rec)));
+    }
+    let Some(op) = store.get_operation(op_id)? else {
+        return Err(PatmatError::new(
+            ErrorCode::OperationUnknown,
+            format!("no durable ask record found for operation {op_id}."),
+        )
+        .with_stage("request")
+        .with_host(host)
+        .with_operation_id(op_id)
+        .with_delivery(DeliveryCertainty::Unknown)
+        .with_next_step("Check the target with `patmat who` before deciding whether to resend."));
+    };
+    if op.principal_id != caller_instance_id {
+        return Err(PatmatError::new(
+            ErrorCode::NotAuthorized,
+            format!("caller is not authorized to query operation {op_id}."),
+        )
+        .with_stage("auth")
+        .with_host(host)
+        .with_operation_id(op_id));
+    }
+    if op.method == "spawn" {
+        if let Some(rid) = op.request_id.as_deref() {
+            if let Some(rec) = store.get_ask_record(rid)? {
+                return Ok(ResolvedInitial::Ask(Box::new(rec)));
+            }
+            if store.has_expired_tombstone(rid).unwrap_or(false) {
+                return Err(PatmatError::new(
+                    ErrorCode::RequestExpired,
+                    format!("initial ask {rid} (spawn operation {op_id}) has expired."),
+                )
+                .with_stage("request")
+                .with_host(host)
+                .with_request_id(rid)
+                .with_operation_id(op_id));
+            }
+        }
+        if op.state == "pending" && wait_seconds > 0 {
+            return Ok(ResolvedInitial::PendingSpawnOp(op_id.to_string()));
+        }
+        if op.state == "failed" {
+            if let Some(raw) = op.outcome_json.as_deref() {
+                if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
+                    return Err(err);
+                }
+            }
+        }
+        if op.state == "completed" {
+            if let Some(raw) = op.outcome_json.as_deref() {
+                if let Ok(sp) = serde_json::from_str::<SpawnResult>(raw) {
+                    if let Some(err) = sp.initial_prompt_error {
+                        return Err(err);
+                    }
+                    return Err(PatmatError::new(
+                        ErrorCode::UnknownId,
+                        format!(
+                            "spawn operation {op_id} created sub-agent {} ({}, {}) without an initial prompt.",
+                            sp.full_name, sp.pane_id, sp.child_instance_id
+                        ),
+                    )
+                    .with_stage("request")
+                    .with_host(host)
+                    .with_target(&sp.full_name)
+                    .with_operation_id(op_id)
+                    .with_next_step(format!(
+                        "Send a task to {} with `patmat ask {}`.",
+                        sp.full_name, sp.full_name
+                    )));
+                }
+            }
+        }
+    }
+    if op.method == "ask" {
+        if let Some(rid) = op.request_id.as_deref() {
+            if store.has_expired_tombstone(rid).unwrap_or(false) {
+                return Err(PatmatError::new(
+                    ErrorCode::RequestExpired,
+                    format!("ask {rid} (operation {op_id}) has expired."),
+                )
+                .with_stage("request")
+                .with_host(host)
+                .with_request_id(rid)
+                .with_operation_id(op_id));
+            }
+        }
+    }
+    Err(PatmatError::new(
+        ErrorCode::OperationUnknown,
+        format!(
+            "operation {op_id} has no durable ask record (method={}, state={}).",
+            op.method, op.state
+        ),
+    )
+    .with_stage("request")
+    .with_host(host)
+    .with_operation_id(op_id)
+    .with_delivery(DeliveryCertainty::Unknown)
+    .with_next_step("Check the target with `patmat who` before deciding whether to resend."))
+}
+
+fn wait_for_pending_spawn_op(
+    state: &DaemonState,
+    spawn_op_id: &str,
+    caller_instance_id: &str,
+    host: &str,
+    peer_fd: RawFd,
+    deadline: Instant,
+) -> Result<PersistedAskRecord, RpcError> {
+    let sub = state
+        .enter_ask_wait(spawn_op_id)
+        .map_err(|e| RpcError::application(&e))?;
+    loop {
+        if state.is_stopping() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::DaemonStopping,
+                    format!("patmat daemon is shutting down while waiting for spawn operation {spawn_op_id}."),
+                )
+                .with_stage("daemon")
+                .with_host(host)
+                .with_operation_id(spawn_op_id),
+            ));
+        }
+        let seen_epoch = sub.epoch();
+        {
+            let store = state.store();
+            match resolve_by_operation(&store, spawn_op_id, caller_instance_id, host, 1) {
+                Ok(ResolvedInitial::Ask(rec)) => return Ok(*rec),
+                Ok(ResolvedInitial::PendingSpawnOp(_)) => {}
+                Err(e) => return Err(RpcError::application(&e)),
+            }
+        }
+        if is_peer_disconnected(peer_fd) {
+            return Err(RpcError::application(
+                &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
+                    .with_stage("wait")
+                    .with_operation_id(spawn_op_id),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::WaitTimeout,
+                    format!("Timed out waiting for spawn operation {spawn_op_id} to finish."),
+                )
+                .with_stage("wait")
+                .with_host(host)
+                .with_operation_id(spawn_op_id)
+                .with_retry_safe(false)
+                .with_next_step(format!(
+                    "Re-check with `patmat result --operation {spawn_op_id}`."
+                )),
+            ));
+        }
+        let _ = sub.wait_timeout(seen_epoch, remaining.min(WAIT_POLL_SLICE));
+    }
+}
+
+fn resolve_by_child_turn(
+    store: &patmat_store::Store,
+    caller_instance_id: &str,
+    caller_session_id: &str,
+    selector: &str,
+    turn: Option<i64>,
+    host: &str,
+) -> Result<PersistedAskRecord, PatmatError> {
+    let candidates =
+        store.find_child_instances_for_parent_selector(caller_instance_id, selector)?;
+    if candidates.is_empty() {
+        if store.other_parent_owns_child_selector(
+            caller_instance_id,
+            caller_session_id,
+            selector,
+        )? {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "caller is not the original parent of this sub-agent; result query refused.",
+            )
+            .with_stage("auth")
+            .with_host(host));
+        }
+        return Err(PatmatError::new(
+            ErrorCode::TargetNotFound,
+            format!("no sub-agent matching '{selector}' was found under this parent agent."),
+        )
+        .with_stage("resolution")
+        .with_host(host)
+        .with_target(selector));
+    }
+
+    if candidates.len() > 1 {
+        let summary = candidates
+            .iter()
+            .map(|c| {
+                let status = if c.is_live { "live" } else { "ended" };
+                let label = c.current_name.as_deref().unwrap_or(&c.pane_id);
+                let plural = if c.turn_count == 1 { "turn" } else { "turns" };
+                format!(
+                    "{} ({label}@{}, {status}, {} {plural})",
+                    c.child_instance_id, c.pane_id, c.turn_count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(PatmatError::new(
+            ErrorCode::AmbiguousTarget,
+            format!(
+                "multiple sub-agent instances match '{selector}': {summary}; specify --child <child_instance_id> to disambiguate."
+            ),
+        )
+        .with_stage("resolution")
+        .with_host(host)
+        .with_target(selector)
+        .with_next_step(
+            "Re-run with `patmat result --child <child_instance_id>` (optionally adding `--turn N`).",
+        ));
+    }
+
+    let cand = &candidates[0];
+    let mt_opt = match turn {
+        Some(t) => store.get_managed_turn_by_child_and_turn(&cand.child_instance_id, t)?,
+        None => store.get_latest_managed_turn_for_child(&cand.child_instance_id)?,
+    };
+    let Some(mt) = mt_opt else {
+        let msg = match turn {
+            Some(t) => format!(
+                "sub-agent '{selector}' ({}) has no managed turn {t}.",
+                cand.child_instance_id
+            ),
+            None => format!(
+                "sub-agent '{selector}' ({}) has no recorded managed turns yet.",
+                cand.child_instance_id
+            ),
+        };
+        return Err(PatmatError::new(ErrorCode::UnknownId, msg)
+            .with_stage("request")
+            .with_host(host)
+            .with_target(&cand.child_instance_id));
+    };
+
+    match store.get_ask_record(&mt.ask_id)? {
+        Some(rec) => Ok(rec),
+        None => Err(classify_missing_id(store, &mt.ask_id, host)),
+    }
+}
+
+fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
+    ask.turn.is_some()
+        && ask.reply.is_none()
+        && ask.delivery != "failed"
+        && ask.turn_state.is_some_and(ManagedTurnState::is_open)
+}
+
+/// Probe live host state for an open managed turn (strictly read-only on the host):
+/// - If child ended/disappeared/was replaced, archives open turns as `closed(exited)` and wakes
+///   waiters, returning `Ok(Some(reloaded_ask))`.
+/// - If child finished executing (`execution` in `started|turn_ended`) and host now reports
+///   `idle`/`done` without a reply, transitions the turn to `awaiting_reply` and reloads.
+/// - If live host inspection fails with a non-`TargetNotFound` error, surfaces `Err(ReadFailed)`
+///   WITHOUT mutating or closing the durable turn.
+fn observe_open_managed_turn(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    ask: &PersistedAskRecord,
+) -> Result<Option<PersistedAskRecord>, PatmatError> {
+    let (child_inst, child_sess) = {
+        let store = state.store();
+        let inst = store.get_instance(&ask.to_instance_id)?;
+        let sess = store.get_session(&ask.to_session_id)?;
+        (inst, sess)
+    };
+    let Some(child_inst) = child_inst else {
+        return Ok(None);
+    };
+    if child_inst.ended_at.is_some() {
+        let mut store = state.store();
+        let _ = store.close_managed_turn(&ask.id, ManagedTurnOutcome::Exited, now_utc_ms());
+        let updated = store.get_ask_record(&ask.id)?;
+        drop(store);
+        state.waiters.notify_ask(&ask.id);
+        return Ok(updated);
+    }
+    let Some(child_sess) = child_sess else {
+        return Ok(None);
+    };
+    let addr = HostAddress {
+        session: WorkspaceSession {
+            host: child_sess.host,
+            session_name: child_sess.session_name,
+            endpoint: child_sess.endpoint,
+            host_generation: child_sess.host_generation,
+        },
+        pane_id: ask.to_pane_id.clone(),
+    };
+    match adapter.inspect(&addr, now_utc_ms()) {
+        Ok(live) => {
+            let same_inc = if !live.listed || live.kind != child_inst.kind {
+                false
+            } else if child_sess.host == HostKind::Herdr
+                && child_inst.incarnation_kind == HERDR_SPAWN_TERMINAL_KIND
+            {
+                let still_placeholder =
+                    herdr_codex_spawn_terminal_incarnation(&live).is_some_and(|p| {
+                        p.kind == child_inst.incarnation_kind
+                            && p.value == child_inst.incarnation_value
+                    });
+                let upgraded_first = live.identity_verified
+                    && live.incarnation.as_ref().is_some_and(|inc| {
+                        inc.kind == "host_session"
+                            && inc.source == "herdr:codex"
+                            && inc
+                                .value
+                                .strip_prefix(&format!("v1:{}:", child_inst.incarnation_value))
+                                .is_some_and(|u| !u.is_empty())
+                    });
+                still_placeholder || upgraded_first
+            } else {
+                live.identity_verified
+                    && live.incarnation.as_ref().is_some_and(|inc| {
+                        inc.kind == child_inst.incarnation_kind
+                            && inc.value == child_inst.incarnation_value
+                    })
+            };
+
+            if !same_inc {
+                let archived = {
+                    let mut store = state.store();
+                    let archived =
+                        store.end_instance_and_archive_turns(&ask.to_instance_id, now_utc_ms())?;
+                    let updated = store.get_ask_record(&ask.id)?;
+                    (archived, updated)
+                };
+                for id in archived.0 {
+                    state.waiters.notify_ask(&id);
+                }
+                return Ok(archived.1);
+            }
+
+            if (live.status == "idle" || live.status == "done")
+                && (ask.execution == "turn_ended" || ask.execution == "started")
+                && ask.turn_state == Some(ManagedTurnState::Active)
+            {
+                let mut store = state.store();
+                if store.mark_turn_awaiting_reply(&ask.id, now_utc_ms())? {
+                    return store.get_ask_record(&ask.id);
+                }
+            }
+            Ok(None)
+        }
+        Err(e) if e.code == ErrorCode::TargetNotFound => {
+            let (archived, updated) = {
+                let mut store = state.store();
+                let archived =
+                    store.end_instance_and_archive_turns(&ask.to_instance_id, now_utc_ms())?;
+                let updated = store.get_ask_record(&ask.id)?;
+                (archived, updated)
+            };
+            for id in archived {
+                state.waiters.notify_ask(&id);
+            }
+            Ok(updated)
+        }
+        Err(e) => Err(PatmatError::new(
+            ErrorCode::ReadFailed,
+            format!(
+                "Failed to read live status for sub-agent {} while inspecting ask {}: {}",
+                ask.to_address, ask.id, e.message
+            ),
+        )
+        .with_stage("result")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_retry_safe(true)
+        .with_next_step(format!(
+            "Durable turn state is preserved. Retry `patmat result {}` once host access recovers.",
+            ask.id
+        ))
+        .normalized()),
+    }
+}
+
+/// Evaluate states that complete a wait (final answer/refusal/empty_reply, definite failure,
+/// closed managed turn `interrupted`/`exited`/`abandoned`, or `delivery_unknown` when NOT waiting).
 /// Final answers ALWAYS take precedence over earlier failed/unknown delivery evidence (Q16 L1519).
-fn evaluate_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult> {
-    if ask.reply.is_some() {
+fn evaluate_terminal(
+    ask: &PersistedAskRecord,
+    allow_unknown_wait: bool,
+) -> Option<GetResultResult> {
+    if let Some(ref reply) = ask.reply {
+        if reply.body.trim().is_empty() {
+            let mut record = persisted_to_request_record(ask);
+            record.result_status = Some("empty_reply".to_string());
+            return Some(GetResultResult {
+                record,
+                error: Some(empty_reply_error(ask, reply)),
+            });
+        }
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
             error: None,
@@ -410,7 +909,22 @@ fn evaluate_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult> {
             error: Some(failed_delivery_error(ask)),
         });
     }
-    if ask.delivery == "unknown" {
+    if ask.turn_state == Some(ManagedTurnState::Closed) {
+        return match ask.terminal_outcome {
+            Some(ManagedTurnOutcome::Interrupted) => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(interrupted_turn_error(ask)),
+            }),
+            _ => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(no_reply_error(ask, true)),
+            }),
+        };
+    }
+    // Phase 1 ruling #221: ordinary peer asks (`turn.is_none()`) return immediately on
+    // `delivery == "unknown"` without arming a waiter; Phase 2 #27 managed sub-agent turns
+    // (`turn.is_some()`) allow `--wait > 0` to keep observing late explicit replies without resending.
+    if ask.delivery == "unknown" && !(allow_unknown_wait && ask.turn.is_some()) {
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
             error: Some(unknown_delivery_error(ask)),
@@ -419,18 +933,104 @@ fn evaluate_terminal(ask: &PersistedAskRecord) -> Option<GetResultResult> {
     None
 }
 
-/// Evaluate immediate return before entering a wait: terminal states OR pending with `wait_seconds == 0`.
+/// Evaluate immediate return before entering a wait: terminal states OR `wait_seconds == 0`.
 fn evaluate_immediate(ask: &PersistedAskRecord, wait_seconds: u64) -> Option<GetResultResult> {
-    if let Some(term) = evaluate_terminal(ask) {
+    if let Some(term) = evaluate_terminal(ask, wait_seconds > 0) {
         return Some(term);
     }
     if wait_seconds == 0 {
+        if ask.turn_state == Some(ManagedTurnState::AwaitingReply) {
+            return Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(no_reply_error(ask, false)),
+            });
+        }
         return Some(GetResultResult {
             record: persisted_to_request_record(ask),
             error: None,
         });
     }
     None
+}
+
+fn empty_reply_error(ask: &PersistedAskRecord, reply: &PersistedReplyRecord) -> PatmatError {
+    PatmatError::new(
+        ErrorCode::EmptyReply,
+        format!(
+            "Ask {} received an empty reply from {}; empty replies are invalid.",
+            ask.id, reply.by_address
+        ),
+    )
+    .with_stage("result")
+    .with_host(ask.to_host.as_str())
+    .with_target(&ask.to_address)
+    .with_request_id(&ask.id)
+    .with_operation_id(&ask.operation_id)
+    .normalized()
+}
+
+fn interrupted_turn_error(ask: &PersistedAskRecord) -> PatmatError {
+    let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    PatmatError::new(
+        ErrorCode::Interrupted,
+        format!(
+            "Managed turn for ask {}{} on {} was interrupted before producing a reply.",
+            ask.id, turn_str, ask.to_address
+        ),
+    )
+    .with_stage("result")
+    .with_host(ask.to_host.as_str())
+    .with_target(&ask.to_address)
+    .with_request_id(&ask.id)
+    .with_operation_id(&ask.operation_id)
+    .with_recovery(ErrorRecovery::Terminal)
+    .with_retry_safe(false)
+    .normalized()
+}
+
+fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
+    let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    let (msg, recovery, retry_safe, next_step) = if closed {
+        let reason = ask
+            .terminal_outcome
+            .map(ManagedTurnOutcome::as_str)
+            .unwrap_or("closed");
+        (
+            format!(
+                "Managed turn for ask {}{} on {} ended ({reason}) without a reply.",
+                ask.id, turn_str, ask.to_address
+            ),
+            ErrorRecovery::Terminal,
+            false,
+            format!(
+                "Sub-agent {} ended without replying to {}. Spawn a new sub-agent if the task is still needed.",
+                ask.to_address, ask.id
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Sub-agent {} finished its turn for ask {}{} without calling `patmat reply` (state: awaiting_reply).",
+                ask.to_address, ask.id, turn_str
+            ),
+            ErrorRecovery::Waitable,
+            true,
+            format!(
+                "Inspect {} before sending a follow-up or waiting again with `patmat result {} --wait`.",
+                ask.to_address, ask.id
+            ),
+        )
+    };
+    PatmatError::new(ErrorCode::NoReply, msg)
+        .with_stage("result")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_recovery(recovery)
+        .with_retry_safe(retry_safe)
+        .with_next_step(next_step)
+        .normalized()
 }
 
 fn failed_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
@@ -488,7 +1088,7 @@ fn unknown_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
         .with_operation_id(&ask.operation_id)
         .with_delivery(DeliveryCertainty::Unknown)
         .with_next_step(format!(
-            "{GUIDANCE_UNKNOWN} Inspect {} with `patmat who` and re-check with `patmat result {}` before deciding whether to resend.",
+            "{GUIDANCE_UNKNOWN} Inspect {} with `patmat who` and re-check with `patmat result {} --wait` before deciding whether to resend.",
             ask.to_address, ask.id
         ))
 }

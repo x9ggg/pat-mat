@@ -232,7 +232,7 @@ pub fn handle_dismiss(
         ReplacedPreTurnChild { pane_id: String },
     }
 
-    let resolved_target = {
+    let (resolved_target, archived_during_reconcile) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -248,8 +248,8 @@ pub fn handle_dismiss(
             .flatten()
         {
             let mut store = state.store();
-            let child_rec = store
-                .reconcile_instance(
+            let (child_rec, archived) = store
+                .reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &target_agent.pane_id,
                     &target_agent.kind,
@@ -259,7 +259,10 @@ pub fn handle_dismiss(
                     random_16,
                 )
                 .map_err(|e| RpcError::application(&e))?;
-            ResolvedDismissTarget::Live(Box::new((target_agent, child_incarnation, child_rec)))
+            (
+                ResolvedDismissTarget::Live(Box::new((target_agent, child_incarnation, child_rec))),
+                archived,
+            )
         } else if let Some(placeholder_inc) = (host_kind == HostKind::Herdr)
             .then(|| herdr_codex_spawn_terminal_incarnation(&target_agent))
             .flatten()
@@ -281,7 +284,14 @@ pub fn handle_dismiss(
                         .map_err(|e| RpcError::application(&e))?
                         .is_some();
                     if has_active_rel {
-                        ResolvedDismissTarget::Live(Box::new((target_agent, placeholder_inc, inst)))
+                        (
+                            ResolvedDismissTarget::Live(Box::new((
+                                target_agent,
+                                placeholder_inc,
+                                inst,
+                            ))),
+                            Vec::new(),
+                        )
                     } else {
                         return Err(RpcError::application(
                             &PatmatError::new(
@@ -302,45 +312,55 @@ pub fn handle_dismiss(
                     // Never auto-escalate to `end_spawn_relation`, never delete historical
                     // parent-child evidence, and never swallow `end_instance` or ownership query
                     // failures.
-                    let end_res = store.end_instance(&inst.instance_id, now);
+                    let end_res = store.end_instance_and_archive_turns(&inst.instance_id, now);
                     let owned_prior_res = store.has_replaced_child_on_pane(
                         &sess_rec.session_id,
                         &target_agent.pane_id,
                         &caller_rec.instance_id,
                         "",
                     );
-                    if let Err(end_err) = end_res {
-                        let msg = match owned_prior_res {
-                            Ok(true) => format!(
-                                "{target_input} at {} is a replacement instance (stale_instance) and was not closed, but failed to mark prior stale instance {} ended: {}",
-                                target_agent.pane_id, inst.instance_id, end_err.message
-                            ),
-                            Ok(false) => format!(
-                                "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended: {}",
-                                target_agent.pane_id, inst.instance_id, end_err.message
-                            ),
-                            Err(query_err) => format!(
-                                "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended ({}) and failed to verify prior ownership ({})",
-                                target_agent.pane_id,
-                                inst.instance_id,
-                                end_err.message,
-                                query_err.message
-                            ),
-                        };
-                        return Err(RpcError::application(
-                            &PatmatError::new(ErrorCode::StoreFailure, msg)
-                                .with_stage("store")
-                                .with_host(host_kind.as_str())
-                                .with_target(&target_agent.pane_id)
-                                .with_operation_id(&operation_id),
-                        ));
-                    }
+                    let archived = match end_res {
+                        Ok(a) => a,
+                        Err(end_err) => {
+                            let msg = match owned_prior_res {
+                                Ok(true) => format!(
+                                    "{target_input} at {} is a replacement instance (stale_instance) and was not closed, but failed to mark prior stale instance {} ended: {}",
+                                    target_agent.pane_id, inst.instance_id, end_err.message
+                                ),
+                                Ok(false) => format!(
+                                    "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended: {}",
+                                    target_agent.pane_id, inst.instance_id, end_err.message
+                                ),
+                                Err(query_err) => format!(
+                                    "{target_input} at {} changed incarnation and was not closed, but failed to mark prior stale instance {} ended ({}) and failed to verify prior ownership ({})",
+                                    target_agent.pane_id,
+                                    inst.instance_id,
+                                    end_err.message,
+                                    query_err.message
+                                ),
+                            };
+                            return Err(RpcError::application(
+                                &PatmatError::new(ErrorCode::StoreFailure, msg)
+                                    .with_stage("store")
+                                    .with_host(host_kind.as_str())
+                                    .with_target(&target_agent.pane_id)
+                                    .with_operation_id(&operation_id),
+                            ));
+                        }
+                    };
                     let owned_prior = owned_prior_res.map_err(|e| RpcError::application(&e))?;
                     if owned_prior {
-                        ResolvedDismissTarget::ReplacedPreTurnChild {
-                            pane_id: target_agent.pane_id.clone(),
-                        }
+                        (
+                            ResolvedDismissTarget::ReplacedPreTurnChild {
+                                pane_id: target_agent.pane_id.clone(),
+                            },
+                            archived,
+                        )
                     } else {
+                        drop(store);
+                        for ask_id in archived {
+                            state.waiters.notify_ask(&ask_id);
+                        }
                         return Err(RpcError::application(
                             &PatmatError::new(
                                 ErrorCode::NotParent,
@@ -364,9 +384,12 @@ pub fn handle_dismiss(
                     )
                     .map_err(|e| RpcError::application(&e))?;
                 if owned_prior {
-                    ResolvedDismissTarget::ReplacedPreTurnChild {
-                        pane_id: target_agent.pane_id.clone(),
-                    }
+                    (
+                        ResolvedDismissTarget::ReplacedPreTurnChild {
+                            pane_id: target_agent.pane_id.clone(),
+                        },
+                        Vec::new(),
+                    )
                 } else {
                     return Err(RpcError::application(
                         &PatmatError::new(
@@ -397,6 +420,9 @@ pub fn handle_dismiss(
             ));
         }
     };
+    for ask_id in archived_during_reconcile {
+        state.waiters.notify_ask(&ask_id);
+    }
 
     let (target_agent, child_incarnation, child_rec) = match resolved_target {
         ResolvedDismissTarget::Live(boxed) => *boxed,
@@ -778,14 +804,13 @@ pub fn handle_dismiss(
     let outcome_json = serde_json::to_string(&result)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
-    // 8. Mark the relation and child instance ended after confirmed termination (Q24 step 8).
-    //    If persistence fails after confirmed host closure, surface `StoreFailure` explicitly and
-    //    leave `operations.state = 'pending'` so replay reports `OperationUnknown` with zero
-    //    automatic re-close attempts.
-    {
+    // 8. Mark the relation and child instance ended AND atomically archive any open managed turns
+    //    as `closed(exited)` after confirmed termination (Q24 step 8 + #27), then wake blocked
+    //    waiters immediately after releasing SQLite lock.
+    let archived_asks = {
         let mut store = state.store();
         store
-            .end_spawn_relation(
+            .end_spawn_relation_and_archive_turns(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,
@@ -808,7 +833,10 @@ pub fn handle_dismiss(
                         "Inspect the roster before taking further action; do not automatically retry closing.",
                     ),
                 )
-            })?;
+            })?
+    };
+    for ask_id in archived_asks {
+        state.waiters.notify_ask(&ask_id);
     }
 
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))

@@ -636,6 +636,9 @@ pub(crate) fn call_spawn(
     if args.preset.is_some() {
         client.require_capability(capability::PRESETS_V1, "spawn --preset")?;
     }
+    if args.requires_initial_prompt_cap() {
+        client.require_capability(capability::SPAWN_INITIAL_PROMPT, "spawn initial prompt")?;
+    }
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -701,7 +704,7 @@ pub(crate) fn call_dismiss(
 }
 
 fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode), PatmatError> {
-    const SPAWN_USAGE: &str = "usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--wait SECONDS] [--body-only | --json] [-- CLI args...]";
+    const SPAWN_USAGE: &str = "usage: patmat spawn [<kind>] [--preset NAME] [--name NAME] [--full-name N] [--cwd DIR] [--role TEXT] [--prompt TEXT [-s SUBJECT] | --no-prompt] [--wait SECONDS] [--body-only | --json] [-- CLI args...]";
     if args.is_empty() {
         return Err(PatmatError::new(ErrorCode::Usage, SPAWN_USAGE));
     }
@@ -737,6 +740,64 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode)
                     ));
                 }
                 spec.preset = Some(val.to_string());
+                i += 1;
+            }
+            "--prompt" => {
+                let val = need_nonempty_val("--prompt", args.get(i + 1))?;
+                if spec.prompt.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --prompt option",
+                    ));
+                }
+                spec.prompt = Some(val);
+                i += 2;
+            }
+            _ if cur.starts_with("--prompt=") => {
+                let val = &cur["--prompt=".len()..];
+                if val.is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--prompt needs a value"));
+                }
+                if spec.prompt.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --prompt option",
+                    ));
+                }
+                spec.prompt = Some(val.to_string());
+                i += 1;
+            }
+            "-s" | "--subject" => {
+                let flag = args[i].as_str();
+                let val = need_nonempty_val(flag, args.get(i + 1))?;
+                if spec.subject.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --subject option",
+                    ));
+                }
+                spec.subject = Some(val);
+                i += 2;
+            }
+            _ if cur.starts_with("--subject=") => {
+                let val = &cur["--subject=".len()..];
+                if val.is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "--subject needs a value",
+                    ));
+                }
+                if spec.subject.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "spawn: duplicate --subject option",
+                    ));
+                }
+                spec.subject = Some(val.to_string());
+                i += 1;
+            }
+            "--no-prompt" => {
+                spec.no_prompt = true;
                 i += 1;
             }
             "--full-name" => {
@@ -806,8 +867,29 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode)
     if spec.kind.is_empty() && spec.preset.is_none() {
         return Err(PatmatError::new(ErrorCode::Usage, SPAWN_USAGE));
     }
+    if spec.no_prompt && spec.prompt.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "spawn: cannot combine --no-prompt with --prompt",
+        )
+        .with_stage("input"));
+    }
+    if spec.no_prompt && spec.subject.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "spawn: cannot combine --no-prompt with --subject",
+        )
+        .with_stage("input"));
+    }
     let mode = ResultOutputMode::from_flags(as_json, body_only)?;
     let wait_secs = wait_seconds.unwrap_or(0);
+    if spec.no_prompt && wait_secs > 0 {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "spawn: --wait requires an initial prompt (cannot combine with --no-prompt)",
+        )
+        .with_stage("input"));
+    }
     if mode.is_body_only() && wait_secs == 0 {
         return Err(PatmatError::new(
             ErrorCode::Usage,
@@ -816,6 +898,24 @@ fn parse_cli_spawn(args: &[String]) -> Result<(SpawnArgs, u64, ResultOutputMode)
         .with_stage("input"));
     }
     Ok((spec, wait_secs, mode))
+}
+
+fn read_optional_spawn_stdin() -> Result<Option<String>, PatmatError> {
+    // TTY defaults to start-only: never block waiting on interactive terminal stdin (#27 AC2).
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        return Ok(None);
+    }
+    let mut raw_bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut raw_bytes).map_err(|e| {
+        PatmatError::new(ErrorCode::InvalidBody, format!("failed to read stdin: {e}"))
+    })?;
+    let text = String::from_utf8(raw_bytes).map_err(|_| {
+        PatmatError::new(ErrorCode::InvalidBody, "message body must be valid UTF-8")
+    })?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text))
 }
 
 fn need_nonempty_val(flag: &str, val: Option<&String>) -> Result<String, PatmatError> {
@@ -830,26 +930,76 @@ fn need_nonempty_val(flag: &str, val: Option<&String>) -> Result<String, PatmatE
 
 fn run_spawn(args: &[String]) -> i32 {
     let want_json = want_json_flag(args);
-    let (spec, wait_secs, mode) = match parse_cli_spawn(args) {
+    let (mut spec, wait_secs, mode) = match parse_cli_spawn(args) {
         Ok(v) => v,
         Err(err) => {
             print_daemon_err(&err, want_json);
             return err.exit_code;
         }
     };
+    if spec.prompt.is_none() && !spec.no_prompt {
+        match read_optional_spawn_stdin() {
+            Ok(Some(body)) => spec.prompt = Some(body),
+            Ok(None) => {}
+            Err(err) => {
+                print_daemon_err(&err, mode.is_json());
+                return err.exit_code;
+            }
+        }
+    }
+    if spec.subject.is_some() && spec.prompt.is_none() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "spawn: --subject requires an initial prompt (--prompt or non-empty stdin)",
+        )
+        .with_stage("input");
+        print_daemon_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+    if wait_secs > 0 && spec.prompt.is_none() {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "spawn: --wait requires an initial prompt (--prompt or non-empty stdin)",
+        )
+        .with_stage("input");
+        print_daemon_err(&err, mode.is_json());
+        return err.exit_code;
+    }
+
     if wait_secs == 0 {
         return match call_spawn(ClientKind::Cli, None, spec) {
             Ok(res) => {
-                if mode.is_json() {
-                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
-                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-                } else {
-                    println!("{}", res.message);
-                    for w in &res.warnings {
-                        eprintln!("patmat: warning: {w}");
+                if let Some(ref stage_err) = res.initial_prompt_error {
+                    let stage_err = stage_err.clone().normalized();
+                    if mode.is_json() {
+                        let doc = json!({
+                            "ok": false,
+                            "data": res,
+                            "error": stage_err,
+                            "warnings": res.warnings,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                        eprintln!("{}", stage_err.cli_text());
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("patmat: warning: {w}");
+                        }
+                        eprintln!("{}", stage_err.cli_text());
                     }
+                    stage_err.exit_code
+                } else {
+                    if mode.is_json() {
+                        let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("patmat: warning: {w}");
+                        }
+                    }
+                    0
                 }
-                0
             }
             Err(err) => {
                 print_daemon_err(&err, mode.is_json());
@@ -926,11 +1076,38 @@ fn run_spawn(args: &[String]) -> i32 {
         }
     };
 
+    // If Stage 3 initial prompt definitely failed (not `DeliveryUnknown`), preserve the created
+    // child address and fail immediately without waiting (keeping stdout empty for `--body-only`).
+    if let Some(ref stage_err) = res.initial_prompt_error {
+        if stage_err.code != ErrorCode::DeliveryUnknown {
+            let stage_err = stage_err.clone().normalized();
+            if mode.is_body_only() {
+                eprintln!("{}", stage_err.cli_text());
+            } else if mode.is_json() {
+                let doc = json!({
+                    "ok": false,
+                    "data": res,
+                    "error": stage_err,
+                    "warnings": res.warnings,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                eprintln!("{}", stage_err.cli_text());
+            } else {
+                println!("{}", res.message);
+                for w in &res.warnings {
+                    eprintln!("patmat: warning: {w}");
+                }
+                eprintln!("{}", stage_err.cli_text());
+            }
+            return stage_err.exit_code;
+        }
+    }
+
     let Some(ask_id) = res.initial_ask_id.clone().filter(|s| !s.is_empty()) else {
         let err = PatmatError::new(
             ErrorCode::NoReply,
             format!(
-                "Spawned {}, but the daemon returned no initial request ID to wait on.",
+                "Spawned {}, but no initial prompt was sent (pass --prompt or pipe stdin to wait on turn 1).",
                 res.full_name
             ),
         )
@@ -940,7 +1117,10 @@ fn run_spawn(args: &[String]) -> i32 {
         .with_operation_id(&res.operation_id)
         .with_recovery(ErrorRecovery::Terminal)
         .with_retry_safe(false)
-        .with_next_step("Use patmat ask --wait to send a question and wait for a reply.");
+        .with_next_step(format!(
+            "Use `patmat ask {} --wait {wait_secs}` to send a task and wait for a reply.",
+            res.full_name
+        ));
         print_daemon_err(&err, mode.is_json());
         return err.exit_code;
     };
@@ -949,6 +1129,15 @@ fn run_spawn(args: &[String]) -> i32 {
         println!("{}", res.message);
         for w in &res.warnings {
             eprintln!("patmat: warning: {w}");
+        }
+        if res
+            .initial_prompt_error
+            .as_ref()
+            .is_some_and(|e| e.code == ErrorCode::DeliveryUnknown)
+        {
+            eprintln!(
+                "patmat: notice: initial prompt delivery is unknown ({ask_id}); waiting up to {wait_secs}s for a late reply without resending..."
+            );
         }
         let _ = std::io::stdout().flush();
     }
@@ -959,6 +1148,8 @@ fn run_spawn(args: &[String]) -> i32 {
         args: GetResultArgs {
             id: Some(ask_id.clone()),
             operation_id: None,
+            child: None,
+            turn: None,
             wait_seconds: wait_secs,
         },
     };
@@ -1139,6 +1330,13 @@ pub(crate) fn call_get_result(
         Ok(c) => c,
         Err(e) => return CancellableCall::Err(e),
     };
+    if args.requires_managed_turns_cap() {
+        if let Err(err) =
+            client.require_capability(capability::MANAGED_TURNS_V1, "result --child/--turn")
+        {
+            return CancellableCall::Err(err);
+        }
+    }
     // Q5 L406: Wait request timeout = wait_seconds + 5 seconds.
     let timeout = Duration::from_secs(args.wait_seconds.saturating_add(RESULT_IPC_HEADROOM_SECS));
     let params = OrdinaryParams {
@@ -1176,6 +1374,8 @@ pub(crate) fn durable_ask_lookup_args(err: &PatmatError) -> Option<GetResultArgs
     Some(GetResultArgs {
         id,
         operation_id,
+        child: None,
+        turn: None,
         wait_seconds: 0,
     })
 }
@@ -1408,21 +1608,66 @@ fn run_ask(args: &[String]) -> i32 {
         Ok(res) => res,
         Err(err) => {
             let err = err.normalized();
+            // Phase 2 #27 AC2: for managed sub-agent turns (`turn.is_some()`), when `--wait > 0`
+            // hits `delivery_unknown` (e.g. `agent_prompt_stalled`), DO NOT resend and DO NOT
+            // abort early — continue into `get_result --wait` to observe any late explicit reply!
+            // Ordinary peer asks (`turn.is_none()`) preserve Phase 1 ruling #221 immediate return.
+            let durable_record =
+                if mode.is_json() || (wait_secs > 0 && err.code == ErrorCode::DeliveryUnknown) {
+                    lookup_durable_ask_record(ClientKind::Cli, None, &err, None)
+                } else {
+                    None
+                };
+            if wait_secs > 0 && err.code == ErrorCode::DeliveryUnknown {
+                if let Some(ref rec) = durable_record {
+                    if rec.turn.is_some() {
+                        let ask_id = rec.id.clone();
+                        if mode == ResultOutputMode::Text {
+                            eprintln!(
+                                "patmat: notice: delivery of {ask_id} is unknown; waiting up to {wait_secs}s for a late reply without resending..."
+                            );
+                        }
+                        install_cli_wait_sigint();
+                        return match call_get_result(
+                            ClientKind::Cli,
+                            None,
+                            GetResultArgs {
+                                id: Some(ask_id.clone()),
+                                operation_id: None,
+                                child: None,
+                                turn: None,
+                                wait_seconds: wait_secs,
+                            },
+                            None,
+                            cli_interrupted,
+                        ) {
+                            CancellableCall::Ok(res) => emit_cli_get_result(&res, mode),
+                            CancellableCall::Err(wait_err) => {
+                                print_daemon_err(&wait_err, mode.is_json());
+                                wait_err.exit_code
+                            }
+                            CancellableCall::Cancelled => {
+                                eprintln!(
+                                    "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat result {ask_id}` later to check."
+                                );
+                                130
+                            }
+                        };
+                    }
+                }
+            }
             // MF-19a / F9 / Q20 L1862: When an ask was admitted and delivery ended in exit 6
             // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
             // include the durable `RequestRecord` in `"data"` on `--json`.
-            let durable_record = if mode.is_json() {
-                lookup_durable_ask_record(ClientKind::Cli, None, &err, None)
-            } else {
-                None
-            };
-            if let Some(record) = durable_record {
-                let doc = json!({ "ok": false, "data": record, "error": err });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-                eprintln!("{}", err.cli_text());
-            } else {
-                print_daemon_err(&err, mode.is_json());
+            if mode.is_json() {
+                if let Some(record) = durable_record {
+                    let doc = json!({ "ok": false, "data": record, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    eprintln!("{}", err.cli_text());
+                    return err.exit_code;
+                }
             }
+            print_daemon_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
@@ -1459,6 +1704,8 @@ fn run_ask(args: &[String]) -> i32 {
         GetResultArgs {
             id: Some(ask_id.clone()),
             operation_id: None,
+            child: None,
+            turn: None,
             wait_seconds: wait_secs,
         },
         None,
@@ -1492,10 +1739,13 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
     let mut body_only = false;
     let mut id: Option<String> = None;
     let mut operation_id: Option<String> = None;
+    let mut child: Option<String> = None;
+    let mut turn: Option<i64> = None;
     let mut wait_seconds: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let cur = args[i].as_str();
+        match cur {
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -1519,6 +1769,84 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
                 }
                 operation_id = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--child" => {
+                let val = need_nonempty_val("--child", args.get(i + 1))?;
+                if child.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "result: duplicate --child option",
+                    ));
+                }
+                child = Some(val);
+                i += 2;
+            }
+            _ if cur.starts_with("--child=") => {
+                let val = &cur["--child=".len()..];
+                if val.is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--child needs a value"));
+                }
+                if child.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "result: duplicate --child option",
+                    ));
+                }
+                child = Some(val.to_string());
+                i += 1;
+            }
+            "--turn" => {
+                let val = need_nonempty_val("--turn", args.get(i + 1))?;
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "result: duplicate --turn option",
+                    ));
+                }
+                let parsed_turn: i64 = val.parse().map_err(|_| {
+                    PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("--turn must be a positive integer >= 1: {val}"),
+                    )
+                    .with_stage("input")
+                })?;
+                if parsed_turn <= 0 {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "--turn must be >= 1",
+                    )
+                    .with_stage("input"));
+                }
+                turn = Some(parsed_turn);
+                i += 2;
+            }
+            _ if cur.starts_with("--turn=") => {
+                let val = &cur["--turn=".len()..];
+                if val.is_empty() {
+                    return Err(PatmatError::new(ErrorCode::Usage, "--turn needs a value"));
+                }
+                if turn.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "result: duplicate --turn option",
+                    ));
+                }
+                let parsed_turn: i64 = val.parse().map_err(|_| {
+                    PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("--turn must be a positive integer >= 1: {val}"),
+                    )
+                    .with_stage("input")
+                })?;
+                if parsed_turn <= 0 {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "--turn must be >= 1",
+                    )
+                    .with_stage("input"));
+                }
+                turn = Some(parsed_turn);
+                i += 1;
             }
             "--wait" | "--timeout" => {
                 let flag = args[i].as_str();
@@ -1558,30 +1886,46 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
 
     let mode = ResultOutputMode::from_flags(as_json, body_only)?;
 
-    match (id.as_deref(), operation_id.as_deref()) {
-        (Some(req_id), None) => {
-            validate_opaque_id(req_id)?;
-        }
-        (None, Some(op_id)) => {
-            if !is_id(IdKind::Operation, op_id) {
-                return Err(PatmatError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("invalid operation_id: {op_id}"),
-                )
-                .with_stage("input"));
-            }
-        }
-        (Some(_), Some(_)) => {
+    if turn.is_some() && child.is_none() {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "result: --turn requires --child <name|instance_id>",
+        )
+        .with_stage("input"));
+    }
+
+    let selector_count = usize::from(id.is_some())
+        + usize::from(operation_id.is_some())
+        + usize::from(child.is_some());
+    if selector_count == 0 {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat result <id> [--wait SECONDS] [--body-only | --json] (or: --operation <op_id> | --child <name|instance_id> [--turn N])",
+        ));
+    }
+    if selector_count > 1 {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "result: specify only one of <id>, --operation <operation_id>, or --child <name|instance_id>",
+        ));
+    }
+    if let Some(req_id) = id.as_deref() {
+        validate_opaque_id(req_id)?;
+    } else if let Some(op_id) = operation_id.as_deref() {
+        if !is_id(IdKind::Operation, op_id) {
             return Err(PatmatError::new(
-                ErrorCode::Usage,
-                "result: specify either <id> or --operation <operation_id>, not both",
-            ));
+                ErrorCode::InvalidArgument,
+                format!("invalid operation_id: {op_id}"),
+            )
+            .with_stage("input"));
         }
-        (None, None) => {
+    } else if let Some(child_sel) = child.as_deref() {
+        if child_sel.trim().is_empty() || child_sel.starts_with('-') || child_sel.contains('\0') {
             return Err(PatmatError::new(
-                ErrorCode::Usage,
-                "usage: patmat result <id> [--wait SECONDS] [--body-only | --json] (or: patmat result --operation <operation_id> [--wait SECONDS] [--body-only | --json])",
-            ));
+                ErrorCode::InvalidArgument,
+                format!("invalid child selector: {child_sel}"),
+            )
+            .with_stage("input"));
         }
     }
 
@@ -1589,6 +1933,8 @@ fn parse_cli_result(args: &[String]) -> Result<(GetResultArgs, ResultOutputMode)
         GetResultArgs {
             id,
             operation_id,
+            child,
+            turn,
             wait_seconds: wait_seconds.unwrap_or(0),
         },
         mode,
@@ -1609,6 +1955,7 @@ fn run_result(args: &[String]) -> i32 {
         .id
         .clone()
         .or_else(|| req.operation_id.clone())
+        .or_else(|| req.child.clone())
         .unwrap_or_default();
     if req.wait_seconds > 0 {
         install_cli_wait_sigint();
@@ -2393,6 +2740,10 @@ mod tests {
             reply: None,
             notification: None,
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         };
 
         // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
@@ -2534,6 +2885,10 @@ mod tests {
             reply,
             notification: None,
             timed_out: false,
+            turn: None,
+            turn_state: None,
+            terminal_outcome: None,
+            result_status: None,
         };
 
         // Pending -> no_reply (exit 14, waitable, retry_safe=true)
@@ -2663,6 +3018,63 @@ mod tests {
         );
         assert_eq!(
             parse_cli_spawn(&s(&["--role", "orphan"])).unwrap_err().code,
+            ErrorCode::Usage
+        );
+
+        // #27: spawn --prompt / --subject / --no-prompt & result --child / --turn parsing.
+        let (spec, wait, _) = parse_cli_spawn(&s(&[
+            "claude",
+            "--prompt",
+            "audit code",
+            "-s",
+            "Audit",
+            "--wait",
+            "15",
+        ]))
+        .unwrap();
+        assert_eq!(spec.prompt.as_deref(), Some("audit code"));
+        assert_eq!(spec.subject.as_deref(), Some("Audit"));
+        assert!(!spec.no_prompt);
+        assert_eq!(wait, 15);
+        assert!(spec.requires_initial_prompt_cap());
+
+        assert_eq!(
+            parse_cli_spawn(&s(&["claude", "--no-prompt", "--prompt", "x"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Usage
+        );
+        assert_eq!(
+            parse_cli_spawn(&s(&["claude", "--no-prompt", "--wait", "5"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Usage
+        );
+
+        let (res_args, _) =
+            parse_cli_result(&s(&["--child", "reviewer", "--turn", "2", "--json"])).unwrap();
+        assert_eq!(res_args.child.as_deref(), Some("reviewer"));
+        assert_eq!(res_args.turn, Some(2));
+        assert!(res_args.requires_managed_turns_cap());
+
+        assert_eq!(
+            parse_cli_result(&s(&["--turn", "1"])).unwrap_err().code,
+            ErrorCode::Usage
+        );
+        assert_eq!(
+            parse_cli_result(&s(&["--child", "reviewer", "--turn", "0"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_cli_result(&s(&[
+                "web-0123456789abcdef0123456789abcdef",
+                "--child",
+                "reviewer"
+            ]))
+            .unwrap_err()
+            .code,
             ErrorCode::Usage
         );
     }

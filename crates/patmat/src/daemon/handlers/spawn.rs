@@ -10,15 +10,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use patmat_core::config::{AfterStartConfig, AfterStartMode, PatmatConfig, parse_config_toml};
+use patmat_core::envelope::{
+    SubjectSource, derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
+};
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
-use patmat_core::evidence::DeliveryState;
-use patmat_core::identity::HostKind;
-use patmat_core::ids::{IdKind, is_id};
+use patmat_core::evidence::{
+    AcceptanceState, AnswerState, DeliveryState, ExecutionState, ManagedTurnState,
+};
+use patmat_core::identity::{HostKind, Incarnation};
+use patmat_core::ids::{IdKind, derive_message_prefix, format_id, format_message_id, is_id};
 use patmat_core::presets::resolve_spawn_with_preset;
 use patmat_core::readiness::{
     StartupIdentityStage, StartupObservation, UserInstructionProbe, build_subagent_context_text,
     codex_config_defines_developer_instructions, combine_first_prompt_prefixes,
-    evaluate_startup_readiness, plan_context_injection, validate_after_start_payload,
+    compose_first_prompt_body, evaluate_startup_readiness, plan_context_injection,
+    validate_after_start_payload,
 };
 use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_core::spawn::{
@@ -27,15 +33,24 @@ use patmat_core::spawn::{
 };
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::process::run_host_command;
-use patmat_host::{HostAddress, HostSpawnReadiness, SpawnSpec, VerifiedInstance};
-use patmat_proto::{
-    AfterStartSummary, OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnResult, rpc_code,
+use patmat_host::{
+    Envelope, HostAdapter, HostAddress, HostSpawnReadiness, SpawnEvidence, SpawnSpec,
+    VerifiedInstance, WorkspaceSession,
 };
-use patmat_store::{AfterStartState, NewAfterStartSeed, OperationReservation};
+use patmat_proto::{
+    AfterStartSummary, AskFromInfo, AskToInfo, OrdinaryParams, RequestRecord, RpcError, SpawnArgs,
+    SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
+};
+use patmat_store::{
+    AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, OperationReservation,
+};
 use serde_json::{Value, json};
 
-use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
+use crate::daemon::handlers::ask::{
+    classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
+};
 use crate::daemon::handlers::card::evaluate_collab_card_policy;
+use crate::daemon::handlers::isolation;
 use crate::daemon::state::DaemonState;
 use crate::paths::read_config_file;
 use crate::selftest::check_agy_spawn_preflight;
@@ -91,7 +106,41 @@ pub fn handle_spawn(
         ));
     }
 
-    // 1. Validate preset/kind, names, display width, and single-line fields BEFORE any host call.
+    // 1. Validate initial prompt flags, preset/kind, names, display width, and single-line fields
+    //    BEFORE any host or store call.
+    let explicit_subject = parsed.args.subject.as_deref().filter(|s| !s.is_empty());
+    if parsed.args.no_prompt && parsed.args.prompt.is_some() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "Cannot pass both --no-prompt and an initial prompt to spawn.",
+            )
+            .with_stage("validation")
+            .with_host(host_kind.as_str()),
+        ));
+    }
+    if parsed.args.prompt.is_none() && explicit_subject.is_some() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "spawn --subject requires an initial prompt (--prompt or non-empty stdin).",
+            )
+            .with_stage("validation")
+            .with_host(host_kind.as_str()),
+        ));
+    }
+    let initial_prompt_spec: Option<(String, String, SubjectSource)> = match parsed.args.prompt {
+        Some(ref raw_prompt) => {
+            let normalized = normalize_body(raw_prompt)
+                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+            let (stored_subject, subject_source) =
+                derive_stored_subject(explicit_subject, &normalized)
+                    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+            Some((normalized, stored_subject, subject_source))
+        }
+        None => None,
+    };
+
     let explicit_kind = parsed.args.kind.trim();
     let explicit_kind_opt = if explicit_kind.is_empty() {
         None
@@ -309,9 +358,8 @@ pub fn handle_spawn(
         }
     }
 
-    // 4. Reconcile workspace session & parent instance, then serialize per-parent mutations and
-    //    reserve `operation_id` before any external host creation (rulings Q5, Q8, Q24).
-    let (sess_rec, parent_rec) = {
+    // 4. Reconcile workspace session & parent instance under `session_reconcile_lock`.
+    let (sess_rec, parent_rec, archived_during_reconcile) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = state.store();
@@ -325,8 +373,8 @@ pub fn handle_spawn(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        let parent_rec = store
-            .reconcile_instance(
+        let (parent_rec, archived) = store
+            .reconcile_instance_with_archived_turns(
                 &sess_rec.session_id,
                 &caller_pane,
                 &caller_agent.kind,
@@ -336,11 +384,11 @@ pub fn handle_spawn(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
-        (sess_rec, parent_rec)
+        (sess_rec, parent_rec, archived)
     };
-
-    let parent_lock = state.instance_locks.lock_for(&parent_rec.instance_id);
-    let _parent_guard = parent_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for ask_id in archived_during_reconcile {
+        state.waiters.notify_ask(&ask_id);
+    }
 
     let canonical_args = json!({
         "host": host_kind.as_str(),
@@ -353,100 +401,103 @@ pub fn handle_spawn(
         "cwd": resolved_cwd,
         "role": role,
         "args": spawn_spec_args,
+        "prompt": initial_prompt_spec.as_ref().map(|(b, _, _)| b.as_str()),
+        "subject": initial_prompt_spec.as_ref().map(|(_, s, _)| s.as_str()),
+        "no_prompt": parsed.args.no_prompt,
     });
     let canonical_bytes = serde_json::to_vec(&canonical_args)
         .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
 
-    // Check idempotent replay BEFORE projecting Codex metadata (F8) so replays never mutate
-    // host cards again.
+    // 4b. Acquire `parent_lock` ONLY for fast replay check, ADR 0006 single-layer isolation,
+    //     card policy, and Codex identity projection — then DROP `_parent_guard` strictly BEFORE
+    //     external CLI probes, `adapter.spawn()` (up to 55s), and Stage 3 Turn-1 delivery!
+    //     This prevents blocking concurrent spawns from the same parent AND prevents blocking
+    //     child reply notifications targeting the parent (Issue #27).
     {
-        let store = state.store();
-        if let Some(OperationReservation::Replay {
-            state: op_state,
-            outcome_json,
-            ..
-        }) = store
-            .check_operation_replay(
-                &operation_id,
-                &parent_rec.instance_id,
-                "spawn",
-                &canonical_bytes,
-            )
-            .map_err(|e| RpcError::application(&e))?
+        let parent_lock = state.instance_locks.lock_for(&parent_rec.instance_id);
+        let _parent_guard = parent_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         {
-            return replay_spawn_outcome(
-                &operation_id,
-                &op_state,
-                outcome_json.as_deref(),
-                host_kind,
-            );
+            let store = state.store();
+            if let Some(OperationReservation::Replay {
+                state: op_state,
+                outcome_json,
+                ..
+            }) = store
+                .check_operation_replay(
+                    &operation_id,
+                    &parent_rec.instance_id,
+                    "spawn",
+                    &canonical_bytes,
+                )
+                .map_err(|e| RpcError::application(&e))?
+            {
+                return replay_spawn_outcome(
+                    &operation_id,
+                    &op_state,
+                    outcome_json.as_deref(),
+                    host_kind,
+                );
+            }
+
+            // ADR 0006: sub-agents are strictly forbidden from spawning further sub-agents.
+            isolation::ensure_can_spawn(&store, &parent_rec.instance_id, host_kind)
+                .map_err(|e| RpcError::application(&e))?;
+        }
+
+        // Card completeness policy (#21 AC3) & verified Codex thread claim (`sid` + auto-name)
+        // on herdr before spawning (F8).
+        let (cfg, card_warnings) = evaluate_collab_card_policy(
+            &state.paths,
+            &caller_agent.raw,
+            "spawn",
+            host_kind.as_str(),
+        )
+        .map_err(|e| RpcError::application(&e))?;
+        preset_warnings.splice(0..0, card_warnings);
+        let prev_name = caller_agent.name.clone();
+        caller_agent = project_codex_caller_identity_with_rule(
+            adapter,
+            host_kind,
+            &caller.session,
+            &caller_pane,
+            caller_agent,
+            &caller_incarnation,
+            &parsed.caller,
+            now,
+            cfg.naming.default_full_name,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+        if caller_agent.name != prev_name {
+            let mut store = state.store();
+            store
+                .reconcile_instance(
+                    &sess_rec.session_id,
+                    &caller_pane,
+                    &caller_agent.kind,
+                    &caller_incarnation,
+                    caller_agent.name.as_deref(),
+                    now,
+                    random_16,
+                )
+                .map_err(|e| RpcError::application(&e))?;
         }
     }
 
-    // 4b. Card completeness policy (#21 AC3) & verified Codex thread claim (`sid` + auto-name)
-    //     on herdr before spawning (F8).
-    let (cfg, card_warnings) =
-        evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "spawn", host_kind.as_str())
-            .map_err(|e| RpcError::application(&e))?;
-    preset_warnings.splice(0..0, card_warnings);
-    let prev_name = caller_agent.name.clone();
-    caller_agent = project_codex_caller_identity_with_rule(
-        adapter,
-        host_kind,
-        &caller.session,
-        &caller_pane,
-        caller_agent,
-        &caller_incarnation,
-        &parsed.caller,
-        now,
-        cfg.naming.default_full_name,
-    )
-    .map_err(|e| RpcError::application(&e))?;
-    if caller_agent.name != prev_name {
-        let mut store = state.store();
-        store
-            .reconcile_instance(
-                &sess_rec.session_id,
-                &caller_pane,
-                &caller_agent.kind,
-                &caller_incarnation,
-                caller_agent.name.as_deref(),
-                now,
-                random_16,
-            )
-            .map_err(|e| RpcError::application(&e))?;
-    }
-
-    let reservation = {
-        let mut store = state.store();
-        store
-            .reserve_operation(
-                &operation_id,
-                &parent_rec.instance_id,
-                "spawn",
-                &canonical_bytes,
-                now,
-            )
-            .map_err(|e| RpcError::application(&e))?
-    };
-
-    if let OperationReservation::Replay {
-        state: op_state,
-        outcome_json,
-        ..
-    } = reservation
-    {
-        return replay_spawn_outcome(&operation_id, &op_state, outcome_json.as_deref(), host_kind);
-    }
-
-    // 5. Plan hybrid non-intrusive context injection & validate any `after_start` payloads BEFORE
-    //    launching any host terminal (Phase 2 #24 AC2; read-only config/version probes only).
+    // 5. Plan hybrid non-intrusive context injection, validate `after_start` payloads, AND
+    //    pre-validate Turn-1 rendered envelope size (<= 98,304B including `first_prompt_prefix`)
+    //    BEFORE reserving or launching any host terminal (#24 AC2 + #27 AC2).
     let parent_addr = caller_agent
         .name
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or(&caller_pane);
-    let base_name = derive_spawn_base(explicit_full_name.as_deref(), parent_addr, canonical_kind);
+        .unwrap_or(&caller_pane)
+        .to_string();
+    let parent_qualified = match caller_agent.name.as_deref().filter(|s| !s.is_empty()) {
+        Some(n) => format!("{n}@{caller_pane}"),
+        None => caller_pane.clone(),
+    };
+    let base_name = derive_spawn_base(explicit_full_name.as_deref(), &parent_addr, canonical_kind);
 
     let user_probe = if canonical_kind == "codex" {
         probe_user_codex_instructions(state.exec_env.home.as_deref())
@@ -458,7 +509,7 @@ pub fn handle_spawn(
     } else {
         None
     };
-    let subagent_context = build_subagent_context_text(role.as_deref(), parent_addr)
+    let subagent_context = build_subagent_context_text(role.as_deref(), &parent_addr)
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
     let context_plan = plan_context_injection(
         canonical_kind,
@@ -489,6 +540,62 @@ pub fn handle_spawn(
         preset_first_prompt.as_deref(),
     )
     .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+
+    let home_opt = std::env::var("HOME").ok();
+    let caller_cwd = caller_agent
+        .raw
+        .get("cwd")
+        .and_then(Value::as_str)
+        .or(parsed.caller.cwd.as_deref());
+    let from_desc = format_sender_desc(
+        &caller_agent.kind,
+        caller_cwd,
+        home_opt.as_deref(),
+        &caller_pane,
+    )
+    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+    let id_prefix = derive_message_prefix(caller_agent.name.as_deref(), Some(&caller_pane), false);
+
+    if let Some((ref normalized_prompt, ref stored_subject, subject_source)) = initial_prompt_spec {
+        let probe_body = match combined_first_prompt.as_deref() {
+            Some(prefix) => compose_first_prompt_body(prefix, normalized_prompt),
+            None => normalized_prompt.clone(),
+        };
+        let probe_id = format_message_id(&id_prefix, [0u8; 16]);
+        render_ask_envelope(
+            &probe_id,
+            &parent_addr,
+            &from_desc,
+            &parent_qualified,
+            stored_subject,
+            subject_source,
+            &probe_body,
+        )
+        .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+    }
+
+    // 5b. Stage 1 admission: atomically reserve `operation_id` in SQLite (no parent lock held).
+    let reservation = {
+        let mut store = state.store();
+        store
+            .reserve_operation(
+                &operation_id,
+                &parent_rec.instance_id,
+                "spawn",
+                &canonical_bytes,
+                now,
+            )
+            .map_err(|e| RpcError::application(&e))?
+    };
+
+    if let OperationReservation::Replay {
+        state: op_state,
+        outcome_json,
+        ..
+    } = reservation
+    {
+        return replay_spawn_outcome(&operation_id, &op_state, outcome_json.as_deref(), host_kind);
+    }
 
     let mut after_start_seeds: Vec<NewAfterStartSeed> = Vec::new();
     if let Some(ref post_text) = preset_post_start {
@@ -529,14 +636,17 @@ pub fn handle_spawn(
         Ok(ev) => ev,
         Err(err) => {
             let err_json = Some(err.to_persisted_json().to_string());
-            let mut store = state.store();
-            let _ = store.finish_operation(
-                &operation_id,
-                "failed",
-                None,
-                err_json.as_deref(),
-                now_utc_ms(),
-            );
+            {
+                let mut store = state.store();
+                let _ = store.finish_operation(
+                    &operation_id,
+                    "failed",
+                    None,
+                    err_json.as_deref(),
+                    now_utc_ms(),
+                );
+            }
+            state.waiters.notify_ask(&operation_id);
             return Err(RpcError::application(&err));
         }
     };
@@ -571,14 +681,17 @@ pub fn handle_spawn(
             "kind": canonical_kind,
         })
         .to_string();
-        let mut store = state.store();
-        let _ = store.finish_operation(
-            &operation_id,
-            "unknown",
-            None,
-            Some(&reconcile),
-            now_utc_ms(),
-        );
+        {
+            let mut store = state.store();
+            let _ = store.finish_operation(
+                &operation_id,
+                "unknown",
+                None,
+                Some(&reconcile),
+                now_utc_ms(),
+            );
+        }
+        state.waiters.notify_ask(&operation_id);
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
@@ -656,7 +769,12 @@ pub fn handle_spawn(
                     cwd: resolved_cwd.clone(),
                     readiness,
                     message: message.clone(),
+                    stage: Some(SpawnStage::Created),
                     initial_ask_id: None,
+                    initial_turn: None,
+                    initial_delivery: None,
+                    initial_ask: None,
+                    initial_prompt_error: None,
                     preset: resolved_preset.clone(),
                     effective_args: effective_args.clone(),
                     identity_stage: Some(identity_stage),
@@ -693,14 +811,17 @@ pub fn handle_spawn(
             "kind": canonical_kind,
         })
         .to_string();
-        let mut store = state.store();
-        let _ = store.finish_operation(
-            &operation_id,
-            "unknown",
-            None,
-            Some(&reconcile),
-            now_utc_ms(),
-        );
+        {
+            let mut store = state.store();
+            let _ = store.finish_operation(
+                &operation_id,
+                "unknown",
+                None,
+                Some(&reconcile),
+                now_utc_ms(),
+            );
+        }
+        state.waiters.notify_ask(&operation_id);
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::StoreFailure,
@@ -717,12 +838,15 @@ pub fn handle_spawn(
     }
 
     let mut result = final_result.expect("commit_spawn_child invoked outcome closure");
+    let mut active_child_incarnation = child_incarnation.clone();
+    let mut safe_for_initial_prompt = evidence.safe_for_post_start_once;
 
     // 8. Execute persisted `after_start` (`post_start_once`) at most once when input-safe, and
     //    handle Q14 Stage 3b `herdr` Codex first-session identity upgrade without relaxing `ask`.
     if let Some(ref post_payload) = preset_post_start {
         let child_id = result.child_instance_id.clone();
         if !evidence.safe_for_post_start_once {
+            safe_for_initial_prompt = false;
             let reason = if readiness == SpawnReadiness::Blocked {
                 "blocked"
             } else if evidence.background_working {
@@ -787,6 +911,7 @@ pub fn handle_spawn(
                 Err(_) => Some("target_gone"),
             };
             if let Some(reason) = continuity_fail {
+                safe_for_initial_prompt = false;
                 {
                     let mut store = state.store();
                     let _ = store.finish_after_start_state(
@@ -907,6 +1032,7 @@ pub fn handle_spawn(
                                     now_utc_ms(),
                                     random_16,
                                 );
+                                active_child_incarnation = new_inc.clone();
                             }
 
                             let mut screen_assessment = adapter
@@ -991,6 +1117,7 @@ pub fn handle_spawn(
                             readiness =
                                 map_spawn_readiness(HostSpawnReadiness::from(decision.readiness));
                             identity_stage = decision.identity_stage;
+                            safe_for_initial_prompt = decision.safe_for_post_start_once;
                             result.readiness = readiness;
                             result.identity_stage = Some(identity_stage);
                             result.input_state = Some(decision.input_state);
@@ -1016,12 +1143,14 @@ pub fn handle_spawn(
                     }
 
                     if as_state == AfterStartState::Unknown {
+                        safe_for_initial_prompt = false;
                         preset_warnings.push(format!(
                             "after_start (post_start_once) delivery outcome is unknown ({}); not resending automatically.",
                             as_err.as_deref().unwrap_or("unknown")
                         ));
                         result.warnings = preset_warnings.clone();
                     } else if as_state == AfterStartState::Failed {
+                        safe_for_initial_prompt = false;
                         preset_warnings.push(format!(
                             "after_start (post_start_once) failed to deliver ({}).",
                             as_err.as_deref().unwrap_or("failed")
@@ -1049,7 +1178,741 @@ pub fn handle_spawn(
         }
     }
 
+    // 9. Stage 3 (Issue #27): when an initial prompt was supplied (`--prompt` / non-empty stdin /
+    //    MCP `prompt`), deliver Turn 1 under ONLY `child_instance_id`'s lock (NEVER `parent_lock`),
+    //    integrating `first_prompt_prefix` and Q14 first-session initialization while preserving
+    //    the created child address on every failure or unknown outcome.
+    if let Some((normalized_prompt, stored_subject, subject_source)) = initial_prompt_spec {
+        deliver_initial_prompt_turn1(
+            state,
+            adapter,
+            &caller.session,
+            &sess_rec.session_id,
+            &parent_rec.instance_id,
+            &caller_pane,
+            &parent_addr,
+            &parent_qualified,
+            &from_desc,
+            &id_prefix,
+            &operation_id,
+            canonical_kind,
+            &evidence,
+            &active_child_incarnation,
+            identity_stage,
+            safe_for_initial_prompt,
+            preset_first_prompt.is_some(),
+            &normalized_prompt,
+            &stored_subject,
+            subject_source,
+            &mut result,
+        );
+    }
+
+    state.waiters.notify_ask(&operation_id);
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_initial_prompt_turn1(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    session: &WorkspaceSession,
+    session_id: &str,
+    parent_instance_id: &str,
+    caller_pane: &str,
+    parent_addr: &str,
+    parent_qualified: &str,
+    from_desc: &str,
+    id_prefix: &str,
+    spawn_operation_id: &str,
+    canonical_kind: &str,
+    evidence: &SpawnEvidence,
+    active_child_incarnation: &Incarnation,
+    identity_stage: StartupIdentityStage,
+    safe_for_initial_prompt: bool,
+    has_preset_first_prompt: bool,
+    normalized_prompt: &str,
+    stored_subject: &str,
+    subject_source: SubjectSource,
+    result: &mut SpawnResult,
+) {
+    let host_kind = session.host;
+    let child_id = result.child_instance_id.clone();
+    let child_pane = result.pane_id.clone();
+    let child_name = result.full_name.clone();
+    let target_qualified = format!("{child_name}@{child_pane}");
+    let child_addr = HostAddress {
+        session: session.clone(),
+        pane_id: child_pane.clone(),
+    };
+
+    let persist_spawn_result = |res: &SpawnResult, linked_ask: Option<&str>| {
+        if let Ok(json_str) = serde_json::to_string(res) {
+            let mut store = state.store();
+            let _ = store.finish_operation(
+                spawn_operation_id,
+                "completed",
+                linked_ask,
+                Some(&json_str),
+                now_utc_ms(),
+            );
+        }
+    };
+
+    let child_delivery_eligible = evidence
+        .child_agent
+        .as_ref()
+        .is_some_and(|a| a.delivery_eligible);
+
+    if !safe_for_initial_prompt || !child_delivery_eligible {
+        let (code, retry_safe, reason) = if !evidence.reported || !child_delivery_eligible {
+            (
+                ErrorCode::CapabilityUnverified,
+                false,
+                format!(
+                    "Sub-agent {child_name} ({child_pane}) was created, but does not report verified delivery readiness; initial prompt was not sent."
+                ),
+            )
+        } else {
+            match result.readiness {
+                SpawnReadiness::Blocked => (
+                    ErrorCode::Blocked,
+                    true,
+                    format!(
+                        "Sub-agent {child_name} ({child_pane}) was created but is stopped at a confirmation prompt (blocked); initial prompt was not sent."
+                    ),
+                ),
+                SpawnReadiness::InputBusy => (
+                    ErrorCode::InputNotEmpty,
+                    true,
+                    format!(
+                        "Sub-agent {child_name} ({child_pane}) was created but its input box is not empty; initial prompt was not sent."
+                    ),
+                ),
+                SpawnReadiness::Working => (
+                    ErrorCode::ChildWorking,
+                    true,
+                    format!(
+                        "Sub-agent {child_name} ({child_pane}) was created but is still busy/working; initial prompt was not sent."
+                    ),
+                ),
+                _ => (
+                    ErrorCode::DeliveryFailed,
+                    true,
+                    format!(
+                        "Sub-agent {child_name} ({child_pane}) was created but is not ready for input; initial prompt was not sent."
+                    ),
+                ),
+            }
+        };
+        let next_step = if retry_safe {
+            format!(
+                "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Once it is ready, send the task explicitly with `patmat ask {child_name}`."
+            )
+        } else {
+            format!(
+                "Inspect sub-agent {child_name} ({child_pane}, {child_id}) manually before sending tasks."
+            )
+        };
+        let err = PatmatError::new(code, reason.clone())
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_qualified)
+            .with_operation_id(spawn_operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .with_retry_safe(retry_safe)
+            .with_next_step(next_step)
+            .normalized();
+        result.stage = Some(SpawnStage::InitialPromptFailed);
+        result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+        result.initial_prompt_error = Some(err);
+        result.message = format!("{} {reason}", result.message);
+        persist_spawn_result(result, None);
+        return;
+    }
+
+    // Lock ONLY `child_instance_id` (NEVER `parent_instance_id`) for Stage 3 Turn-1 delivery,
+    // and drop `_child_guard` before any post-delivery Q14 session reconciliation.
+    let (linked_ask_id, final_deliv_state) = {
+        let child_lock = state.instance_locks.lock_for(&child_id);
+        let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Re-inspect live child immediately before Transaction A.
+        let fresh_child = match adapter.inspect(&child_addr, now_utc_ms()) {
+            Ok(live) => live,
+            Err(e) => {
+                let code = if e.code == ErrorCode::TargetNotFound {
+                    ErrorCode::StaleInstance
+                } else {
+                    ErrorCode::DeliveryFailed
+                };
+                let retry_safe = code == ErrorCode::DeliveryFailed;
+                let err = PatmatError::new(
+                    code,
+                    format!(
+                        "Sub-agent {child_name} ({child_pane}) could not be inspected before initial prompt delivery: {}",
+                        e.message
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(host_kind.as_str())
+                .with_target(&target_qualified)
+                .with_operation_id(spawn_operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .with_retry_safe(retry_safe)
+                .with_next_step(format!(
+                    "Check sub-agent {child_name} ({child_pane}) with `patmat who` before sending tasks."
+                ))
+                .normalized();
+                result.stage = Some(SpawnStage::InitialPromptFailed);
+                result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+                result.initial_prompt_error = Some(err);
+                persist_spawn_result(result, None);
+                return;
+            }
+        };
+
+        let same_inc = fresh_child.incarnation.as_ref() == Some(active_child_incarnation)
+            || (host_kind == HostKind::Herdr
+                && canonical_kind == "codex"
+                && herdr_codex_spawn_terminal_incarnation(&fresh_child).as_ref()
+                    == Some(active_child_incarnation));
+        if !fresh_child.listed || fresh_child.kind != canonical_kind || !same_inc {
+            let err = PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!(
+                    "Sub-agent {child_name} ({child_pane}) changed instance before initial prompt delivery; initial prompt was not sent."
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_qualified)
+            .with_operation_id(spawn_operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .with_retry_safe(false)
+            .normalized();
+            result.stage = Some(SpawnStage::InitialPromptFailed);
+            result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+            result.initial_prompt_error = Some(err);
+            persist_spawn_result(result, None);
+            return;
+        }
+        if !fresh_child.delivery_eligible {
+            let err = PatmatError::new(
+                ErrorCode::CapabilityUnverified,
+                format!(
+                    "Sub-agent {child_name} ({child_pane}) is not delivery-eligible; initial prompt was not sent."
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_qualified)
+            .with_operation_id(spawn_operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .with_retry_safe(false)
+            .normalized();
+            result.stage = Some(SpawnStage::InitialPromptFailed);
+            result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+            result.initial_prompt_error = Some(err);
+            persist_spawn_result(result, None);
+            return;
+        }
+        if fresh_child.status == "blocked" || fresh_child.status == "working" {
+            let (code, desc) = if fresh_child.status == "blocked" {
+                (
+                    ErrorCode::Blocked,
+                    "stopped at a confirmation prompt (blocked)",
+                )
+            } else {
+                (ErrorCode::ChildWorking, "busy/working")
+            };
+            let err = PatmatError::new(
+                code,
+                format!(
+                    "Sub-agent {child_name} ({child_pane}) is {desc}; initial prompt was not sent."
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_qualified)
+            .with_operation_id(spawn_operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .with_retry_safe(true)
+            .with_next_step(format!(
+                "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Send the task with `patmat ask {child_name}` once it is ready."
+            ))
+            .normalized();
+            result.stage = Some(SpawnStage::InitialPromptFailed);
+            result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+            result.initial_prompt_error = Some(err);
+            persist_spawn_result(result, None);
+            return;
+        }
+
+        // Load any pending `first_prompt_prefix` persisted during Stage 2 commit.
+        let pending_prefix = {
+            let store = state.store();
+            store
+                .get_pending_first_prompt_prefix(&child_id)
+                .ok()
+                .flatten()
+        };
+        let prefixed_body = pending_prefix
+            .as_ref()
+            .map(|rec| compose_first_prompt_body(&rec.payload, normalized_prompt));
+
+        // Transaction A: admit Turn-1 ask under its own internal `ask_op_id`, and link
+        // `spawn`'s `operations.request_id = ask_id` for `result --operation <spawn_op_id>`.
+        let ask_op_id = format_id(IdKind::Operation, random_16());
+        let ask_canonical = serde_json::to_vec(&json!({
+            "spawn_operation_id": spawn_operation_id,
+            "to": target_qualified,
+            "subject": stored_subject,
+            "body": normalized_prompt,
+        }))
+        .unwrap_or_default();
+        let admit_now = now_utc_ms();
+
+        let ask_id = {
+            let mut store = state.store();
+            let ask_id = match store.admit_ask(
+                &NewAskParams {
+                    operation_id: &ask_op_id,
+                    principal_id: parent_instance_id,
+                    canonical_args: &ask_canonical,
+                    from_type: "agent",
+                    from_id: parent_instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: parent_qualified,
+                    from_session_id: Some(session_id),
+                    from_pane_id: Some(caller_pane),
+                    to_instance_id: &child_id,
+                    to_session_id: session_id,
+                    to_pane_id: &child_pane,
+                    to_address: &target_qualified,
+                    subject: stored_subject,
+                    subject_source,
+                    body: normalized_prompt,
+                    id_prefix,
+                    now_ms: admit_now,
+                },
+                || Ok(random_16()),
+            ) {
+                Ok(AskAdmission::Admitted { ask_id }) => ask_id,
+                Ok(AskAdmission::Replay { .. }) => {
+                    return;
+                }
+                Err(e) => {
+                    let err = e
+                        .with_host(host_kind.as_str())
+                        .with_target(&target_qualified)
+                        .with_operation_id(spawn_operation_id)
+                        .with_delivery(DeliveryCertainty::Failed)
+                        .normalized();
+                    result.stage = Some(SpawnStage::InitialPromptFailed);
+                    result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+                    result.initial_prompt_error = Some(err);
+                    persist_spawn_result(result, None);
+                    return;
+                }
+            };
+            let _ = store.link_spawn_operation_request_id(spawn_operation_id, &ask_id, admit_now);
+            ask_id
+        };
+
+        // Transaction B: claim delivery sending & pending `first_prompt_prefix` atomically.
+        let (claimed, claimed_prefix) = {
+            let mut store = state.store();
+            let d = store
+                .claim_delivery_sending(&ask_id, now_utc_ms())
+                .unwrap_or(false);
+            let p = if d && pending_prefix.is_some() {
+                store
+                    .claim_after_start_sending(
+                        &child_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        now_utc_ms(),
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            (d, p)
+        };
+        if !claimed {
+            let err = PatmatError::new(
+                ErrorCode::OperationUnknown,
+                format!("initial prompt ask {ask_id} was already claimed; not dispatching again."),
+            )
+            .with_stage("delivery")
+            .with_host(host_kind.as_str())
+            .with_target(&target_qualified)
+            .with_request_id(&ask_id)
+            .with_operation_id(spawn_operation_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_retry_safe(false)
+            .normalized();
+            result.stage = Some(SpawnStage::InitialPromptUnknown);
+            result.initial_ask_id = Some(ask_id.clone());
+            result.initial_turn = Some(1);
+            result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
+            result.initial_prompt_error = Some(err);
+            persist_spawn_result(result, Some(&ask_id));
+            return;
+        }
+
+        let final_body = if claimed_prefix {
+            prefixed_body.as_deref().unwrap_or(normalized_prompt)
+        } else {
+            normalized_prompt
+        };
+        let rendered = match render_ask_envelope(
+            &ask_id,
+            parent_addr,
+            from_desc,
+            parent_qualified,
+            stored_subject,
+            subject_source,
+            final_body,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_qualified)
+                    .with_request_id(&ask_id)
+                    .with_operation_id(spawn_operation_id)
+                    .with_delivery(DeliveryCertainty::Failed)
+                    .with_retry_safe(false)
+                    .normalized();
+                {
+                    let mut store = state.store();
+                    if claimed_prefix {
+                        let _ = store.finish_after_start_state(
+                            &child_id,
+                            AfterStartMode::FirstPromptPrefix,
+                            AfterStartState::Failed,
+                            Some(err.code.as_str()),
+                            now_utc_ms(),
+                        );
+                    }
+                    let _ = store.record_ask_delivery_outcome(
+                        &ask_id,
+                        &ask_op_id,
+                        DeliveryState::Failed,
+                        ExecutionState::Unknown,
+                        Some(err.code.as_str()),
+                        r#"{"receipt":false}"#,
+                        "failed",
+                        Some(&err.to_persisted_json().to_string()),
+                        now_utc_ms(),
+                    );
+                }
+                result.stage = Some(SpawnStage::InitialPromptFailed);
+                result.initial_ask_id = Some(ask_id.clone());
+                result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+                result.initial_prompt_error = Some(err);
+                persist_spawn_result(result, Some(&ask_id));
+                return;
+            }
+        };
+
+        let seq_before = fresh_child
+            .raw
+            .get("state_change_seq")
+            .or_else(|| fresh_child.raw.get("turn"))
+            .and_then(Value::as_i64);
+        let verified_child = VerifiedInstance {
+            instance_id: child_id.clone(),
+            session: session.clone(),
+            pane_id: child_pane.clone(),
+            kind: canonical_kind.to_string(),
+            incarnation: fresh_child
+                .incarnation
+                .clone()
+                .unwrap_or_else(|| active_child_incarnation.clone()),
+        };
+        let envelope = Envelope {
+            marker: rendered.marker,
+            text: rendered.text,
+            seq_before,
+            target_label: child_name.clone(),
+        };
+
+        // External host delivery ONCE (zero SQLite lock held, zero auto-retry).
+        let (deliv_state, exec_state, host_code, evidence_json, stage_err) = match adapter
+            .deliver(&verified_child, &envelope)
+        {
+            Ok(ev) => {
+                let class = ev.classification;
+                let ev_json =
+                    serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
+                let err_opt = if class.delivery == DeliveryState::Delivered {
+                    None
+                } else {
+                    let mut err = class
+                        .into_error(
+                            host_kind.as_str(),
+                            &target_qualified,
+                            &ask_id,
+                            spawn_operation_id,
+                        )
+                        .unwrap_or_else(|| {
+                            PatmatError::new(
+                                if class.delivery == DeliveryState::Failed {
+                                    ErrorCode::DeliveryFailed
+                                } else {
+                                    ErrorCode::DeliveryUnknown
+                                },
+                                class.message.clone(),
+                            )
+                            .with_stage("delivery")
+                            .with_host(host_kind.as_str())
+                            .with_target(&target_qualified)
+                            .with_request_id(&ask_id)
+                            .with_operation_id(spawn_operation_id)
+                            .with_delivery(class.delivery)
+                        });
+                    if class.delivery == DeliveryState::Failed {
+                        let safe = !matches!(
+                            err.code,
+                            ErrorCode::CapabilityUnverified | ErrorCode::MessageTooLarge
+                        );
+                        err = err.with_retry_safe(safe).with_next_step(format!(
+                                "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Retry explicitly with `patmat ask {child_name}` once ready."
+                            ));
+                    } else {
+                        err = err.with_retry_safe(false).with_next_step(format!(
+                                "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait` or `patmat result --child {child_name} --wait`."
+                            ));
+                    }
+                    Some(err.normalized())
+                };
+                (
+                    class.delivery,
+                    class.execution,
+                    class.host_code,
+                    ev_json,
+                    err_opt,
+                )
+            }
+            Err(err) => {
+                let d = classify_deliver_err_certainty(&err);
+                let mut err = err
+                    .with_host(host_kind.as_str())
+                    .with_target(&target_qualified)
+                    .with_request_id(&ask_id)
+                    .with_operation_id(spawn_operation_id)
+                    .with_delivery(d);
+                if d == DeliveryState::Failed {
+                    let safe = !matches!(
+                        err.code,
+                        ErrorCode::CapabilityUnverified | ErrorCode::MessageTooLarge
+                    );
+                    err = err.with_retry_safe(safe).with_next_step(format!(
+                            "Sub-agent {child_name} ({child_pane}, {child_id}) is preserved. Retry explicitly with `patmat ask {child_name}` once ready."
+                        ));
+                } else {
+                    err = err.with_retry_safe(false).with_next_step(format!(
+                            "Do NOT resend automatically. Observe a late reply with `patmat result {ask_id} --wait` or `patmat result --child {child_name} --wait`."
+                        ));
+                }
+                let err = err.normalized();
+                let ev_json = serde_json::json!({
+                    "host": host_kind.as_str(),
+                    "receipt": false,
+                    "error_code": err.code.as_str(),
+                    "delivery": d.as_str(),
+                })
+                .to_string();
+                (
+                    d,
+                    ExecutionState::Unknown,
+                    Some(err.code.as_str().to_string()),
+                    ev_json,
+                    Some(err),
+                )
+            }
+        };
+
+        let ask_op_state = match deliv_state {
+            DeliveryState::Delivered => "completed",
+            DeliveryState::Failed => "failed",
+            _ => "unknown",
+        };
+        let turn_opt = if deliv_state == DeliveryState::Failed {
+            None
+        } else {
+            Some(1i64)
+        };
+        let turn_state_opt = if deliv_state == DeliveryState::Failed {
+            None
+        } else if deliv_state == DeliveryState::Delivered && exec_state == ExecutionState::TurnEnded
+        {
+            Some(ManagedTurnState::AwaitingReply)
+        } else {
+            Some(ManagedTurnState::Active)
+        };
+
+        let ask_record = RequestRecord {
+            id: ask_id.clone(),
+            operation_id: ask_op_id.clone(),
+            from: AskFromInfo {
+                from_type: "agent".to_string(),
+                id: parent_instance_id.to_string(),
+                connection_id: None,
+                conversation_id: None,
+                address: parent_qualified.to_string(),
+                pane_id: Some(caller_pane.to_string()),
+                session_id: Some(session_id.to_string()),
+            },
+            to: AskToInfo {
+                instance_id: child_id.clone(),
+                host: host_kind,
+                session_id: session_id.to_string(),
+                pane_id: child_pane.clone(),
+                address: target_qualified.clone(),
+            },
+            subject: stored_subject.to_string(),
+            subject_source,
+            created_at: admit_now,
+            delivery: deliv_state.as_str().to_string(),
+            execution: exec_state.as_str().to_string(),
+            answer: AnswerState::Pending.as_str().to_string(),
+            acceptance: AcceptanceState::Unverified.as_str().to_string(),
+            reply: None,
+            notification: None,
+            timed_out: false,
+            turn: turn_opt,
+            turn_state: turn_state_opt,
+            terminal_outcome: None,
+            result_status: None,
+        };
+
+        let ask_outcome_json = match stage_err.as_ref() {
+            Some(err) => Some(err.to_persisted_json().to_string()),
+            None => serde_json::to_string(&ask_record).ok(),
+        };
+
+        // Transaction C: persist ask delivery & update `first_prompt_prefix` (if claimed).
+        // Definite `DeliveryState::Failed` releases the open unanswered `managed_turns` row so
+        // explicit resend via `patmat ask <child>` is never blocked and starts at turn 1!
+        {
+            let mut store = state.store();
+            if claimed_prefix {
+                let (as_state, as_err) = match deliv_state {
+                    DeliveryState::Delivered => (AfterStartState::Confirmed, None),
+                    DeliveryState::Failed => (
+                        AfterStartState::Failed,
+                        host_code.as_deref().or(Some("delivery_failed")),
+                    ),
+                    _ => (
+                        AfterStartState::Unknown,
+                        host_code.as_deref().or(Some("delivery_unknown")),
+                    ),
+                };
+                let _ = store.finish_after_start_state(
+                    &child_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    as_state,
+                    as_err,
+                    now_utc_ms(),
+                );
+                if has_preset_first_prompt {
+                    result.after_start = Some(AfterStartSummary {
+                        mode: AfterStartMode::FirstPromptPrefix,
+                        state: as_state.as_str().to_string(),
+                        error_code: as_err.map(str::to_string),
+                    });
+                }
+            }
+            let _ = store.record_ask_delivery_outcome(
+                &ask_id,
+                &ask_op_id,
+                deliv_state,
+                exec_state,
+                host_code.as_deref(),
+                &evidence_json,
+                ask_op_state,
+                ask_outcome_json.as_deref(),
+                now_utc_ms(),
+            );
+        }
+
+        result.initial_ask_id = Some(ask_id.clone());
+        result.initial_turn = turn_opt;
+        match deliv_state {
+            DeliveryState::Delivered => {
+                result.stage = Some(SpawnStage::InitialPromptDelivered);
+                result.initial_delivery = Some(DeliveryCertainty::Delivered.as_str().to_string());
+                result.initial_ask = Some(ask_record);
+                result.initial_prompt_error = None;
+                result.message = format!(
+                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}) and delivered turn 1 ({ask_id}). Wait or inspect with `patmat result {ask_id} --wait` or `patmat result --child {child_name}`."
+                );
+            }
+            DeliveryState::Failed => {
+                result.stage = Some(SpawnStage::InitialPromptFailed);
+                result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
+                result.initial_ask = Some(ask_record);
+                result.initial_prompt_error = stage_err;
+                result.message = format!(
+                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery failed ({ask_id}); sub-agent address is preserved."
+                );
+            }
+            _ => {
+                result.stage = Some(SpawnStage::InitialPromptUnknown);
+                result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
+                result.initial_ask = Some(ask_record);
+                result.initial_prompt_error = stage_err;
+                result.message = format!(
+                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery ({ask_id}, turn 1) could not be confirmed; no automatic retry was performed."
+                );
+            }
+        }
+
+        (ask_id, deliv_state)
+    }; // <-- `_child_guard` dropped strictly BEFORE any `session_reconcile_lock` acquisition!
+
+    // Q14 Stage 3b: if Turn 1 was sent to a clean pre-turn-1 `herdr` `codex` child, await its
+    // materialized `herdr:codex` `agent_session` and upgrade `child_instance_id` IN PLACE without
+    // relaxing ordinary `ask`'s `identity_unverified` gate.
+    if host_kind == HostKind::Herdr
+        && canonical_kind == "codex"
+        && identity_stage == StartupIdentityStage::CreatedIdentityPending
+        && final_deliv_state != DeliveryState::Failed
+    {
+        if let Ok(Some(upgraded)) =
+            adapter.await_herdr_codex_first_session(&child_addr, &active_child_incarnation.value)
+        {
+            if let Some(ref new_inc) = upgraded.incarnation {
+                let sess_lock = state.session_reconcile_lock(session);
+                let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = state.store();
+                let _ = store.reconcile_instance(
+                    session_id,
+                    &child_pane,
+                    canonical_kind,
+                    new_inc,
+                    upgraded.name.as_deref().or(Some(&child_name)),
+                    now_utc_ms(),
+                    random_16,
+                );
+                result.identity_stage = Some(StartupIdentityStage::IdentityVerifiedNotReady);
+                if result.readiness == SpawnReadiness::IdentityPending {
+                    result.readiness = if upgraded.status == "working" {
+                        SpawnReadiness::Working
+                    } else {
+                        SpawnReadiness::Ready
+                    };
+                }
+            }
+        }
+    }
+
+    persist_spawn_result(result, Some(&linked_ask_id));
+    state.waiters.notify_ask(&linked_ask_id);
 }
 
 fn map_spawn_readiness(r: HostSpawnReadiness) -> SpawnReadiness {

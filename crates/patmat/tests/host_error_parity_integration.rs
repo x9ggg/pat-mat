@@ -1043,7 +1043,8 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                 hello.capabilities
             );
         }
-        assert!(!hello.supports(capability::SPAWN_INITIAL_PROMPT));
+        assert!(hello.supports(capability::SPAWN_INITIAL_PROMPT));
+        assert!(hello.supports(capability::MANAGED_TURNS_V1));
 
         // `daemon status --json` also exposes capabilities.
         let st = sb.run_no_stdin(&["daemon", "status", "--json"], &[]);
@@ -1052,7 +1053,8 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
         let caps = st_doc["data"]["capabilities"].as_array().unwrap();
         assert_eq!(caps.len(), DAEMON_CAPABILITIES.len());
 
-        // Calling `spawn --wait` against current daemon fails closed with exit 12 and ZERO spawns!
+        // Calling `spawn --wait --body-only` WITHOUT an initial prompt fails fast with exit 2
+        // (`usage`), empty stdout, and ZERO orphan sub-agents created!
         let out = sb.run_no_stdin(
             &[
                 "spawn",
@@ -1065,15 +1067,23 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
             ],
             &env,
         );
-        assert_eq!(out.status.code(), Some(12));
+        assert_eq!(out.status.code(), Some(2));
         assert!(
             out.stdout.is_empty(),
             "--body-only failure must keep stdout empty"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("daemon_capability_unsupported"));
-        assert!(stderr.contains("recovery=needs_user"));
-        assert!(stderr.contains("retry_safe=false"));
+        assert!(stderr.contains("usage"));
+        assert!(stderr.contains("--wait requires an initial prompt"));
+        let mine_after = sb.run_no_stdin(&["who", "--mine", "--json"], &env);
+        assert!(mine_after.status.success());
+        let mine_doc: Value = serde_json::from_slice(&mine_after.stdout).unwrap();
+        assert!(
+            mine_doc["data"]["agents"]
+                .as_array()
+                .is_none_or(|arr| arr.is_empty()),
+            "spawn --wait without prompt must NEVER create an orphan sub-agent"
+        );
     }
 
     // Part B: Mock legacy Phase 1 daemon (enforces `deny_unknown_fields` on `hello`, returns
@@ -1155,10 +1165,20 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
         let status_doc: Value = serde_json::from_slice(&status_out.stdout).unwrap();
         assert_eq!(status_doc["data"]["daemon_id"], json!("d_legacy"));
 
-        // 2. Capability-gated `spawn --wait` fails closed BEFORE sending `spawn` RPC!
+        // 2. Capability-gated `spawn --prompt ... --wait` fails closed BEFORE sending `spawn` RPC!
         let env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
         let fail_out = sb.run_no_stdin(
-            &["spawn", "codex", "--cwd", "/tmp", "--wait", "5", "--json"],
+            &[
+                "spawn",
+                "codex",
+                "--cwd",
+                "/tmp",
+                "--prompt",
+                "initial task",
+                "--wait",
+                "5",
+                "--json",
+            ],
             &env,
         );
         let (shape, _) = extract_cli_json_error(&fail_out);
@@ -1224,9 +1244,14 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                 cwd: "/tmp".into(),
                                 readiness: SpawnReadiness::Ready,
                                 message: "Started worker-1 (codex) at w1:p99.".into(),
+                                stage: None,
                                 initial_ask_id: Some(
                                     "worker-0123456789abcdef0123456789abcdef".into(),
                                 ),
+                                initial_turn: Some(1),
+                                initial_delivery: None,
+                                initial_ask: None,
+                                initial_prompt_error: None,
                                 preset: None,
                                 effective_args: Vec::new(),
                                 identity_stage: None,
@@ -1277,6 +1302,10 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                     }),
                                     notification: None,
                                     timed_out: false,
+                                    turn: Some(1),
+                                    turn_state: None,
+                                    terminal_outcome: None,
+                                    result_status: Some("answered".into()),
                                 },
                                 error: None,
                             };
@@ -1299,6 +1328,8 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                 "codex",
                 "--cwd",
                 "/tmp",
+                "--prompt",
+                "initial task",
                 "--wait",
                 "5",
                 "--body-only",
@@ -1316,7 +1347,19 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
         );
         assert!(body_out.stderr.is_empty());
 
-        let text_out = sb.run_no_stdin(&["spawn", "codex", "--cwd", "/tmp", "--wait", "5"], &env);
+        let text_out = sb.run_no_stdin(
+            &[
+                "spawn",
+                "codex",
+                "--cwd",
+                "/tmp",
+                "--prompt",
+                "initial task",
+                "--wait",
+                "5",
+            ],
+            &env,
+        );
         assert!(text_out.status.success());
         let text_stdout = String::from_utf8_lossy(&text_out.stdout);
         assert!(text_stdout.contains("Started worker-1"));

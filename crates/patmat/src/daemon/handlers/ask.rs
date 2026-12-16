@@ -15,7 +15,9 @@ use patmat_core::envelope::{
     derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
 };
 use patmat_core::error::{ErrorCode, PatmatError};
-use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, ExecutionState};
+use patmat_core::evidence::{
+    AcceptanceState, AnswerState, DeliveryState, ExecutionState, ManagedTurnState,
+};
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
 use patmat_core::readiness::compose_first_prompt_body;
@@ -34,6 +36,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::card::evaluate_collab_card_policy;
+use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -424,11 +427,12 @@ pub fn handle_ask(
     //    per-session reconciliation lock (MF-10 / rulings Q11) so stale roster snapshots cannot
     //    mark newly-spawned or restarted instances ended.
     //    Ruling #82 §②: verify caller against the fresh roster snapshot BEFORE reconciling.
-    let (roster, session_id, caller_inst, inst_by_pane): (
+    let (roster, session_id, caller_inst, inst_by_pane, archived_asks): (
         Vec<patmat_host::HostAgent>,
         String,
         InstanceRecord,
         HashMap<String, InstanceRecord>,
+        Vec<String>,
     ) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -497,10 +501,17 @@ pub fn handle_ask(
         if !live_panes.contains(&caller_pane.as_str()) {
             live_panes.push(caller_pane.as_str());
         }
-        let _ = store.mark_missing_instances_ended(&sess_rec.session_id, &live_panes, now);
+        let mut archived = Vec::new();
+        if let Ok((_, mut ended_asks)) = store.mark_missing_instances_ended_and_archive_turns(
+            &sess_rec.session_id,
+            &live_panes,
+            now,
+        ) {
+            archived.append(&mut ended_asks);
+        }
 
-        let c_inst = store
-            .reconcile_instance(
+        let (c_inst, mut c_archived) = store
+            .reconcile_instance_with_archived_turns(
                 &sess_rec.session_id,
                 &caller_pane,
                 &caller_agent.kind,
@@ -510,6 +521,7 @@ pub fn handle_ask(
                 random_16,
             )
             .map_err(|e| RpcError::application(&e))?;
+        archived.append(&mut c_archived);
 
         let mut map = HashMap::new();
         map.insert(caller_pane.clone(), c_inst.clone());
@@ -518,7 +530,7 @@ pub fn handle_ask(
                 continue;
             }
             if let Some(inc) = &a.incarnation {
-                if let Ok(rec) = store.reconcile_instance(
+                if let Ok((rec, mut rep_archived)) = store.reconcile_instance_with_archived_turns(
                     &sess_rec.session_id,
                     &a.pane_id,
                     &a.kind,
@@ -527,12 +539,16 @@ pub fn handle_ask(
                     now,
                     random_16,
                 ) {
+                    archived.append(&mut rep_archived);
                     map.insert(a.pane_id.clone(), rec);
                 }
             }
         }
-        (roster, sess_rec.session_id, c_inst, map)
+        (roster, sess_rec.session_id, c_inst, map, archived)
     };
+    for ask_id in archived_asks {
+        state.waiters.notify_ask(&ask_id);
+    }
 
     // 4b. MF-15 (rulings Q5): check idempotent `operation_id` replay/conflict BEFORE target
     //     resolution, inspection, or `blocked` checks so replaying an already-admitted operation
@@ -557,6 +573,25 @@ pub fn handle_ask(
                 host_kind,
                 &parsed.args.to,
             );
+        }
+    }
+
+    // 4c. ADR 0006: reject sub-agent outbound `ask` immediately before target resolution.
+    {
+        let store = state.store();
+        if store
+            .get_spawn_relation_any(&caller_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    "sub-agents cannot initiate ask requests; report back to your parent using `patmat reply <ask_id>`.",
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str()),
+            ));
         }
     }
 
@@ -645,12 +680,25 @@ pub fn handle_ask(
         return Err(RpcError::application(&err));
     };
 
+    // 6b. ADR 0006: centralized single-layer sub-agent isolation (reject non-parent peer -> child).
+    {
+        let store = state.store();
+        isolation::ensure_can_ask(
+            &store,
+            &caller_inst.instance_id,
+            &target_inst.instance_id,
+            &parsed.args.to,
+            host_kind,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+    }
+
     // 7. Serialize deliveries targeting the same instance (never hold SQLite tx across host calls).
     let target_lock = state.instance_locks.lock_for(&target_inst.instance_id);
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
-    // F6: Re-verify in SQLite inside the instance lock that a concurrent `dismiss` did not end
-    //     this target instance before we waited on `_target_guard`.
+    // F6 + #27: Re-verify inside the target instance lock that the child is still live and does
+    //           not already have an open managed turn (`ChildWorking`, exit 11).
     {
         let store = state.store();
         let still_live = store
@@ -669,6 +717,31 @@ pub fn handle_ask(
                 .with_stage("delivery")
                 .with_host(host_kind.as_str())
                 .with_target(&parsed.args.to),
+            ));
+        }
+        if let Some(open) = store
+            .get_open_managed_turn(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::ChildWorking,
+                    format!(
+                        "sub-agent {} already has an open managed turn (turn {}, state {}, ask {}); wait for it to finish before starting a new turn.",
+                        parsed.args.to,
+                        open.turn,
+                        open.state.as_str(),
+                        open.ask_id
+                    ),
+                )
+                .with_stage("admission")
+                .with_host(host_kind.as_str())
+                .with_target(&parsed.args.to)
+                .with_request_id(&open.ask_id)
+                .with_next_step(format!(
+                    "Inspect or wait for the current turn with `patmat result {} --wait` before sending a follow-up ask.",
+                    open.ask_id
+                )),
             ));
         }
     }
@@ -864,13 +937,15 @@ pub fn handle_ask(
         }
     };
 
-    // 11. Transaction B: conditionally claim `deliveries.state = 'sending'` and (when present)
-    //     atomically claim `after_start_states(first_prompt_prefix)` `pending -> sending` so the
-    //     prefix is applied at most once and never duplicated across turns or daemon restarts (#24).
-    let (claimed, claimed_prefix) = {
+    // 11. Transaction B: conditionally claim `deliveries.state = 'sending'`, read any assigned
+    //     managed turn metadata, and (when present) atomically claim `first_prompt_prefix`.
+    let (claimed, claimed_prefix, admitted_turn) = {
         let mut store = state.store();
         let deliv_claimed = store
             .claim_delivery_sending(&ask_id, now_utc_ms())
+            .map_err(|e| RpcError::application(&e))?;
+        let mt = store
+            .get_managed_turn_by_ask_id(&ask_id)
             .map_err(|e| RpcError::application(&e))?;
         let pref_claimed = if deliv_claimed && pending_prefix.is_some() {
             store
@@ -883,7 +958,7 @@ pub fn handle_ask(
         } else {
             false
         };
-        (deliv_claimed, pref_claimed)
+        (deliv_claimed, pref_claimed, mt)
     };
     if !claimed {
         return Err(RpcError::application(
@@ -935,6 +1010,14 @@ pub fn handle_ask(
         target_label: target_display.clone(),
     };
 
+    // `dsh` targets serialize ACP turns atomically inside `DshAcp` and can never be sub-agents
+    // (`spawn dsh` is forbidden); drop `target_guard` before ACP delivery so nested MCP
+    // `reply`/`card` calls emitted before `session/update` (`NO_PRE_UPDATE`) can acquire the
+    // recipient's unified `instance_id` lock without self-deadlocking. Non-`dsh` targets keep
+    // `target_guard` held across delivery to preserve F6 `dismiss` exclusion.
+    if dsh::is_dsh_target(state, &verified_target) {
+        drop(target_guard.take());
+    }
     let delivery_evidence = match dsh::deliver_or_host(state, adapter, &verified_target, &envelope)
     {
         Ok(ev) => ev,
@@ -1015,6 +1098,20 @@ pub fn handle_ask(
         fresh_target.kind, fresh_target.status
     );
 
+    let (turn, turn_state) = match admitted_turn {
+        Some(mt) if class.delivery != DeliveryState::Failed => {
+            let st = if class.delivery == DeliveryState::Delivered
+                && class.execution == ExecutionState::TurnEnded
+            {
+                ManagedTurnState::AwaitingReply
+            } else {
+                mt.state
+            };
+            (Some(mt.turn), Some(st))
+        }
+        _ => (None, None),
+    };
+
     let record = RequestRecord {
         id: ask_id.clone(),
         operation_id: op_id.to_string(),
@@ -1044,6 +1141,10 @@ pub fn handle_ask(
         reply: None,
         notification: None,
         timed_out: false,
+        turn,
+        turn_state,
+        terminal_outcome: None,
+        result_status: None,
     };
 
     let (op_state, outcome_json, response_result) = if class.delivery == DeliveryState::Delivered {
