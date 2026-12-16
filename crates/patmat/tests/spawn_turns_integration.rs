@@ -261,6 +261,9 @@ case "${1:-}" in
             jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .turn = 1 else . end)' "$state/terminals.json" >"$tmp"
             mv "$tmp" "$state/terminals.json"
             ;;
+          draft)
+            printf '────────────────────────────────────────\n› User started typing between brief-idle checks\n────────────────────────────────────────\n  ? for shortcuts\n' >"$state/hc_screen_${addr}"
+            ;;
         esac
       fi
     fi
@@ -2432,10 +2435,12 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
             .count()
     };
 
-    // 1. Fresh isolated `hc` (`reported=true, idle, turn=0`) + real Codex plain placeholder + `[hc] incomplete:`
-    //    -> `spawn --prompt` succeeds and delivers Turn 1!
+    // 1. Frozen SPEC:76 strict `Empty`-only policy on `hc 0.1.23` (`supports_screen_ansi = false`):
+    //    Fresh isolated `hc` (`reported=true, idle, turn=0`) + real Codex plain placeholder + `[hc] incomplete:`
+    //    MUST fail closed (`readiness = unknown`, `input_state = unknown`, exit 6, 0 deliveries) while
+    //    preserving the spawned child address, `child_instance_id`, and `operation_id`!
     fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
-    let sp_ok = sb.run_hc_as(
+    let sp_plain = sb.run_hc_as(
         "t1",
         &[
             "spawn",
@@ -2450,20 +2455,37 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
         ],
         None,
     );
-    assert!(
-        sp_ok.status.success(),
-        "fresh turn-0 hc codex spawn --prompt must succeed: stdout={} stderr={}",
-        String::from_utf8_lossy(&sp_ok.stdout),
-        String::from_utf8_lossy(&sp_ok.stderr)
+    assert_eq!(
+        sp_plain.status.code(),
+        Some(6),
+        "strict Empty policy must safely refuse plain-text Unknown placeholder on hc: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_plain.stdout),
+        String::from_utf8_lossy(&sp_plain.stderr)
     );
-    let ok_doc: Value = serde_json::from_slice(&sp_ok.stdout).unwrap();
-    assert_eq!(ok_doc["data"]["readiness"], "ready");
+    let ok_doc: Value = serde_json::from_slice(&sp_plain.stdout).unwrap();
+    assert_eq!(ok_doc["ok"], false);
+    assert_eq!(ok_doc["data"]["readiness"], "unknown");
     assert_eq!(ok_doc["data"]["input_state"], "unknown");
-    assert_eq!(ok_doc["data"]["stage"], "initial_prompt_delivered");
-    assert_eq!(ok_doc["data"]["initial_delivery"], "delivered");
-    assert_eq!(ok_doc["data"]["initial_turn"], 1);
+    assert_eq!(
+        ok_doc["data"]["identity_stage"],
+        "identity_verified_not_ready"
+    );
+    assert_eq!(ok_doc["data"]["stage"], "initial_prompt_failed");
+    assert_eq!(ok_doc["data"]["initial_delivery"], "failed");
+    assert_eq!(ok_doc["error"]["code"], "delivery_failed");
+    assert_eq!(ok_doc["error"]["retry_safe"], true);
     let ok_pane = ok_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    assert_eq!(delivery_count(&ok_pane), 1);
+    let ok_child_id = ok_doc["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ok_op_id = ok_doc["data"]["operation_id"].as_str().unwrap().to_string();
+    assert!(!ok_pane.is_empty());
+    assert!(ok_child_id.starts_with("i_"));
+    assert!(ok_op_id.starts_with("op_"));
+    assert_eq!(ok_doc["error"]["operation_id"], ok_op_id);
+    assert_eq!(ok_doc["error"]["target"], format!("hc-codex-ok@{ok_pane}"));
+    assert_eq!(delivery_count(&ok_pane), 0);
 
     // `peek` on `hc` plain-text placeholder MUST remain honestly `unknown` (`has_placeholder = true`)!
     let pk_plain = sb.run_hc_as("t1", &["peek", "hc-codex-ok", "--json"], None);
@@ -2472,6 +2494,20 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
     assert_eq!(pk_plain_doc["data"]["supports_screen_ansi"], false);
     assert_eq!(pk_plain_doc["data"]["screen"]["input_state"], "unknown");
     assert_eq!(pk_plain_doc["data"]["screen"]["has_placeholder"], true);
+
+    // Explicit follow-up `patmat ask hc-codex-ok` recovers cleanly using the preserved child address!
+    let explicit_ask = sb.run_hc_as(
+        "t1",
+        &["ask", "hc-codex-ok", "--json"],
+        Some("Explicit follow-up after safe refusal."),
+    );
+    assert!(
+        explicit_ask.status.success(),
+        "preserved child must remain addressable via explicit ask: stdout={} stderr={}",
+        String::from_utf8_lossy(&explicit_ask.stdout),
+        String::from_utf8_lossy(&explicit_ask.stderr)
+    );
+    assert_eq!(delivery_count(&ok_pane), 1);
 
     // `peek` on real Codex Chinese multiline draft with `"tab to queue message"` -> `nonempty` + `multiline_draft = true`!
     fs::write(
@@ -2485,7 +2521,8 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
     assert_eq!(pk_draft_doc["data"]["screen"]["input_state"], "nonempty");
     assert_eq!(pk_draft_doc["data"]["screen"]["multiline_draft"], true);
 
-    // 2. Fresh isolated `hc` (`turn=0`) + real Codex Braille snowfall animation + `[hc] incomplete:` -> succeeds!
+    // 2. Fresh isolated `hc` (`turn=0`) + real Codex Braille snowfall placeholder + `[hc] incomplete:`
+    //    MUST ALSO fail closed (`unknown`, exit 6, 0 deliveries) while preserving address & `operation_id`!
     fs::write(sb.mock_state.join("hc_screen"), real_hc_braille).unwrap();
     let sp_braille = sb.run_hc_as(
         "t1",
@@ -2502,17 +2539,120 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
         ],
         None,
     );
-    assert!(
-        sp_braille.status.success(),
-        "fresh turn-0 hc codex Braille spawn --prompt must succeed: stdout={} stderr={}",
+    assert_eq!(
+        sp_braille.status.code(),
+        Some(6),
+        "strict Empty policy must refuse plain-text Braille placeholder on hc: stdout={} stderr={}",
         String::from_utf8_lossy(&sp_braille.stdout),
         String::from_utf8_lossy(&sp_braille.stderr)
     );
     let br_doc: Value = serde_json::from_slice(&sp_braille.stdout).unwrap();
-    assert_eq!(br_doc["data"]["readiness"], "ready");
-    assert_eq!(br_doc["data"]["stage"], "initial_prompt_delivered");
+    assert_eq!(br_doc["data"]["readiness"], "unknown");
+    assert_eq!(br_doc["data"]["input_state"], "unknown");
+    assert_eq!(br_doc["data"]["stage"], "initial_prompt_failed");
+    assert!(
+        br_doc["data"]["operation_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("op_"))
+    );
     let br_pane = br_doc["data"]["pane_id"].as_str().unwrap().to_string();
-    assert_eq!(delivery_count(&br_pane), 1);
+    assert_eq!(delivery_count(&br_pane), 0);
+
+    // 2b. Truly blank prompt (`InputState::Empty`) on `hc` (`turn=0`) STILL succeeds & delivers Turn 1!
+    let hc_blank_empty = concat!(
+        "────────────────────────────────────────\n",
+        "› \n",
+        "────────────────────────────────────────\n",
+        "  GPT-6.3-Astra · Context 0% used · 500K window\n",
+        "  ← for agents · ? for shortcuts\n"
+    );
+    fs::write(sb.mock_state.join("hc_screen"), hc_blank_empty).unwrap();
+    let sp_blank = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-codex-blank",
+            "--prompt",
+            "Blank empty prompt delivers Turn 1.",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp_blank.status.success(),
+        "verified Empty blank prompt on hc must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_blank.stdout),
+        String::from_utf8_lossy(&sp_blank.stderr)
+    );
+    let blank_doc: Value = serde_json::from_slice(&sp_blank.stdout).unwrap();
+    assert_eq!(blank_doc["data"]["readiness"], "ready");
+    assert_eq!(blank_doc["data"]["input_state"], "empty");
+    assert_eq!(blank_doc["data"]["stage"], "initial_prompt_delivered");
+    assert_eq!(blank_doc["data"]["initial_turn"], 1);
+    assert!(
+        blank_doc["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--wait 60"),
+        "STD-2: delivered spawn message must include `--wait 60`: {}",
+        blank_doc["data"]["message"]
+    );
+    assert_eq!(
+        delivery_count(blank_doc["data"]["pane_id"].as_str().unwrap()),
+        1
+    );
+
+    // 2c. Preset `after_start` (`post_start_once`) on `hc` plain-text `Unknown` placeholder MUST NOT send!
+    fs::write(
+        sb.config_dir.join("config.toml"),
+        r#"
+[concurrency]
+max_per_parent = 16
+max_global = 24
+
+[presets.hc_post_check]
+kind = "codex"
+description = "Test post_start_once fail-closed on Unknown"
+after_start = { mode = "post_start_once", text = "/init" }
+"#,
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
+    let sp_post = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "--preset",
+            "hc_post_check",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-post-deny",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp_post.status.success(),
+        "no-prompt spawn with skipped post_start_once returns created child: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_post.stdout),
+        String::from_utf8_lossy(&sp_post.stderr)
+    );
+    let post_doc: Value = serde_json::from_slice(&sp_post.stdout).unwrap();
+    assert_eq!(post_doc["data"]["readiness"], "unknown");
+    assert_eq!(post_doc["data"]["input_state"], "unknown");
+    assert_eq!(post_doc["data"]["after_start"]["state"], "failed");
+    assert_eq!(post_doc["data"]["after_start"]["error_code"], "not_ready");
+    assert_eq!(
+        delivery_count(post_doc["data"]["pane_id"].as_str().unwrap()),
+        0,
+        "after_start post_start_once MUST send 0 times when input_state=unknown"
+    );
 
     // 3. Strict fail-closed negative matrix (ZERO initial prompt deliveries!):
     // 3a. `turn > 0` (`turn = 1`) + plain placeholder -> fail closed (`unknown`, exit 6, 0 deliveries).
@@ -2574,6 +2714,37 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
         0
     );
 
+    // 3b2. Broad-prefix user draft (`Ask Codex to review my pending changes`) -> `input_busy` (`nonempty`, 0 deliveries)!
+    fs::write(
+        sb.mock_state.join("hc_screen"),
+        "› Ask Codex to review my pending changes\n\n  GPT-6.3-Astra · Context 0% used\n",
+    )
+    .unwrap();
+    let sp_prefix_draft = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "codex",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "hc-prefix-draft-deny",
+            "--prompt",
+            "Must not overwrite ask-prefix draft",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp_prefix_draft.status.code(), Some(6));
+    let pd_doc: Value = serde_json::from_slice(&sp_prefix_draft.stdout).unwrap();
+    assert_eq!(pd_doc["data"]["readiness"], "input_busy");
+    assert_eq!(pd_doc["data"]["input_state"], "nonempty");
+    assert_eq!(pd_doc["data"]["stage"], "initial_prompt_failed");
+    assert_eq!(
+        delivery_count(pd_doc["data"]["pane_id"].as_str().unwrap()),
+        0
+    );
+
     // 3c. `turn = 0` + real Codex 0.177.3 Folder access directory trust dialog -> `blocked` (`directory_trust`, 0 deliveries).
     fs::write(sb.mock_state.join("hc_screen"), real_codex_trust).unwrap();
     let sp_trust = sb.run_hc_as(
@@ -2630,13 +2801,15 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
         0
     );
 
-    // 3e. `turn = 0` + brief-idle flip on 2nd observation (`trust`, `working`, `turn1`) -> fail closed (0 deliveries)!
+    // 3e. `turn = 0` starting from verified `Empty` blank prompt + brief-idle flip on 2nd observation
+    //     (`trust`, `working`, `turn1`, and `draft` when user starts typing) -> fail closed (0 deliveries)!
     for (flip_mode, name, expected_readiness, expected_code) in [
         ("trust", "hc-flip-trust", "blocked", 6),
         ("working", "hc-flip-work", "working", 11),
         ("turn1", "hc-flip-turn1", "unknown", 6),
+        ("draft", "hc-flip-draft", "input_busy", 6),
     ] {
-        fs::write(sb.mock_state.join("hc_screen"), real_hc_plain).unwrap();
+        fs::write(sb.mock_state.join("hc_screen"), hc_blank_empty).unwrap();
         fs::write(sb.mock_state.join("hc_flip_on_second_get"), flip_mode).unwrap();
         let sp_flip = sb.run_hc_as(
             "t1",
@@ -2671,6 +2844,245 @@ fn hc_0123_codex_0177_spawn_prompt_and_fail_closed_matrix() {
             "flip_mode={flip_mode}"
         );
     }
+
+    sb.stop_daemon();
+}
+
+#[test]
+fn x3_spawn_initial_prompt_persistence_failures_and_wait_hints() {
+    let sb = TurnsSandbox::new();
+    sb.install_mock_herdr();
+
+    // Warm up daemon so SQLite schema exists before injecting fault triggers.
+    let warm = sb.run_as("w1:p1", &["who", "--json"], None);
+    assert!(warm.status.success());
+
+    let delivery_count = |pane: &str| -> usize {
+        fs::read_to_string(sb.mock_state.join("deliveries"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["pane"].as_str() == Some(pane))
+            .count()
+    };
+
+    // --- A. Fault inject `record_ask_delivery_outcome` failure AFTER host acknowledged delivery ---
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_x3_record_delivery
+                 BEFORE UPDATE OF state ON deliveries
+                 WHEN NEW.state = 'delivered'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected X3 record_ask_delivery_outcome failure');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let sp_a = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "x3-deliv-fail",
+            "--prompt",
+            "Audit X3 record_ask_delivery_outcome failure.",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        sp_a.status.code(),
+        Some(10),
+        "record_ask_delivery_outcome failure MUST exit 10 (store_failure), NEVER silently succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_a.stdout),
+        String::from_utf8_lossy(&sp_a.stderr)
+    );
+    let doc_a: Value = serde_json::from_slice(&sp_a.stdout).unwrap();
+    assert_eq!(doc_a["ok"], false);
+    assert_eq!(
+        doc_a["data"]["stage"], "initial_prompt_unknown",
+        "must NOT claim initial_prompt_delivered when persistence failed: {doc_a}"
+    );
+    assert_eq!(
+        doc_a["data"]["initial_delivery"], "delivered",
+        "must distinguish host-acknowledged delivery from local persistence failure: {doc_a}"
+    );
+    assert_eq!(doc_a["error"]["code"], "store_failure");
+    assert_eq!(doc_a["error"]["stage"], "store");
+    assert_eq!(doc_a["error"]["delivery"], "delivered");
+    assert_eq!(doc_a["error"]["retry_safe"], false);
+    let ask_id_a = doc_a["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let op_id_a = doc_a["data"]["operation_id"].as_str().unwrap().to_string();
+    let pane_a = doc_a["data"]["pane_id"].as_str().unwrap().to_string();
+    assert!(!ask_id_a.is_empty());
+    assert!(op_id_a.starts_with("op_"));
+    assert_eq!(doc_a["error"]["request_id"], ask_id_a);
+    assert_eq!(doc_a["error"]["operation_id"], op_id_a);
+    assert_eq!(doc_a["error"]["target"], format!("x3-deliv-fail@{pane_a}"));
+    assert!(
+        doc_a["error"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("--wait 60"),
+        "X3 next_step must use `--wait 60`: {doc_a}"
+    );
+    assert_eq!(
+        delivery_count(&pane_a),
+        1,
+        "must NEVER auto-resend after host delivery receipt"
+    );
+
+    // Drop trigger A and verify `operations.state == 'unknown'` AND preserved ask/op remain inspectable!
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER fail_x3_record_delivery;")
+            .unwrap();
+        let op_state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM operations WHERE operation_id = ?1",
+                [op_id_a.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            op_state, "unknown",
+            "spawn operation must not be marked completed when delivery outcome failed to persist"
+        );
+    }
+    let res_by_ask = sb.run_as("w1:p1", &["result", &ask_id_a, "--json"], None);
+    let res_ask_doc: Value = serde_json::from_slice(&res_by_ask.stdout).unwrap();
+    assert_eq!(res_ask_doc["data"]["id"], ask_id_a);
+    let res_by_op = sb.run_as(
+        "w1:p1",
+        &["result", "--operation", &op_id_a, "--json"],
+        None,
+    );
+    let res_op_doc: Value = serde_json::from_slice(&res_by_op.stdout).unwrap();
+    assert_eq!(res_op_doc["data"]["id"], ask_id_a);
+
+    // --- B. Fault inject `finish_operation` failure AFTER `record_ask_delivery_outcome` succeeded ---
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_x3_spawn_finish_op
+                 BEFORE UPDATE OF state ON operations
+                 WHEN OLD.method = 'spawn' AND NEW.state = 'completed'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected X3 finish_operation failure');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let sp_b = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "x3-op-fail",
+            "--prompt",
+            "Audit X3 finish_operation failure.",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        sp_b.status.code(),
+        Some(10),
+        "finish_operation failure MUST exit 10 (store_failure), NEVER silently succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_b.stdout),
+        String::from_utf8_lossy(&sp_b.stderr)
+    );
+    let doc_b: Value = serde_json::from_slice(&sp_b.stdout).unwrap();
+    assert_eq!(doc_b["ok"], false);
+    assert_eq!(doc_b["data"]["stage"], "initial_prompt_unknown");
+    assert_eq!(doc_b["data"]["initial_delivery"], "delivered");
+    assert_eq!(doc_b["error"]["code"], "store_failure");
+    assert_eq!(doc_b["error"]["stage"], "store");
+    assert_eq!(doc_b["error"]["delivery"], "delivered");
+    assert_eq!(doc_b["error"]["retry_safe"], false);
+    let ask_id_b = doc_b["data"]["initial_ask_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let op_id_b = doc_b["data"]["operation_id"].as_str().unwrap().to_string();
+    let pane_b = doc_b["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(doc_b["error"]["request_id"], ask_id_b);
+    assert_eq!(doc_b["error"]["operation_id"], op_id_b);
+    assert_eq!(doc_b["error"]["target"], format!("x3-op-fail@{pane_b}"));
+    assert!(
+        doc_b["error"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("--wait 60")
+    );
+    assert_eq!(
+        delivery_count(&pane_b),
+        1,
+        "must NEVER auto-resend after finish_operation failure"
+    );
+
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER fail_x3_spawn_finish_op;")
+            .unwrap();
+    }
+    let res_b = sb.run_as(
+        "w1:p1",
+        &["result", "--operation", &op_id_b, "--json"],
+        None,
+    );
+    let res_b_doc: Value = serde_json::from_slice(&res_b.stdout).unwrap();
+    assert_eq!(res_b_doc["data"]["id"], ask_id_b);
+
+    // --- C. STD-2: `delivery_unknown` next_step hint uses `--wait 60` (no bare `--wait`) ---
+    fs::write(sb.mock_state.join("prompt_stalled"), "1").unwrap();
+    let sp_unk = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "x3-unk-hint",
+            "--prompt",
+            "Check --wait 60 hint on delivery_unknown.",
+            "--json",
+        ],
+        None,
+    );
+    let _ = fs::remove_file(sb.mock_state.join("prompt_stalled"));
+    let unk_doc: Value = serde_json::from_slice(&sp_unk.stdout).unwrap();
+    let next_step = unk_doc["error"]["next_step"].as_str().unwrap();
+    assert!(
+        next_step.contains("--wait 60"),
+        "STD-2: delivery_unknown hint must include `--wait 60`: {next_step}"
+    );
+    assert!(
+        !next_step.contains("--wait`") && !next_step.contains("--wait or"),
+        "STD-2: hint must not omit seconds after --wait: {next_step}"
+    );
 
     sb.stop_daemon();
 }

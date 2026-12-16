@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, PatmatError};
 use crate::evidence::{ManagedTurnOutcome, ManagedTurnState};
-use crate::screen::{DIRECTORY_TRUST_PHRASES, ScreenAssessment, ScreenPromptKind};
+use crate::screen::{
+    DIRECTORY_TRUST_STRONG_PHRASES, ScreenAssessment, ScreenPromptKind,
+    is_directory_trust_weak_title,
+};
 
 /// Default tail line count for `patmat peek <child>` / MCP `peek`.
 pub const PEEK_DEFAULT_LINES: usize = 30;
@@ -472,7 +475,10 @@ fn line_matches_prompt_kind(line_lc: &str, trimmed: &str, kind: ScreenPromptKind
             is_choice
                 || is_nav
                 || line_lc.contains("trust the files")
-                || DIRECTORY_TRUST_PHRASES.iter().any(|n| line_lc.contains(n))
+                || DIRECTORY_TRUST_STRONG_PHRASES
+                    .iter()
+                    .any(|n| line_lc.contains(n))
+                || is_directory_trust_weak_title(trimmed)
         }
         ScreenPromptKind::Hook => {
             is_choice
@@ -859,5 +865,30 @@ mod tests {
         );
         assert!(validate_peek_lines(Some(0)).is_err());
         assert!(validate_peek_lines(Some(PEEK_MAX_LINES + 1)).is_err());
+    }
+
+    #[test]
+    fn directory_trust_highlighting_matches_standalone_weak_title_not_prose() {
+        let raw = concat!(
+            "Previous note: we fixed the folder access bug yesterday.\n",
+            "\n",
+            "  Folder access\n",
+            "  /workspace/untrusted-git\n",
+            "  Trust this folder?\n",
+            "› 1. Trust and continue\n",
+            "  2. Back to Agent Command Center\n",
+            "  enter continue · esc back · ⌃c quit\n"
+        );
+        let assess = assess_screen_for_host(raw, false);
+        assert_eq!(assess.prompt_kind, ScreenPromptKind::DirectoryTrust);
+        let extracted =
+            extract_peek_lines_and_blocking(raw, 20, PEEK_MAX_BYTES, &assess, "blocked");
+        let blk = extracted.blocking.expect("directory_trust blocking");
+        assert_eq!(blk.kind, ScreenPromptKind::DirectoryTrust);
+        assert!(blk.requires_human);
+        assert!(!blk.parent_answerable);
+        // Line 1 is prose mentioning "folder access" — MUST NOT be matched; modal starts at line 3 (`Folder access`).
+        assert_eq!(blk.line_start, Some(3));
+        assert_eq!(blk.line_end, Some(8));
     }
 }

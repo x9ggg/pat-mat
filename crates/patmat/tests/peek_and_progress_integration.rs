@@ -416,7 +416,31 @@ case "${1:-}" in
     printf '{"started":true}\n'
     ;;
   read)
-    addr=$2
+    addr=$2; shift 2
+    has_lines=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --lines) has_lines=1; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    rmode=$(cat "$state/hc_read_mode_${addr}" 2>/dev/null || echo ok)
+    if [ "$has_lines" = "1" ]; then
+      case "$rmode" in
+        timeout)
+          printf '{"error":{"kind":"timeout","message":"scrollback timed out"}}\n' >&2
+          exit 1
+          ;;
+        read_failed)
+          printf '{"error":{"kind":"read_failed","message":"scrollback read failed"}}\n' >&2
+          exit 1
+          ;;
+      esac
+      if [ -f "$state/hc_scrollback_${addr}" ]; then
+        cat "$state/hc_scrollback_${addr}"
+        exit 0
+      fi
+    fi
     if [ -f "$state/hc_screen_${addr}" ]; then
       cat "$state/hc_screen_${addr}"
     elif [ -f "$state/hc_screen" ]; then
@@ -2260,6 +2284,234 @@ console.log(JSON.stringify(res));
     assert!(
         node_closed_json.is_null(),
         "expired closed turn must be hidden in mods/patmat/main.js: {node_closed_json}"
+    );
+}
+
+#[test]
+fn spec_w8_hc_read_coverage_warnings_and_no_false_truncation() {
+    let sb = PeekSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_mock_hc();
+    sb.seed_hc_two_peers();
+
+    let lead_hc = [("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")];
+    let canary = "SPEC_W8_SCREEN_CANARY_77441";
+
+    let sp = sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "hc-w8",
+            "--cwd",
+            "/tmp",
+            "--no-prompt",
+            "--json",
+        ],
+        &lead_hc,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let addr = parse_stdout_json(&sp)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. CLI boundary `--lines 59` -> adapter `read_lines = 60` (fast path omitting `--lines`).
+    //    Short visible screen (12 lines < 59): emits visible-only coverage warning in CLI & MCP,
+    //    and MUST NOT falsely mark `truncated = true`!
+    let short_visible = (1..=11)
+        .map(|i| format!("visible line {i} {canary}\n"))
+        .collect::<String>()
+        + "› \n";
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{addr}")),
+        &short_visible,
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("hc.log"), "").unwrap();
+
+    let pk59_short = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "hc-w8", "--lines", "59", "--json"], &lead_hc),
+    );
+    assert_eq!(pk59_short["data"]["requested_lines"], 59);
+    assert_eq!(pk59_short["data"]["returned_lines"], 12);
+    assert_eq!(
+        pk59_short["data"]["truncated"], false,
+        "unrequested scrollback on hc fast path MUST NOT falsely set truncated=true: {pk59_short}"
+    );
+    assert!(
+        pk59_short["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("visible screen only")),
+        "short hc fast-path read MUST emit visible-only coverage warning: {pk59_short}"
+    );
+    let log59 = fs::read_to_string(sb.mock_state.join("hc.log")).unwrap();
+    assert!(
+        log59.lines().any(|l| l == format!("read {addr}")),
+        "CLI `--lines 59` (`read_lines=60`) must use fast path `hc read {addr}`: {log59}"
+    );
+    assert!(
+        !log59
+            .lines()
+            .any(|l| l.starts_with(&format!("read {addr} --lines"))),
+        "CLI `--lines 59` must not pass `--lines`: {log59}"
+    );
+
+    // MCP `peek` emits the exact same visible-only warning!
+    let mcp59 = sb.mcp_call(&lead_hc, "peek", json!({"child": "hc-w8", "lines": 59}));
+    assert_eq!(mcp59["result"]["isError"], false);
+    assert_eq!(
+        mcp59["result"]["structuredContent"]["data"]["truncated"],
+        false
+    );
+    assert!(
+        mcp59["result"]["structuredContent"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("visible screen only")),
+        "MCP peek must match CLI visible-only warning: {mcp59}"
+    );
+
+    // 2. Tall visible screen (65 lines >= 59): fast path satisfies requested lines, so NO
+    //    visible-only shortage warning, and local capping accurately sets `truncated = true`.
+    let tall_visible = (1..=64)
+        .map(|i| format!("tall line {i} {canary}\n"))
+        .collect::<String>()
+        + "› \n";
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{addr}")),
+        &tall_visible,
+    )
+    .unwrap();
+    let pk59_tall = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "hc-w8", "--lines", "59", "--json"], &lead_hc),
+    );
+    assert_eq!(pk59_tall["data"]["returned_lines"], 59);
+    assert_eq!(pk59_tall["data"]["truncated"], true);
+    assert!(
+        !pk59_tall["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("visible screen only")),
+        "sufficient visible screen should not emit shortage warning: {pk59_tall}"
+    );
+
+    // 3. CLI boundary `--lines 60` -> adapter `read_lines = 61` (passes `--lines 61` for scrollback!).
+    let scrollback_body = (1..=70)
+        .map(|i| format!("scrollback line {i} {canary}\n"))
+        .collect::<String>()
+        + "› \n";
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{addr}")),
+        &short_visible,
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("hc_scrollback_{addr}")),
+        &scrollback_body,
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("hc.log"), "").unwrap();
+
+    let pk60_ok = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "hc-w8", "--lines", "60", "--json"], &lead_hc),
+    );
+    assert_eq!(pk60_ok["data"]["returned_lines"], 60);
+    assert_eq!(pk60_ok["data"]["truncated"], true);
+    assert!(
+        pk60_ok["warnings"].as_array().unwrap().is_empty(),
+        "successful scrollback read should emit zero degradation warnings: {pk60_ok}"
+    );
+    let log60 = fs::read_to_string(sb.mock_state.join("hc.log")).unwrap();
+    assert!(
+        log60
+            .lines()
+            .any(|l| l == format!("read {addr} --lines 61")),
+        "CLI `--lines 60` (`read_lines=61`) must request scrollback `--lines 61`: {log60}"
+    );
+
+    // 4. Scrollback `timeout` fallback -> emits timeout degradation warning in CLI & MCP, `truncated=false`!
+    fs::write(
+        sb.mock_state.join(format!("hc_read_mode_{addr}")),
+        "timeout",
+    )
+    .unwrap();
+    let pk60_timeout = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "hc-w8", "--lines", "60", "--json"], &lead_hc),
+    );
+    assert_eq!(pk60_timeout["data"]["returned_lines"], 12);
+    assert_eq!(pk60_timeout["data"]["truncated"], false);
+    assert!(
+        pk60_timeout["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap_or("")
+                .contains("scrollback read timed out")),
+        "timeout fallback MUST warn caller: {pk60_timeout}"
+    );
+    let mcp60_timeout = sb.mcp_call(&lead_hc, "peek", json!({"child": "hc-w8", "lines": 60}));
+    assert!(
+        mcp60_timeout["result"]["structuredContent"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap_or("")
+                .contains("scrollback read timed out")),
+        "MCP timeout fallback MUST match CLI warning: {mcp60_timeout}"
+    );
+
+    // 5. Scrollback `read_failed` fallback -> emits read-failed degradation warning, `truncated=false`!
+    fs::write(
+        sb.mock_state.join(format!("hc_read_mode_{addr}")),
+        "read_failed",
+    )
+    .unwrap();
+    let pk60_rf = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "hc-w8", "--lines", "60", "--json"], &lead_hc),
+    );
+    assert_eq!(pk60_rf["data"]["truncated"], false);
+    assert!(
+        pk60_rf["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("scrollback read failed")),
+        "read_failed fallback MUST warn caller: {pk60_rf}"
+    );
+
+    // 6. `[hc] incomplete:` marker -> emits explicit incomplete-output warning!
+    let _ = fs::remove_file(sb.mock_state.join(format!("hc_read_mode_{addr}")));
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{addr}")),
+        format!("output {canary}\n› \n[hc] incomplete: older output may be missing\n"),
+    )
+    .unwrap();
+    let pk_inc = parse_stdout_json(
+        &sb.run_no_stdin(&["peek", "hc-w8", "--lines", "10", "--json"], &lead_hc),
+    );
+    assert!(
+        pk_inc["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("reported incomplete output")),
+        "`[hc] incomplete:` MUST surface explicit warning: {pk_inc}"
+    );
+
+    // 7. Zero screen persistence check across SQLite, WAL, logs, backups!
+    sb.stop_daemon();
+    let hits = scan_dir_for_canary(&sb.state_dir, canary);
+    assert!(
+        hits.is_empty(),
+        "SPEC-W8 screen canary leaked to disk: {hits:?}"
     );
 }
 

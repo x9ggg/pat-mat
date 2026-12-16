@@ -36,6 +36,7 @@ use patmat_proto::{
     PROTO_VERSION, ReplyInfo, RequestRecord, RpcError, RpcResponse, SpawnReadiness, SpawnResult,
     capability, management_mcp_tools, parse_request, read_frame, rpc_code, write_frame,
 };
+use patmat_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -227,6 +228,26 @@ case "${1:-}" in
             printf '{"error":{"code":"agent_prompt_stalled","message":"stalled"}}\n' >&2
             exit 1
             ;;
+          canary_blocked)
+            c=$(cat "$state/error_canary")
+            printf '{"error":{"code":"agent_blocked","message":"blocked screen %s"}}\n' "$c" >&2
+            exit 1
+            ;;
+          canary_unsupported)
+            c=$(cat "$state/error_canary")
+            printf '{"error":{"code":"steer_unsupported","message":"unsupported screen %s"}}\n' "$c" >&2
+            exit 1
+            ;;
+          canary_rejected)
+            c=$(cat "$state/error_canary")
+            printf '{"error":{"code":"pane_closed","message":"closed screen %s"}}\n' "$c" >&2
+            exit 1
+            ;;
+          canary_raw_stderr)
+            c=$(cat "$state/error_canary")
+            printf 'raw herdr stderr screen dump %s\n' "$c" >&2
+            exit 1
+            ;;
         esac
         ;;
       read)
@@ -368,6 +389,26 @@ case "${1:-}" in
         jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .turn = ((.turn // 0) + 1) else . end)' "$state/terminals.json" >"$tmp"
         mv "$tmp" "$state/terminals.json"
         printf '{"started":false}\n'
+        ;;
+      canary_blocked)
+        c=$(cat "$state/error_canary")
+        printf '{"error":{"kind":"blocked","message":"blocked screen %s"}}\n' "$c" >&2
+        exit 1
+        ;;
+      canary_unsupported)
+        c=$(cat "$state/error_canary")
+        printf '{"error":{"kind":"status_mismatch","message":"unsupported screen %s"}}\n' "$c" >&2
+        exit 1
+        ;;
+      canary_rejected)
+        c=$(cat "$state/error_canary")
+        printf '{"error":{"kind":"finished","message":"finished screen %s"}}\n' "$c" >&2
+        exit 1
+        ;;
+      canary_raw_stderr)
+        c=$(cat "$state/error_canary")
+        printf 'raw hc stderr screen dump %s\n' "$c" >&2
+        exit 1
         ;;
     esac
     ;;
@@ -1686,4 +1727,136 @@ fn phase1_management_surface_remains_strictly_three_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["list_agents", "ask_agent", "get_result"]);
+}
+
+#[test]
+fn x4_host_error_canary_zero_persistence_across_steer_and_deliver_dual_host() {
+    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    collect_files(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let canary = "X4_PERSISTED_HOST_ERR_CANARY_991188";
+    for is_herdr in [true, false] {
+        let sb = ParitySandbox::new();
+        let alice_env: Vec<(&str, &str)> = if is_herdr {
+            sb.seed_herdr_roster();
+            vec![("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")]
+        } else {
+            sb.seed_hc_roster();
+            vec![("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")]
+        };
+        let mcp_log = sb._root.path().join("mcp.log");
+        let mcp_log_str = mcp_log.to_string_lossy().into_owned();
+        let mut alice_logged = alice_env.clone();
+        alice_logged.push(("PATMAT_MCP_LOG", mcp_log_str.as_str()));
+
+        // Seed clean empty screen so spawn --prompt succeeds before we inject steer errors.
+        fs::write(sb.mock_state.join("screen"), "› \n  ? for shortcuts\n").unwrap();
+        fs::write(sb.mock_state.join("error_canary"), canary).unwrap();
+
+        // 1. Spawn a sub-agent with Turn 1 so we can exercise `steer` persistence paths!
+        let sp = sb.run_with_stdin(
+            &[
+                "spawn",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--full-name",
+                "x4-sub",
+                "--json",
+            ],
+            &alice_env,
+            "Initial turn 1.",
+        );
+        assert!(
+            sp.status.success(),
+            "spawn failed (is_herdr={is_herdr}): stdout={} stderr={}",
+            String::from_utf8_lossy(&sp.stdout),
+            String::from_utf8_lossy(&sp.stderr)
+        );
+
+        let mode_file = if is_herdr { "prompt_mode" } else { "send_mode" };
+        // 2. Exercise `steer` (which persists `SteerResult.message` / `PatmatError` via `finish_operation`)
+        //    and `ask` (`deliver`) under all 4 canary-bearing host error modes!
+        for mode in [
+            "canary_blocked",
+            "canary_unsupported",
+            "canary_rejected",
+            "canary_raw_stderr",
+        ] {
+            fs::write(sb.mock_state.join(mode_file), mode).unwrap();
+
+            let st_out = sb.run_with_stdin(&["steer", "x4-sub", "--json"], &alice_env, "Follow up");
+            assert!(
+                !String::from_utf8_lossy(&st_out.stdout).contains(canary)
+                    && !String::from_utf8_lossy(&st_out.stderr).contains(canary),
+                "steer CLI leaked host stderr canary (is_herdr={is_herdr}, mode={mode}): stdout={} stderr={}",
+                String::from_utf8_lossy(&st_out.stdout),
+                String::from_utf8_lossy(&st_out.stderr)
+            );
+
+            let mcp_st = sb.mcp_call(
+                &alice_logged,
+                "steer",
+                json!({"child": "x4-sub", "message": "MCP follow up"}),
+            );
+            let mcp_st_raw = serde_json::to_string(&mcp_st).unwrap();
+            assert!(
+                !mcp_st_raw.contains(canary),
+                "steer MCP leaked host stderr canary (is_herdr={is_herdr}, mode={mode}): {mcp_st_raw}"
+            );
+
+            let ask_out =
+                sb.run_with_stdin(&["ask", "bob", "--json"], &alice_env, "Check delivery");
+            assert!(
+                !String::from_utf8_lossy(&ask_out.stdout).contains(canary)
+                    && !String::from_utf8_lossy(&ask_out.stderr).contains(canary),
+                "ask CLI leaked host stderr canary (is_herdr={is_herdr}, mode={mode}): stdout={} stderr={}",
+                String::from_utf8_lossy(&ask_out.stdout),
+                String::from_utf8_lossy(&ask_out.stderr)
+            );
+        }
+
+        // 3. Stop daemon, take online SQLite backup (`VACUUM INTO`), and byte-scan EVERY persisted
+        //    file (SQLite DB, WAL, SHM, daemon logs, MCP logs, backups) for ZERO canary bytes!
+        sb.stop_daemon();
+        {
+            let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+            let backup_dir = sb.state_dir.join("backups");
+            fs::create_dir_all(&backup_dir).unwrap();
+            let backup_path = backup_dir.join("verify-x4-backup.sqlite3");
+            let backup_str = backup_path.to_string_lossy().into_owned();
+            store
+                .connection()
+                .execute("VACUUM INTO ?1", [backup_str.as_str()])
+                .unwrap();
+        }
+        let mut files = Vec::new();
+        collect_files(&sb.state_dir, &mut files);
+        if mcp_log.exists() {
+            files.push(mcp_log);
+        }
+        assert!(
+            files
+                .iter()
+                .any(|p| p.file_name().and_then(|s| s.to_str()) == Some("state.sqlite3"))
+        );
+        for file in &files {
+            let raw = fs::read(file).unwrap();
+            assert!(
+                !raw.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                "X4 ZERO-PERSISTENCE VIOLATION (is_herdr={is_herdr}): canary leaked into {}",
+                file.display()
+            );
+        }
+    }
 }

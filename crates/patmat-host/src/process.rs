@@ -236,13 +236,32 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+/// Structured reason why a host subprocess invocation failed, allowing callers to branch on
+/// real deadline timeouts without scraping English error text (STD-4c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandFailureKind {
+    CapacityExhausted,
+    Spawn,
+    Timeout,
+    Wait,
+    Other,
+}
+
 /// Failure from executing a host command, explicitly recording whether the child process was
 /// spawned (`dispatched == true`) or rejected before process creation (`dispatched == false`,
-/// e.g. `Busy` capacity exhaustion, `E2BIG`, or `cmd.spawn()` failure).
+/// e.g. `Busy` capacity exhaustion, `E2BIG`, or `cmd.spawn()` failure), plus structured failure kind.
 #[derive(Clone, Debug)]
 pub struct HostCommandError {
     pub err: PatmatError,
     pub dispatched: bool,
+    pub kind: CommandFailureKind,
+}
+
+impl HostCommandError {
+    /// True ONLY when this invocation exceeded its subprocess timeout deadline.
+    pub fn is_timeout(&self) -> bool {
+        self.kind == CommandFailureKind::Timeout
+    }
 }
 
 /// Run a host CLI command with explicit argv, sanitized env + caller-scoped overrides, optional
@@ -285,6 +304,7 @@ pub fn run_host_command_checked(
         .map_err(|err| HostCommandError {
             err,
             dispatched: false,
+            kind: CommandFailureKind::CapacityExhausted,
         })?;
 
     let mut cmd = Command::new(bin);
@@ -325,6 +345,7 @@ pub fn run_host_command_checked(
         HostCommandError {
             err,
             dispatched: false,
+            kind: CommandFailureKind::Spawn,
         }
     })?;
 
@@ -370,6 +391,7 @@ pub fn run_host_command_checked(
                         )
                         .with_stage("host"),
                         dispatched: true,
+                        kind: CommandFailureKind::Timeout,
                     });
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -384,6 +406,7 @@ pub fn run_host_command_checked(
                     )
                     .with_stage("host"),
                     dispatched: true,
+                    kind: CommandFailureKind::Wait,
                 });
             }
         }
@@ -673,5 +696,48 @@ mod tests {
             isolated_env.find_cli_binary("kimi"),
             Some(custom_path_dir.join("kimi"))
         );
+    }
+
+    #[test]
+    fn host_command_error_reports_structured_timeout_without_message_scraping() {
+        let env = HostExecEnv {
+            path: "/usr/bin:/bin".into(),
+            home: None,
+            mock_state: None,
+            herdr_bin: None,
+            hc_bin: None,
+        };
+        let limiter = SubprocessLimiter::new(2);
+
+        // 1. Real subprocess deadline expiry sets `kind == Timeout` and `dispatched == true`.
+        let timeout_err = run_host_command_checked(
+            Path::new("/bin/sleep"),
+            &["5"],
+            &env,
+            &[],
+            None,
+            Duration::from_millis(40),
+            &limiter,
+        )
+        .unwrap_err();
+        assert!(timeout_err.dispatched);
+        assert_eq!(timeout_err.kind, CommandFailureKind::Timeout);
+        assert!(timeout_err.is_timeout());
+
+        // 2. A missing binary whose path literally contains "timed out" MUST report `Spawn`, NOT `Timeout`!
+        let spawn_err = run_host_command_checked(
+            Path::new("/nonexistent/bin/timed out/hc"),
+            &[],
+            &env,
+            &[],
+            None,
+            Duration::from_millis(500),
+            &limiter,
+        )
+        .unwrap_err();
+        assert!(!spawn_err.dispatched);
+        assert_eq!(spawn_err.kind, CommandFailureKind::Spawn);
+        assert!(!spawn_err.is_timeout());
+        assert!(spawn_err.err.message.contains("timed out"));
     }
 }

@@ -21,6 +21,32 @@ use serde_json::Value;
 
 pub type HostResult<T> = Result<T, PatmatError>;
 
+/// How much terminal history was requested/returned by [`HostAdapter::read_screen`] (SPEC-W8).
+///
+/// Intentionally non-serialized internal metadata so callers like `peek` can emit truthful
+/// observability warnings without mutating screen fingerprints or persisting terminal details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenReadCoverage {
+    /// Host read only the visible viewport without requesting scrollback history
+    /// (e.g. `hc` `<= 60` fast path omitting `--lines`).
+    VisibleOnly,
+    /// Host was asked to include scrollback history (`--lines N`).
+    ScrollbackRequested,
+    /// Scrollback read timed out or failed, so the adapter fell back to a visible-screen read.
+    VisibleFallback,
+}
+
+/// Controlled internal reason why a screen read degraded or returned incomplete history (SPEC-W8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenReadDegradation {
+    /// Scrollback read exceeded `INSPECT_TIMEOUT` or host reported structured `timeout`.
+    ScrollbackTimeout,
+    /// Scrollback read failed with a retryable host `read_failed` / untyped read failure.
+    ScrollbackReadFailed,
+    /// Host output explicitly reported incomplete history (e.g. `[hc] incomplete:`).
+    HostReportedIncomplete,
+}
+
 /// Ephemeral in-memory terminal screen snapshot returned by [`HostAdapter::read_screen`].
 ///
 /// Intentionally does NOT implement `Serialize` so raw terminal output can never be persisted to
@@ -30,6 +56,47 @@ pub struct ScreenSnapshot {
     pub host: HostKind,
     pub pane_id: String,
     pub raw_ansi: String,
+    pub coverage: ScreenReadCoverage,
+    pub degradation: Option<ScreenReadDegradation>,
+    pub host_reported_incomplete: bool,
+}
+
+/// Accept ONLY a short ASCII identifier-like host error code (`[a-zA-Z0-9_.:-]`, <= 64 bytes) so
+/// arbitrary terminal/screen text stuffed into `error.kind` or `error.code` can NEVER leak into
+/// persisted `host_code` or error messages (X4 zero-persistence boundary).
+pub(crate) fn sanitize_host_error_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Build a strictly controlled, screen-text-free host error summary derived ONLY from the host
+/// name, validated short error code, and known OS socket-permission signal
+/// (`Operation not permitted`) — NEVER echoing arbitrary untrusted host `stderr` or
+/// `error.message` prose into persistable errors or `SteerEvidence` (X4).
+pub(crate) fn controlled_host_error_summary(
+    host: HostKind,
+    host_code: Option<&str>,
+    raw_stderr_or_msg: &str,
+) -> String {
+    let host_str = host.as_str();
+    if host_code.is_none() && raw_stderr_or_msg.contains("Operation not permitted") {
+        return format!("cannot reach the {host_str} socket (Operation not permitted)");
+    }
+    if let Some(code) = host_code.and_then(sanitize_host_error_code) {
+        format!("{host_str} reported error ({code})")
+    } else {
+        format!("{host_str} command failed without a structured error code")
+    }
 }
 
 impl ScreenSnapshot {
