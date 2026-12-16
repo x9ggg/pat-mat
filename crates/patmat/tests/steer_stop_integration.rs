@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -211,6 +211,24 @@ impl SteerStopSandbox {
             for term in arr {
                 if term.get("address").and_then(Value::as_str) == Some(address) {
                     term["status"]["state"] = Value::String(status.to_string());
+                }
+            }
+        }
+        fs::write(&p, doc.to_string()).unwrap();
+    }
+
+    fn set_hc_terminal_transient_live(&self, address: &str) {
+        let p = self.mock_state.join("terminals.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        if let Some(arr) = doc
+            .pointer_mut("/result/terminals")
+            .and_then(Value::as_array_mut)
+        {
+            for term in arr {
+                if term.get("address").and_then(Value::as_str) == Some(address) {
+                    term["reported"] = Value::Bool(false);
+                    term["status"] = Value::Null;
+                    term["foreground"] = json!({"name": "bash", "pid": 99999, "cwd": "/tmp"});
                 }
             }
         }
@@ -604,7 +622,7 @@ case "${1:-}" in
       tlock="$state/hc.lock"
       while ! mkdir "$tlock" 2>/dev/null; do sleep 0.01; done
       tmp=$(mktemp)
-      jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .status.state = "idle" else . end)' "$state/terminals.json" >"$tmp"
+      jq --arg a "$addr" '.result.terminals |= map(if .address == $a then .reported = true | .status = {app: (.program.name // "claude"), state: "idle"} | .foreground = {name: (.program.name // "claude"), pid: (.program.pid // .pid), cwd: .cwd} else . end)' "$state/terminals.json" >"$tmp"
       mv "$tmp" "$state/terminals.json"
       rmdir "$tlock"
     elif [ "$outcome" = "exited" ]; then
@@ -1823,4 +1841,392 @@ fn forged_parent_token_rejected_and_stopping_reap_on_idle_avoids_duplicate_inter
         intr_count_after_reap, 1,
         "reaping an already-stopping idle child must not emit a duplicate ctrl+c"
     );
+}
+
+// ============================================================================
+// 7. R1 Verifier Regressions (#132):
+//    - Management clients (`manage_mcp` / `manage_cli`) rejected at Daemon boundary
+//    - `hc` `transient_live` child stop (by name, instance_id, --abandon) + safe steer refusal
+//    - MCP `stop` executes asynchronously (`PreparedCall::AsyncWait`) without blocking `ping`
+//    - `awaiting_reply` + `blocked` child can be stopped; `--help` / `-h` / `--` CLI contract
+// ============================================================================
+
+#[test]
+fn management_clients_rejected_at_daemon_boundary_for_steer_and_stop() {
+    let sb = SteerStopSandbox::new();
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "guardchild",
+            "--prompt",
+            "work",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp.status.success());
+    let delivs_before = read_deliveries(&sb.mock_state.join("deliveries")).len();
+
+    let send_raw_rpc = |client_kind: &str, method: &str, params: Value| -> Value {
+        let stream = UnixStream::connect(&sb.socket_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "proto": PROTO_VERSION,
+                "client_version": patmat_core::VERSION,
+                "client_kind": client_kind,
+                "capabilities": ["managed.steer.v1", "managed.stop.v1"]
+            }
+        });
+        write_frame(&mut writer, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        let h_frame = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        let h_resp: Value = serde_json::from_slice(&h_frame).unwrap();
+        assert!(h_resp.get("result").is_some(), "hello failed: {h_resp}");
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params,
+        });
+        write_frame(&mut writer, &serde_json::to_vec(&req).unwrap()).unwrap();
+        let r_frame = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap().unwrap();
+        serde_json::from_slice(&r_frame).unwrap()
+    };
+
+    let parent_claims = json!({
+        "host": "herdr",
+        "pane_id": "w1:p1",
+        "herdr_socket_path": sb.herdr_sock,
+    });
+
+    // `manage_mcp` attempting `steer` with forged parent caller claims MUST fail closed!
+    let steer_resp = send_raw_rpc(
+        "manage_mcp",
+        "steer",
+        json!({
+            "operation_id": "op_0123456789abcdef0123456789abcdef",
+            "caller": parent_claims,
+            "args": {"child": "guardchild", "body": "forged management steer"}
+        }),
+    );
+    assert!(
+        steer_resp.get("result").is_none(),
+        "expected error: {steer_resp}"
+    );
+    assert_eq!(steer_resp["error"]["data"]["code"], "not_authorized");
+    assert_eq!(steer_resp["error"]["data"]["stage"], "auth");
+    assert_eq!(
+        read_deliveries(&sb.mock_state.join("deliveries")).len(),
+        delivs_before,
+        "rejected management steer must deliver zero prompts"
+    );
+
+    // `manage_cli` attempting `stop` with forged parent caller claims MUST fail closed!
+    let stop_resp = send_raw_rpc(
+        "manage_cli",
+        "stop",
+        json!({
+            "operation_id": "op_fedcba9876543210fedcba9876543210",
+            "caller": parent_claims,
+            "args": {"child": "guardchild"}
+        }),
+    );
+    assert!(
+        stop_resp.get("result").is_none(),
+        "expected error: {stop_resp}"
+    );
+    assert_eq!(stop_resp["error"]["data"]["code"], "not_authorized");
+    assert_eq!(stop_resp["error"]["data"]["stage"], "auth");
+    assert!(
+        !sb.mock_state.join("interrupts.log").exists(),
+        "rejected management stop must emit zero host interrupts"
+    );
+}
+
+#[test]
+fn hc_transient_live_child_supports_stop_and_abandon_while_blocking_steer() {
+    let sb = SteerStopSandbox::new();
+    sb.install_mock_hc();
+
+    // Spawn `hc` child with Turn 1 active.
+    let sp = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "hcworker",
+            "--prompt",
+            "run cargo test",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        sp.status.success(),
+        "hc spawn failed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_j = parse_json(&sp);
+    let child_addr = sp_j["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_inst_id = sp_j["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_full_name = sp_j["data"]["full_name"].as_str().unwrap().to_string();
+
+    // Put child into `hc` `transient_live` (running a foreground shell command `bash`, unlisted).
+    sb.set_hc_terminal_transient_live(&child_addr);
+
+    // Confirm `who --mine` preserves it live.
+    let who_out = sb.run_hc_as("t1", &["who", "--mine", "--json"], None);
+    assert!(who_out.status.success());
+
+    // `steer` MUST still safely refuse unlisted transient_live terminal (zero `hc send`!).
+    let sends_before = read_deliveries(&sb.mock_state.join("hc_deliveries.jsonl")).len();
+    let st_by_name = sb.run_hc_as("t1", &["steer", "hcworker", "--json", "nope"], None);
+    assert_eq!(st_by_name.status.code(), Some(12));
+    assert_eq!(parse_json(&st_by_name)["error"]["code"], "host_unsupported");
+    let st_by_id = sb.run_hc_as("t1", &["steer", &child_inst_id, "--json", "nope"], None);
+    assert_eq!(st_by_id.status.code(), Some(12));
+    assert_eq!(parse_json(&st_by_id)["error"]["code"], "host_unsupported");
+    assert_eq!(
+        read_deliveries(&sb.mock_state.join("hc_deliveries.jsonl")).len(),
+        sends_before
+    );
+
+    // 1. `stop` by short label (`hcworker`) MUST work on transient_live!
+    let stop1 = sb.run_hc_as("t1", &["stop", "hcworker", "--json"], None);
+    assert_eq!(
+        stop1.status.code(),
+        Some(0),
+        "stop by short name on hc transient_live failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop1.stdout),
+        String::from_utf8_lossy(&stop1.stderr)
+    );
+    let s1_j = parse_json(&stop1);
+    assert_eq!(s1_j["data"]["stop_status"], "interrupted");
+    assert_eq!(s1_j["data"]["terminal_outcome"], "interrupted");
+    assert_eq!(s1_j["data"]["turn"], 1);
+
+    // 2. Turn 2 -> transient_live again -> `stop` by `child_instance_id` MUST work!
+    let a2 = sb.run_hc_as(
+        "t1",
+        &["ask", &child_full_name, "--json"],
+        Some("run build"),
+    );
+    assert_eq!(a2.status.code(), Some(0));
+    assert_eq!(parse_json(&a2)["data"]["turn"], 2);
+    sb.set_hc_terminal_transient_live(&child_addr);
+
+    let stop2 = sb.run_hc_as("t1", &["stop", &child_inst_id, "--json"], None);
+    assert_eq!(
+        stop2.status.code(),
+        Some(0),
+        "stop by instance_id on hc transient_live failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop2.stdout),
+        String::from_utf8_lossy(&stop2.stderr)
+    );
+    let s2_j = parse_json(&stop2);
+    assert_eq!(s2_j["data"]["stop_status"], "interrupted");
+    assert_eq!(s2_j["data"]["turn"], 2);
+
+    // 3. Turn 3 -> transient_live again -> `stop <full_name> --turn 3 --abandon` MUST work!
+    let a3 = sb.run_hc_as(
+        "t1",
+        &["ask", &child_full_name, "--json"],
+        Some("stuck shell"),
+    );
+    assert_eq!(a3.status.code(), Some(0));
+    assert_eq!(parse_json(&a3)["data"]["turn"], 3);
+    sb.set_hc_terminal_transient_live(&child_addr);
+
+    let stop3 = sb.run_hc_as(
+        "t1",
+        &[
+            "stop",
+            &child_full_name,
+            "--turn",
+            "3",
+            "--abandon",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        stop3.status.code(),
+        Some(0),
+        "stop --abandon on hc transient_live failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop3.stdout),
+        String::from_utf8_lossy(&stop3.stderr)
+    );
+    let s3_j = parse_json(&stop3);
+    assert_eq!(s3_j["data"]["stop_status"], "abandoned");
+    assert_eq!(s3_j["data"]["terminal_outcome"], "abandoned");
+    assert_eq!(s3_j["data"]["turn"], 3);
+    assert!(
+        !s3_j["warnings"].as_array().unwrap().is_empty(),
+        "expected working foreground-command warning on --abandon: {s3_j}"
+    );
+}
+
+#[test]
+fn mcp_stop_is_non_blocking_and_blocked_awaiting_reply_and_cli_help() {
+    let sb = SteerStopSandbox::new();
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+    fs::write(sb.mock_state.join("interrupt_stay_working"), "1").unwrap();
+
+    // 1. CLI `--help` / `-h` returns exit 0 with usage & examples (zero daemon needed).
+    for sub in ["steer", "stop"] {
+        for flag in ["--help", "-h"] {
+            let out = sb.cmd(&[sub, flag]).output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "patmat {sub} {flag} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let txt = String::from_utf8_lossy(&out.stdout);
+            assert!(txt.contains(&format!("usage: patmat {sub}")), "{txt}");
+            assert!(txt.contains("Examples:"), "{txt}");
+        }
+    }
+
+    // 2. Spawn worker and verify MCP `tools/call stop` runs on AsyncWait without freezing `ping`!
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "mcpasync",
+            "--prompt",
+            "slow loop",
+            "--json",
+        ],
+        None,
+    );
+    assert!(sp.status.success());
+    let child_pane = parse_json(&sp)["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut mcp_cmd = sb.cmd(&["mcp"]);
+    mcp_cmd
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("HERDR_SOCKET_PATH", &sb.herdr_sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = mcp_cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+
+    // Send 3-second `stop` (id=10), then 100ms later send `ping` (id=11).
+    let t0 = Instant::now();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "stop", "arguments": {"child": "mcpasync", "timeout_seconds": 3}}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(100));
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 11, "method": "ping"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // First response MUST be `ping` (id=11) arriving well before the 3-second `stop`!
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let first_elapsed = t0.elapsed();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        first["id"], 11,
+        "MCP ping must arrive BEFORE 3s stop completes (got {first} at {first_elapsed:?})"
+    );
+    assert!(
+        first_elapsed < Duration::from_millis(1500),
+        "MCP ping was blocked by stop (took {first_elapsed:?})"
+    );
+
+    // Second response MUST be `stop` (id=10).
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let second: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(second["id"], 10);
+    assert_eq!(
+        second["result"]["structuredContent"]["data"]["stop_status"],
+        "unknown"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 3. Clean up turn 1, start turn 2, put turn 2 into `awaiting_reply` and then `blocked` on host,
+    //    and verify `stop` interrupts it cleanly (instead of falsely claiming "is already idle")!
+    let ab1 = sb.run_as(
+        "w1:p1",
+        &["stop", "mcpasync", "--turn", "1", "--abandon", "--json"],
+        None,
+    );
+    assert_eq!(ab1.status.code(), Some(0));
+    fs::remove_file(sb.mock_state.join("interrupt_stay_working")).unwrap();
+    sb.set_herdr_agent_status(&child_pane, "idle");
+
+    let a2 = sb.run_as("w1:p1", &["ask", "mcpasync", "--json"], Some("turn 2"));
+    assert_eq!(a2.status.code(), Some(0));
+    // Transition turn 2 to `awaiting_reply` by becoming idle and running `result --child`.
+    sb.set_herdr_agent_status(&child_pane, "idle");
+    let _ = sb.run_as("w1:p1", &["result", "--child", "mcpasync", "--json"], None);
+    // Child later hits a `blocked` confirmation prompt.
+    sb.set_herdr_agent_status(&child_pane, "blocked");
+    let st_blk = sb.run_as(
+        "w1:p1",
+        &["stop", "mcpasync", "--turn", "2", "--json"],
+        None,
+    );
+    assert_eq!(
+        st_blk.status.code(),
+        Some(0),
+        "stop on blocked awaiting_reply child must interrupt cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&st_blk.stdout),
+        String::from_utf8_lossy(&st_blk.stderr)
+    );
+    assert_eq!(parse_json(&st_blk)["data"]["stop_status"], "interrupted");
 }

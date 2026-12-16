@@ -39,8 +39,8 @@ use serde_json::{Map, Value, json};
 use crate::cli::{
     call_ask, call_card, call_dismiss, call_get_result, call_presets, call_release_reservation,
     call_reply, call_spawn, call_steer, call_stop, call_tell, durable_ask_lookup_args,
-    enrich_wait_error_for_known_ask,
-    fetch_me, fetch_who, format_who_output, lookup_durable_ask_record,
+    enrich_wait_error_for_known_ask, fetch_me, fetch_who, format_who_output,
+    lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -959,7 +959,7 @@ fn prepare_ordinary_tool_call(name_str: &str, params_obj: &Map<String, Value>) -
     ) || matches!(
         parsed,
         ParsedTool::Spawn { ref args, wait_seconds } if args.prompt.is_some() || wait_seconds > 0
-    );
+    ) || matches!(parsed, ParsedTool::Stop(_));
 
     let call = ToolCall::Ordinary(OrdinaryToolCall {
         name: tool_name,

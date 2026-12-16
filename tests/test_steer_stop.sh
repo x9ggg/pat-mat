@@ -56,6 +56,10 @@ test_help_lists_steer_and_stop() {
   out=$("$PATMAT" help)
   assert_contains "$out" "patmat steer <child>"
   assert_contains "$out" "patmat stop <child>"
+  out=$("$PATMAT" steer --help)
+  assert_contains "$out" "usage: patmat steer <child>"
+  out=$("$PATMAT" stop --help)
+  assert_contains "$out" "usage: patmat stop <child>"
 }
 
 test_herdr_shim_steer_stop_and_abandon() {

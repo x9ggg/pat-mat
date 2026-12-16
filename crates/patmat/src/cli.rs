@@ -4448,8 +4448,29 @@ mod tests {
         assert!(parse_cli_presets(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_spawn(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_dismiss(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_steer(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_steer(&s(&["-h"])).unwrap().is_none());
+        assert!(parse_cli_stop(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_stop(&s(&["-h"])).unwrap().is_none());
         assert!(parse_cli_result(&s(&["--help"])).unwrap().is_none());
         assert!(parse_cli_reply(&s(&["--help"])).unwrap().is_none());
+
+        // `steer` and `stop` `--` end-of-options separator boundaries
+        let (st_child, st_turn, st_body, st_json) =
+            parse_cli_steer(&s(&["--turn", "2", "--", "worker", "--help"]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(st_child, "worker");
+        assert_eq!(st_turn, Some(2));
+        assert_eq!(st_body.as_deref(), Some("--help"));
+        assert!(!st_json);
+
+        let (sp_args, sp_json) = parse_cli_stop(&s(&["--turn", "1", "--", "-child-name"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sp_args.child, "-child-name");
+        assert_eq!(sp_args.turn, Some(1));
+        assert!(!sp_json);
 
         // `--` stops option parsing so `--help` after `--` is NOT treated as a help flag!
         let (who_after, as_json) = parse_cli_who("who", &s(&["--", "--help", "-x"]))

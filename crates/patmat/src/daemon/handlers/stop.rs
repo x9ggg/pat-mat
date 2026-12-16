@@ -23,8 +23,8 @@ use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id};
 use patmat_host::{HostAddress, HostInterruptOutcome, VerifiedInstance};
 use patmat_proto::{
-    DEFAULT_STOP_TIMEOUT_SECONDS, MAX_STOP_TIMEOUT_SECONDS, OrdinaryParams, RpcError, StopArgs,
-    StopResult, rpc_code,
+    ClientKind, DEFAULT_STOP_TIMEOUT_SECONDS, MAX_STOP_TIMEOUT_SECONDS, OrdinaryParams, RpcError,
+    StopArgs, StopResult, rpc_code,
 };
 use patmat_store::{
     ManagedTurnFinalizeResult, ManagedTurnRecord, OperationReservation, StopPrepareOutcome,
@@ -49,7 +49,23 @@ enum StopPollVerdict {
     Unknown { last_status: Option<String> },
 }
 
-pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Result<Value, RpcError> {
+pub fn handle_stop(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    peer: PeerCreds,
+    params: Value,
+) -> Result<Value, RpcError> {
+    if matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "Management clients cannot stop sub-agents directly; only the parent agent that spawned the sub-agent may stop it.",
+            )
+            .with_stage("auth")
+            .with_next_step("Run `patmat stop` from the parent agent session inside herdr or the Herdr app."),
+        ));
+    }
+
     let parsed: OrdinaryParams<StopArgs> = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
@@ -288,6 +304,7 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
         &caller_rec.instance_id,
         target_input,
         "stop",
+        true,
         now,
     )
     .map_err(|e| RpcError::application(&e))?;
@@ -433,7 +450,7 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                             let archived = {
                                 let mut store = state.store();
                                 store
-                                    .end_instance_and_archive_turns(
+                                    .end_instance_archive_turns_and_release_reservation(
                                         &child_rec.instance_id,
                                         now_utc_ms(),
                                     )
@@ -442,6 +459,10 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                             for id in archived {
                                 state.waiters.notify_ask(&id);
                             }
+                        } else {
+                            warnings.push(format!(
+                                "{child_display} still appeared to be running a foreground command; --abandon closed turn {req_turn} as abandoned without confirming the process stopped."
+                            ));
                         }
                     } else if live.status == "working" {
                         warnings.push(format!(
@@ -477,7 +498,10 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                 let archived = {
                     let mut store = state.store();
                     store
-                        .end_instance_and_archive_turns(&child_rec.instance_id, now_utc_ms())
+                        .end_instance_archive_turns_and_release_reservation(
+                            &child_rec.instance_id,
+                            now_utc_ms(),
+                        )
                         .unwrap_or_default()
                 };
                 for id in archived {
@@ -718,7 +742,7 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
 
     // 1b. Re-inspect live child on host BEFORE mutating `managed_turns` (NO SQLite lock held).
     let live_child = match adapter.inspect(&child_addr, now_utc_ms()) {
-        Ok(live) => {
+        Ok(mut live) => {
             let matches_inc = live_child_incarnation_matches(
                 host_kind,
                 &live,
@@ -726,54 +750,61 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                 &child_incarnation,
                 &child_inst_live,
             );
-            if !matches_inc
-                && !is_hc_transient_live(
+            if !matches_inc {
+                if is_hc_transient_live(
                     state,
                     adapter,
                     host_kind,
                     &child_addr,
                     &sess_rec.session_id,
                     &child_rec.instance_id,
-                )
-            {
-                let archived = {
-                    let mut store = state.store();
-                    store
-                        .end_instance_and_archive_turns(&child_rec.instance_id, now_utc_ms())
-                        .unwrap_or_default()
-                };
-                drop(target_guard);
-                for id in &archived {
-                    state.waiters.notify_ask(id);
-                }
-                if let Some(res) = build_exited_result_from_archived(
-                    state,
-                    &operation_id,
-                    &archived,
-                    parsed.args.turn,
-                    host_kind,
-                    &sess_rec.session_id,
-                    &caller_rec.instance_id,
-                    &child_rec.instance_id,
-                    &child_display,
-                    &target_agent.pane_id,
                 ) {
-                    persist_stop_result(state, &operation_id, "completed", &res);
-                    return serde_json::to_value(res)
-                        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                    // Foreground command is actively running on `hc`: treat as `"working"` so
+                    // Stage 1c never misclassifies it as `child_already_idle`.
+                    live.status = "working".to_string();
+                } else {
+                    let archived = {
+                        let mut store = state.store();
+                        store
+                            .end_instance_archive_turns_and_release_reservation(
+                                &child_rec.instance_id,
+                                now_utc_ms(),
+                            )
+                            .unwrap_or_default()
+                    };
+                    drop(target_guard);
+                    for id in &archived {
+                        state.waiters.notify_ask(id);
+                    }
+                    if let Some(res) = build_exited_result_from_archived(
+                        state,
+                        &operation_id,
+                        &archived,
+                        parsed.args.turn,
+                        host_kind,
+                        &sess_rec.session_id,
+                        &caller_rec.instance_id,
+                        &child_rec.instance_id,
+                        &child_display,
+                        &target_agent.pane_id,
+                    ) {
+                        persist_stop_result(state, &operation_id, "completed", &res);
+                        return serde_json::to_value(res)
+                            .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                    }
+                    return Err(fail_op(
+                        PatmatError::new(
+                            ErrorCode::StaleInstance,
+                            format!(
+                                "{target_input} ({}) changed incarnation or exited before stop; no interrupt sent.",
+                                target_agent.pane_id
+                            ),
+                        )
+                        .with_stage("identity")
+                        .with_host(host_kind.as_str())
+                        .with_target(&target_agent.pane_id),
+                    ));
                 }
-                return Err(fail_op(
-                    PatmatError::new(
-                        ErrorCode::StaleInstance,
-                        format!(
-                            "{target_input} ({}) changed incarnation or exited before stop; no interrupt sent.",
-                            target_agent.pane_id
-                        ),
-                    )
-                    .with_stage("identity")
-                    .with_host(host_kind.as_str())
-                    .with_target(&target_agent.pane_id),
-                ));
             }
             if host_kind == HostKind::Hc {
                 if let Some(native_parent) = live
@@ -804,7 +835,10 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
             let archived = {
                 let mut store = state.store();
                 store
-                    .end_instance_and_archive_turns(&child_rec.instance_id, now_utc_ms())
+                    .end_instance_archive_turns_and_release_reservation(
+                        &child_rec.instance_id,
+                        now_utc_ms(),
+                    )
                     .unwrap_or_default()
             };
             drop(target_guard);
@@ -887,7 +921,7 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                 .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
         }
         StopPrepareOutcome::AwaitingReply(mt) => {
-            if live_child.status == "working" {
+            if matches!(live_child.status.as_str(), "working" | "blocked") {
                 let transitioned = {
                     let mut store = state.store();
                     store.begin_turn_stopping(&mt.ask_id, now_utc_ms())
@@ -1098,7 +1132,10 @@ pub fn handle_stop(state: &DaemonState, peer: PeerCreds, params: Value) -> Resul
                 let (archived, reloaded) = {
                     let mut store = state.store();
                     let archived = store
-                        .end_instance_and_archive_turns(&child_rec.instance_id, now_utc_ms())
+                        .end_instance_archive_turns_and_release_reservation(
+                            &child_rec.instance_id,
+                            now_utc_ms(),
+                        )
                         .map_err(|e| finish_stop_op_err(state, &operation_id, "failed", e))?;
                     let reloaded = store
                         .get_managed_turn_by_ask_id(&stopping_turn.ask_id)
