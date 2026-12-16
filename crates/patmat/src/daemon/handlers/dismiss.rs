@@ -315,6 +315,9 @@ pub fn handle_dismiss(
                     // failures.
                     let end_res = store
                         .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now);
+                    if end_res.is_ok() {
+                        state.prompts.observe_unblocked(&inst.instance_id, now);
+                    }
                     let owned_prior_res = store.has_replaced_child_on_pane(
                         &sess_rec.session_id,
                         &target_agent.pane_id,
@@ -837,6 +840,7 @@ pub fn handle_dismiss(
     // 8. Mark the relation and child instance ended AND atomically archive any open managed turns
     //    as `closed(exited)` after confirmed termination (Q24 step 8 + #27), then wake blocked
     //    waiters immediately after releasing SQLite lock.
+    let end_now = now_utc_ms();
     let archived_asks = {
         let mut store = state.store();
         store
@@ -844,7 +848,7 @@ pub fn handle_dismiss(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,
-                now_utc_ms(),
+                end_now,
             )
             .map_err(|e| {
                 RpcError::application(
@@ -865,6 +869,9 @@ pub fn handle_dismiss(
                 )
             })?
     };
+    state
+        .prompts
+        .observe_unblocked(&child_rec.instance_id, end_now);
     for ask_id in archived_asks {
         state.waiters.notify_ask(&ask_id);
     }

@@ -312,13 +312,16 @@ pub fn handle_tell(
         }
     }
 
-    // 4c. ADR 0006: reject sub-agent outbound `tell` immediately before target resolution.
+    // 4c. ADR 0006: reject sub-agent (including unbound reservation) outbound `tell` immediately before target resolution.
     {
         let store = state.store();
         if store
             .get_spawn_relation_any(&caller_inst.instance_id)
             .map_err(|e| RpcError::application(&e))?
             .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&caller_inst.instance_id)
+                .map_err(|e| RpcError::application(&e))?
         {
             return Err(RpcError::application(
                 &PatmatError::new(

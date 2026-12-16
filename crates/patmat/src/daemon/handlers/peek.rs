@@ -261,12 +261,19 @@ pub(crate) fn build_readonly_progress_info(
         format_compact_progress_label(turn, turn_state, terminal_outcome, host_status, None);
     let is_live_active =
         turn_state.is_some_and(ManagedTurnState::is_open) || host_status == "blocked";
+    let can_preserve_blocked = !matches!(
+        turn_state,
+        Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+    );
 
     let (eff_turn, revision, label, updated_at) = match stored_proj {
         Some(cp) => {
             let (lbl, eff_updated_at) = if cp.turn == turn {
                 if let Some(prev) = cp.label.as_deref() {
-                    if host_status == "blocked" && is_specific_blocked_label_for_turn(prev, turn) {
+                    if can_preserve_blocked
+                        && host_status == "blocked"
+                        && is_specific_blocked_label_for_turn(prev, turn)
+                    {
                         if let Some(wo) = waiting_on_from_preserved_blocked_label(prev) {
                             waiting_on = wo;
                         }
@@ -336,6 +343,7 @@ pub(crate) fn sync_subagent_progress_under_lock(
     pane_id: &str,
     host_status: &str,
     prompt_kind: Option<ScreenPromptKind>,
+    waiting_on_override: Option<WaitingOn>,
     live_raw_opt: Option<&Value>,
     now: i64,
 ) -> Option<ProgressProjectionInfo> {
@@ -360,19 +368,50 @@ pub(crate) fn sync_subagent_progress_under_lock(
                 .saturating_sub(t.started_at)
                 .max(0)
         });
-        let mut waiting_on = derive_waiting_on(host_status, turn_state, prompt_kind);
-        let mut label = format_compact_progress_label(
-            turn,
-            turn_state,
-            terminal_outcome,
-            host_status,
-            prompt_kind,
-        );
+        let mut waiting_on = waiting_on_override
+            .unwrap_or_else(|| derive_waiting_on(host_status, turn_state, prompt_kind));
+        let downgraded_human_block = waiting_on_override == Some(WaitingOn::User)
+            && !matches!(
+                turn_state,
+                Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+            )
+            && matches!(
+                prompt_kind,
+                Some(
+                    ScreenPromptKind::Approval
+                        | ScreenPromptKind::Choice
+                        | ScreenPromptKind::Update
+                )
+            );
+        let mut label = if downgraded_human_block {
+            if turn > 0 {
+                format!("T{turn} · blocked")
+            } else {
+                "blocked".to_string()
+            }
+        } else {
+            format_compact_progress_label(
+                turn,
+                turn_state,
+                terminal_outcome,
+                host_status,
+                prompt_kind,
+            )
+        };
 
         // When caller did not read the screen (e.g. `who --mine`) and the child is still host-blocked
-        // on the exact same turn, preserve a more specific screen-classified `blocked (<kind>)` label
-        // previously recorded by `peek` so `who --mine` and sidebar never downgrade it.
-        if prompt_kind.is_none() && host_status == "blocked" {
+        // on the exact same open non-stopping turn, preserve a more specific screen-classified
+        // `blocked (<kind>)` label previously recorded by `peek` so `who --mine` and sidebar never
+        // downgrade it.
+        let can_preserve_blocked = !matches!(
+            turn_state,
+            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+        );
+        if can_preserve_blocked
+            && prompt_kind.is_none()
+            && waiting_on_override.is_none()
+            && host_status == "blocked"
+        {
             if let Ok(Some(prev)) = store.get_card_projection(child_instance_id) {
                 if prev.turn == turn {
                     if let Some(prev_lbl) = prev.label.as_deref() {
@@ -481,6 +520,7 @@ pub(crate) fn sync_subagent_progress_with_lock(
     pane_id: &str,
     host_status: &str,
     prompt_kind: Option<ScreenPromptKind>,
+    waiting_on_override: Option<WaitingOn>,
     live_raw_opt: Option<&Value>,
     now: i64,
 ) -> Option<ProgressProjectionInfo> {
@@ -494,6 +534,7 @@ pub(crate) fn sync_subagent_progress_with_lock(
         pane_id,
         host_status,
         prompt_kind,
+        waiting_on_override,
         live_raw_opt,
         now,
     )
@@ -714,13 +755,16 @@ pub fn handle_peek(
         }
     };
 
-    // 3. Enforce ADR 0006 single-layer isolation: sub-agents cannot peek anyone.
+    // 3. Enforce ADR 0006 single-layer isolation: sub-agents (including unbound reservations) cannot peek anyone.
     {
         let store = state.store();
         if store
             .get_spawn_relation_any(&caller_inst.instance_id)
             .map_err(|e| RpcError::application(&e))?
             .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&caller_inst.instance_id)
+                .map_err(|e| RpcError::application(&e))?
         {
             return Err(RpcError::application(
                 &PatmatError::new(
@@ -961,6 +1005,13 @@ pub fn handle_peek(
     drop(snap);
 
     // 6. Synchronize monotonic compact progress projection (strictly allowlisted metadata ONLY).
+    //    Compute `waiting_on_override = Some(WaitingOn::User)` BEFORE syncing so downgraded
+    //    `requires_human` dialogs NEVER write `waiting_on = parent` to `card_projections` or host tokens.
+    let requires_human = extracted
+        .blocking
+        .as_ref()
+        .is_some_and(|b| b.requires_human);
+    let waiting_on_override = requires_human.then_some(WaitingOn::User);
     let sync_now = now_utc_ms();
     let progress = sync_subagent_progress_with_lock(
         state,
@@ -970,11 +1021,12 @@ pub fn handle_peek(
         &live_child.pane_id,
         &live_child.status,
         Some(screen.prompt_kind),
+        waiting_on_override,
         Some(&live_child.raw),
         sync_now,
     );
 
-    let (turn, turn_state, terminal_outcome, ask_id, elapsed_ms, mut waiting_on) = match &progress {
+    let (turn, turn_state, terminal_outcome, ask_id, elapsed_ms, waiting_on) = match &progress {
         Some(p) => (
             (p.turn > 0).then_some(p.turn),
             p.turn_state,
@@ -999,17 +1051,12 @@ pub fn handle_peek(
                     .saturating_sub(m.started_at)
                     .max(0)
             });
-            let wo = derive_waiting_on(&live_child.status, ts, Some(screen.prompt_kind));
+            let wo = waiting_on_override.unwrap_or_else(|| {
+                derive_waiting_on(&live_child.status, ts, Some(screen.prompt_kind))
+            });
             (t, ts, out, aid, el, wo)
         }
     };
-    if extracted
-        .blocking
-        .as_ref()
-        .is_some_and(|b| b.requires_human)
-    {
-        waiting_on = WaitingOn::User;
-    }
 
     let full_name = live_child
         .name
@@ -1029,10 +1076,15 @@ pub fn handle_peek(
     };
     let handoff = build_human_handoff_path(&caller.session, &live_child.pane_id, &address);
 
-    // 7. RAM-only one-time `prompt_id` issuance (#30): ONLY when `parent_answerable == true` and
-    //    `!requires_human`. Human-only dialogs (login/trust/hook/security) or unblocked screens
-    //    NEVER receive a `prompt_id` and immediately invalidate any stale ones for this child.
-    let issued_prompt =
+    // 7. RAM-only one-time `prompt_id` issuance (#30): ONLY when `parent_answerable == true`,
+    //    `!requires_human`, AND the managed turn is NOT `stopping` or `closed` (MF-1).
+    //    Human-only dialogs, stopping/closed turns, or unblocked screens NEVER receive a
+    //    `prompt_id` and immediately invalidate any stale ones for this child.
+    let turn_allows_prompt = !matches!(
+        turn_state,
+        Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+    );
+    let issued_prompt = if turn_allows_prompt {
         if let Some((prompt_kind, allowed_actions, screen_fingerprint)) = answerable_meta {
             let ttl_ms = effective_prompt_ttl_ms(&state.paths);
             Some(state.prompts.issue(
@@ -1040,6 +1092,7 @@ pub fn handle_peek(
                     parent_instance_id: caller_inst.instance_id.clone(),
                     child_instance_id: child_inst.instance_id.clone(),
                     turn,
+                    turn_state,
                     ask_id: ask_id.clone(),
                     prompt_kind,
                     allowed_actions,
@@ -1057,7 +1110,13 @@ pub fn handle_peek(
                 .prompts
                 .observe_unblocked(&child_inst.instance_id, sync_now);
             None
-        };
+        }
+    } else {
+        state
+            .prompts
+            .observe_unblocked(&child_inst.instance_id, sync_now);
+        None
+    };
 
     let summary = format_peek_summary(
         turn,
@@ -1071,24 +1130,24 @@ pub fn handle_peek(
     );
 
     let blocking = extracted.blocking.map(|b| {
-        let (prompt_id, prompt_generation, allowed_actions, expires_at) =
-            if b.parent_answerable && !b.requires_human {
-                match issued_prompt {
-                    Some(binding) => (
-                        Some(binding.prompt_id),
-                        Some(binding.prompt_generation),
-                        binding.allowed_actions,
-                        Some(binding.expires_at),
-                    ),
-                    None => (None, None, Vec::new(), None),
-                }
-            } else {
-                (None, None, Vec::new(), None)
-            };
+        let can_answer = b.parent_answerable && !b.requires_human && turn_allows_prompt;
+        let (prompt_id, prompt_generation, allowed_actions, expires_at) = if can_answer {
+            match issued_prompt {
+                Some(binding) => (
+                    Some(binding.prompt_id),
+                    Some(binding.prompt_generation),
+                    binding.allowed_actions,
+                    Some(binding.expires_at),
+                ),
+                None => (None, None, Vec::new(), None),
+            }
+        } else {
+            (None, None, Vec::new(), None)
+        };
         PeekBlockingPrompt {
             kind: b.kind,
             requires_human: b.requires_human,
-            parent_answerable: b.parent_answerable,
+            parent_answerable: can_answer,
             line_start: b.line_start,
             line_end: b.line_end,
             location: b.location,

@@ -164,7 +164,16 @@ pub fn handle_me(
     let (cfg, cfg_warn) = load_patmat_config_or_warn(&state.paths);
 
     // 2. Strictly read-only SQLite lookups (`&Store`, SELECT-only, ZERO writes).
-    let (instance_id, session_id_opt, parent_info, parent_rec, db_children, capacity, raw_orphans) = {
+    let (
+        instance_id,
+        session_id_opt,
+        parent_info,
+        parent_rec,
+        has_subagent_reservation,
+        db_children,
+        capacity,
+        raw_orphans,
+    ) = {
         let store = state.store();
         let live_inst = if let Some(inc) = caller_agent.incarnation.as_ref() {
             match store
@@ -219,62 +228,108 @@ pub fn handle_me(
             None
         };
 
-        let cap = store
-            .get_spawn_capacity(
+        let readonly_session_id = match live_inst.as_ref() {
+            Some(inst) => Some(inst.session_id.clone()),
+            None => store
+                .find_workspace_session_id_readonly(
+                    caller.session.host,
+                    &caller.session.endpoint,
+                    &caller.session.host_generation,
+                )
+                .map_err(|e| RpcError::application(&e))?,
+        };
+        let matching_res = store
+            .find_unreleased_subagent_reservation_for_caller(
                 live_inst.as_ref().map(|i| i.instance_id.as_str()),
-                &cfg.concurrency,
+                readonly_session_id.as_deref(),
+                &caller_pane,
             )
-            .ok()
-            .map(|s| to_capacity_summary(&s));
-        let orphans = store
-            .list_unreleased_reservations(None, true)
-            .unwrap_or_default();
+            .map_err(|e| RpcError::application(&e))?;
+        let has_sub_res = matching_res.is_some();
+
+        let parent_id_opt = if let Some(inst) = live_inst.as_ref() {
+            store
+                .get_active_spawn_relation(&inst.instance_id)
+                .map_err(|e| RpcError::application(&e))?
+                .map(|rel| rel.parent_instance_id)
+                .or_else(|| matching_res.as_ref().map(|r| r.parent_instance_id.clone()))
+        } else {
+            matching_res.as_ref().map(|r| r.parent_instance_id.clone())
+        };
+
+        let (parent_info, parent_rec) = if let Some(parent_id) = parent_id_opt {
+            let p_rec = store
+                .get_instance(&parent_id)
+                .map_err(|e| RpcError::application(&e))?;
+            let (pane_id, address) = match p_rec.as_ref() {
+                Some(p) => {
+                    let addr = match p.current_name.as_deref().filter(|s| !s.is_empty()) {
+                        Some(n) => format!("{n}@{}", p.pane_id),
+                        None => p.pane_id.clone(),
+                    };
+                    (Some(p.pane_id.clone()), Some(addr))
+                }
+                None => (None, None),
+            };
+            (
+                Some(MeParentInfo {
+                    instance_id: parent_id,
+                    pane_id,
+                    address,
+                }),
+                p_rec,
+            )
+        } else {
+            (None, None)
+        };
+
+        let is_sub_caller = parent_info.is_some() || has_sub_res;
+        let (cap, orphans) = if is_sub_caller {
+            (None, Vec::new())
+        } else {
+            let cap = store
+                .get_spawn_capacity(
+                    live_inst.as_ref().map(|i| i.instance_id.as_str()),
+                    &cfg.concurrency,
+                )
+                .ok()
+                .map(|s| to_capacity_summary(&s));
+            let orphans = store
+                .list_unreleased_reservations(None, true)
+                .unwrap_or_default();
+            (cap, orphans)
+        };
 
         if let Some(inst) = live_inst {
-            let parent_rel = store
-                .get_active_spawn_relation(&inst.instance_id)
-                .map_err(|e| RpcError::application(&e))?;
-            let (parent_info, parent_rec) = if let Some(rel) = parent_rel {
-                let p_rec = store
-                    .get_instance(&rel.parent_instance_id)
-                    .map_err(|e| RpcError::application(&e))?;
-                let (pane_id, address) = match p_rec.as_ref() {
-                    Some(p) => {
-                        let addr = match p.current_name.as_deref().filter(|s| !s.is_empty()) {
-                            Some(n) => format!("{n}@{}", p.pane_id),
-                            None => p.pane_id.clone(),
-                        };
-                        (Some(p.pane_id.clone()), Some(addr))
-                    }
-                    None => (None, None),
-                };
-                (
-                    Some(MeParentInfo {
-                        instance_id: rel.parent_instance_id,
-                        pane_id,
-                        address,
-                    }),
-                    p_rec,
-                )
+            let db_children = if is_sub_caller {
+                Vec::new()
             } else {
-                (None, None)
+                store
+                    .list_active_child_relations_for_parent(&inst.instance_id)
+                    .map_err(|e| RpcError::application(&e))?
             };
-
-            let db_children = store
-                .list_active_child_relations_for_parent(&inst.instance_id)
-                .map_err(|e| RpcError::application(&e))?;
 
             (
                 Some(inst.instance_id),
                 Some(inst.session_id),
                 parent_info,
                 parent_rec,
+                has_sub_res,
                 db_children,
                 cap,
                 orphans,
             )
         } else {
-            (None, None, None, None, Vec::new(), cap, orphans)
+            (
+                None,
+                readonly_session_id,
+                parent_info,
+                parent_rec,
+                has_sub_res,
+                Vec::new(),
+                cap,
+                orphans,
+            )
         }
     };
 
@@ -388,7 +443,7 @@ pub fn handle_me(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         });
-    let is_sub_agent = parent_info.is_some();
+    let is_sub_agent = parent_info.is_some() || has_subagent_reservation;
     let agent_role = if is_sub_agent {
         "sub_agent".to_string()
     } else {

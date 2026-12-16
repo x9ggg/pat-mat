@@ -576,13 +576,16 @@ pub fn handle_ask(
         }
     }
 
-    // 4c. ADR 0006: reject sub-agent outbound `ask` immediately before target resolution.
+    // 4c. ADR 0006: reject sub-agent (including unbound reservation) outbound `ask` immediately before target resolution.
     {
         let store = state.store();
         if store
             .get_spawn_relation_any(&caller_inst.instance_id)
             .map_err(|e| RpcError::application(&e))?
             .is_some()
+            || store
+                .has_unreleased_subagent_reservation_for_instance(&caller_inst.instance_id)
+                .map_err(|e| RpcError::application(&e))?
         {
             return Err(RpcError::application(
                 &PatmatError::new(
@@ -1273,9 +1276,14 @@ pub fn handle_ask(
     // Wake any waiters observing this ask (e.g. queried by operation_id while delivery finished).
     state.waiters.notify_ask(&ask_id);
 
-    // Phase 2 #28: immediately project updated monotonic turn progress for managed sub-agent asks
-    // under the already-held per-instance target lock (zero SQLite lock across host call).
+    // Phase 2 #28 & MF-1: immediately invalidate any stale `prompt_id` and project updated
+    // monotonic turn progress for managed sub-agent asks under the already-held per-instance
+    // target lock (zero SQLite lock across host call).
     if admitted_turn.is_some() && target_guard.is_some() {
+        let sync_now = now_utc_ms();
+        state
+            .prompts
+            .observe_unblocked(&target_inst.instance_id, sync_now);
         let proj_status = match class.execution {
             ExecutionState::Blocked => "blocked",
             ExecutionState::Started => "working",
@@ -1291,7 +1299,8 @@ pub fn handle_ask(
             proj_status,
             None,
             None,
-            now_utc_ms(),
+            None,
+            sync_now,
         );
     }
 

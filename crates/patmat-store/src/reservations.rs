@@ -1083,6 +1083,58 @@ impl Store {
         has_unreleased_subagent_reservation_in_conn(&self.conn, self.schema_version, instance_id)
     }
 
+    /// Strictly read-only lookup of an unreleased sub-agent `spawn_reservations` row governing
+    /// `instance_id` (bound via `child_instance_id`) or `(session_id, pane_id)` (unbound
+    /// `child_instance_id IS NULL`), excluding rows where the caller is itself the parent.
+    ///
+    /// Performs ZERO SQLite writes (safe for strictly read-only `me`).
+    pub fn find_unreleased_subagent_reservation_for_caller(
+        &self,
+        instance_id: Option<&str>,
+        session_id: Option<&str>,
+        pane_id: &str,
+    ) -> Result<Option<SpawnReservationRecord>, PatmatError> {
+        if self.schema_version < 2 {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT r.reservation_id, r.operation_id, r.parent_instance_id, r.session_id,
+                        r.child_instance_id, r.pane_id, r.kind, r.worktree_root, r.is_write_task,
+                        r.state, r.created_at, r.updated_at, r.released_at
+                 FROM spawn_reservations r
+                 WHERE r.released_at IS NULL
+                   AND (?1 IS NULL OR r.parent_instance_id != ?1)
+                   AND (
+                       (?1 IS NOT NULL AND r.child_instance_id = ?1)
+                       OR (
+                           r.child_instance_id IS NULL
+                           AND ?2 IS NOT NULL
+                           AND r.session_id = ?2
+                           AND r.pane_id = ?3
+                           AND NOT EXISTS (
+                               SELECT 1 FROM instances p
+                               WHERE p.instance_id = r.parent_instance_id
+                                 AND p.session_id = r.session_id
+                                 AND p.pane_id = ?3
+                                 AND p.ended_at IS NULL
+                           )
+                       )
+                   )
+                 ORDER BY r.created_at DESC, r.reservation_id DESC
+                 LIMIT 1",
+                params![instance_id, session_id, pane_id],
+                decode_reservation_row,
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("find unreleased sub-agent reservation for caller: {e}"),
+                )
+            })
+    }
+
     /// Atomically end an instance, archive any open `managed_turns` as `closed(exited)`, and
     /// release any unreleased `spawn_reservations` row bound to `instance_id` in one
     /// `BEGIN IMMEDIATE` transaction (used when `dismiss` confirms same-pane replacement).
@@ -1187,7 +1239,7 @@ impl Store {
 /// Shared connection-level check for ADR 0006 single-layer isolation covering both bound
 /// `child_instance_id` reservations and unbound `(session_id, pane_id)` child terminals
 /// (`persist_failed` / `unverified_identity` / `orphan`) until manually released.
-fn has_unreleased_subagent_reservation_in_conn(
+pub(crate) fn has_unreleased_subagent_reservation_in_conn(
     conn: &Connection,
     schema_version: i64,
     instance_id: &str,
@@ -1897,6 +1949,195 @@ mod tests {
             !store
                 .has_unreleased_subagent_reservation_for_instance(&unbound_child.instance_id)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn mf4_admit_notice_and_admit_ask_enforce_unbound_reservation_isolation_in_tx() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let (mut store, sess_id, p1, p2) = seed_parents(dir.path(), t0);
+        let limits = ConcurrencyConfig::default();
+
+        // Create an unbound `persist_failed` reservation on `w1:p25` (no `spawn_relations` row!).
+        let op_res = format_id(IdKind::Operation, [0xa1; 16]);
+        let res_id = match store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &op_res,
+                    parent_instance_id: &p1,
+                    session_id: &sess_id,
+                    kind: "claude",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    canonical_args: b"unbound-tx",
+                    now_ms: t0 + 10,
+                },
+                &limits,
+                || [0xa2; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        store
+            .mark_spawn_reservation_state(
+                &res_id,
+                SpawnReservationState::PersistFailed,
+                Some("w1:p25"),
+                t0 + 11,
+            )
+            .unwrap();
+        let (unbound_child, _, _) = store
+            .reconcile_instance_full(
+                &sess_id,
+                "w1:p25",
+                "claude",
+                &mk_inc("unbound-c25"),
+                Some("unbound-sub"),
+                t0 + 12,
+                || [0xa3; 16],
+            )
+            .unwrap();
+
+        // 1. `admit_notice` (`BEGIN IMMEDIATE`): unbound child as sender OR target MUST fail with NotAuthorized.
+        for (idx, (from_id, to_id)) in [
+            (unbound_child.instance_id.as_str(), p2.as_str()),
+            (p2.as_str(), unbound_child.instance_id.as_str()),
+            (p1.as_str(), unbound_child.instance_id.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op_id = format_id(IdKind::Operation, [0xb0 + idx as u8; 16]);
+            let err = store
+                .admit_notice(
+                    &op_id,
+                    from_id,
+                    b"notice",
+                    from_id,
+                    to_id,
+                    "p",
+                    t0 + 20 + idx as i64,
+                    || Ok([0xc0 + idx as u8; 16]),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::NotAuthorized,
+                "admit_notice ({from_id} -> {to_id}) must reject unbound reservation in tx: {err:?}"
+            );
+        }
+
+        // Ordinary peer `admit_notice` (p1 -> p2) remains allowed.
+        let ok_notice_op = format_id(IdKind::Operation, [0xbe; 16]);
+        assert!(
+            store
+                .admit_notice(
+                    &ok_notice_op,
+                    &p1,
+                    b"peer-notice",
+                    &p1,
+                    &p2,
+                    "p1",
+                    t0 + 25,
+                    || Ok([0xce; 16]),
+                )
+                .is_ok()
+        );
+
+        // 2. `admit_ask` (`BEGIN IMMEDIATE`): unbound child as sender OR target (agent & management) MUST fail!
+        let ask_cases = [
+            (
+                "agent",
+                unbound_child.instance_id.as_str(),
+                p2.as_str(),
+                "w1:p2",
+            ),
+            (
+                "agent",
+                p2.as_str(),
+                unbound_child.instance_id.as_str(),
+                "w1:p25",
+            ),
+            (
+                "agent",
+                p1.as_str(),
+                unbound_child.instance_id.as_str(),
+                "w1:p25",
+            ),
+            (
+                "management",
+                "mgmt-cli",
+                unbound_child.instance_id.as_str(),
+                "w1:p25",
+            ),
+        ];
+        for (idx, (from_type, from_id, to_id, to_pane)) in ask_cases.into_iter().enumerate() {
+            let op_id = format_id(IdKind::Operation, [0xd0 + idx as u8; 16]);
+            let err = store
+                .admit_ask(
+                    &crate::NewAskParams {
+                        operation_id: &op_id,
+                        principal_id: from_id,
+                        canonical_args: b"ask-unbound",
+                        from_type,
+                        from_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "caller",
+                        from_session_id: Some(&sess_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: to_id,
+                        to_session_id: &sess_id,
+                        to_pane_id: to_pane,
+                        to_address: "target",
+                        subject: "probe",
+                        subject_source: patmat_core::envelope::SubjectSource::Explicit,
+                        body: "probe body",
+                        id_prefix: "probe",
+                        now_ms: t0 + 30 + idx as i64,
+                    },
+                    || Ok([0xe0 + idx as u8; 16]),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::NotAuthorized,
+                "admit_ask ({from_type}:{from_id} -> {to_id}) must reject unbound reservation in tx: {err:?}"
+            );
+        }
+
+        // Ordinary peer `admit_ask` (p1 -> p2) remains allowed.
+        let ok_ask_op = format_id(IdKind::Operation, [0xde; 16]);
+        assert!(
+            store
+                .admit_ask(
+                    &crate::NewAskParams {
+                        operation_id: &ok_ask_op,
+                        principal_id: &p1,
+                        canonical_args: b"peer-ask",
+                        from_type: "agent",
+                        from_id: &p1,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "p1",
+                        from_session_id: Some(&sess_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &p2,
+                        to_session_id: &sess_id,
+                        to_pane_id: "w1:p2",
+                        to_address: "p2",
+                        subject: "hello",
+                        subject_source: patmat_core::envelope::SubjectSource::Explicit,
+                        body: "peer work",
+                        id_prefix: "p1",
+                        now_ms: t0 + 40,
+                    },
+                    || Ok([0xee; 16]),
+                )
+                .is_ok()
         );
     }
 }

@@ -387,6 +387,27 @@ pub fn handle_reply(
         }
     };
 
+    // MF-1 & MF-2: Invalidate any RAM-only `prompt_id` and immediately project the closed managed
+    // turn outcome (`answered` / `refused`) under our already-held `_caller_guard` (ZERO `store()`
+    // lock held across host I/O, released strictly BEFORE notifying the original requester).
+    state
+        .prompts
+        .observe_unblocked(&caller_inst.instance_id, save_now);
+    if persisted.turn.is_some() {
+        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+            state,
+            adapter,
+            &caller.session,
+            &caller_inst.instance_id,
+            &caller_pane,
+            &caller_agent.status,
+            None,
+            None,
+            None,
+            save_now,
+        );
+    }
+
     // Release caller lock before attempting best-effort notification to the requester.
     drop(_caller_guard);
 

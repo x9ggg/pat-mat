@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::evidence::ManagedTurnState;
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, format_id};
 use patmat_core::projection::PEEK_MAX_LINES;
@@ -234,6 +235,7 @@ pub struct PromptBinding {
     pub parent_instance_id: String,
     pub child_instance_id: String,
     pub turn: Option<i64>,
+    pub turn_state: Option<ManagedTurnState>,
     pub ask_id: Option<String>,
     pub prompt_generation: u64,
     pub prompt_kind: ScreenPromptKind,
@@ -255,6 +257,7 @@ pub struct IssuePromptRequest {
     pub parent_instance_id: String,
     pub child_instance_id: String,
     pub turn: Option<i64>,
+    pub turn_state: Option<ManagedTurnState>,
     pub ask_id: Option<String>,
     pub prompt_kind: ScreenPromptKind,
     pub allowed_actions: Vec<String>,
@@ -274,6 +277,7 @@ pub struct ConsumePromptCheck<'a> {
     pub child_instance_id: &'a str,
     pub canonical_choice: &'a str,
     pub live_turn: Option<i64>,
+    pub live_turn_state: Option<ManagedTurnState>,
     pub live_ask_id: Option<&'a str>,
     pub live_prompt_kind: Option<ScreenPromptKind>,
     pub live_requires_human: bool,
@@ -300,6 +304,7 @@ struct PromptEntry {
 
 type PromptObservationKey = (
     Option<i64>,
+    Option<ManagedTurnState>,
     Option<String>,
     ScreenPromptKind,
     String,
@@ -391,6 +396,7 @@ impl PromptRegistry {
 
         let obs_key: PromptObservationKey = (
             req.turn,
+            req.turn_state,
             req.ask_id.clone(),
             req.prompt_kind,
             req.screen_fingerprint.clone(),
@@ -427,6 +433,7 @@ impl PromptRegistry {
             parent_instance_id: req.parent_instance_id,
             child_instance_id: req.child_instance_id,
             turn: req.turn,
+            turn_state: req.turn_state,
             ask_id: req.ask_id,
             prompt_generation: generation,
             prompt_kind: req.prompt_kind,
@@ -591,12 +598,18 @@ impl PromptRegistry {
             .with_retry_safe(false));
         }
 
-        // 5. Turn / ask binding check.
-        if binding.turn != check.live_turn || binding.ask_id.as_deref() != check.live_ask_id {
+        // 5. Turn / turn_state / ask binding check (rejects Stopping/Closed or any turn transition).
+        if matches!(
+            check.live_turn_state,
+            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+        ) || binding.turn != check.live_turn
+            || binding.turn_state != check.live_turn_state
+            || binding.ask_id.as_deref() != check.live_ask_id
+        {
             inner.invalidate_child_active(check.child_instance_id);
             return Err(PatmatError::new(
                 ErrorCode::OperationConflict,
-                "sub-agent managed turn changed since prompt_id was issued; no keys were sent — run `patmat peek`.",
+                "sub-agent managed turn changed or is no longer open since prompt_id was issued; no keys were sent — run `patmat peek`.",
             )
             .with_stage("answer")
             .with_host(host_str)
@@ -898,6 +911,7 @@ mod tests {
                 parent_instance_id: "i_parent".into(),
                 child_instance_id: "i_child_a".into(),
                 turn: Some(1),
+                turn_state: Some(ManagedTurnState::Active),
                 ask_id: Some("ask-a1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
@@ -931,6 +945,7 @@ mod tests {
                 parent_instance_id: "i_parent".into(),
                 child_instance_id: "i_child_b".into(),
                 turn: Some(1),
+                turn_state: Some(ManagedTurnState::Active),
                 ask_id: Some("ask-b1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "2".into(), "cancel".into()],
@@ -953,6 +968,7 @@ mod tests {
                 child_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
                 live_prompt_kind: Some(ScreenPromptKind::Approval),
                 live_requires_human: false,
@@ -973,6 +989,7 @@ mod tests {
                 child_instance_id: "i_child_b",
                 canonical_choice: "1",
                 live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-b1"),
                 live_prompt_kind: Some(ScreenPromptKind::Approval),
                 live_requires_human: false,
@@ -994,6 +1011,7 @@ mod tests {
                 child_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
                 live_prompt_kind: Some(ScreenPromptKind::Approval),
                 live_requires_human: false,
@@ -1014,6 +1032,7 @@ mod tests {
                 child_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
                 live_prompt_kind: Some(ScreenPromptKind::Approval),
                 live_requires_human: false,
@@ -1035,6 +1054,7 @@ mod tests {
                 child_instance_id: "i_child_b",
                 canonical_choice: "2",
                 live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-b1"),
                 live_prompt_kind: Some(ScreenPromptKind::Approval),
                 live_requires_human: false,
@@ -1054,6 +1074,7 @@ mod tests {
                 parent_instance_id: "i_parent".into(),
                 child_instance_id: "i_child_a".into(),
                 turn: Some(1),
+                turn_state: Some(ManagedTurnState::Active),
                 ask_id: Some("ask-a1".into()),
                 prompt_kind: ScreenPromptKind::Approval,
                 allowed_actions: vec!["1".into(), "cancel".into()],
@@ -1074,6 +1095,7 @@ mod tests {
                 child_instance_id: "i_child_a",
                 canonical_choice: "1",
                 live_turn: Some(1),
+                live_turn_state: Some(ManagedTurnState::Active),
                 live_ask_id: Some("ask-a1"),
                 live_prompt_kind: Some(ScreenPromptKind::Approval),
                 live_requires_human: false,
@@ -1086,5 +1108,51 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(expired.code, ErrorCode::RequestExpired);
+
+        // MF-1: Turn transitioning Active -> Closed or Active -> Stopping MUST reject and invalidate!
+        for target_state in [ManagedTurnState::Stopping, ManagedTurnState::Closed] {
+            let p_ts = reg.issue(
+                IssuePromptRequest {
+                    parent_instance_id: "i_parent".into(),
+                    child_instance_id: "i_child_a".into(),
+                    turn: Some(1),
+                    turn_state: Some(ManagedTurnState::Active),
+                    ask_id: Some("ask-a1".into()),
+                    prompt_kind: ScreenPromptKind::Approval,
+                    allowed_actions: vec!["1".into(), "cancel".into()],
+                    screen_fingerprint: "fp_a3".into(),
+                    host_seq: Some(12),
+                    read_lines: 32,
+                    force_new_generation: true,
+                },
+                now + 700,
+                5_000,
+                [if target_state == ManagedTurnState::Stopping {
+                    0x44
+                } else {
+                    0x55
+                }; 16],
+            );
+            let err = reg
+                .validate_and_consume(ConsumePromptCheck {
+                    prompt_id: &p_ts.prompt_id,
+                    parent_instance_id: "i_parent",
+                    child_instance_id: "i_child_a",
+                    canonical_choice: "1",
+                    live_turn: Some(1),
+                    live_turn_state: Some(target_state),
+                    live_ask_id: Some("ask-a1"),
+                    live_prompt_kind: Some(ScreenPromptKind::Approval),
+                    live_requires_human: false,
+                    live_screen_fingerprint: Some("fp_a3"),
+                    live_host_seq: Some(12),
+                    now_ms: now + 710,
+                    host: HostKind::Herdr,
+                    target_label: "child-a",
+                    human_handoff_summary: "handoff",
+                })
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::OperationConflict);
+        }
     }
 }

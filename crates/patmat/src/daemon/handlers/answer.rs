@@ -650,17 +650,26 @@ pub fn handle_answer(
             latest.as_ref().map(|t| t.ask_id.clone()),
         )
     };
-    if live_turn_state == Some(ManagedTurnState::Stopping) {
-        let err = PatmatError::new(
-            ErrorCode::OperationConflict,
-            "sub-agent managed turn is currently stopping; no keys were sent.",
-        )
-        .with_stage("answer")
-        .with_host(host_kind.as_str())
-        .with_target(&live_child.pane_id)
-        .with_operation_id(&op_id)
-        .with_retry_safe(false);
-        finish_answer_error(state, &op_id, &err, now_utc_ms());
+    if matches!(
+        live_turn_state,
+        Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+    ) {
+        let reject_now = now_utc_ms();
+        state
+            .prompts
+            .observe_unblocked(&child_inst.instance_id, reject_now);
+        let msg = if live_turn_state == Some(ManagedTurnState::Stopping) {
+            "sub-agent managed turn is currently stopping; no keys were sent."
+        } else {
+            "sub-agent managed turn is already closed; no keys were sent."
+        };
+        let err = PatmatError::new(ErrorCode::OperationConflict, msg)
+            .with_stage("answer")
+            .with_host(host_kind.as_str())
+            .with_target(&live_child.pane_id)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false);
+        finish_answer_error(state, &op_id, &err, reject_now);
         return Err(RpcError::application(&err));
     }
 
@@ -672,6 +681,11 @@ pub fn handle_answer(
     let fresh_child = match adapter.inspect(&child_addr, check_now) {
         Ok(agent) => agent,
         Err(e) => {
+            if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                state
+                    .prompts
+                    .observe_unblocked(&child_inst.instance_id, check_now);
+            }
             let err = if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
                 PatmatError::new(
                     ErrorCode::TargetGone,
@@ -760,6 +774,11 @@ pub fn handle_answer(
     let snap_before = match adapter.read_screen(&child_addr, read_lines) {
         Ok(s) => s,
         Err(e) => {
+            if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                state
+                    .prompts
+                    .observe_unblocked(&child_inst.instance_id, now_utc_ms());
+            }
             let err = if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
                 PatmatError::new(
                     ErrorCode::TargetGone,
@@ -817,6 +836,7 @@ pub fn handle_answer(
         child_instance_id: &child_inst.instance_id,
         canonical_choice: &canonical_choice,
         live_turn,
+        live_turn_state,
         live_ask_id: live_ask_id.as_deref(),
         live_prompt_kind,
         live_requires_human,
@@ -1093,8 +1113,12 @@ pub fn handle_answer(
                     ))));
 
     let (status, blocking_after, lines_after, summary, result_err) = if is_still_blocked {
+        let turn_allows_next_prompt = !matches!(
+            latest_turn_state,
+            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+        );
         let issued_next = match analysis_after {
-            DialogAnalysis::ParentAnswerable(parsed_next) => {
+            DialogAnalysis::ParentAnswerable(parsed_next) if turn_allows_next_prompt => {
                 let fp_next = sha256_hex_bytes(&parsed_next.canonical_material);
                 let ttl_ms = effective_prompt_ttl_ms(&state.paths);
                 Some(state.prompts.issue(
@@ -1102,6 +1126,7 @@ pub fn handle_answer(
                         parent_instance_id: caller_inst.instance_id.clone(),
                         child_instance_id: child_inst.instance_id.clone(),
                         turn: latest_turn,
+                        turn_state: latest_turn_state,
                         ask_id: latest_ask_id.clone(),
                         prompt_kind: parsed_next.prompt_kind,
                         allowed_actions: parsed_next.allowed_actions,
@@ -1114,6 +1139,15 @@ pub fn handle_answer(
                     ttl_ms,
                     random_16(),
                 ))
+            }
+            DialogAnalysis::ParentAnswerable(_) => {
+                if let Some(ref mut blk) = extracted_after.blocking {
+                    blk.parent_answerable = false;
+                }
+                state
+                    .prompts
+                    .observe_unblocked(&child_inst.instance_id, readback_now);
+                None
             }
             DialogAnalysis::RequiresHuman { .. } | DialogAnalysis::NotBlocked => {
                 if let Some(ref mut blk) = extracted_after.blocking {
@@ -1227,6 +1261,11 @@ pub fn handle_answer(
 
     // 13. Synchronize compact monotonic progress projection under our ALREADY-HELD child lock
     //     (strictly allowlisted progress label ONLY; zero screen text).
+    //     Compute `waiting_on_override = Some(WaitingOn::User)` BEFORE syncing so `requires_human`
+    //     and `AnswerStatus::Unknown` NEVER project `waiting_on = parent` to `card_projections` or host.
+    let waiting_on_override = (blocking_after.as_ref().is_some_and(|b| b.requires_human)
+        || status == AnswerStatus::Unknown)
+        .then_some(WaitingOn::User);
     let progress = sync_subagent_progress_under_lock(
         state,
         adapter,
@@ -1235,24 +1274,23 @@ pub fn handle_answer(
         &agent_after.pane_id,
         &agent_after.status,
         Some(screen_after.prompt_kind),
+        waiting_on_override,
         Some(&agent_after.raw),
         readback_now,
     );
 
-    let mut waiting_on = progress.as_ref().map_or_else(
+    let waiting_on = progress.as_ref().map_or_else(
         || {
-            derive_waiting_on(
-                &agent_after.status,
-                latest_turn_state,
-                Some(screen_after.prompt_kind),
-            )
+            waiting_on_override.unwrap_or_else(|| {
+                derive_waiting_on(
+                    &agent_after.status,
+                    latest_turn_state,
+                    Some(screen_after.prompt_kind),
+                )
+            })
         },
         |p| p.waiting_on,
     );
-    if blocking_after.as_ref().is_some_and(|b| b.requires_human) || status == AnswerStatus::Unknown
-    {
-        waiting_on = WaitingOn::User;
-    }
 
     // 14. Persist strictly allowlisted scalar/enum `PersistedAnswerOutcome` (ZERO choice/screen).
     let persisted = PersistedAnswerOutcome {

@@ -424,8 +424,10 @@ pub fn handle_stop(
 
         // Best-effort live check (NO SQLite lock held) to warn if still working or detect exit.
         let mut warnings = Vec::new();
+        let mut observed_status = target_agent.status.clone();
         match adapter.inspect(&child_addr, now_utc_ms()) {
             Ok(live) => {
+                observed_status = live.status.clone();
                 let child_inst_live = {
                     let store = state.store();
                     store.get_instance(&child_rec.instance_id)
@@ -447,15 +449,19 @@ pub fn handle_stop(
                             &sess_rec.session_id,
                             &child_rec.instance_id,
                         ) {
+                            let end_now = now_utc_ms();
                             let archived = {
                                 let mut store = state.store();
                                 store
                                     .end_instance_archive_turns_and_release_reservation(
                                         &child_rec.instance_id,
-                                        now_utc_ms(),
+                                        end_now,
                                     )
                                     .unwrap_or_default()
                             };
+                            state
+                                .prompts
+                                .observe_unblocked(&child_rec.instance_id, end_now);
                             for id in archived {
                                 state.waiters.notify_ask(&id);
                             }
@@ -495,15 +501,19 @@ pub fn handle_stop(
                 }
             }
             Err(e) if e.code == ErrorCode::TargetNotFound => {
+                let end_now = now_utc_ms();
                 let archived = {
                     let mut store = state.store();
                     store
                         .end_instance_archive_turns_and_release_reservation(
                             &child_rec.instance_id,
-                            now_utc_ms(),
+                            end_now,
                         )
                         .unwrap_or_default()
                 };
+                state
+                    .prompts
+                    .observe_unblocked(&child_rec.instance_id, end_now);
                 for id in archived {
                     state.waiters.notify_ask(&id);
                 }
@@ -557,6 +567,22 @@ pub fn handle_stop(
 
         let result = match finalized {
             ManagedTurnFinalizeResult::ClosedNow(mt) => {
+                let sync_now = now_utc_ms();
+                state
+                    .prompts
+                    .observe_unblocked(&child_rec.instance_id, sync_now);
+                let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                    state,
+                    adapter,
+                    &caller.session,
+                    &child_rec.instance_id,
+                    &target_agent.pane_id,
+                    &observed_status,
+                    None,
+                    None,
+                    None,
+                    sync_now,
+                );
                 drop(_target_guard);
                 state.waiters.notify_ask(&mt.ask_id);
                 StopResult {
@@ -581,6 +607,22 @@ pub fn handle_stop(
                 }
             }
             ManagedTurnFinalizeResult::AlreadyClosed(mt) => {
+                let sync_now = now_utc_ms();
+                state
+                    .prompts
+                    .observe_unblocked(&child_rec.instance_id, sync_now);
+                let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                    state,
+                    adapter,
+                    &caller.session,
+                    &child_rec.instance_id,
+                    &target_agent.pane_id,
+                    &observed_status,
+                    None,
+                    None,
+                    None,
+                    sync_now,
+                );
                 drop(_target_guard);
                 state.waiters.notify_ask(&mt.ask_id);
                 build_already_closed_result(
@@ -763,15 +805,19 @@ pub fn handle_stop(
                     // Stage 1c never misclassifies it as `child_already_idle`.
                     live.status = "working".to_string();
                 } else {
+                    let end_now = now_utc_ms();
                     let archived = {
                         let mut store = state.store();
                         store
                             .end_instance_archive_turns_and_release_reservation(
                                 &child_rec.instance_id,
-                                now_utc_ms(),
+                                end_now,
                             )
                             .unwrap_or_default()
                     };
+                    state
+                        .prompts
+                        .observe_unblocked(&child_rec.instance_id, end_now);
                     drop(target_guard);
                     for id in &archived {
                         state.waiters.notify_ask(id);
@@ -832,15 +878,19 @@ pub fn handle_stop(
             live
         }
         Err(e) if e.code == ErrorCode::TargetNotFound => {
+            let end_now = now_utc_ms();
             let archived = {
                 let mut store = state.store();
                 store
                     .end_instance_archive_turns_and_release_reservation(
                         &child_rec.instance_id,
-                        now_utc_ms(),
+                        end_now,
                     )
                     .unwrap_or_default()
             };
+            state
+                .prompts
+                .observe_unblocked(&child_rec.instance_id, end_now);
             drop(target_guard);
             for id in &archived {
                 state.waiters.notify_ask(id);
@@ -903,6 +953,22 @@ pub fn handle_stop(
 
     let (stopping_turn, already_stopping) = match prep {
         StopPrepareOutcome::AlreadyClosed { turn, current_open } => {
+            let sync_now = now_utc_ms();
+            state
+                .prompts
+                .observe_unblocked(&child_rec.instance_id, sync_now);
+            let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                state,
+                adapter,
+                &caller.session,
+                &child_rec.instance_id,
+                &target_agent.pane_id,
+                &live_child.status,
+                None,
+                None,
+                Some(&live_child.raw),
+                sync_now,
+            );
             drop(target_guard);
             let res = build_already_closed_result(
                 &operation_id,
@@ -946,6 +1012,23 @@ pub fn handle_stop(
                 (updated, false)
             } else {
                 // Child already finished executing idle without replying; NEVER fake `interrupted`!
+                // Sync the `awaiting_reply` projection so sidebar/cards stay aligned with SQLite.
+                let sync_now = now_utc_ms();
+                state
+                    .prompts
+                    .observe_unblocked(&child_rec.instance_id, sync_now);
+                let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                    state,
+                    adapter,
+                    &caller.session,
+                    &child_rec.instance_id,
+                    &target_agent.pane_id,
+                    &live_child.status,
+                    None,
+                    None,
+                    Some(&live_child.raw),
+                    sync_now,
+                );
                 return Err(fail_op(
                     PatmatError::new(
                         ErrorCode::OperationConflict,
@@ -970,6 +1053,26 @@ pub fn handle_stop(
             was_already_stopping,
         } => (turn, was_already_stopping),
     };
+
+    // MF-1 & MF-2: Immediately invalidate any RAM-only `prompt_id` and project `stopping`
+    // progress under our already-held `target_guard` (ZERO `store()` held across host I/O)
+    // before Stage 2 polling begins.
+    let stopping_sync_now = now_utc_ms();
+    state
+        .prompts
+        .observe_unblocked(&child_rec.instance_id, stopping_sync_now);
+    let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+        state,
+        adapter,
+        &caller.session,
+        &child_rec.instance_id,
+        &target_agent.pane_id,
+        &live_child.status,
+        None,
+        None,
+        Some(&live_child.raw),
+        stopping_sync_now,
+    );
 
     // 1e. Emit host interrupt signal ONCE while holding `child_rec.instance_id` lock (so no new
     //     turn can open before the signal is sent) and NEVER holding `store()` lock.
@@ -1067,46 +1170,82 @@ pub fn handle_stop(
                 }
                 .map_err(|e| finish_stop_op_err(state, &operation_id, "failed", e))?;
                 match fin {
-                    ManagedTurnFinalizeResult::ClosedNow(mt) => (
-                        StopResult {
-                            operation_id: operation_id.clone(),
-                            ask_id: mt.ask_id.clone(),
-                            turn: mt.turn,
-                            turn_state: ManagedTurnState::Closed,
-                            terminal_outcome: Some(ManagedTurnOutcome::Interrupted),
-                            stop_status: StopStatus::Interrupted,
-                            host: host_kind,
-                            session_id: sess_rec.session_id,
-                            parent_instance_id: caller_rec.instance_id,
-                            child_instance_id: child_rec.instance_id,
-                            child_address: child_display.clone(),
-                            pane_id: target_agent.pane_id,
-                            message: format!(
-                                "Interrupted {} turn {} (ask {}); session preserved for follow-up turns.",
-                                child_display, mt.turn, mt.ask_id
-                            ),
-                            warnings: Vec::new(),
-                            error: None,
-                        },
-                        "completed",
-                        vec![mt.ask_id],
-                    ),
-                    ManagedTurnFinalizeResult::AlreadyClosed(mt) => (
-                        build_already_closed_result(
-                            &operation_id,
-                            &mt,
-                            None,
-                            host_kind,
-                            &sess_rec.session_id,
-                            &caller_rec.instance_id,
+                    ManagedTurnFinalizeResult::ClosedNow(mt) => {
+                        let sync_now = now_utc_ms();
+                        state
+                            .prompts
+                            .observe_unblocked(&child_rec.instance_id, sync_now);
+                        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                            state,
+                            adapter,
+                            &caller.session,
                             &child_rec.instance_id,
-                            &child_display,
                             &target_agent.pane_id,
-                            false,
-                        ),
-                        "completed",
-                        vec![mt.ask_id],
-                    ),
+                            "idle",
+                            None,
+                            None,
+                            None,
+                            sync_now,
+                        );
+                        (
+                            StopResult {
+                                operation_id: operation_id.clone(),
+                                ask_id: mt.ask_id.clone(),
+                                turn: mt.turn,
+                                turn_state: ManagedTurnState::Closed,
+                                terminal_outcome: Some(ManagedTurnOutcome::Interrupted),
+                                stop_status: StopStatus::Interrupted,
+                                host: host_kind,
+                                session_id: sess_rec.session_id,
+                                parent_instance_id: caller_rec.instance_id,
+                                child_instance_id: child_rec.instance_id,
+                                child_address: child_display.clone(),
+                                pane_id: target_agent.pane_id,
+                                message: format!(
+                                    "Interrupted {} turn {} (ask {}); session preserved for follow-up turns.",
+                                    child_display, mt.turn, mt.ask_id
+                                ),
+                                warnings: Vec::new(),
+                                error: None,
+                            },
+                            "completed",
+                            vec![mt.ask_id],
+                        )
+                    }
+                    ManagedTurnFinalizeResult::AlreadyClosed(mt) => {
+                        let sync_now = now_utc_ms();
+                        state
+                            .prompts
+                            .observe_unblocked(&child_rec.instance_id, sync_now);
+                        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                            state,
+                            adapter,
+                            &caller.session,
+                            &child_rec.instance_id,
+                            &target_agent.pane_id,
+                            "idle",
+                            None,
+                            None,
+                            None,
+                            sync_now,
+                        );
+                        (
+                            build_already_closed_result(
+                                &operation_id,
+                                &mt,
+                                None,
+                                host_kind,
+                                &sess_rec.session_id,
+                                &caller_rec.instance_id,
+                                &child_rec.instance_id,
+                                &child_display,
+                                &target_agent.pane_id,
+                                false,
+                            ),
+                            "completed",
+                            vec![mt.ask_id],
+                        )
+                    }
                     ManagedTurnFinalizeResult::StillOpen(mt) => (
                         build_unknown_stop_result(
                             &operation_id,
@@ -1129,12 +1268,13 @@ pub fn handle_stop(
                 }
             }
             StopPollVerdict::Exited => {
+                let end_now = now_utc_ms();
                 let (archived, reloaded) = {
                     let mut store = state.store();
                     let archived = store
                         .end_instance_archive_turns_and_release_reservation(
                             &child_rec.instance_id,
-                            now_utc_ms(),
+                            end_now,
                         )
                         .map_err(|e| finish_stop_op_err(state, &operation_id, "failed", e))?;
                     let reloaded = store
@@ -1142,6 +1282,9 @@ pub fn handle_stop(
                         .map_err(|e| finish_stop_op_err(state, &operation_id, "failed", e))?;
                     (archived, reloaded)
                 };
+                state
+                    .prompts
+                    .observe_unblocked(&child_rec.instance_id, end_now);
                 let archived_this_turn = archived.iter().any(|id| id == &stopping_turn.ask_id);
                 let res = match reloaded {
                     Some(mt)
@@ -1201,6 +1344,10 @@ pub fn handle_stop(
                 (res, "completed", to_notify)
             }
             StopPollVerdict::ObservedClosed(observed) => {
+                let sync_now = now_utc_ms();
+                state
+                    .prompts
+                    .observe_unblocked(&child_rec.instance_id, sync_now);
                 let latest = {
                     let store = state.store();
                     store
@@ -1209,6 +1356,18 @@ pub fn handle_stop(
                         .flatten()
                         .unwrap_or(observed)
                 };
+                let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                    state,
+                    adapter,
+                    &caller.session,
+                    &child_rec.instance_id,
+                    &target_agent.pane_id,
+                    "idle",
+                    None,
+                    None,
+                    None,
+                    sync_now,
+                );
                 let res = build_already_closed_result(
                     &operation_id,
                     &latest,
@@ -1234,6 +1393,22 @@ pub fn handle_stop(
                 };
                 if let Some(mt) = latest {
                     if mt.state == ManagedTurnState::Closed {
+                        let sync_now = now_utc_ms();
+                        state
+                            .prompts
+                            .observe_unblocked(&child_rec.instance_id, sync_now);
+                        let _ = crate::daemon::handlers::peek::sync_subagent_progress_under_lock(
+                            state,
+                            adapter,
+                            &caller.session,
+                            &child_rec.instance_id,
+                            &target_agent.pane_id,
+                            "idle",
+                            None,
+                            None,
+                            None,
+                            sync_now,
+                        );
                         let res = build_already_closed_result(
                             &operation_id,
                             &mt,

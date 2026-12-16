@@ -237,6 +237,7 @@ pub fn handle_who(
     let (
         mut agents,
         meta_by_pane,
+        bound_child_ids,
         caller_instance_id,
         caller_is_sub_agent,
         restore_warnings,
@@ -254,6 +255,7 @@ pub fn handle_who(
         let mut inst_by_pane: HashMap<String, InstanceRecord> = HashMap::new();
         let mut status_by_pane: HashMap<String, InstanceReconcileStatus> = HashMap::new();
         let mut active_relations = Vec::new();
+        let mut unreleased_reservations = Vec::new();
         let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
         let mut restore_candidates: Vec<RosterRestoreCandidate> = Vec::new();
         let mut sess_id_opt: Option<String> = None;
@@ -470,6 +472,25 @@ pub fn handle_who(
                 Err(e) if has_filters => return Err(RpcError::application(&e)),
                 Err(_) => {}
             }
+
+            if let Ok(unrel) = store.list_unreleased_reservations(Some(&sess_rec.session_id), false)
+            {
+                for (res, _) in &unrel {
+                    if !parent_pane_by_inst.contains_key(&res.parent_instance_id) {
+                        if let Some(pane) = inst_by_pane.values().find_map(|rec| {
+                            (rec.instance_id == res.parent_instance_id).then(|| rec.pane_id.clone())
+                        }) {
+                            parent_pane_by_inst.insert(res.parent_instance_id.clone(), pane);
+                        } else if let Ok(Some(parent_rec)) =
+                            store.get_instance(&res.parent_instance_id)
+                        {
+                            parent_pane_by_inst
+                                .insert(res.parent_instance_id.clone(), parent_rec.pane_id);
+                        }
+                    }
+                }
+                unreleased_reservations = unrel;
+            }
         }
         drop(store);
 
@@ -485,9 +506,24 @@ pub fn handle_who(
             now,
         );
 
+        let mut bound_child_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut child_to_parent: HashMap<String, String> = HashMap::new();
         for (rel, _) in active_relations {
+            bound_child_ids.insert(rel.child_instance_id.clone());
             child_to_parent.insert(rel.child_instance_id, rel.parent_instance_id);
+        }
+        let mut unbound_pane_to_parent: HashMap<String, String> = HashMap::new();
+        for (res, _) in unreleased_reservations {
+            if let Some(cid) = res.child_instance_id {
+                child_to_parent
+                    .entry(cid)
+                    .or_insert_with(|| res.parent_instance_id.clone());
+            } else if let Some(pane) = res.pane_id {
+                unbound_pane_to_parent
+                    .entry(pane)
+                    .or_insert_with(|| res.parent_instance_id.clone());
+            }
         }
 
         let caller_instance_id = caller
@@ -497,7 +533,12 @@ pub fn handle_who(
             .map(|rec| rec.instance_id.clone());
         let caller_is_sub_agent = caller_instance_id
             .as_deref()
-            .is_some_and(|cid| child_to_parent.contains_key(cid));
+            .is_some_and(|cid| child_to_parent.contains_key(cid))
+            || caller.pane_id.as_deref().is_some_and(|p| {
+                unbound_pane_to_parent
+                    .get(p)
+                    .is_some_and(|pid| caller_instance_id.as_deref() != Some(pid.as_str()))
+            });
 
         let mut meta_by_pane: HashMap<String, RosterAgentMeta> = HashMap::new();
         for a in &agents {
@@ -507,7 +548,13 @@ pub fn handle_who(
             let parent_instance_id = inst_id
                 .as_deref()
                 .and_then(|cid| child_to_parent.get(cid))
-                .cloned();
+                .cloned()
+                .or_else(|| {
+                    unbound_pane_to_parent
+                        .get(&a.pane_id)
+                        .filter(|pid| inst_id.as_deref() != Some(pid.as_str()))
+                        .cloned()
+                });
             let parent_pane_id = parent_instance_id
                 .as_deref()
                 .and_then(|pid| parent_pane_by_inst.get(pid))
@@ -529,7 +576,9 @@ pub fn handle_who(
         let (capacity_summary, orphan_reservations): (
             Option<SpawnCapacitySummary>,
             Vec<SpawnReservationSummary>,
-        ) = {
+        ) = if caller_is_sub_agent {
+            (None, Vec::new())
+        } else {
             let store = state.store();
             let cap = store
                 .get_spawn_capacity(caller_instance_id.as_deref(), &cfg.concurrency)
@@ -560,6 +609,7 @@ pub fn handle_who(
         (
             agents,
             meta_by_pane,
+            bound_child_ids,
             caller_instance_id,
             caller_is_sub_agent,
             restore_warnings,
@@ -592,6 +642,9 @@ pub fn handle_who(
             let Some(inst_id) = meta.instance_id.as_deref() else {
                 continue;
             };
+            if !bound_child_ids.contains(inst_id) {
+                continue;
+            }
             if let Some(proj) = sync_subagent_progress_with_lock(
                 state,
                 adapter,
@@ -599,6 +652,7 @@ pub fn handle_who(
                 inst_id,
                 &agent.pane_id,
                 &agent.status,
+                None,
                 None,
                 Some(&agent.raw),
                 now,

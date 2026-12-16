@@ -94,6 +94,11 @@ pub fn derive_waiting_on(
     turn_state: Option<ManagedTurnState>,
     prompt_kind: Option<ScreenPromptKind>,
 ) -> WaitingOn {
+    match turn_state {
+        Some(ManagedTurnState::Closed) => return WaitingOn::None,
+        Some(ManagedTurnState::Stopping) => return WaitingOn::Child,
+        Some(ManagedTurnState::Active) | Some(ManagedTurnState::AwaitingReply) | None => {}
+    }
     if let Some(pk) = prompt_kind {
         match pk {
             ScreenPromptKind::Login | ScreenPromptKind::DirectoryTrust | ScreenPromptKind::Hook => {
@@ -173,7 +178,17 @@ pub fn format_compact_progress_label(
 ) -> String {
     let blocked = blocked_clause(host_status, prompt_kind);
     if turn > 0 {
-        let clause = if let Some(b) = blocked {
+        let clause = if matches!(
+            turn_state,
+            Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
+        ) {
+            match (turn_state, terminal_outcome) {
+                (Some(ManagedTurnState::Stopping), _) => "stopping",
+                (Some(ManagedTurnState::Closed), Some(outcome)) => outcome.as_str(),
+                (Some(ManagedTurnState::Closed), None) => "closed",
+                _ => "unknown",
+            }
+        } else if let Some(b) = blocked {
             b
         } else {
             match (turn_state, terminal_outcome) {

@@ -879,13 +879,19 @@ fn observe_open_managed_turn(
                     }
                 }
 
+                let end_now = now_utc_ms();
                 let archived = {
                     let mut store = state.store();
-                    let archived =
-                        store.end_instance_and_archive_turns(&ask.to_instance_id, now_utc_ms())?;
+                    let archived = store.end_instance_archive_turns_and_release_reservation(
+                        &ask.to_instance_id,
+                        end_now,
+                    )?;
                     let updated = store.get_ask_record(&ask.id)?;
                     (archived, updated)
                 };
+                state
+                    .prompts
+                    .observe_unblocked(&ask.to_instance_id, end_now);
                 for id in archived.0 {
                     state.waiters.notify_ask(&id);
                 }
@@ -902,6 +908,10 @@ fn observe_open_managed_turn(
                     }
                 };
                 if let Some(updated) = updated_opt {
+                    let sync_now = now_utc_ms();
+                    state
+                        .prompts
+                        .observe_unblocked(&ask.to_instance_id, sync_now);
                     let _ = crate::daemon::handlers::peek::sync_subagent_progress_with_lock(
                         state,
                         adapter,
@@ -910,8 +920,9 @@ fn observe_open_managed_turn(
                         &ask.to_pane_id,
                         &live.status,
                         None,
+                        None,
                         Some(&live.raw),
-                        now_utc_ms(),
+                        sync_now,
                     );
                     return Ok(Some(updated));
                 }
@@ -928,6 +939,10 @@ fn observe_open_managed_turn(
                     }
                 };
                 if let Some(updated) = updated_opt {
+                    let sync_now = now_utc_ms();
+                    state
+                        .prompts
+                        .observe_unblocked(&ask.to_instance_id, sync_now);
                     let _ = crate::daemon::handlers::peek::sync_subagent_progress_with_lock(
                         state,
                         adapter,
@@ -936,8 +951,9 @@ fn observe_open_managed_turn(
                         &ask.to_pane_id,
                         &live.status,
                         None,
+                        None,
                         Some(&live.raw),
-                        now_utc_ms(),
+                        sync_now,
                     );
                     return Ok(Some(updated));
                 }
@@ -945,13 +961,19 @@ fn observe_open_managed_turn(
             Ok(None)
         }
         Err(e) if e.code == ErrorCode::TargetNotFound => {
+            let end_now = now_utc_ms();
             let (archived, updated) = {
                 let mut store = state.store();
-                let archived =
-                    store.end_instance_and_archive_turns(&ask.to_instance_id, now_utc_ms())?;
+                let archived = store.end_instance_archive_turns_and_release_reservation(
+                    &ask.to_instance_id,
+                    end_now,
+                )?;
                 let updated = store.get_ask_record(&ask.id)?;
                 (archived, updated)
             };
+            state
+                .prompts
+                .observe_unblocked(&ask.to_instance_id, end_now);
             for id in archived {
                 state.waiters.notify_ask(&id);
             }

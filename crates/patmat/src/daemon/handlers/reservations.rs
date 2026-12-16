@@ -713,6 +713,9 @@ pub fn handle_release_reservation(
         (res_payload, archived)
     };
 
+    if let Some(ref child_id) = rec.child_instance_id {
+        state.prompts.observe_unblocked(child_id, release_now);
+    }
     for ask_id in archived_asks {
         state.waiters.notify_ask(&ask_id);
     }

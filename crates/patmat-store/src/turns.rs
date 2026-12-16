@@ -142,9 +142,11 @@ pub(crate) fn load_managed_turn_summary_in_conn(
 }
 
 /// Atomically enforce ADR 0006 single-layer sub-agent isolation inside a `tell` admission
-/// transaction (`BEGIN IMMEDIATE`).
+/// transaction (`BEGIN IMMEDIATE`), covering both `spawn_relations` and unreleased
+/// `spawn_reservations` (MF-4 TOCTOU closure).
 pub(crate) fn enforce_notice_isolation_in_tx(
     tx: &Transaction<'_>,
+    schema_version: i64,
     from_instance_id: &str,
     to_instance_id: &str,
 ) -> Result<(), PatmatError> {
@@ -160,7 +162,12 @@ pub(crate) fn enforce_notice_isolation_in_tx(
                 format!("check caller spawn relation in admit_notice: {e}"),
             )
         })?;
-    if caller_is_child {
+    let caller_has_res = crate::reservations::has_unreleased_subagent_reservation_in_conn(
+        tx,
+        schema_version,
+        from_instance_id,
+    )?;
+    if caller_is_child || caller_has_res {
         return Err(PatmatError::new(
             ErrorCode::NotAuthorized,
             "sub-agents cannot send tell notices to peers; report back to your parent using `patmat reply <ask_id>`.",
@@ -196,6 +203,16 @@ pub(crate) fn enforce_notice_isolation_in_tx(
             )
             .with_stage("admission"));
         }
+    } else if crate::reservations::has_unreleased_subagent_reservation_in_conn(
+        tx,
+        schema_version,
+        to_instance_id,
+    )? {
+        return Err(PatmatError::new(
+            ErrorCode::NotAuthorized,
+            "target is an unbound sub-agent reservation (single-layer isolation); inspect with `patmat who --orphans` and resolve before sending tell notices.",
+        )
+        .with_stage("auth"));
     }
     Ok(())
 }
@@ -217,7 +234,7 @@ pub(crate) fn prepare_managed_turn_in_tx(
     schema_version: i64,
     req: &NewAskParams<'_>,
 ) -> Result<Option<PendingManagedTurn>, PatmatError> {
-    // 1. Sub-agents are strictly forbidden from initiating any `ask`.
+    // 1. Sub-agents (including unbound `spawn_reservations`) are strictly forbidden from initiating any `ask`.
     if req.from_type == "agent" {
         let caller_is_child: bool = tx
             .query_row(
@@ -231,7 +248,12 @@ pub(crate) fn prepare_managed_turn_in_tx(
                     format!("check caller spawn relation in admit_ask: {e}"),
                 )
             })?;
-        if caller_is_child {
+        let caller_has_res = crate::reservations::has_unreleased_subagent_reservation_in_conn(
+            tx,
+            schema_version,
+            req.from_id,
+        )?;
+        if caller_is_child || caller_has_res {
             return Err(PatmatError::new(
                 ErrorCode::NotAuthorized,
                 "sub-agents cannot initiate ask requests; report back to your parent using `patmat reply <ask_id>`.",
@@ -240,7 +262,7 @@ pub(crate) fn prepare_managed_turn_in_tx(
         }
     }
 
-    // 2. Check whether recipient is a sub-agent (has a `spawn_relations` row).
+    // 2. Check whether recipient is a sub-agent (has a `spawn_relations` row or unreleased `spawn_reservations`).
     let target_rel: Option<(String, Option<i64>)> = tx
         .query_row(
             "SELECT parent_instance_id, ended_at FROM spawn_relations WHERE child_instance_id = ?1",
@@ -256,6 +278,20 @@ pub(crate) fn prepare_managed_turn_in_tx(
         })?;
 
     let Some((parent_id, ended_at)) = target_rel else {
+        if crate::reservations::has_unreleased_subagent_reservation_in_conn(
+            tx,
+            schema_version,
+            req.to_instance_id,
+        )? {
+            let msg = if req.from_type != "agent" {
+                "management clients cannot dispatch requests directly to sub-agents; ask the parent agent instead."
+            } else {
+                "target is an unbound sub-agent reservation (single-layer isolation); inspect with `patmat who --orphans` and resolve before dispatching ask requests."
+            };
+            return Err(PatmatError::new(ErrorCode::NotAuthorized, msg)
+                .with_stage("auth")
+                .with_target(req.to_address));
+        }
         // Recipient is an ordinary main agent (not a sub-agent).
         return Ok(None);
     };
