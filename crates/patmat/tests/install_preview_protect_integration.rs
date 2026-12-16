@@ -1095,3 +1095,457 @@ writable_roots = ["/tmp"]
     assert!(after_uninstall.contains("[profiles.custom]"));
     assert_eq!(after_uninstall.matches("[plugins.cfg]").count(), 2);
 }
+
+#[test]
+fn spec_w1_ownership_boundaries_untracked_missing_digest_repeat_uninstall_and_phase1_fixture() {
+    // Part 1: Install when ONLY claude exists -> manifest created without codex/agy/herdr.
+    // Later user adds standard-looking codex/agy/herdr/cards_mod configs -> uninstall MUST
+    // preserve every untracked artifact AND keep empty install-manifest.json on disk.
+    let sb = InstallSandbox::new();
+    fs::remove_dir_all(sb.home_dir.join(".config/herdr-app")).unwrap();
+    write_exec(&sb.bin_dir.join("hc"), "#!/usr/bin/env bash\nexit 0\n");
+    write_exec(&sb.bin_dir.join("claude"), "#!/usr/bin/env bash\nexit 0\n");
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "initial claude-only install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    assert!(manifest_path.is_file());
+
+    // Now user installs codex/agy/herdr and authors their own configs after initial install.
+    sb.install_mock_tools();
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    let user_codex = "[mcp_servers.patmat]\ncommand = \"patmat\"\nargs = [\"mcp\"]\n";
+    fs::write(sb.home_dir.join(".codex/config.toml"), user_codex).unwrap();
+
+    fs::create_dir_all(sb.home_dir.join(".gemini/antigravity-cli")).unwrap();
+    let user_agy = "{\"permissions\":{\"allow\":[\"command(patmat)\"]}}\n";
+    fs::write(
+        sb.home_dir.join(".gemini/antigravity-cli/settings.json"),
+        user_agy,
+    )
+    .unwrap();
+
+    fs::create_dir_all(sb.home_dir.join(".config/herdr")).unwrap();
+    let user_herdr = "[ui.sidebar.agents]\nrows = [\n  \"name\",\n  \"branch\",\n  \"pr\",\n  \"patmat:role\",\n  \"patmat:doing\",\n]\n";
+    fs::write(sb.home_dir.join(".config/herdr/config.toml"), user_herdr).unwrap();
+
+    let user_mod_dir = sb.home_dir.join(".config/herdr-app/mods/patmat");
+    fs::create_dir_all(&user_mod_dir).unwrap();
+    let user_main = "// user hand-authored mod\n";
+    fs::write(user_mod_dir.join("main.js"), user_main).unwrap();
+
+    // Strip section_sha256 from tracked pointer:claude to verify missing-digest protection too!
+    let mut mdoc: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    for entry in mdoc["entries"].as_array_mut().unwrap() {
+        if entry["id"] == "pointer:claude" {
+            entry.as_object_mut().unwrap().remove("section_sha256");
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_string_pretty(&mdoc).unwrap()).unwrap();
+    let claude_md_before = fs::read_to_string(sb.home_dir.join(".claude/CLAUDE.md")).unwrap();
+
+    // Dry-run uninstall must match actual uninstall: skip untracked & missing-digest artifacts.
+    let dry_u = sb
+        .cmd(&["uninstall", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_u.status.code(), Some(0));
+    let dry_doc: Value = serde_json::from_slice(&dry_u.stdout).unwrap();
+    let dry_items = dry_doc["data"]["items"].as_array().unwrap();
+    for skipped_id in [
+        "pointer:claude",
+        "mcp:codex",
+        "permission:agy",
+        "sidebar:herdr",
+        "cards_mod:main.js",
+    ] {
+        assert_eq!(
+            dry_items
+                .iter()
+                .find(|i| i["id"] == skipped_id)
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "dry-run must mark {skipped_id} as skip"
+        );
+    }
+
+    let u1 = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(u1.status.code(), Some(0));
+
+    // All untracked configs + missing-digest pointer:claude MUST remain untouched!
+    assert_eq!(
+        fs::read_to_string(sb.home_dir.join(".claude/CLAUDE.md")).unwrap(),
+        claude_md_before
+    );
+    assert_eq!(
+        fs::read_to_string(sb.home_dir.join(".codex/config.toml")).unwrap(),
+        user_codex
+    );
+    assert_eq!(
+        fs::read_to_string(sb.home_dir.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+        user_agy
+    );
+    assert_eq!(
+        fs::read_to_string(sb.home_dir.join(".config/herdr/config.toml")).unwrap(),
+        user_herdr
+    );
+    assert_eq!(
+        fs::read_to_string(user_mod_dir.join("main.js")).unwrap(),
+        user_main
+    );
+    // Tracked symlinks (bin:patmat & skill:claude) WERE removed.
+    assert!(!sb.home_dir.join(".local/bin/patmat").exists());
+    assert!(!sb.home_dir.join(".claude/skills/pat-mat").exists());
+
+    // Part 2: Clean install + default uninstall -> empty manifest MUST remain on disk so a SECOND
+    // uninstall NEVER re-enters legacy Phase 1 mode!
+    let sb2 = InstallSandbox::new();
+    write_exec(&sb2.bin_dir.join("hc"), "#!/usr/bin/env bash\nexit 0\n");
+    for cli in ["claude", "codex", "agy"] {
+        write_exec(&sb2.bin_dir.join(cli), "#!/usr/bin/env bash\nexit 0\n");
+    }
+    assert_eq!(
+        sb2.cmd(&["install"]).output().unwrap().status.code(),
+        Some(0)
+    );
+    let mpath2 = sb2
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    assert!(mpath2.is_file());
+
+    let un1 = sb2.cmd(&["uninstall"]).output().unwrap();
+    assert_eq!(un1.status.code(), Some(0));
+    assert!(
+        mpath2.is_file(),
+        "default uninstall MUST retain empty install-manifest.json marker"
+    );
+    let m2_after: Value = serde_json::from_str(&fs::read_to_string(&mpath2).unwrap()).unwrap();
+    assert_eq!(m2_after["entries"].as_array().unwrap().len(), 0);
+
+    // User creates standard-looking configs after uninstall, then runs uninstall a SECOND time.
+    fs::create_dir_all(sb2.home_dir.join(".codex")).unwrap();
+    fs::write(sb2.home_dir.join(".codex/config.toml"), user_codex).unwrap();
+    fs::create_dir_all(sb2.home_dir.join(".config/herdr")).unwrap();
+    fs::write(sb2.home_dir.join(".config/herdr/config.toml"), user_herdr).unwrap();
+    let un2 = sb2.cmd(&["uninstall"]).output().unwrap();
+    assert_eq!(un2.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(sb2.home_dir.join(".codex/config.toml")).unwrap(),
+        user_codex,
+        "second uninstall must not re-enter legacy mode and delete user codex config"
+    );
+    assert_eq!(
+        fs::read_to_string(sb2.home_dir.join(".config/herdr/config.toml")).unwrap(),
+        user_herdr,
+        "second uninstall must not re-enter legacy mode and delete user herdr sidebar"
+    );
+
+    // Part 3: Pre-existing user-authored cards_mod file matching repo content (non-Phase-1 SHA)
+    // when manifest is absent MUST be recorded as Preexisting (never Created!) and kept on uninstall.
+    let sb3 = InstallSandbox::new();
+    sb3.install_mock_tools();
+    let mod_dir3 = sb3.home_dir.join(".config/herdr-app/mods/patmat");
+    fs::create_dir_all(&mod_dir3).unwrap();
+    let identical_main = fs::read(sb3.repo_dir.join("mods/patmat/main.js")).unwrap();
+    fs::write(mod_dir3.join("main.js"), &identical_main).unwrap();
+
+    assert_eq!(
+        sb3.cmd(&["install"]).output().unwrap().status.code(),
+        Some(0)
+    );
+    let m3: Value = serde_json::from_str(
+        &fs::read_to_string(
+            sb3.home_dir
+                .join(".local/state/patmat/install-manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let main_entry = m3["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "cards_mod:main.js")
+        .expect("cards_mod:main.js entry expected");
+    assert_eq!(
+        main_entry["ownership"], "preexisting",
+        "preexisting non-Phase-1 mod file must NEVER be promoted to Created"
+    );
+    assert_eq!(
+        sb3.cmd(&["uninstall"]).output().unwrap().status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::read(mod_dir3.join("main.js")).unwrap(),
+        identical_main,
+        "preexisting user mod file must survive uninstall"
+    );
+
+    // Part 4: Real manifest-less Phase 1 (938b06b) fixture -> direct uninstall cleans known Phase 1
+    // standard artifacts, preserves bare Agy allow rule (insufficient evidence), and writes empty
+    // manifest marker.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let phase1_main = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", "938b06b:mods/patmat/main.js"])
+        .output()
+        .unwrap();
+    let phase1_json = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", "938b06b:mods/patmat/mod.json"])
+        .output()
+        .unwrap();
+    if phase1_main.status.success() && phase1_json.status.success() {
+        let sb4 = InstallSandbox::new();
+        sb4.install_mock_tools();
+        // Seed genuine manifest-less Phase 1 (938b06b) standard artifacts.
+        let phase1_codex = format!(
+            "[mcp_servers.patmat]\ncommand = \"{}\"\nargs = [\"mcp\"]\nenv_vars = [\"HERDR_ENV\", \"HERDR_PANE_ID\", \"HERDR_SOCKET_PATH\", \"HC_TERMINAL_ID\", \"HC_TERMINAL_SOCKET\", \"HC_SCOPE\"]\n",
+            sb4.home_dir.join(".local/bin/patmat").display()
+        );
+        let phase1_herdr = "[ui.sidebar.agents]\nrows = [\n  [\"state_icon\", { token = \"$short\", bold = true }, { token = \"workspace\", bold = false }, \"machine\"],\n  [\"agent\", \"$role\"],\n  [\"$doing\"],\n]\n";
+        fs::create_dir_all(sb4.home_dir.join(".local/bin")).unwrap();
+        symlink(&sb4.shim_path, sb4.home_dir.join(".local/bin/patmat")).unwrap();
+        fs::create_dir_all(sb4.home_dir.join(".claude/skills")).unwrap();
+        symlink(&sb4.repo_dir, sb4.home_dir.join(".claude/skills/pat-mat")).unwrap();
+        fs::create_dir_all(sb4.home_dir.join(".codex")).unwrap();
+        fs::write(sb4.home_dir.join(".codex/config.toml"), phase1_codex).unwrap();
+        fs::create_dir_all(sb4.home_dir.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(
+            sb4.home_dir.join(".gemini/antigravity-cli/settings.json"),
+            user_agy,
+        )
+        .unwrap();
+        fs::create_dir_all(sb4.home_dir.join(".config/herdr")).unwrap();
+        fs::write(sb4.home_dir.join(".config/herdr/config.toml"), phase1_herdr).unwrap();
+        let mod4 = sb4.home_dir.join(".config/herdr-app/mods/patmat");
+        fs::create_dir_all(&mod4).unwrap();
+        fs::write(mod4.join("main.js"), &phase1_main.stdout).unwrap();
+        fs::write(mod4.join("mod.json"), &phase1_json.stdout).unwrap();
+
+        let un4 = sb4.cmd(&["uninstall"]).output().unwrap();
+        assert_eq!(un4.status.code(), Some(0));
+        assert!(!sb4.home_dir.join(".local/bin/patmat").exists());
+        assert!(!sb4.home_dir.join(".claude/skills/pat-mat").exists());
+        assert!(
+            !fs::read_to_string(sb4.home_dir.join(".codex/config.toml"))
+                .unwrap()
+                .contains("[mcp_servers.patmat]")
+        );
+        assert!(
+            !fs::read_to_string(sb4.home_dir.join(".config/herdr/config.toml"))
+                .unwrap()
+                .contains("[ui.sidebar.agents]")
+        );
+        assert!(!mod4.join("main.js").exists());
+        assert!(!mod4.join("mod.json").exists());
+        // Bare Agy rule without manifest evidence MUST be preserved!
+        assert_eq!(
+            fs::read_to_string(sb4.home_dir.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+            user_agy
+        );
+        // Empty manifest marker is written so a repeat uninstall cannot re-enter legacy mode.
+        assert!(
+            sb4.home_dir
+                .join(".local/state/patmat/install-manifest.json")
+                .is_file()
+        );
+    }
+}
+
+#[test]
+fn spec_m2_doctor_flags_manifest_version_mismatch_and_separates_cards_mod_content_vs_manifest() {
+    let sb = InstallSandbox::new();
+    sb.init_git_with_tags();
+    sb.install_mock_tools();
+
+    assert_eq!(
+        sb.cmd(&["install"]).output().unwrap().status.code(),
+        Some(0)
+    );
+
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let mut mdoc: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    mdoc["patmat_version"] = Value::String("0.0.9".to_string());
+    fs::write(&manifest_path, serde_json::to_string_pretty(&mdoc).unwrap()).unwrap();
+
+    let home_before = snapshot_tree(&sb.home_dir);
+    let doc_out = sb
+        .cmd(&["doctor", "--no-start", "--json"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    let find = |comp: &str| {
+        checks
+            .iter()
+            .find(|c| c["layer"] == "install" && c["component"] == comp)
+            .unwrap_or_else(|| panic!("missing install/{comp} check"))
+    };
+
+    // 1. Same checkout + different manifest version -> Warn (source_conflict / manifest_version_mismatch).
+    let mf_chk = find("install_manifest");
+    assert_eq!(mf_chk["status"], "warn");
+    assert_eq!(mf_chk["code"], "source_conflict");
+    assert_eq!(mf_chk["reason"], "manifest_version_mismatch");
+    assert_eq!(mf_chk["version"], "0.0.9");
+    let mf_msg = mf_chk["message"].as_str().unwrap();
+    assert!(mf_msg.contains("0.0.9") && mf_msg.contains("0.1.0"));
+    assert!(
+        !mf_msg.to_ascii_lowercase().contains("downgrade"),
+        "manifest version mismatch must not falsely claim downgrade: {mf_msg}"
+    );
+
+    // 2. cards_mod files on disk STILL match checkout 0.1.0 -> Pass with version=0.1.0,
+    //    explicitly distinguishing actual content match vs manifest recorded version 0.0.9.
+    let mod_chk = find("cards_mod");
+    assert_eq!(mod_chk["status"], "pass");
+    assert_eq!(mod_chk["version"], "0.1.0");
+    assert!(
+        mod_chk["message"]
+            .as_str()
+            .unwrap()
+            .contains("manifest records v0.0.9")
+    );
+
+    // Zero writes under doctor --no-start!
+    assert_eq!(home_before, snapshot_tree(&sb.home_dir));
+
+    // 3. Corrupt mod.json -> cards_mod fails without stamping an unverified version string.
+    fs::write(
+        sb.home_dir.join(".config/herdr-app/mods/patmat/mod.json"),
+        "{ invalid json",
+    )
+    .unwrap();
+    let doc_out2 = sb
+        .cmd(&["doctor", "--no-start", "--json"])
+        .output()
+        .unwrap();
+    let doc2: Value = serde_json::from_slice(&doc_out2.stdout).unwrap();
+    let mod_chk2 = doc2["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["layer"] == "install" && c["component"] == "cards_mod")
+        .unwrap();
+    assert_eq!(mod_chk2["status"], "fail");
+    assert_eq!(mod_chk2["code"], "cards_mod_degraded");
+    assert!(
+        mod_chk2.get("version").is_none() || mod_chk2["version"].is_null(),
+        "corrupt cards_mod must not stamp an unverified version: {mod_chk2}"
+    );
+}
+
+#[test]
+fn spec_sc1_independent_install_state_dir_and_non_test_mode_purge_refusal() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Under PATMAT_TEST_MODE=1 with PATMAT_INSTALL_STATE_DIR != PATMAT_STATE_DIR:
+    //    install writes manifest to PATMAT_INSTALL_STATE_DIR; doctor reads it from there;
+    //    --purge-data checks daemon.lock inside PATMAT_STATE_DIR (NOT install_state_dir).
+    let custom_install_dir = sb._root.path().join("separate-install-state");
+    fs::create_dir_all(&custom_install_dir).unwrap();
+    fs::set_permissions(&custom_install_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let inst = sb
+        .cmd(&["install"])
+        .env("PATMAT_INSTALL_STATE_DIR", &custom_install_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        inst.status.code(),
+        Some(0),
+        "install with separate PATMAT_INSTALL_STATE_DIR failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inst.stdout),
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert!(custom_install_dir.join("install-manifest.json").is_file());
+    assert!(!sb.state_dir.join("install-manifest.json").exists());
+
+    let doc_out = sb
+        .cmd(&["doctor", "--no-start", "--json"])
+        .env("PATMAT_INSTALL_STATE_DIR", &custom_install_dir)
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let mf_chk = doc["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["layer"] == "install" && c["component"] == "install_manifest")
+        .expect("doctor must read manifest from PATMAT_INSTALL_STATE_DIR under PATMAT_TEST_MODE=1");
+    assert_eq!(mf_chk["status"], "pass");
+    assert!(
+        mf_chk["path"]
+            .as_str()
+            .unwrap()
+            .contains("separate-install-state")
+    );
+
+    // 2. When PATMAT_TEST_MODE is NOT 1, PATMAT_INSTALL_STATE_DIR is ignored for reads AND
+    //    explicitly refused on `--purge-data` so neither default dirs nor canary dir are deleted!
+    let default_state = sb.home_dir.join(".local/state/patmat");
+    let default_cfg = sb.home_dir.join(".config/patmat");
+    let canary_override = sb._root.path().join("non-test-canary");
+    fs::create_dir_all(&default_state).unwrap();
+    fs::create_dir_all(&default_cfg).unwrap();
+    fs::create_dir_all(&canary_override).unwrap();
+    fs::write(default_state.join("default.txt"), "keep-default").unwrap();
+    fs::write(default_cfg.join("config.toml"), "# keep\n").unwrap();
+    fs::write(canary_override.join("canary.txt"), "keep-canary").unwrap();
+
+    let mut purge_cmd = Command::new(sb.patmat_bin());
+    purge_cmd
+        .args(["uninstall", "--purge-data", "--json"])
+        .env_clear()
+        .env("HOME", &sb.home_dir)
+        .env("PATH", sb.base_path())
+        .env("MOCK_STATE", &sb.mock_state)
+        .env("PATMAT_SHIM_PATH", &sb.shim_path)
+        .env("PATMAT_INSTALL_STATE_DIR", &canary_override);
+    let purge_out = purge_cmd.output().unwrap();
+    assert_eq!(
+        purge_out.status.code(),
+        Some(1),
+        "non-test-mode --purge-data MUST refuse PATMAT_INSTALL_STATE_DIR"
+    );
+    let purge_doc: Value = serde_json::from_slice(&purge_out.stdout).unwrap();
+    assert_eq!(purge_doc["ok"], false);
+    assert!(
+        purge_doc["data"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "unsupported_env_override" && c["severity"] == "error")
+    );
+    assert_eq!(
+        fs::read_to_string(default_state.join("default.txt")).unwrap(),
+        "keep-default"
+    );
+    assert_eq!(
+        fs::read_to_string(default_cfg.join("config.toml")).unwrap(),
+        "# keep\n"
+    );
+    assert_eq!(
+        fs::read_to_string(canary_override.join("canary.txt")).unwrap(),
+        "keep-canary"
+    );
+}

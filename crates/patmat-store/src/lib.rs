@@ -63,7 +63,6 @@ pub const RETENTION_ENDED_INSTANCE_MS: i64 = 30 * DAY_MS;
 pub const RETENTION_ANSWERED_MS: i64 = 30 * DAY_MS;
 pub const RETENTION_OPEN_MS: i64 = 90 * DAY_MS;
 pub const MAX_MIGRATION_BACKUPS: usize = 2;
-pub const RETENTION_BACKUP_MS: i64 = 7 * DAY_MS;
 
 fn retention_days_to_ms(days: u64) -> i64 {
     let clamped = days.min(MAX_RETENTION_DAYS) as i64;
@@ -345,11 +344,27 @@ pub struct ActiveManagementPairingSummary {
     pub paired_at: i64,
 }
 
+/// Completeness of a strictly zero-write [`PersonalDataSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotCompleteness {
+    /// Main SQLite database was read cleanly and no uncheckpointed `-wal` data exists.
+    Complete,
+    /// Main SQLite database pages were read via `immutable=1`, but a non-empty `-wal` exists
+    /// whose uncheckpointed transactions are excluded from zero-write inspection.
+    MainDatabaseOnly,
+    /// `state.sqlite3` is missing, unreadable, corrupt, symlinked, or could not be queried
+    /// completely.
+    #[default]
+    Unavailable,
+}
+
 /// Strictly read-only, zero-write snapshot of personal data stored in `state.sqlite3`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersonalDataSnapshot {
     pub db_exists: bool,
     pub db_readable: bool,
+    pub completeness: SnapshotCompleteness,
     pub schema_version: Option<i64>,
     pub long_term_cards: Vec<LongTermCardSummary>,
     pub active_management_pairings: Vec<ActiveManagementPairingSummary>,
@@ -4265,16 +4280,46 @@ impl Store {
 
         let inst_cutoff = now_ms.saturating_sub(ended_inst_ms);
 
+        // X2: For v2 schemas, protect asks belonging to live sub-agents (`instances.ended_at IS NULL`)
+        // that either:
+        //   1) have an unclosed managed turn (`state != 'closed'`: active/awaiting_reply/stopping), or
+        //   2) hold the highest turn number (`MAX(turn)`) for that live child instance so subsequent
+        //      turns (`COALESCE(MAX(turn), 0) + 1`) never reset to 1 or reuse prior turn numbers.
+        // Protected rows remain intact (no tombstone, no partial deletion) until superseded by a
+        // newer turn or until the child instance ends (`ended_at IS NOT NULL`).
+        const LIVE_PROTECTED_MANAGED_ASK_IDS_SQL: &str = "SELECT mt.ask_id
+            FROM managed_turns mt
+            JOIN instances i ON i.instance_id = mt.child_instance_id
+            WHERE i.ended_at IS NULL
+              AND (
+                mt.state != 'closed'
+                OR mt.turn = (
+                  SELECT MAX(mt2.turn)
+                  FROM managed_turns mt2
+                  WHERE mt2.child_instance_id = mt.child_instance_id
+                )
+              )";
+
         // Tombstone expired open asks for 7 additional days before deleting expired asks (Q10).
-        tx.execute(
+        let tombstone_sql = if self.schema_version >= 2 {
+            format!(
+                "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
+                 SELECT a.id, ?1
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 WHERE a.expires_at <= ?1
+                   AND r.ask_id IS NULL
+                   AND a.id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})"
+            )
+        } else {
             "INSERT OR IGNORE INTO expired_tombstones (id, expired_at)
              SELECT a.id, ?1
              FROM asks a
              LEFT JOIN replies r ON r.ask_id = a.id
-             WHERE a.expires_at <= ?1 AND r.ask_id IS NULL",
-            params![now_ms],
-        )
-        .map_err(|e| {
+             WHERE a.expires_at <= ?1 AND r.ask_id IS NULL"
+                .to_string()
+        };
+        tx.execute(&tombstone_sql, params![now_ms]).map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
                 format!("tombstone expired asks: {e}"),
@@ -4284,26 +4329,33 @@ impl Store {
         // MF-08 (rulings Q10): bump `operations.updated_at = now_ms` for every operation detaching
         // from an expiring ask/reply/notice or closing spawn_relation/v2 row right now, so detached
         // operations survive for 7 additional days post-expiry (`result --operation` tombstone window).
-        tx.execute(
+        let expiring_asks_subquery = if self.schema_version >= 2 {
+            format!(
+                "SELECT id FROM asks WHERE expires_at <= ?1 AND id NOT IN ({LIVE_PROTECTED_MANAGED_ASK_IDS_SQL})"
+            )
+        } else {
+            "SELECT id FROM asks WHERE expires_at <= ?1".to_string()
+        };
+        let extend_ops_sql = format!(
             "UPDATE operations
              SET updated_at = ?1
              WHERE operation_id IN (
-                 SELECT operation_id FROM asks WHERE expires_at <= ?1
+                 SELECT operation_id FROM asks WHERE id IN ({expiring_asks_subquery})
                  UNION
-                 SELECT operation_id FROM replies WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)
+                 SELECT operation_id FROM replies WHERE ask_id IN ({expiring_asks_subquery})
                  UNION
                  SELECT operation_id FROM notices WHERE expires_at <= ?1
                  UNION
                  SELECT operation_id FROM spawn_relations WHERE ended_at IS NOT NULL AND ended_at <= ?2
-             )",
-            params![now_ms, inst_cutoff],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("extend detaching operations retention: {e}"),
-            )
-        })?;
+             )"
+        );
+        tx.execute(&extend_ops_sql, params![now_ms, inst_cutoff])
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("extend detaching operations retention: {e}"),
+                )
+            })?;
 
         if self.schema_version >= 2 {
             tx.execute(
@@ -4329,33 +4381,46 @@ impl Store {
         }
 
         tx.execute(
-            "DELETE FROM notifications WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            &format!("DELETE FROM notifications WHERE ask_id IN ({expiring_asks_subquery})"),
             params![now_ms],
         )
-        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask notifications: {e}")))?;
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("cleanup ask notifications: {e}"),
+            )
+        })?;
 
         tx.execute(
-            "DELETE FROM replies WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            &format!("DELETE FROM replies WHERE ask_id IN ({expiring_asks_subquery})"),
             params![now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask replies: {e}")))?;
 
         if self.schema_version >= 2 {
             // Delete managed_turns referencing expiring asks BEFORE deleting asks to satisfy FK.
+            // Never deletes unclosed turns or the highest-turn watermark of a live child instance.
             report.expired_managed_turns = tx
                 .execute(
-                    "DELETE FROM managed_turns WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+                    &format!(
+                        "DELETE FROM managed_turns WHERE ask_id IN ({expiring_asks_subquery})"
+                    ),
                     params![now_ms],
                 )
                 .map_err(|e| {
-                    store_err(ErrorCode::StoreFailure, format!("cleanup managed_turns: {e}"))
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("cleanup managed_turns: {e}"),
+                    )
                 })?;
         }
 
         tx.execute(
-            "DELETE FROM deliveries
-             WHERE message_kind = 'ask'
-               AND message_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+            &format!(
+                "DELETE FROM deliveries
+                 WHERE message_kind = 'ask'
+                   AND message_id IN ({expiring_asks_subquery})"
+            ),
             params![now_ms],
         )
         .map_err(|e| {
@@ -4366,7 +4431,10 @@ impl Store {
         })?;
 
         report.expired_asks = tx
-            .execute("DELETE FROM asks WHERE expires_at <= ?1", params![now_ms])
+            .execute(
+                &format!("DELETE FROM asks WHERE id IN ({expiring_asks_subquery})"),
+                params![now_ms],
+            )
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup asks: {e}")))?;
 
         // Delete notice delivery metadata alongside expired notices (rulings Q10: 7 days).
@@ -4544,32 +4612,67 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup commit: {e}")))?;
 
         self.retention = policy.clone();
-        report.pruned_backups = prune_backups_with_policy(
-            &self.backup_dir,
-            now_ms,
-            policy.max_migration_backups,
-            RETENTION_BACKUP_MS,
-        );
+        report.pruned_backups =
+            prune_backups_with_policy(&self.backup_dir, policy.max_migration_backups);
         Ok(report)
     }
 }
 
 /// Strictly read-only, zero-write inspection of `state.sqlite3` for `patmat uninstall` and
-/// `patmat uninstall --dry-run` `Left in place:` reporting (Issue #33 AC2).
+/// `patmat uninstall --dry-run` `Left in place:` reporting (Issue #33 AC2; SPEC-W2).
 ///
 /// Guarantees:
 /// - Never creates `state_dir`, `state.sqlite3`, `-wal`, or `-shm`.
+/// - Never checkpoints, copies the DB, or wakes the daemon.
 /// - Never follows symlinked database files.
 /// - Never reads ask/reply message bodies or management credential hashes.
-/// - Handles missing, v1, uncheckpointed-WAL, or corrupt databases gracefully without failing.
+/// - Reports explicit [`SnapshotCompleteness`] (`Complete`, `MainDatabaseOnly`, `Unavailable`)
+///   so callers never misinterpret uncheckpointed WAL or unreadable DB snapshots as definitive 0s.
 pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot {
     let db_path = state_dir.join("state.sqlite3");
+    let wal_path = {
+        let mut s = db_path.as_os_str().to_os_string();
+        s.push("-wal");
+        PathBuf::from(s)
+    };
+    let wal_meta = fs::symlink_metadata(&wal_path).ok();
+    let wal_has_data = wal_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_file() && m.len() > 0);
+    let wal_suspicious = wal_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink() || !m.file_type().is_file());
+
     let meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
-        Err(_) => return PersonalDataSnapshot::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut snap = PersonalDataSnapshot {
+                db_exists: false,
+                db_readable: false,
+                completeness: SnapshotCompleteness::Unavailable,
+                ..PersonalDataSnapshot::default()
+            };
+            if wal_has_data || wal_suspicious {
+                snap.warning = Some(
+                    "state.sqlite3 is missing while state.sqlite3-wal exists; personal data could not be verified (zero-write inspection)"
+                        .to_string(),
+                );
+            }
+            return snap;
+        }
+        Err(e) => {
+            return PersonalDataSnapshot {
+                db_exists: true,
+                db_readable: false,
+                completeness: SnapshotCompleteness::Unavailable,
+                warning: Some(format!("could not stat {}: {e}", db_path.display())),
+                ..PersonalDataSnapshot::default()
+            };
+        }
     };
     let mut snap = PersonalDataSnapshot {
         db_exists: true,
+        completeness: SnapshotCompleteness::Unavailable,
         ..PersonalDataSnapshot::default()
     };
     if meta.file_type().is_symlink() {
@@ -4584,20 +4687,12 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
         return snap;
     }
 
-    let wal_path = {
-        let mut s = db_path.as_os_str().to_os_string();
-        s.push("-wal");
-        PathBuf::from(s)
-    };
-    let wal_has_data = fs::symlink_metadata(&wal_path)
-        .map(|m| m.file_type().is_file() && m.len() > 0)
-        .unwrap_or(false);
-
     // Strictly zero-write inspection: ALWAYS open via `?mode=ro&immutable=1` so SQLite never
     // creates or mmaps/mutates `-shm` or `-wal` (even when uncheckpointed WAL+SHM already exist).
-    if wal_has_data {
+    let wal_incomplete = wal_has_data || wal_suspicious;
+    if wal_incomplete {
         snap.warning = Some(
-            "uncheckpointed state.sqlite3-wal detected; counts reflect main database pages only (zero-write inspection)"
+            "uncheckpointed state.sqlite3-wal detected; counts reflect main database pages only and may be incomplete (zero-write inspection)"
                 .to_string(),
         );
     }
@@ -4630,59 +4725,113 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
         }
     }
 
-    if table_exists_ro(&conn, "long_term_cards") {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT full_name, short, kind, project_root, worktree_root
-             FROM long_term_cards
-             ORDER BY full_name ASC, kind ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok(LongTermCardSummary {
-                    full_name: row.get(0)?,
-                    short: row.get(1)?,
-                    kind: row.get(2)?,
-                    project_root: row.get(3)?,
-                    worktree_root: row.get(4)?,
-                })
-            }) {
-                for item in rows.flatten() {
-                    snap.long_term_cards.push(item);
+    let mut query_failed = false;
+
+    match table_exists_ro(&conn, "long_term_cards") {
+        Ok(true) => {
+            let cards_res: Result<Vec<LongTermCardSummary>, rusqlite::Error> = conn
+                .prepare(
+                    "SELECT full_name, short, kind, project_root, worktree_root
+                     FROM long_term_cards
+                     ORDER BY full_name ASC, kind ASC",
+                )
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map([], |row| {
+                        Ok(LongTermCardSummary {
+                            full_name: row.get(0)?,
+                            short: row.get(1)?,
+                            kind: row.get(2)?,
+                            project_root: row.get(3)?,
+                            worktree_root: row.get(4)?,
+                        })
+                    })?;
+                    rows.collect()
+                });
+            match cards_res {
+                Ok(cards) => snap.long_term_cards = cards,
+                Err(e) => {
+                    query_failed = true;
+                    snap.warning = Some(format!("could not read long_term_cards: {e}"));
+                }
+            }
+        }
+        Ok(false) => {}
+        Err(e) => {
+            query_failed = true;
+            snap.warning = Some(format!("could not inspect sqlite_master: {e}"));
+        }
+    }
+
+    if !query_failed {
+        match table_exists_ro(&conn, "management_clients") {
+            Ok(true) => {
+                let pairings_res: Result<Vec<ActiveManagementPairingSummary>, rusqlite::Error> =
+                    conn.prepare(
+                        "SELECT client_id, display_name, client_type, paired_at
+                         FROM management_clients
+                         WHERE revoked_at IS NULL
+                         ORDER BY client_id ASC",
+                    )
+                    .and_then(|mut stmt| {
+                        let rows = stmt.query_map([], |row| {
+                            Ok(ActiveManagementPairingSummary {
+                                client_id: row.get(0)?,
+                                display_name: row.get(1)?,
+                                client_type: row.get(2)?,
+                                paired_at: row.get(3)?,
+                            })
+                        })?;
+                        rows.collect()
+                    });
+                match pairings_res {
+                    Ok(pairings) => snap.active_management_pairings = pairings,
+                    Err(e) => {
+                        query_failed = true;
+                        snap.warning = Some(format!("could not read management_clients: {e}"));
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                query_failed = true;
+                snap.warning = Some(format!("could not inspect sqlite_master: {e}"));
+            }
+        }
+    }
+
+    if !query_failed {
+        for (table, slot) in [
+            ("asks", &mut snap.ask_count),
+            ("replies", &mut snap.reply_count),
+            ("notices", &mut snap.notice_count),
+        ] {
+            match table_exists_ro(&conn, table) {
+                Ok(true) => match count_table_rows_ro(&conn, table) {
+                    Ok(cnt) => *slot = cnt,
+                    Err(e) => {
+                        query_failed = true;
+                        snap.warning = Some(format!("could not count {table}: {e}"));
+                        break;
+                    }
+                },
+                Ok(false) => {}
+                Err(e) => {
+                    query_failed = true;
+                    snap.warning = Some(format!("could not inspect sqlite_master: {e}"));
+                    break;
                 }
             }
         }
     }
 
-    if table_exists_ro(&conn, "management_clients") {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT client_id, display_name, client_type, paired_at
-             FROM management_clients
-             WHERE revoked_at IS NULL
-             ORDER BY client_id ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok(ActiveManagementPairingSummary {
-                    client_id: row.get(0)?,
-                    display_name: row.get(1)?,
-                    client_type: row.get(2)?,
-                    paired_at: row.get(3)?,
-                })
-            }) {
-                for item in rows.flatten() {
-                    snap.active_management_pairings.push(item);
-                }
-            }
-        }
-    }
-
-    if table_exists_ro(&conn, "asks") {
-        snap.ask_count = count_table_rows_ro(&conn, "asks");
-    }
-    if table_exists_ro(&conn, "replies") {
-        snap.reply_count = count_table_rows_ro(&conn, "replies");
-    }
-    if table_exists_ro(&conn, "notices") {
-        snap.notice_count = count_table_rows_ro(&conn, "notices");
-    }
+    snap.completeness = if query_failed {
+        snap.db_readable = false;
+        SnapshotCompleteness::Unavailable
+    } else if wal_incomplete {
+        SnapshotCompleteness::MainDatabaseOnly
+    } else {
+        SnapshotCompleteness::Complete
+    };
 
     snap
 }
@@ -4703,29 +4852,26 @@ fn sqlite_immutable_ro_uri(path: &Path) -> String {
     encoded
 }
 
-fn table_exists_ro(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-        params![table],
-        |row| row.get::<_, i64>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
+fn table_exists_ro(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![table],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
 }
 
-fn count_table_rows_ro(conn: &Connection, table: &str) -> usize {
+fn count_table_rows_ro(conn: &Connection, table: &str) -> Result<usize, rusqlite::Error> {
     let sql = match table {
         "asks" => "SELECT COUNT(*) FROM asks",
         "replies" => "SELECT COUNT(*) FROM replies",
         "notices" => "SELECT COUNT(*) FROM notices",
-        _ => return 0,
+        _ => return Ok(0),
     };
-    conn.query_row(sql, [], |row| row.get::<_, i64>(0))
-        .ok()
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0)
+    let n: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
 }
 
 fn load_ask_in_conn(
@@ -4978,12 +5124,7 @@ fn tighten_sidecars(db_path: &Path) {
     }
 }
 
-fn prune_backups_with_policy(
-    backup_dir: &Path,
-    now_ms: i64,
-    max_migration_backups: usize,
-    backup_retention_ms: i64,
-) -> usize {
+fn prune_backups_with_policy(backup_dir: &Path, max_migration_backups: usize) -> usize {
     let Ok(entries) = fs::read_dir(backup_dir) else {
         return 0;
     };
@@ -4991,25 +5132,28 @@ fn prune_backups_with_policy(
         .filter_map(Result::ok)
         .filter_map(|e| {
             let path = e.path();
-            let name = path.file_name()?.to_str()?;
-            if !name.starts_with("state-v") || !name.ends_with(".sqlite3") {
+            // Only consider regular files directly under `backups/`; never touch subdirectories
+            // (such as `backups/install/`) or symlinks.
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() {
                 return None;
             }
-            let ts = name
-                .trim_end_matches(".sqlite3")
-                .rsplit('-')
-                .next()?
-                .parse::<i64>()
-                .ok()?;
+            let name = path.file_name()?.to_str()?;
+            let stem = name.strip_prefix("state-v")?.strip_suffix(".sqlite3")?;
+            let (ver_str, ts_str) = stem.split_once('-')?;
+            if ver_str.is_empty() || !ver_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let ts = ts_str.parse::<i64>().ok()?;
             Some((ts, path))
         })
         .collect();
-    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // Retain the newest `max_migration_backups` migration snapshots regardless of age, matching
+    // `docs/privacy-and-retention.md` (SPEC-W6).
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut removed = 0usize;
-    for (idx, (ts, path)) in files.into_iter().enumerate() {
-        let too_many = idx >= max_migration_backups;
-        let too_old = now_ms.saturating_sub(ts) > backup_retention_ms;
-        if (too_many || too_old) && fs::remove_file(&path).is_ok() {
+    for (_, path) in files.into_iter().skip(max_migration_backups) {
+        if fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -9945,7 +10089,7 @@ mod tests {
             .execute(
                 "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
                  VALUES (?1, ?2, ?3, 1, 'closed', 'answered', ?4, ?4, ?4)",
-                params![answered_ask_id, child.instance_id, parent.instance_id, t0 + 1_000],
+                params![answered_ask_id, ended.instance_id, parent.instance_id, t0 + 1_000],
             )
             .unwrap();
         store
@@ -10274,5 +10418,598 @@ mod tests {
         assert_eq!(before_crash.0, after_crash.0);
         assert_eq!(before_crash.1, after_crash.1);
         assert_eq!(before_crash.2, after_crash.2);
+    }
+
+    #[test]
+    fn spec_w6_migration_backups_retain_latest_n_regardless_of_age_and_protect_install_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path();
+        let backups_dir = state_dir.join("backups");
+        let install_backups = backups_dir.join("install/20250101T000000Z");
+        fs::create_dir_all(&install_backups).unwrap();
+
+        let install_bak_file = install_backups.join("claude.md.bak");
+        fs::write(&install_bak_file, b"install-backup-preserve").unwrap();
+        let manual_note = backups_dir.join("manual-note.txt");
+        fs::write(&manual_note, b"manual-preserve").unwrap();
+        let invalid_name = backups_dir.join("state-v1-notdigits.sqlite3");
+        fs::write(&invalid_name, b"invalid-preserve").unwrap();
+
+        let outside_target = dir.path().join("outside-target.txt");
+        fs::write(&outside_target, b"symlink-target-preserve").unwrap();
+        let symlink_bak = backups_dir.join("state-v1-0000000000001.sqlite3");
+        symlink(&outside_target, &symlink_bak).unwrap();
+
+        // All 4 migration backups are FAR older than 7 days (> 400 days old!).
+        let now_ms: i64 = 1_750_000_000_000;
+        let old_ts = [
+            now_ms - 500 * DAY_MS,
+            now_ms - 450 * DAY_MS,
+            now_ms - 420 * DAY_MS,
+            now_ms - 405 * DAY_MS,
+        ];
+        for ts in old_ts {
+            fs::write(
+                backups_dir.join(format!("state-v1-{ts}.sqlite3")),
+                format!("backup-{ts}"),
+            )
+            .unwrap();
+        }
+
+        // max_migration_backups = 2 -> keep newest 2 (>400d old!) and prune oldest 2.
+        let pruned = prune_backups_with_policy(&backups_dir, 2);
+        assert_eq!(pruned, 2);
+        assert!(
+            !backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[0]))
+                .exists()
+        );
+        assert!(
+            !backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[1]))
+                .exists()
+        );
+        assert!(
+            backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[2]))
+                .is_file()
+        );
+        assert!(
+            backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[3]))
+                .is_file()
+        );
+
+        // Fewer than max_migration_backups -> prune 0 even though backups are >400d old.
+        assert_eq!(prune_backups_with_policy(&backups_dir, 5), 0);
+        assert!(
+            backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[2]))
+                .is_file()
+        );
+        assert!(
+            backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[3]))
+                .is_file()
+        );
+
+        // Non-migration artifacts MUST remain untouched (including backups/install/ and symlinks).
+        assert_eq!(
+            fs::read(&install_bak_file).unwrap(),
+            b"install-backup-preserve"
+        );
+        assert_eq!(fs::read(&manual_note).unwrap(), b"manual-preserve");
+        assert_eq!(fs::read(&invalid_name).unwrap(), b"invalid-preserve");
+        assert!(
+            fs::symlink_metadata(&symlink_bak)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(&outside_target).unwrap(),
+            b"symlink-target-preserve"
+        );
+
+        // max_migration_backups = 0 prunes regular migration backups while still keeping backups/install/.
+        assert_eq!(prune_backups_with_policy(&backups_dir, 0), 2);
+        assert!(
+            !backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[2]))
+                .exists()
+        );
+        assert!(
+            !backups_dir
+                .join(format!("state-v1-{}.sqlite3", old_ts[3]))
+                .exists()
+        );
+        assert_eq!(
+            fs::read(&install_bak_file).unwrap(),
+            b"install-backup-preserve"
+        );
+    }
+
+    #[test]
+    fn x2_retention_preserves_live_unclosed_turns_and_monotonic_turn_watermark() {
+        let dir = TempDir::new().unwrap();
+        let t0: i64 = 1_700_000_000_000;
+        let mut store = Store::open(dir.path(), t0).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "default",
+                "/tmp/x2.sock",
+                "gen1",
+                t0,
+                || [0x11; 16],
+            )
+            .unwrap();
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &Incarnation {
+                    kind: "host_session".into(),
+                    value: "lead-x2".into(),
+                    source: "herdr".into(),
+                },
+                Some("lead"),
+                t0,
+                || [0x12; 16],
+            )
+            .unwrap();
+
+        let spawn_child = |store: &mut Store, op_id: &str, pane: &str, name: &str, rand_b: u8| {
+            store
+                .reserve_operation(op_id, &parent.instance_id, "spawn", b"{}", t0)
+                .unwrap();
+            let (child, _rel) = store
+                .commit_spawn_child(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    pane,
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: format!("inc-{name}"),
+                        source: "herdr".into(),
+                    },
+                    Some(name),
+                    op_id,
+                    Some(pane),
+                    t0 + 1,
+                    || [rand_b; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+            child
+        };
+
+        // 1. Live subagents with unclosed turns in active / awaiting_reply / stopping states.
+        let child_active = spawn_child(
+            &mut store,
+            "op_x2_spawn_active_00000000000001",
+            "w1:p2",
+            "c-active",
+            0x21,
+        );
+        let child_await = spawn_child(
+            &mut store,
+            "op_x2_spawn_await_000000000000002",
+            "w1:p3",
+            "c-await",
+            0x22,
+        );
+        let child_stop = spawn_child(
+            &mut store,
+            "op_x2_spawn_stop_0000000000000003",
+            "w1:p4",
+            "c-stop",
+            0x23,
+        );
+        let child_mono = spawn_child(
+            &mut store,
+            "op_x2_spawn_mono_0000000000000004",
+            "w1:p5",
+            "c-mono",
+            0x24,
+        );
+
+        let admit_to =
+            |store: &mut Store, child: &InstanceRecord, op_id: &str, rand_b: u8, ts: i64| {
+                let pane = child.pane_id.clone();
+                let to_addr = format!("child@{pane}");
+                store.admit_ask(
+                    &NewAskParams {
+                        operation_id: op_id,
+                        principal_id: &parent.instance_id,
+                        canonical_args: op_id.as_bytes(),
+                        from_type: "agent",
+                        from_id: &parent.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead@w1:p1",
+                        from_session_id: Some(&sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &child.instance_id,
+                        to_session_id: &sess.session_id,
+                        to_pane_id: &pane,
+                        to_address: &to_addr,
+                        subject: "managed work",
+                        subject_source: SubjectSource::Explicit,
+                        body: "do work",
+                        id_prefix: "lead",
+                        now_ms: ts,
+                    },
+                    || Ok([rand_b; 16]),
+                )
+            };
+
+        let ask_active = match admit_to(
+            &mut store,
+            &child_active,
+            "op_x2_ask_active_0000000000000001",
+            0x31,
+            t0 + 10,
+        )
+        .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted ask_active"),
+        };
+        let ask_await = match admit_to(
+            &mut store,
+            &child_await,
+            "op_x2_ask_await_00000000000000002",
+            0x32,
+            t0 + 10,
+        )
+        .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted ask_await"),
+        };
+        let ask_stop = match admit_to(
+            &mut store,
+            &child_stop,
+            "op_x2_ask_stop_000000000000000003",
+            0x33,
+            t0 + 10,
+        )
+        .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted ask_stop"),
+        };
+        store
+            .connection()
+            .execute(
+                "UPDATE managed_turns SET state = 'awaiting_reply' WHERE ask_id = ?1",
+                params![ask_await],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE managed_turns SET state = 'stopping' WHERE ask_id = ?1",
+                params![ask_stop],
+            )
+            .unwrap();
+
+        // 2. Live subagent `child_mono` completes 3 closed turns at t0.
+        let mut mono_asks = Vec::new();
+        for (i, rb) in [0x41u8, 0x42, 0x43].into_iter().enumerate() {
+            let ask_id = match admit_to(
+                &mut store,
+                &child_mono,
+                &format!("op_x2_mono_ask_{i:018}"),
+                rb,
+                t0 + 100 + (i as i64) * 10,
+            )
+            .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                _ => panic!("expected admitted mono ask {i}"),
+            };
+            store
+                .commit_reply(&CommitReplyParams {
+                    operation_id: &format!("op_x2_mono_rep_{i:018}"),
+                    ask_id: &ask_id,
+                    canonical_args: b"rep",
+                    caller_inst: &child_mono,
+                    caller_by_address: "c-mono@w1:p5",
+                    explicit_target: None,
+                    live_roster: &[],
+                    kind: ReplyKind::Answer,
+                    body: "finished",
+                    now_ms: t0 + 105 + (i as i64) * 10,
+                })
+                .unwrap();
+            mono_asks.push(ask_id);
+        }
+
+        // Run retention cleanup FAR past open_ask_days=1 and answered_ask_days=1.
+        let policy = RetentionConfig {
+            notice_days: 1,
+            tombstone_days: 1,
+            answered_ask_days: 1,
+            open_ask_days: 1,
+            ended_instance_days: 1,
+            max_migration_backups: 3,
+            extra: Default::default(),
+        };
+        let t_cleanup1 = t0 + 10 * DAY_MS;
+        store.run_cleanup_with_policy(t_cleanup1, &policy).unwrap();
+
+        // All 3 live unclosed turns MUST survive (not deleted, not tombstoned)!
+        for ask_id in [&ask_active, &ask_await, &ask_stop] {
+            let exists_ask: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM asks WHERE id = ?1",
+                    params![ask_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let exists_turn: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM managed_turns WHERE ask_id = ?1",
+                    params![ask_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tombstoned: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM expired_tombstones WHERE id = ?1",
+                    params![ask_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                exists_ask, 1,
+                "unclosed managed ask {ask_id} must not expire"
+            );
+            assert_eq!(
+                exists_turn, 1,
+                "unclosed managed_turn {ask_id} must not expire"
+            );
+            assert_eq!(
+                tombstoned, 0,
+                "unclosed managed ask {ask_id} must not be tombstoned"
+            );
+        }
+
+        // Concurrency invariant: admitting a second turn on `child_active` MUST still return ChildWorking!
+        let busy_err = admit_to(
+            &mut store,
+            &child_active,
+            "op_x2_ask_active_dup_000000000001",
+            0x39,
+            t_cleanup1 + 100,
+        )
+        .expect_err("live child with unclosed turn must still reject concurrent turn");
+        assert_eq!(busy_err.code, ErrorCode::ChildWorking);
+
+        // Monotonic watermark: turns 1 & 2 expired, turn 3 watermark retained!
+        let remaining_mono_turns: Vec<(i64, String)> = {
+            let mut st = store
+                .connection()
+                .prepare("SELECT turn, ask_id FROM managed_turns WHERE child_instance_id = ?1 ORDER BY turn")
+                .unwrap();
+            st.query_map(params![child_mono.instance_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            remaining_mono_turns,
+            vec![(3, mono_asks[2].clone())],
+            "older closed turns 1..2 should prune while live MAX(turn)=3 watermark stays"
+        );
+
+        // Admitting the next managed turn on `child_mono` MUST allocate turn = 4 (NEVER reset to 1)!
+        let ask_turn4 = match admit_to(
+            &mut store,
+            &child_mono,
+            "op_x2_mono_ask_turn4_000000000001",
+            0x44,
+            t_cleanup1 + 1_000,
+        )
+        .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted turn 4"),
+        };
+        let turn4_no: i64 = store
+            .connection()
+            .query_row(
+                "SELECT turn FROM managed_turns WHERE ask_id = ?1",
+                params![ask_turn4],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            turn4_no, 4,
+            "next turn after history cleanup must remain monotonic (4)"
+        );
+
+        store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_x2_mono_rep_turn4_000000000001",
+                ask_id: &ask_turn4,
+                canonical_args: b"rep4",
+                caller_inst: &child_mono,
+                caller_by_address: "c-mono@w1:p5",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "done 4",
+                now_ms: t_cleanup1 + 2_000,
+            })
+            .unwrap();
+
+        // Once turn 4 exists, turn 3 is no longer MAX(turn) and prunes immediately; turn 4 stays.
+        store
+            .run_cleanup_with_policy(t_cleanup1 + 3_000, &policy)
+            .unwrap();
+        let turns_after_t4: Vec<i64> = {
+            let mut st = store
+                .connection()
+                .prepare(
+                    "SELECT turn FROM managed_turns WHERE child_instance_id = ?1 ORDER BY turn",
+                )
+                .unwrap();
+            st.query_map(params![child_mono.instance_id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(turns_after_t4, vec![4]);
+
+        // Once `child_mono` and its spawn_relation end, turn 4 AND the ended instance prune cleanly with 0 FK violations.
+        store
+            .connection()
+            .execute(
+                "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id = ?2",
+                params![t_cleanup1 + 4_000, child_mono.instance_id],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                params![t_cleanup1 + 4_000, child_mono.instance_id],
+            )
+            .unwrap();
+        store
+            .run_cleanup_with_policy(t_cleanup1 + 10 * DAY_MS, &policy)
+            .unwrap();
+        let ended_turns_left: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM managed_turns WHERE child_instance_id = ?1",
+                params![child_mono.instance_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ended_inst_left: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM instances WHERE instance_id = ?1",
+                params![child_mono.instance_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ended_turns_left, 0);
+        assert_eq!(ended_inst_left, 0);
+
+        let fk_violations: Vec<String> = {
+            let mut st = store
+                .connection()
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap();
+            st.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+    }
+
+    #[test]
+    fn spec_w2_snapshot_completeness_distinguishes_complete_main_db_only_and_unavailable() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Missing DB -> Unavailable
+        let missing_dir = TempDir::new().unwrap();
+        let snap_missing = inspect_personal_data_readonly(missing_dir.path());
+        assert_eq!(snap_missing.completeness, SnapshotCompleteness::Unavailable);
+        assert!(!snap_missing.db_exists);
+        assert!(!snap_missing.db_readable);
+        assert!(snap_missing.warning.is_none());
+
+        // 2. Orphan -wal without main DB -> Unavailable + warning
+        let orphan_dir = TempDir::new().unwrap();
+        fs::write(
+            orphan_dir.path().join("state.sqlite3-wal"),
+            b"orphan-wal-bytes",
+        )
+        .unwrap();
+        let snap_orphan = inspect_personal_data_readonly(orphan_dir.path());
+        assert_eq!(snap_orphan.completeness, SnapshotCompleteness::Unavailable);
+        assert!(!snap_orphan.db_exists);
+        assert!(
+            snap_orphan
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("state.sqlite3-wal"))
+        );
+
+        // 3. Corrupt DB -> Unavailable + warning
+        let corrupt_dir = TempDir::new().unwrap();
+        fs::write(corrupt_dir.path().join("state.sqlite3"), b"not-sqlite").unwrap();
+        let snap_corrupt = inspect_personal_data_readonly(corrupt_dir.path());
+        assert_eq!(snap_corrupt.completeness, SnapshotCompleteness::Unavailable);
+        assert!(snap_corrupt.db_exists);
+        assert!(!snap_corrupt.db_readable);
+        assert!(snap_corrupt.warning.is_some());
+
+        // 4. Symlinked DB -> Unavailable + warning
+        let sym_dir = TempDir::new().unwrap();
+        let real_file = sym_dir.path().join("real.sqlite3");
+        fs::write(&real_file, b"dummy").unwrap();
+        symlink(&real_file, sym_dir.path().join("state.sqlite3")).unwrap();
+        let snap_sym = inspect_personal_data_readonly(sym_dir.path());
+        assert_eq!(snap_sym.completeness, SnapshotCompleteness::Unavailable);
+        assert!(snap_sym.db_exists);
+        assert!(!snap_sym.db_readable);
+        assert!(
+            snap_sym
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("symlink"))
+        );
+
+        // 5. Clean checkpointed DB -> Complete; then uncheckpointed WAL -> MainDatabaseOnly
+        let live_dir = TempDir::new().unwrap();
+        let t0: i64 = 1_700_000_000_000;
+        let store = Store::open(live_dir.path(), t0).unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let snap_complete = inspect_personal_data_readonly(live_dir.path());
+        assert_eq!(snap_complete.completeness, SnapshotCompleteness::Complete);
+        assert!(snap_complete.db_readable);
+        assert!(snap_complete.warning.is_none());
+
+        store
+            .connection()
+            .execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                 VALUES ('/p1', '/p1', 'codex', 'wal-only', 'dev', ?1, ?1)",
+                params![t0],
+            )
+            .unwrap();
+        let snap_partial = inspect_personal_data_readonly(live_dir.path());
+        assert_eq!(
+            snap_partial.completeness,
+            SnapshotCompleteness::MainDatabaseOnly
+        );
+        assert!(snap_partial.db_readable);
+        assert!(
+            snap_partial
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("uncheckpointed"))
+        );
+        drop(store);
     }
 }

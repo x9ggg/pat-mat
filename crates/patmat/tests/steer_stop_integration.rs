@@ -266,10 +266,24 @@ case "${1:-}" in
     sub=${2:-}; shift 2
     case "$sub" in
       list)
-        cat "$state/agents.json"
+        if [ -f "$state/omit_from_list" ]; then
+          omit=$(cat "$state/omit_from_list")
+          jq -c --arg p "$omit" '.result.agents |= map(select(.pane_id != $p))' "$state/agents.json"
+        else
+          cat "$state/agents.json"
+        fi
         ;;
       get)
         target=$1
+        if [ -f "$state/gate_agent_get" ]; then
+          gate_target=$(cat "$state/gate_agent_get")
+          if [ -z "$gate_target" ] || [ "$gate_target" = "$target" ]; then
+            printf '%s\n' "$target" >"$state/entered_agent_get"
+            while [ ! -f "$state/release_agent_get" ]; do
+              sleep 0.02
+            done
+          fi
+        fi
         if [ -f "$state/fail_agent_get_${target}" ] || [ -f "$state/fail_agent_get" ]; then
           printf '{"error":{"code":"io_error","message":"simulated host read error"}}\n' >&2
           exit 1
@@ -326,17 +340,25 @@ case "${1:-}" in
         ;;
       prompt)
         target=$1; text=$2
+        canary=""
+        if [ -f "$state/prompt_error_canary" ]; then
+          canary=$(cat "$state/prompt_error_canary")
+        fi
         if [ -f "$state/prompt_blocked" ]; then
-          printf '{"error":{"code":"agent_blocked","message":"agent is blocked at a confirmation prompt"}}\n' >&2
+          printf '{"error":{"code":"agent_blocked","message":"agent is blocked at a confirmation prompt %s"}}\n' "$canary" >&2
           exit 1
         fi
         if [ -f "$state/prompt_unsupported" ]; then
-          printf '{"error":{"code":"steer_unsupported","message":"mid-turn prompt unsupported by agent"}}\n' >&2
+          printf '{"error":{"code":"steer_unsupported","message":"mid-turn prompt unsupported by agent %s"}}\n' "$canary" >&2
+          exit 1
+        fi
+        if [ -f "$state/prompt_raw_stderr" ]; then
+          printf 'raw stderr crash dump %s\n' "$canary" >&2
           exit 1
         fi
         jq -cn --arg p "$target" --arg t "$text" '{pane:$p, text:$t}' >>"$state/deliveries"
         if [ -f "$state/prompt_stalled" ]; then
-          printf '{"error":{"code":"agent_prompt_stalled","message":"prompt submission stalled before confirmation"}}\n' >&2
+          printf '{"error":{"code":"agent_prompt_stalled","message":"prompt submission stalled %s"}}\n' "$canary" >&2
           exit 1
         fi
         if [ -f "$state/prompt_marks_working" ]; then
@@ -504,7 +526,26 @@ case "${1:-}" in
     ;;
   connect)
     cat >/dev/null
-    cat "$state/terminals.json"
+    if [ -f "$state/fail_hc_connect_after" ]; then
+      limit=$(cat "$state/fail_hc_connect_after")
+      cnt=$(cat "$state/hc_connect_count" 2>/dev/null || echo 0)
+      cnt=$((cnt + 1))
+      printf '%s\n' "$cnt" >"$state/hc_connect_count"
+      if [ "$cnt" -gt "$limit" ]; then
+        printf '{"error":{"kind":"io_error","message":"simulated hc connect failure"}}\n' >&2
+        exit 1
+      fi
+    fi
+    if [ -f "$state/fail_hc_connect" ]; then
+      printf '{"error":{"kind":"io_error","message":"simulated hc connect failure"}}\n' >&2
+      exit 1
+    fi
+    if [ -f "$state/omit_hc_from_connect" ]; then
+      omit=$(cat "$state/omit_hc_from_connect")
+      jq -c --arg a "$omit" '.result.terminals |= map(select(.address != $a))' "$state/terminals.json"
+    else
+      cat "$state/terminals.json"
+    fi
     ;;
   get)
     addr=$2
@@ -536,12 +577,24 @@ case "${1:-}" in
     ;;
   send)
     addr=$2; text=$3
+    hc_canary=""
+    if [ -f "$state/hc_send_canary" ]; then
+      hc_canary=$(cat "$state/hc_send_canary")
+    fi
     if [ -f "$state/hc_send_blocked" ]; then
-      printf '{"error":{"kind":"blocked","message":"terminal is waiting for user approval"}}\n' >&2
+      printf '{"error":{"kind":"blocked","message":"terminal is waiting for user approval %s"}}\n' "$hc_canary" >&2
       exit 1
     fi
     if [ -f "$state/hc_send_unsupported" ]; then
-      printf '{"error":{"kind":"unsupported","message":"target does not support mid-turn steer"}}\n' >&2
+      printf '{"error":{"kind":"unsupported","message":"target does not support mid-turn steer %s"}}\n' "$hc_canary" >&2
+      exit 1
+    fi
+    if [ -f "$state/hc_send_generic_err" ]; then
+      printf '{"error":{"kind":"internal","message":"unexpected host error %s"}}\n' "$hc_canary" >&2
+      exit 1
+    fi
+    if [ -f "$state/hc_send_raw_stderr" ]; then
+      printf 'raw hc stderr leak %s\n' "$hc_canary" >&2
       exit 1
     fi
     jq -cn --arg p "$addr" --arg t "$text" '{pane:$p, text:$t}' >>"$state/hc_deliveries.jsonl"
@@ -2231,4 +2284,849 @@ fn mcp_stop_is_non_blocking_and_blocked_awaiting_reply_and_cli_help() {
         String::from_utf8_lossy(&st_blk.stderr)
     );
     assert_eq!(parse_json(&st_blk)["data"]["stop_status"], "interrupted");
+}
+
+// ============================================================================
+// 6. Ticket T2 Regression Suite (SPEC-W3 + X4 steer side + STD-2 --wait 60)
+// ============================================================================
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+fn assert_canary_absent_in_dir(dir: &Path, canary: &str) {
+    let mut files = Vec::new();
+    collect_files_recursive(dir, &mut files);
+    let needle = canary.as_bytes();
+    for path in files {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "zero-persistence violation: found canary `{canary}` in {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn spec_w3_roster_miss_verifies_via_inspect_before_ending_or_releasing_quota() {
+    let sb = SteerStopSandbox::new();
+    fs::write(
+        sb.config_dir.join("config.toml"),
+        "[concurrency]\nmax_per_parent = 1\nmax_global = 1\n",
+    )
+    .unwrap();
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+
+    // Spawn worker occupying 1/1 quota with Turn 1 active.
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "w3child",
+            "--prompt",
+            "turn 1 task",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let sp_j = parse_json(&sp);
+    let child_pane = sp_j["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_inst_id = sp_j["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_full_name = sp_j["data"]["full_name"].as_str().unwrap().to_string();
+    let ask1_id = sp_j["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let res1_id = sp_j["data"]["reservation_id"].as_str().unwrap().to_string();
+
+    // 1. Single roster miss while `agent get` (inspect) confirms SAME instance is still live:
+    //    `steer` by instance_id, full_name, AND short label must all succeed, keeping quota 1/1!
+    fs::write(sb.mock_state.join("omit_from_list"), &child_pane).unwrap();
+
+    for sel in [&child_inst_id, &child_full_name, &"w3child".to_string()] {
+        let st = sb.run_as("w1:p1", &["steer", sel, "--json", "check progress"], None);
+        assert_eq!(
+            st.status.code(),
+            Some(0),
+            "transient roster miss with live inspect MUST allow steer via {sel}: stdout={} stderr={}",
+            String::from_utf8_lossy(&st.stdout),
+            String::from_utf8_lossy(&st.stderr)
+        );
+        assert_eq!(parse_json(&st)["data"]["ask_id"], ask1_id);
+    }
+
+    // Quota MUST still be 1/1 -> second spawn MUST be rejected with `busy` (exit 4)!
+    let sp_cap = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "extra",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp_cap.status.code(), Some(4));
+    assert_eq!(parse_json(&sp_cap)["error"]["code"], "busy");
+
+    // `stop` by instance_id while omitted from roster but live on `inspect` -> interrupts cleanly
+    // while keeping instance alive and reservation unreleased!
+    let stop1 = sb.run_as("w1:p1", &["stop", &child_inst_id, "--json"], None);
+    assert_eq!(
+        stop1.status.code(),
+        Some(0),
+        "stop via instance_id during transient roster miss failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop1.stdout),
+        String::from_utf8_lossy(&stop1.stderr)
+    );
+    assert_eq!(parse_json(&stop1)["data"]["stop_status"], "interrupted");
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none()
+        );
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_none()
+        );
+    }
+
+    // 2. Restore roster briefly to start Turn 2, then omit from roster AND fail `inspect` (`agent get`):
+    //    BOTH `steer` (by instance_id and full_name) AND `stop` MUST preserve instance, Turn 2,
+    //    and reservation (quota MUST remain 1/1)!
+    fs::remove_file(sb.mock_state.join("omit_from_list")).unwrap();
+    let ask2 = sb.run_as(
+        "w1:p1",
+        &["ask", &child_full_name, "--json"],
+        Some("turn 2 work"),
+    );
+    assert_eq!(ask2.status.code(), Some(0));
+    let ask2_id = parse_json(&ask2)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(sb.mock_state.join("omit_from_list"), &child_pane).unwrap();
+    fs::write(
+        sb.mock_state.join(format!("fail_agent_get_{child_pane}")),
+        "1",
+    )
+    .unwrap();
+
+    for sel in [&child_inst_id, &child_full_name] {
+        let st_fail = sb.run_as("w1:p1", &["steer", sel, "--json", "unreachable"], None);
+        assert!(
+            !st_fail.status.success(),
+            "steer with failing inspect should return host error for {sel}"
+        );
+        let stop_fail = sb.run_as("w1:p1", &["stop", sel, "--json"], None);
+        assert!(
+            !stop_fail.status.success(),
+            "stop with failing inspect should return host error for {sel}"
+        );
+    }
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none(),
+            "failed inspect MUST NOT end child instance"
+        );
+        let mt2 = store.get_managed_turn_by_ask_id(&ask2_id).unwrap().unwrap();
+        assert_eq!(
+            mt2.state,
+            ManagedTurnState::Active,
+            "failed inspect MUST NOT archive open turn as exited"
+        );
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_none(),
+            "failed inspect MUST NOT release concurrency reservation"
+        );
+    }
+    // Quota still 1/1 -> spawn still rejected with `busy` (exit 4)!
+    let sp_cap2 = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "extra2",
+            "--no-prompt",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp_cap2.status.code(), Some(4));
+    assert_eq!(parse_json(&sp_cap2)["error"]["code"], "busy");
+
+    // 3. Roster + inspect recover -> parent continues Turn 2 and child replies cleanly!
+    fs::remove_file(sb.mock_state.join(format!("fail_agent_get_{child_pane}"))).unwrap();
+    fs::remove_file(sb.mock_state.join("omit_from_list")).unwrap();
+    let st_rec = sb.run_as(
+        "w1:p1",
+        &["steer", &child_full_name, "--json", "continue"],
+        None,
+    );
+    assert_eq!(st_rec.status.code(), Some(0));
+    assert_eq!(parse_json(&st_rec)["data"]["ask_id"], ask2_id);
+    let rep2 = sb.run_as(
+        &child_pane,
+        &["reply", &ask2_id, "--json"],
+        Some("done turn 2"),
+    );
+    assert_eq!(rep2.status.code(), Some(0));
+
+    // 4. Open Turn 3, then replace incarnation on SAME pane (`sess-replaced-pane`) while omitting
+    //    old name from roster: `steer` sees replacement via `inspect`, ends ONLY old instance,
+    //    archives Turn 3 as `closed(exited)`, releases reservation ONCE, and sends ZERO deliveries
+    //    to the replacement instance!
+    let ask3 = sb.run_as(
+        "w1:p1",
+        &["ask", &child_full_name, "--json"],
+        Some("turn 3 work"),
+    );
+    assert_eq!(ask3.status.code(), Some(0));
+    let ask3_id = parse_json(&ask3)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    {
+        let p = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        for a in doc["result"]["agents"].as_array_mut().unwrap() {
+            if a["pane_id"].as_str() == Some(child_pane.as_str()) {
+                a["name"] = json!("new-unrelated");
+                a["agent_session"]["value"] = json!("sess-replaced-pane");
+                a["tokens"] = json!({"name": "new-unrelated"});
+            }
+        }
+        fs::write(&p, doc.to_string()).unwrap();
+    }
+    let deliv_before_rep = read_deliveries(&sb.mock_state.join("deliveries")).len();
+    let st_rep = sb.run_as(
+        "w1:p1",
+        &["steer", &child_full_name, "--json", "do not send"],
+        None,
+    );
+    assert_eq!(st_rep.status.code(), Some(6));
+    assert_eq!(parse_json(&st_rep)["error"]["code"], "target_gone");
+    assert_eq!(
+        read_deliveries(&sb.mock_state.join("deliveries")).len(),
+        deliv_before_rep,
+        "replaced pane MUST receive zero steer deliveries"
+    );
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        let mt3 = store.get_managed_turn_by_ask_id(&ask3_id).unwrap().unwrap();
+        assert_eq!(mt3.state, ManagedTurnState::Closed);
+        assert_eq!(mt3.terminal_outcome, Some(ManagedTurnOutcome::Exited));
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_some()
+        );
+    }
+
+    // 5. Quota freed (0/1) -> spawning a new child succeeds, and confirmed exit (`TargetNotFound`
+    //    on `inspect`) releases its reservation cleanly!
+    let sp2 = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "w3child2",
+            "--prompt",
+            "turn 1 exit test",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        sp2.status.code(),
+        Some(0),
+        "quota should be freed after confirmed replacement: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp2.stdout),
+        String::from_utf8_lossy(&sp2.stderr)
+    );
+    let sp2_j = parse_json(&sp2);
+    let pane2 = sp2_j["data"]["pane_id"].as_str().unwrap().to_string();
+    let res2_id = sp2_j["data"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let full2 = sp2_j["data"]["full_name"].as_str().unwrap().to_string();
+
+    {
+        let p = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        doc["result"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["pane_id"].as_str() != Some(pane2.as_str()));
+        fs::write(&p, doc.to_string()).unwrap();
+    }
+    let stop_exit = sb.run_as("w1:p1", &["stop", &full2, "--json"], None);
+    assert_eq!(stop_exit.status.code(), Some(0));
+    assert_eq!(parse_json(&stop_exit)["data"]["stop_status"], "exited");
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_spawn_reservation(&res2_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn spec_w3_hc_transient_stop_query_failure_preserves_instance_and_quota() {
+    let sb = SteerStopSandbox::new();
+    sb.install_mock_hc();
+    fs::write(
+        sb.config_dir.join("config.toml"),
+        "[concurrency]\nmax_per_parent = 1\nmax_global = 1\n",
+    )
+    .unwrap();
+
+    let sp = sb.run_hc_as(
+        "t1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "hcqfail",
+            "--prompt",
+            "long shell cmd",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let sp_j = parse_json(&sp);
+    let child_addr = sp_j["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_inst_id = sp_j["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_full_name = sp_j["data"]["full_name"].as_str().unwrap().to_string();
+    let ask1_id = sp_j["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let res1_id = sp_j["data"]["reservation_id"].as_str().unwrap().to_string();
+
+    // Put child into `hc` transient_live (`foreground = bash`).
+    sb.set_hc_terminal_transient_live(&child_addr);
+
+    // 1. Fail `hc connect` on the 3rd+ call (after `resolve_live_child_for_parent` succeeds its
+    //    initial `roster_snapshot` + `verify_absent_child_via_inspect` corroborating `roster_snapshot`,
+    //    so Stage 1b `check_hc_transient_live` encounters `roster_snapshot` failure!).
+    fs::write(sb.mock_state.join("hc_connect_count"), "0").unwrap();
+    fs::write(sb.mock_state.join("fail_hc_connect_after"), "2").unwrap();
+
+    let stop_stage1b = sb.run_hc_as("t1", &["stop", &child_full_name, "--json"], None);
+    assert!(
+        !stop_stage1b.status.success(),
+        "Stage 1b hc connect failure must fail conservatively, not claim exited: {}",
+        String::from_utf8_lossy(&stop_stage1b.stdout)
+    );
+    assert_eq!(parse_json(&stop_stage1b)["error"]["code"], "read_failed");
+
+    // Instance, Turn 1, and reservation MUST ALL be preserved (NEVER collapsed into `Exited`)!
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none(),
+            "hc transient check failure MUST NOT end instance"
+        );
+        let mt = store.get_managed_turn_by_ask_id(&ask1_id).unwrap().unwrap();
+        assert_eq!(mt.state, ManagedTurnState::Active);
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_none(),
+            "hc transient check failure MUST NOT release reservation"
+        );
+    }
+
+    // 2. Stage 2 polling `roster_snapshot` failure: let Stage 1b pass (allow 3 connects), then
+    //    return `still_working` from `hc interrupt` and fail `hc connect` during Stage 2 polling!
+    fs::write(sb.mock_state.join("hc_interrupt_outcome"), "still_working").unwrap();
+    fs::write(sb.mock_state.join("hc_connect_count"), "0").unwrap();
+    fs::write(sb.mock_state.join("fail_hc_connect_after"), "3").unwrap();
+
+    let stop_stage2 = sb.run_hc_as(
+        "t1",
+        &["stop", &child_full_name, "--timeout", "1", "--json"],
+        None,
+    );
+    assert_eq!(
+        stop_stage2.status.code(),
+        Some(7),
+        "Stage 2 hc transient query failure must return unknown (exit 7), NEVER exited: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_stage2.stdout),
+        String::from_utf8_lossy(&stop_stage2.stderr)
+    );
+    let s2_j = parse_json(&stop_stage2);
+    assert_eq!(s2_j["data"]["stop_status"], "unknown");
+    assert_eq!(s2_j["data"]["turn_state"], "stopping");
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none()
+        );
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_none()
+        );
+    }
+
+    // 3. Explicit `--abandon` while `hc connect` fails in Path A: closes turn as `abandoned`
+    //    with warning, STILL preserving instance & reservation!
+    fs::write(sb.mock_state.join("hc_connect_count"), "0").unwrap();
+    fs::write(sb.mock_state.join("fail_hc_connect_after"), "2").unwrap();
+    let ab = sb.run_hc_as(
+        "t1",
+        &[
+            "stop",
+            &child_full_name,
+            "--turn",
+            "1",
+            "--abandon",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        ab.status.code(),
+        Some(0),
+        "abandon with hc connect failure should close turn abandoned: stdout={} stderr={}",
+        String::from_utf8_lossy(&ab.stdout),
+        String::from_utf8_lossy(&ab.stderr)
+    );
+    let ab_j = parse_json(&ab);
+    assert_eq!(ab_j["data"]["stop_status"], "abandoned");
+    assert!(!ab_j["warnings"].as_array().unwrap().is_empty());
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_none()
+        );
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn spec_w3_blocking_inspect_does_not_hold_store_lock_and_reply_race_has_single_outcome() {
+    let sb = Arc::new(SteerStopSandbox::new());
+    fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+
+    let sp = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "racew3",
+            "--prompt",
+            "work and reply",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(sp.status.code(), Some(0));
+    let sp_j = parse_json(&sp);
+    let child_pane = sp_j["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_inst_id = sp_j["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_full_name = sp_j["data"]["full_name"].as_str().unwrap().to_string();
+    let ask1_id = sp_j["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    let res1_id = sp_j["data"]["reservation_id"].as_str().unwrap().to_string();
+
+    // Seed an independent peer ask so we can verify BOTH SQLite reads (`me`, `result <peer_ask>`)
+    // AND SQLite writes complete immediately while Thread 1 is blocked inside `adapter.inspect()`
+    // on `child_pane`!
+    let peer_ask = sb.run_as("w1:p1", &["ask", "peer", "--json"], Some("peer ping"));
+    assert_eq!(peer_ask.status.code(), Some(0));
+    let peer_ask_id = parse_json(&peer_ask)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Omit child from roster and gate `herdr agent get <child_pane>` so Thread 1 parks inside
+    // `verify_absent_child_via_inspect` -> `adapter.inspect()`.
+    fs::write(sb.mock_state.join("omit_from_list"), &child_pane).unwrap();
+    fs::write(sb.mock_state.join("gate_agent_get"), &child_pane).unwrap();
+
+    let sb_t1 = Arc::clone(&sb);
+    let target_t1 = child_full_name.clone();
+    let steer_handle =
+        thread::spawn(move || sb_t1.run_as("w1:p1", &["steer", &target_t1, "--json", "hi"], None));
+
+    assert!(
+        wait_for_file(
+            &sb.mock_state.join("entered_agent_get"),
+            Duration::from_secs(5)
+        ),
+        "steer must enter adapter.inspect() for absent child"
+    );
+
+    // While Thread 1 is blocked inside `adapter.inspect()`, prove `store()` is NOT held:
+    // independent daemon SQLite queries (`me`, `result <peer_ask>`, `daemon status`) MUST finish
+    // immediately without waiting on `adapter.inspect()`!
+    let t0 = Instant::now();
+    let me_out = sb.run_as("w1:p1", &["me", "--json"], None);
+    assert!(
+        me_out.status.success(),
+        "me must not block while inspect is running: {}",
+        String::from_utf8_lossy(&me_out.stderr)
+    );
+    let res_out = sb.run_as("w1:p1", &["result", &peer_ask_id, "--json"], None);
+    assert!(
+        res_out.status.success(),
+        "result on peer ask must not block while inspect is running: {}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    let status_out = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    assert!(
+        status_out.status.success(),
+        "daemon status must not block while inspect is running: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "SQLite operations were blocked during adapter.inspect(): {:?}",
+        t0.elapsed()
+    );
+
+    // Concurrently commit `reply` directly in SQLite (simulating a reply that already passed
+    // session reconcile and holds child lock while `steer` is inside `adapter.inspect()`), then
+    // remove the child from `agents.json` so `inspect` observes `TargetNotFound`!
+    {
+        let mut store = Store::open(&sb.state_dir, 0).unwrap();
+        let child_inst = store.get_instance(&child_inst_id).unwrap().unwrap();
+        let ask_created_at = store.get_ask_record(&ask1_id).unwrap().unwrap().created_at;
+        let commit = store.commit_reply(&patmat_store::CommitReplyParams {
+            operation_id: "op_99999999999999999999999999999901",
+            ask_id: &ask1_id,
+            canonical_args: b"concurrent-reply",
+            caller_inst: &child_inst,
+            caller_by_address: &format!("{child_full_name}@{child_pane}"),
+            explicit_target: None,
+            live_roster: &[],
+            kind: patmat_core::evidence::ReplyKind::Answer,
+            body: "final answer before exit",
+            now_ms: ask_created_at + 10,
+        });
+        assert!(commit.is_ok(), "concurrent commit_reply failed: {commit:?}");
+    }
+    {
+        let p = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        doc["result"]["agents"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|a| a["pane_id"].as_str() != Some(child_pane.as_str()));
+        fs::write(&p, doc.to_string()).unwrap();
+    }
+
+    // Release `adapter.inspect()` gate and join Thread 1.
+    fs::write(sb.mock_state.join("release_agent_get"), "1").unwrap();
+    let steer_out = steer_handle.join().unwrap();
+    assert_eq!(steer_out.status.code(), Some(6));
+    assert_eq!(parse_json(&steer_out)["error"]["code"], "target_gone");
+
+    // Verify SINGLE legal terminal outcome (`answered` preserved, NEVER overwritten with `exited`),
+    // while child instance ended & reservation released!
+    {
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let mt = store.get_managed_turn_by_ask_id(&ask1_id).unwrap().unwrap();
+        assert_eq!(mt.state, ManagedTurnState::Closed);
+        assert_eq!(
+            mt.terminal_outcome,
+            Some(ManagedTurnOutcome::Answered),
+            "absent-check archive MUST NOT overwrite committed `answered` outcome"
+        );
+        let ask = store.get_ask_record(&ask1_id).unwrap().unwrap();
+        assert_eq!(
+            ask.reply.as_ref().map(|r| r.body.as_str()),
+            Some("final answer before exit")
+        );
+        assert!(
+            store
+                .get_instance(&child_inst_id)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        assert!(
+            store
+                .get_spawn_reservation(&res1_id)
+                .unwrap()
+                .unwrap()
+                .record
+                .released_at
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn x4_steer_zero_persistence_of_unredacted_host_error_canary_and_wait60_hint() {
+    let herdr_canary = "STEER_HOST_CANARY_HERDR_9911_SECRET";
+    let hc_canary = "STEER_HOST_CANARY_HC_8822_SECRET";
+
+    // Part A: Herdr steer error paths with canary in structured error message & raw stderr.
+    {
+        let sb = SteerStopSandbox::new();
+        fs::write(sb.mock_state.join("prompt_marks_working"), "1").unwrap();
+        fs::write(sb.mock_state.join("prompt_error_canary"), herdr_canary).unwrap();
+
+        let sp = sb.run_as(
+            "w1:p1",
+            &[
+                "spawn", "claude", "--name", "x4herdr", "--prompt", "init", "--json",
+            ],
+            None,
+        );
+        assert_eq!(sp.status.code(), Some(0));
+
+        // 1. `steer_unsupported` -> SteerStatus::Unsupported
+        fs::write(sb.mock_state.join("prompt_unsupported"), "1").unwrap();
+        let r1 = sb.run_as("w1:p1", &["steer", "x4herdr", "--json", "note 1"], None);
+        assert_eq!(r1.status.code(), Some(12));
+        let j1 = parse_json(&r1);
+        assert_eq!(j1["data"]["steer_status"], "unsupported");
+        assert!(!j1.to_string().contains(herdr_canary));
+        fs::remove_file(sb.mock_state.join("prompt_unsupported")).unwrap();
+
+        // 2. `agent_blocked` -> Err(Blocked) persisted via finish_steer_op_err
+        fs::write(sb.mock_state.join("prompt_blocked"), "1").unwrap();
+        let r2 = sb.run_as("w1:p1", &["steer", "x4herdr", "--json", "note 2"], None);
+        assert_eq!(r2.status.code(), Some(6));
+        let j2 = parse_json(&r2);
+        assert_eq!(j2["error"]["code"], "blocked");
+        assert!(!j2.to_string().contains(herdr_canary));
+        fs::remove_file(sb.mock_state.join("prompt_blocked")).unwrap();
+
+        // 3. `agent_prompt_stalled` -> SteerStatus::Unknown (also checks STD-2 `--wait 60` hint!)
+        fs::write(sb.mock_state.join("prompt_stalled"), "1").unwrap();
+        let r3 = sb.run_as("w1:p1", &["steer", "x4herdr", "--json", "note 3"], None);
+        assert_eq!(r3.status.code(), Some(7));
+        let j3 = parse_json(&r3);
+        assert_eq!(j3["data"]["steer_status"], "unknown");
+        assert!(!j3.to_string().contains(herdr_canary));
+        assert!(
+            j3["error"]["next_step"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--wait 60"),
+            "STD-2: expected `--wait 60` in steer unknown next_step: {j3}"
+        );
+        fs::remove_file(sb.mock_state.join("prompt_stalled")).unwrap();
+
+        // 4. Raw non-JSON stderr with canary -> SteerStatus::Unknown
+        fs::write(sb.mock_state.join("prompt_raw_stderr"), "1").unwrap();
+        let r4 = sb.run_as("w1:p1", &["steer", "x4herdr", "--json", "note 4"], None);
+        assert_eq!(r4.status.code(), Some(7));
+        assert!(!parse_json(&r4).to_string().contains(herdr_canary));
+        fs::remove_file(sb.mock_state.join("prompt_raw_stderr")).unwrap();
+
+        sb.stop_daemon();
+        assert_canary_absent_in_dir(&sb.state_dir, herdr_canary);
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT state, outcome_json FROM operations WHERE method = 'steer'")
+            .unwrap();
+        let outcomes: Vec<(String, String)> = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .filter_map(|(st, o)| o.map(|s| (st, s)))
+            .collect();
+        assert!(outcomes.len() >= 4, "expected persisted steer outcomes");
+        for (op_state, outcome) in &outcomes {
+            assert!(
+                !outcome.contains(herdr_canary),
+                "canary leaked into operations.outcome_json: {outcome}"
+            );
+            if op_state == "failed" {
+                let err: patmat_core::error::PatmatError = serde_json::from_str(outcome)
+                    .expect("persisted failed steer error must deserialize for replay");
+                assert!(!err.message.contains(herdr_canary));
+            } else {
+                let res: patmat_proto::SteerResult = serde_json::from_str(outcome)
+                    .expect("persisted steer result must deserialize for replay");
+                assert!(!res.message.contains(herdr_canary));
+            }
+        }
+    }
+
+    // Part B: Herdr app (`hc`) steer error paths with canary in structured error message & raw stderr.
+    {
+        let sb = SteerStopSandbox::new();
+        sb.install_mock_hc();
+        fs::write(sb.mock_state.join("hc_send_canary"), hc_canary).unwrap();
+
+        let sp = sb.run_hc_as(
+            "t1",
+            &[
+                "spawn", "claude", "--name", "x4hc", "--prompt", "init hc", "--json",
+            ],
+            None,
+        );
+        assert_eq!(sp.status.code(), Some(0));
+
+        // 1. `unsupported` with canary
+        fs::write(sb.mock_state.join("hc_send_unsupported"), "1").unwrap();
+        let h1 = sb.run_hc_as("t1", &["steer", "x4hc", "--json", "hc 1"], None);
+        assert_eq!(h1.status.code(), Some(12));
+        let hj1 = parse_json(&h1);
+        assert_eq!(hj1["data"]["steer_status"], "unsupported");
+        assert!(!hj1.to_string().contains(hc_canary));
+        fs::remove_file(sb.mock_state.join("hc_send_unsupported")).unwrap();
+
+        // 2. `blocked` with canary
+        fs::write(sb.mock_state.join("hc_send_blocked"), "1").unwrap();
+        let h2 = sb.run_hc_as("t1", &["steer", "x4hc", "--json", "hc 2"], None);
+        assert_eq!(h2.status.code(), Some(6));
+        let hj2 = parse_json(&h2);
+        assert_eq!(hj2["error"]["code"], "blocked");
+        assert!(!hj2.to_string().contains(hc_canary));
+        fs::remove_file(sb.mock_state.join("hc_send_blocked")).unwrap();
+
+        // 3. Generic host error with canary
+        fs::write(sb.mock_state.join("hc_send_generic_err"), "1").unwrap();
+        let h3 = sb.run_hc_as("t1", &["steer", "x4hc", "--json", "hc 3"], None);
+        assert!(!h3.status.success());
+        assert!(!parse_json(&h3).to_string().contains(hc_canary));
+        fs::remove_file(sb.mock_state.join("hc_send_generic_err")).unwrap();
+
+        // 4. Non-JSON raw stderr with canary
+        fs::write(sb.mock_state.join("hc_send_raw_stderr"), "1").unwrap();
+        let h4 = sb.run_hc_as("t1", &["steer", "x4hc", "--json", "hc 4"], None);
+        assert_eq!(h4.status.code(), Some(7));
+        let hj4 = parse_json(&h4);
+        assert_eq!(hj4["data"]["steer_status"], "unknown");
+        assert!(!hj4.to_string().contains(hc_canary));
+        assert!(
+            hj4["error"]["next_step"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--wait 60"),
+            "STD-2: expected `--wait 60` in hc steer unknown next_step: {hj4}"
+        );
+        fs::remove_file(sb.mock_state.join("hc_send_raw_stderr")).unwrap();
+
+        sb.stop_daemon();
+        assert_canary_absent_in_dir(&sb.state_dir, hc_canary);
+        let store = Store::open_readonly(&sb.state_dir).unwrap();
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT outcome_json FROM operations WHERE method = 'steer'")
+            .unwrap();
+        let outcomes: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+            .filter_map(|r| r.ok().flatten())
+            .collect();
+        assert!(outcomes.len() >= 4, "expected persisted hc steer outcomes");
+        for outcome in &outcomes {
+            assert!(
+                !outcome.contains(hc_canary),
+                "hc canary leaked into operations.outcome_json: {outcome}"
+            );
+        }
+    }
 }

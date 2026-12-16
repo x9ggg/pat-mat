@@ -38,7 +38,7 @@ use crate::install::config::{
 use crate::install::manifest::InstallManifest;
 use crate::install::plan::{
     is_executable_file, read_git_state_readonly, read_version_for_source_path,
-    resolve_git_ref_readonly,
+    resolve_git_ref_readonly, resolve_install_state_dir_from_process,
 };
 use crate::paths::RuntimePaths;
 
@@ -291,12 +291,11 @@ fn check_install_layer(
         }
     }
 
-    let install_state_dir = std::env::var("PATMAT_INSTALL_STATE_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/state/patmat"));
-    let manifest_res = InstallManifest::load_readonly(&install_state_dir);
+    let install_state_dir_res = resolve_install_state_dir_from_process(home);
+    let manifest_res = match &install_state_dir_res {
+        Ok(dir) => InstallManifest::load_readonly(dir),
+        Err(_) => Ok(None),
+    };
     let manifest = manifest_res.as_ref().ok().and_then(|opt| opt.as_ref());
     let expected_shim_canon =
         shim_path.map(|s| fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()));
@@ -730,42 +729,55 @@ fn check_install_layer(
                 .err()
                 .map(|e| e.to_string())
         });
-        let mod_ver = manifest
-            .map(|m| m.patmat_version.clone())
-            .unwrap_or_else(|| VERSION.to_string());
+        let manifest_ver = manifest.map(|m| m.patmat_version.as_str());
+        let matches_manifest_digests = manifest.is_some_and(|m| {
+            ["main.js", "mod.json"].iter().all(|f| {
+                let id = format!("cards_mod:{f}");
+                let rec_sha = m.find_entry(&id).and_then(|e| e.content_sha256.as_deref());
+                let cur_sha = fs::read(mod_dir.join(f)).ok().map(|b| sha256_hex(&b));
+                matches!((rec_sha, cur_sha.as_deref()), (Some(r), Some(c)) if r == c)
+            })
+        });
 
         if main_ok && json_ok {
+            let ver_detail = match manifest_ver {
+                Some(mv) if mv != VERSION => {
+                    format!("content matches checkout v{VERSION}; manifest records v{mv}")
+                }
+                _ => format!("version {VERSION}"),
+            };
             checks.push(
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "cards_mod",
                     CheckStatus::Pass,
                     format!(
-                        "the Herdr app has the cards mod ({} <- {}, version {})",
+                        "the Herdr app has the cards mod ({} <- {}, {ver_detail})",
                         mod_dir.display(),
                         repo_mod_dir.display(),
-                        mod_ver
                     ),
                 )
                 .with_path(mod_dir.to_string_lossy().into_owned())
                 .with_target(repo_mod_dir.to_string_lossy().into_owned())
-                .with_version(mod_ver),
+                .with_version(VERSION),
             );
         } else if let Some(json_err) = mod_json_parse_err {
+            let manifest_note = manifest_ver
+                .map(|mv| format!("; manifest records v{mv}"))
+                .unwrap_or_default();
             checks.push(
                 DoctorCheck::new(
                     DoctorLayer::Install,
                     "cards_mod",
                     CheckStatus::Fail,
                     format!(
-                        "the Herdr app's cards mod is missing or outdated (mod.json invalid JSON: {json_err}; source {}).",
+                        "the Herdr app's cards mod is missing or outdated (mod.json invalid JSON: {json_err}; source {}{manifest_note}).",
                         repo_mod_dir.display()
                     ),
                 )
                 .with_code("cards_mod_degraded")
                 .with_reason("invalid_mod_json")
                 .with_path(mod_dir.to_string_lossy().into_owned())
-                .with_version(mod_ver)
                 .with_next_step("Run patmat install."),
             );
         } else {
@@ -791,24 +803,30 @@ fn check_install_layer(
             } else {
                 "outdated_vs_checkout"
             };
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Install,
-                    "cards_mod",
-                    CheckStatus::Fail,
-                    format!(
-                        "the Herdr app's cards mod is missing or outdated ({}: {} differs from {}).",
-                        reason,
-                        diff_files.join(", "),
-                        repo_mod_dir.display()
-                    ),
-                )
-                .with_code("cards_mod_outdated")
-                .with_reason(reason)
-                .with_path(mod_dir.to_string_lossy().into_owned())
-                .with_version(mod_ver)
-                .with_next_step("Run patmat install."),
-            );
+            let manifest_note = manifest_ver
+                .map(|mv| format!("; manifest records v{mv}"))
+                .unwrap_or_default();
+            let mut chk = DoctorCheck::new(
+                DoctorLayer::Install,
+                "cards_mod",
+                CheckStatus::Fail,
+                format!(
+                    "the Herdr app's cards mod is missing or outdated ({}: {} differs from {}{manifest_note}).",
+                    reason,
+                    diff_files.join(", "),
+                    repo_mod_dir.display()
+                ),
+            )
+            .with_code("cards_mod_outdated")
+            .with_reason(reason)
+            .with_path(mod_dir.to_string_lossy().into_owned())
+            .with_next_step("Run patmat install.");
+            if matches_manifest_digests {
+                if let Some(mv) = manifest_ver {
+                    chk = chk.with_version(mv);
+                }
+            }
+            checks.push(chk);
         }
     }
 
@@ -1510,120 +1528,167 @@ fn check_install_layer(
 
     // Ownership manifest & PATMAT_REF diagnostics (only emitted when manifest exists, is corrupt, or PATMAT_REF is set)
     let env_ref = std::env::var("PATMAT_REF").ok().filter(|s| !s.is_empty());
-    let manifest_path = InstallManifest::manifest_path(&install_state_dir);
-    match &manifest_res {
-        Err(err_msg) => {
-            checks.push(
-                DoctorCheck::new(
-                    DoctorLayer::Install,
-                    "install_manifest",
-                    CheckStatus::Warn,
-                    format!("ownership manifest is invalid: {err_msg}"),
-                )
-                .with_code("manifest_corrupt")
-                .with_reason("invalid_manifest")
-                .with_path(manifest_path.to_string_lossy().into_owned())
-                .with_next_step("Inspect or remove the corrupted install-manifest.json and rerun patmat install."),
-            );
-        }
-        Ok(Some(m)) => {
-            let m_root_canon =
-                fs::canonicalize(&m.repo_root).unwrap_or_else(|_| PathBuf::from(&m.repo_root));
-            let checkout_mismatch = expected_root_canon
-                .as_ref()
-                .is_some_and(|exp| exp != &m_root_canon);
-            let active_ref = env_ref.as_deref().or(m.pinned_ref.as_deref());
-            let ref_mismatch = match (active_ref, repo_root) {
-                (Some(pref), Some(root)) => {
-                    let head = read_git_state_readonly(root).commit;
-                    let resolved = resolve_git_ref_readonly(root, pref);
-                    matches!((head.as_deref(), resolved.as_deref()), (Some(h), Some(r)) if h != r)
-                }
-                _ => false,
-            };
-            if checkout_mismatch {
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Install,
-                        "install_manifest",
-                        CheckStatus::Warn,
-                        format!(
-                            "ownership manifest records checkout {} (v{}), differing from current checkout {}.",
-                            m.repo_root,
-                            m.patmat_version,
-                            repo_root.map(|r| r.display().to_string()).unwrap_or_else(|| "unknown".to_string())
-                        ),
-                    )
-                    .with_code("source_conflict")
-                    .with_reason("manifest_checkout_mismatch")
-                    .with_path(manifest_path.to_string_lossy().into_owned())
-                    .with_target(m.repo_root.clone())
-                    .with_version(m.patmat_version.clone())
-                    .with_next_step("Run patmat install from the intended checkout to realign ownership."),
-                );
-            } else if ref_mismatch {
-                let pref = active_ref.unwrap_or("");
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Install,
-                        "install_manifest",
-                        CheckStatus::Warn,
-                        format!(
-                            "checkout HEAD does not match pinned PATMAT_REF={pref} (manifest v{}, {} tracked entries).",
-                            m.patmat_version,
-                            m.entries.len()
-                        ),
-                    )
-                    .with_code("ref_mismatch")
-                    .with_reason("pinned_ref_drift")
-                    .with_path(manifest_path.to_string_lossy().into_owned())
-                    .with_target(m.repo_root.clone())
-                    .with_version(m.patmat_version.clone())
-                    .with_next_step(format!("Switch checkout to {pref} or unset PATMAT_REF.")),
-                );
-            } else {
-                let ref_note = active_ref.map(|r| format!(", ref={r}")).unwrap_or_default();
-                checks.push(
-                    DoctorCheck::new(
-                        DoctorLayer::Install,
-                        "install_manifest",
-                        CheckStatus::Pass,
-                        format!(
-                            "ownership manifest tracks {} object(s) from {} (v{}{ref_note})",
-                            m.entries.len(),
-                            m.repo_root,
-                            m.patmat_version
-                        ),
-                    )
-                    .with_path(manifest_path.to_string_lossy().into_owned())
-                    .with_target(m.repo_root.clone())
-                    .with_version(m.patmat_version.clone()),
-                );
+    match &install_state_dir_res {
+        Err(err) => {
+            let mut chk = DoctorCheck::new(
+                DoctorLayer::Install,
+                "install_manifest",
+                CheckStatus::Fail,
+                err.message.clone(),
+            )
+            .with_code("invalid_argument")
+            .with_reason("invalid_install_state_dir");
+            if let Some(ref ns) = err.next_step {
+                chk = chk.with_next_step(ns.clone());
             }
+            checks.push(chk);
         }
-        Ok(None) => {
-            if let (Some(pref), Some(root)) = (env_ref.as_deref(), repo_root) {
-                let head = read_git_state_readonly(root).commit;
-                let resolved = resolve_git_ref_readonly(root, pref);
-                if let (Some(h), Some(r)) = (head.as_deref(), resolved.as_deref()) {
-                    if h != r {
+        Ok(install_state_dir) => {
+            let manifest_path = InstallManifest::manifest_path(install_state_dir);
+            match &manifest_res {
+                Err(err_msg) => {
+                    checks.push(
+                        DoctorCheck::new(
+                            DoctorLayer::Install,
+                            "install_manifest",
+                            CheckStatus::Warn,
+                            format!("ownership manifest is invalid: {err_msg}"),
+                        )
+                        .with_code("manifest_corrupt")
+                        .with_reason("invalid_manifest")
+                        .with_path(manifest_path.to_string_lossy().into_owned())
+                        .with_next_step("Inspect or remove the corrupted install-manifest.json and rerun patmat install."),
+                    );
+                }
+                Ok(Some(m)) => {
+                    let m_root_canon = fs::canonicalize(&m.repo_root)
+                        .unwrap_or_else(|_| PathBuf::from(&m.repo_root));
+                    let checkout_mismatch = expected_root_canon
+                        .as_ref()
+                        .is_some_and(|exp| exp != &m_root_canon);
+                    let version_mismatch = m.patmat_version != VERSION;
+                    let active_ref = env_ref.as_deref().or(m.pinned_ref.as_deref());
+                    let ref_mismatch = match (active_ref, repo_root) {
+                        (Some(pref), Some(root)) => {
+                            let head = read_git_state_readonly(root).commit;
+                            let resolved = resolve_git_ref_readonly(root, pref);
+                            matches!((head.as_deref(), resolved.as_deref()), (Some(h), Some(r)) if h != r)
+                        }
+                        _ => false,
+                    };
+                    if checkout_mismatch {
                         checks.push(
                             DoctorCheck::new(
                                 DoctorLayer::Install,
-                                "patmat_ref",
+                                "install_manifest",
                                 CheckStatus::Warn,
                                 format!(
-                                    "PATMAT_REF={pref} resolves to {r}, while checkout HEAD is {h}."
+                                    "ownership manifest records checkout {} (v{}), differing from current checkout {}.",
+                                    m.repo_root,
+                                    m.patmat_version,
+                                    repo_root.map(|r| r.display().to_string()).unwrap_or_else(|| "unknown".to_string())
+                                ),
+                            )
+                            .with_code("source_conflict")
+                            .with_reason("manifest_checkout_mismatch")
+                            .with_path(manifest_path.to_string_lossy().into_owned())
+                            .with_target(m.repo_root.clone())
+                            .with_version(m.patmat_version.clone())
+                            .with_next_step("Run patmat install from the intended checkout to realign ownership."),
+                        );
+                    } else if ref_mismatch {
+                        let pref = active_ref.unwrap_or("");
+                        let ver_note = if version_mismatch {
+                            format!("; running v{VERSION}")
+                        } else {
+                            String::new()
+                        };
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "install_manifest",
+                                CheckStatus::Warn,
+                                format!(
+                                    "checkout HEAD does not match pinned PATMAT_REF={pref} (manifest v{}{ver_note}, {} tracked entries).",
+                                    m.patmat_version,
+                                    m.entries.len()
                                 ),
                             )
                             .with_code("ref_mismatch")
                             .with_reason("pinned_ref_drift")
-                            .with_path(root.to_string_lossy().into_owned())
-                            .with_version(h.to_string())
-                            .with_next_step(format!(
-                                "Check out {pref} or run install.sh with PATMAT_REF={pref}."
-                            )),
+                            .with_path(manifest_path.to_string_lossy().into_owned())
+                            .with_target(m.repo_root.clone())
+                            .with_version(m.patmat_version.clone())
+                            .with_next_step(format!("Switch checkout to {pref} or unset PATMAT_REF.")),
                         );
+                    } else if version_mismatch {
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "install_manifest",
+                                CheckStatus::Warn,
+                                format!(
+                                    "ownership manifest records version v{} for checkout {}, differing from running patmat v{} ({} tracked entries).",
+                                    m.patmat_version,
+                                    m.repo_root,
+                                    VERSION,
+                                    m.entries.len()
+                                ),
+                            )
+                            .with_code("source_conflict")
+                            .with_reason("manifest_version_mismatch")
+                            .with_path(manifest_path.to_string_lossy().into_owned())
+                            .with_target(m.repo_root.clone())
+                            .with_version(m.patmat_version.clone())
+                            .with_next_step(
+                                "Run patmat install to realign installed files and ownership manifest with the current version.",
+                            ),
+                        );
+                    } else {
+                        let ref_note = active_ref.map(|r| format!(", ref={r}")).unwrap_or_default();
+                        checks.push(
+                            DoctorCheck::new(
+                                DoctorLayer::Install,
+                                "install_manifest",
+                                CheckStatus::Pass,
+                                format!(
+                                    "ownership manifest tracks {} object(s) from {} (v{}{ref_note})",
+                                    m.entries.len(),
+                                    m.repo_root,
+                                    m.patmat_version
+                                ),
+                            )
+                            .with_path(manifest_path.to_string_lossy().into_owned())
+                            .with_target(m.repo_root.clone())
+                            .with_version(m.patmat_version.clone()),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    if let (Some(pref), Some(root)) = (env_ref.as_deref(), repo_root) {
+                        let head = read_git_state_readonly(root).commit;
+                        let resolved = resolve_git_ref_readonly(root, pref);
+                        if let (Some(h), Some(r)) = (head.as_deref(), resolved.as_deref()) {
+                            if h != r {
+                                checks.push(
+                                    DoctorCheck::new(
+                                        DoctorLayer::Install,
+                                        "patmat_ref",
+                                        CheckStatus::Warn,
+                                        format!(
+                                            "PATMAT_REF={pref} resolves to {r}, while checkout HEAD is {h}."
+                                        ),
+                                    )
+                                    .with_code("ref_mismatch")
+                                    .with_reason("pinned_ref_drift")
+                                    .with_path(root.to_string_lossy().into_owned())
+                                    .with_version(h.to_string())
+                                    .with_next_step(format!(
+                                        "Check out {pref} or run install.sh with PATMAT_REF={pref}."
+                                    )),
+                                );
+                            }
+                        }
                     }
                 }
             }

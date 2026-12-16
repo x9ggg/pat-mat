@@ -13,6 +13,81 @@ use crate::install::fs_safe::{
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_FILENAME: &str = "install-manifest.json";
 
+/// Explicit ownership classification for an installed artifact against `install-manifest.json`
+/// (SPEC-W1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipEvidence<'a> {
+    /// `install-manifest.json` does not exist (`Ok(None)`). Only artifacts matching a known
+    /// Phase 1 (`938b06b` / `v0.1.0`) standard shape may be migrated or removed.
+    LegacyWithoutManifest,
+    /// `install-manifest.json` exists (or is corrupt), and this artifact is NOT tracked as
+    /// installer-owned for its expected kind and logical path. Always preserve.
+    Untracked,
+    /// `install-manifest.json` explicitly recorded this artifact as pre-existing before
+    /// `patmat install`. Always preserve on uninstall.
+    Preexisting,
+    /// `install-manifest.json` tracks this artifact as `Created` or `Modified` with matching
+    /// kind and logical path. Callers must still verify required digests/targets.
+    Managed(&'a ManifestEntry),
+}
+
+/// Three-state result of loading `install-manifest.json` read-only during planning so a corrupt
+/// manifest can NEVER fall back to [`OwnershipEvidence::LegacyWithoutManifest`].
+#[derive(Clone, Copy, Debug)]
+pub enum LoadedManifest<'a> {
+    Absent,
+    Present(&'a InstallManifest),
+    Corrupt,
+}
+
+impl<'a> LoadedManifest<'a> {
+    pub fn as_manifest(self) -> Option<&'a InstallManifest> {
+        match self {
+            LoadedManifest::Present(m) => Some(m),
+            LoadedManifest::Absent | LoadedManifest::Corrupt => None,
+        }
+    }
+
+    pub fn classify(
+        self,
+        candidate_ids: &[&str],
+        expected_kind: EntryKind,
+        logical_path: &Path,
+    ) -> OwnershipEvidence<'a> {
+        match self {
+            LoadedManifest::Absent => OwnershipEvidence::LegacyWithoutManifest,
+            LoadedManifest::Corrupt => OwnershipEvidence::Untracked,
+            LoadedManifest::Present(m) => {
+                let mut found_preexisting = false;
+                for id in candidate_ids {
+                    let Some(entry) = m.find_entry(id) else {
+                        continue;
+                    };
+                    if entry.kind != expected_kind
+                        || !logical_paths_match(Path::new(&entry.path), logical_path)
+                    {
+                        continue;
+                    }
+                    if entry.ownership == EntryOwnership::Preexisting {
+                        found_preexisting = true;
+                        continue;
+                    }
+                    return OwnershipEvidence::Managed(entry);
+                }
+                if found_preexisting {
+                    OwnershipEvidence::Preexisting
+                } else {
+                    OwnershipEvidence::Untracked
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn logical_paths_match(a: &Path, b: &Path) -> bool {
+    a == b || crate::paths::normalize_tmp_path(a) == crate::paths::normalize_tmp_path(b)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryOwnership {

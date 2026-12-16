@@ -37,14 +37,73 @@ for arg in "$@"; do
   esac
 done
 
+# Statically verify (strictly read-only; NEVER execute an unverified script) that an existing
+# checkout's scripts/patmat explicitly advertises zero-write --dry-run support.
+# Older Phase 1 scripts (e.g. 938b06b) ignore --dry-run and immediately run cargo build & install.
+checkout_supports_zero_write_dry_run() {
+  local script=$1
+  [ -f "$script" ] && [ -r "$script" ] && [ -x "$script" ] \
+    && grep -q '^# patmat-capability: zero-write-dry-run-v1$' "$script" 2>/dev/null
+}
+
 # Zero-write --dry-run path: NEVER clone, fetch, pull, checkout, mkdir, or run cargo build.
 if [ "$dry_run" = "1" ]; then
-  if [ -d "$dir/.git" ] && [ -x "$dir/scripts/patmat" ]; then
-    if [ "$want_json" = "1" ]; then
-      PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run --json
+  if [ -d "$dir/.git" ]; then
+    local_head="unknown"
+    if command -v git >/dev/null 2>&1; then
+      local_head=$(git --no-optional-locks -C "$dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")
     fi
-    local_head=$(git --no-optional-locks -C "$dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")
-    printf 'install.sh --dry-run (zero writes; git fetch/pull/checkout skipped):\n'
+    if checkout_supports_zero_write_dry_run "$dir/scripts/patmat"; then
+      if [ "$want_json" = "1" ]; then
+        PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run --json
+      fi
+      printf 'install.sh --dry-run (zero writes; git fetch/pull/checkout skipped):\n'
+      printf '  PATMAT_HOME : %s (existing git checkout at %s)\n' "$dir" "$local_head"
+      printf '  PATMAT_REPO : %s\n' "$repo"
+      if [ -n "$ref" ]; then
+        printf '  PATMAT_REF  : %s (would fetch tags and detach-checkout %s)\n' "$ref" "$ref"
+      else
+        printf '  PATMAT_REF  : <default branch> (would run git pull --ff-only)\n'
+      fi
+      printf '\n'
+      PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run
+    fi
+
+    # Existing checkout's scripts/patmat is missing or cannot be confirmed zero-write --dry-run
+    # safe: NEVER execute it; emit a strictly zero-write basic preview directly.
+    if [ "$want_json" = "1" ] && command -v jq >/dev/null 2>&1; then
+      jq -cn --arg dir "$dir" --arg repo "$repo" --arg ref "$ref" --arg head "$local_head" \
+        --arg bin_link "$HOME/.local/bin/patmat" \
+        --arg manifest "$HOME/.local/state/patmat/install-manifest.json" \
+        '{
+          ok: true,
+          data: {
+            mode: "install",
+            dry_run: true,
+            preview_level: "basic",
+            repo_root: $dir,
+            repo_url: $repo,
+            git_commit: (if $head == "unknown" then null else $head end),
+            pinned_ref: (if $ref == "" then null else $ref end),
+            items: [
+              {id:"repo:update", kind:"git_update", component:"repository", action:"update", path:$dir, target:$repo, summary:(if $ref != "" then ("would fetch tags and detach-checkout " + $ref + " in " + $dir) else ("would run git pull --ff-only in " + $dir) end)},
+              {id:"binary:patmat-rs", kind:"binary_build", component:"binary", action:"update", path:($dir + "/target/release/patmat-rs"), summary:"would build patmat-rs via cargo build --locked --release"},
+              {id:"bin:patmat", kind:"symlink", component:"path", action:"ensure", path:$bin_link, target:($dir + "/scripts/patmat"), summary:"link patmat shim"},
+              {id:"manifest:install", kind:"manifest", component:"manifest", action:"ensure", path:$manifest, permissions:"0600", summary:"record ownership manifest"}
+            ],
+            incomplete_checks: [
+              {check:"checkout_dry_run_unverified", reason:("existing " + $dir + "/scripts/patmat could not be verified as zero-write --dry-run capable; skipped delegating to it to avoid accidental builds or writes")},
+              {check:"git_update_skipped", reason:("existing checkout at " + $dir + " (HEAD " + $head + "); git fetch/pull/checkout skipped in --dry-run")},
+              {check:"rust_binary_missing", reason:"delegated patmat-rs inspection skipped without verified checkout dry-run support; cargo build skipped in --dry-run"},
+              {check:"strict_config_parse", reason:"strict TOML/JSON/UTF-8 config pre-parsing not completed without delegated patmat-rs"},
+              {check:"live_service_checks", reason:"live herdr and daemon checks skipped in --dry-run"}
+            ]
+          }
+        }'
+      exit 0
+    fi
+
+    printf 'install.sh --dry-run (preview_level=basic, zero writes performed; git fetch/pull/checkout skipped):\n'
     printf '  PATMAT_HOME : %s (existing git checkout at %s)\n' "$dir" "$local_head"
     printf '  PATMAT_REPO : %s\n' "$repo"
     if [ -n "$ref" ]; then
@@ -52,8 +111,21 @@ if [ "$dry_run" = "1" ]; then
     else
       printf '  PATMAT_REF  : <default branch> (would run git pull --ff-only)\n'
     fi
-    printf '\n'
-    PATMAT_REF="$ref" exec "$dir/scripts/patmat" install --dry-run
+    printf '\nPlanned files, links & permissions:\n'
+    if [ -n "$ref" ]; then
+      printf '  update      git_update   %s — git fetch --tags origin && git checkout --detach %s\n' "$dir" "$ref"
+    else
+      printf '  update      git_update   %s — git pull --ff-only\n' "$dir"
+    fi
+    printf '  update      binary_build %s/target/release/patmat-rs — cargo build --locked --release [mode=0755]\n' "$dir"
+    printf '  ensure      symlink      %s -> %s/scripts/patmat\n' "$HOME/.local/bin/patmat" "$dir"
+    printf '  ensure      manifest     %s [mode=0600]\n' "$HOME/.local/state/patmat/install-manifest.json"
+    printf '\nIncomplete checks (skipped in zero-write basic preview):\n'
+    printf '  - checkout_dry_run_unverified: existing %s/scripts/patmat does not advertise zero-write --dry-run support; skipped delegating to avoid accidental builds or writes\n' "$dir"
+    printf '  - git_update_skipped: git fetch/pull/checkout skipped in --dry-run\n'
+    printf '  - strict_config_parse: strict TOML/JSON/UTF-8 config pre-parsing not completed without delegated patmat-rs\n'
+    printf '  - live_service_checks: live herdr and daemon checks skipped to avoid waking services\n'
+    exit 0
   fi
 
   if [ -e "$dir" ] && [ ! -d "$dir/.git" ]; then

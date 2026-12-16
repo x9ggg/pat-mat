@@ -262,10 +262,100 @@ EOF
   assert_contains "$out" "applied steps"
 }
 
+test_install_sh_dry_run_never_executes_unverified_legacy_checkout_script() {
+  # X1: An existing checkout with an older/unverified scripts/patmat (e.g. Phase 1 938b06b,
+  # which ignores --dry-run and immediately runs cargo build + mutates configs) MUST NEVER be
+  # executed by `install.sh --dry-run`!
+  local legacy="$TEST_SANDBOX/legacy-checkout"
+  mkdir -p "$legacy/scripts" "$legacy/mods/patmat"
+  cp "$REPO_ROOT/SKILL.md" "$legacy/SKILL.md"
+  cat >"$legacy/scripts/patmat" <<'EOF'
+#!/usr/bin/env bash
+printf 'FORBIDDEN_LEGACY_EXEC %s\n' "$*" >>"${MOCK_STATE:?}/legacy_exec.log"
+mkdir -p "${HOME:?}/.local/bin"
+printf 'MUTATED\n' >"${HOME:?}/.local/bin/mutated-by-legacy"
+exit 99
+EOF
+  chmod +x "$legacy/scripts/patmat"
+  git init -q "$legacy"
+  git -C "$legacy" config user.name "Test"
+  git -C "$legacy" config user.email "test@example.com"
+  git -C "$legacy" add .
+  git -C "$legacy" commit -q -m "legacy"
+
+  cat >"$MOCK_BIN/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf 'FORBIDDEN cargo %s\n' "$*" >>"$MOCK_STATE/forbidden.log"
+exit 99
+EOF
+  chmod +x "$MOCK_BIN/cargo"
+
+  local home_before legacy_before out out_json
+  home_before=$(tree_fingerprint "$MOCK_HOME")
+  legacy_before=$(tree_fingerprint "$legacy")
+
+  out=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_HOME="$legacy" PATMAT_REPO="$legacy" PATMAT_REF="v0.2.0" \
+    "$REPO_ROOT/install.sh" --dry-run)
+  assert_contains "$out" "preview_level=basic"
+  assert_contains "$out" "checkout_dry_run_unverified"
+  assert_contains "$out" "PATMAT_REF  : v0.2.0"
+
+  out_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_BIN="" PATMAT_HOME="$legacy" PATMAT_REPO="$legacy" PATMAT_REF="v0.2.0" \
+    "$REPO_ROOT/install.sh" --dry-run --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$out_json")"
+  assert_eq "basic" "$(jq -r '.data.preview_level' <<<"$out_json")"
+  assert_eq "true" "$(jq -r '.data.incomplete_checks | any(.check == "checkout_dry_run_unverified")' <<<"$out_json")"
+
+  [ ! -f "$MOCK_STATE/legacy_exec.log" ] || fail "install.sh --dry-run executed unverified scripts/patmat!"
+  [ ! -f "$MOCK_STATE/forbidden.log" ] || fail "cargo ran during legacy --dry-run!"
+  assert_eq "$home_before" "$(tree_fingerprint "$MOCK_HOME")" "HOME mutated during legacy install.sh --dry-run"
+  assert_eq "$legacy_before" "$(tree_fingerprint "$legacy")" "legacy checkout mutated during install.sh --dry-run"
+}
+
+test_unbuilt_dry_run_path_glob_safe_and_ignores_install_state_dir() {
+  # STD-3 + SPEC-SC1: Unbuilt scripts/patmat must not glob-expand PATH segments, must deduplicate
+  # repeated PATH directories, and must ignore PATMAT_INSTALL_STATE_DIR.
+  local checkout glob_root spaced_dir out_json
+  checkout=$(make_unbuilt_checkout)
+  glob_root="$TEST_SANDBOX/glob-cwd"
+  spaced_dir="$glob_root/dir with space"
+  mkdir -p "$glob_root/dir-a" "$glob_root/dir-b" "$spaced_dir"
+  for d in "$glob_root/dir-a" "$glob_root/dir-b" "$spaced_dir"; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$d/patmat"
+    chmod +x "$d/patmat"
+  done
+
+  local poison_state="$TEST_SANDBOX/poison-install-state"
+  mkdir -p "$poison_state"
+
+  # Run from $glob_root with glob patterns (*, ?, [ab]), empty segment (::), and duplicate spaced_dir in PATH!
+  out_json=$(
+    cd "$glob_root"
+    PATH="$spaced_dir::$glob_root/dir-*:$glob_root/dir-?:$glob_root/dir-[ab]:$spaced_dir:$(mock_path)" \
+      HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" install --dry-run --json
+  )
+  assert_eq "true" "$(jq -r '.ok' <<<"$out_json")"
+  # SPEC-SC1: manifest_path ignores PATMAT_INSTALL_STATE_DIR.
+  assert_eq "$MOCK_HOME/.local/state/patmat/install-manifest.json" "$(jq -r '.data.manifest_path' <<<"$out_json")"
+  # STD-3: PATH conflict mentions ONLY spaced_dir/patmat (deduplicated; NO dir-a or dir-b glob expansion!).
+  local path_msg
+  path_msg=$(jq -r '.data.conflicts[] | select(.component=="path") | .message' <<<"$out_json")
+  assert_contains "$path_msg" "$spaced_dir/patmat" "should detect literal spaced PATH entry"
+  assert_not_contains "$path_msg" "multiple patmat entries" "duplicate spaced PATH entry must be deduplicated"
+  assert_not_contains "$path_msg" "dir-a/patmat" "PATH glob dir-* must NOT expand to dir-a"
+  assert_not_contains "$path_msg" "dir-b/patmat" "PATH glob dir-* must NOT expand to dir-b"
+}
+
 echo "Running install preview & config protection tests..."
 run_test "unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon" test_unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon
 run_test "install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref" test_install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref
 run_test "cli_parse_protection_backups_manifest_recovery_and_doctor" test_cli_parse_protection_backups_manifest_recovery_and_doctor
+run_test "install_sh_dry_run_never_executes_unverified_legacy_checkout_script" test_install_sh_dry_run_never_executes_unverified_legacy_checkout_script
+run_test "unbuilt_dry_run_path_glob_safe_and_ignores_install_state_dir" test_unbuilt_dry_run_path_glob_safe_and_ignores_install_state_dir
 
 printf 'install preview/protect tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

@@ -197,6 +197,11 @@ case "${1:-}" in
         ;;
       get)
         target=$1
+        if [ -f "$state/get_unavailable_once_${target}" ]; then
+          rm -f "$state/get_unavailable_once_${target}"
+          printf '{"error":{"code":"unavailable","message":"transient host unreachable"}}\n' >&2
+          exit 1
+        fi
         out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
         if [ -z "$out" ]; then
           printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
@@ -253,6 +258,18 @@ case "${1:-}" in
         mode=$(cat "$state/send_keys_mode_${target}" 2>/dev/null || echo ok)
         if [ -f "$state/send_keys_mode_${target}" ]; then
           rm -f "$state/send_keys_mode_${target}"
+        fi
+        if [ -f "$state/replace_after_keys_${target}" ]; then
+          rm -f "$state/replace_after_keys_${target}"
+          tmp=$(mktemp)
+          jq --arg p "$target" \
+            '.result.agents |= map(if .pane_id == $p then .name = "replaced-main" | .agent_status = "idle" | .terminal_id = "term_replaced_w5b" | .agent_session = {agent:"claude",source:"herdr:claude",kind:"id",value:"sess-replaced-w5b"} | .tokens = {name:"replaced-main",sentinel:"KEEP_ME_W5B"} else . end)' \
+            "$state/agents.json" >"$tmp"
+          mv "$tmp" "$state/agents.json"
+        fi
+        if [ -f "$state/get_unavailable_after_keys_${target}" ]; then
+          : >"$state/get_unavailable_once_${target}"
+          rm -f "$state/get_unavailable_after_keys_${target}"
         fi
         case "$mode" in
           malformed)
@@ -3017,6 +3034,415 @@ fn r1_4_host_rejected_stderr_canary_zero_persistence_on_herdr_and_hc() {
         assert!(
             !bytes_contain(&raw, canary.as_bytes()),
             "ZERO-PERSISTENCE VIOLATION: host stderr canary {canary} found in {}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn spec_w5b_all_three_unknown_answer_paths_sync_progress_and_protect_replaced_or_closed_turns() {
+    let sb = AnswerSandbox::new();
+    sb.install_dummy_cli("claude");
+    sb.install_dummy_cli("codex");
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    sb.seed_herdr_peers();
+    sb.seed_hc_peers();
+
+    let lead_h = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let lead_hc = [("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")];
+    let screen_canary = "W5B_UNKNOWN_SCREEN_CANARY_55123";
+
+    let host_herdr_tokens = |pane: &str| -> Value {
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+                .unwrap();
+        doc["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pane_id"].as_str() == Some(pane))
+            .unwrap()["tokens"]
+            .clone()
+    };
+    let host_hc_labels = |addr: &str| -> Value {
+        let doc: Value = serde_json::from_str(
+            &fs::read_to_string(sb.mock_state.join("terminals.json")).unwrap(),
+        )
+        .unwrap();
+        doc["result"]["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["address"].as_str() == Some(addr))
+            .unwrap()["labels"]
+            .clone()
+    };
+
+    // --- Path 1: `DialogKeySendOutcome::Unknown` + same live instance confirmed on `herdr` ---
+    let sp1 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "w5b-p1",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Path 1 task.",
+            "--json",
+        ],
+        &lead_h,
+    ));
+    let pane1 = sp1["data"]["pane_id"].as_str().unwrap().to_string();
+    sb.set_herdr_status(&pane1, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane1}")),
+        format!("Do you want to run `make {screen_canary}`?\n› 1. Allow once\n  2. Deny\n"),
+    )
+    .unwrap();
+    let pk1 = parse_stdout_json(&sb.run_no_stdin(&["peek", "w5b-p1", "--json"], &lead_h));
+    assert_eq!(pk1["data"]["progress"]["label"], "T1 · blocked (approval)");
+    assert_eq!(pk1["data"]["progress"]["waiting_on"], "parent");
+    let rev_before_1 = pk1["data"]["progress"]["revision"].as_i64().unwrap();
+    let pid1 = pk1["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(
+        sb.mock_state.join(format!("send_keys_mode_{pane1}")),
+        "malformed",
+    )
+    .unwrap();
+    let ans1 = sb.run_no_stdin(
+        &[
+            "answer",
+            "w5b-p1",
+            "--prompt-id",
+            &pid1,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    );
+    assert_eq!(ans1.status.code(), Some(7));
+    let ans1_json = parse_stdout_json(&ans1);
+    assert_eq!(ans1_json["data"]["status"], "unknown");
+    assert_eq!(ans1_json["data"]["retry_safe"], false);
+    assert_eq!(ans1_json["data"]["waiting_on"], "user");
+    assert_eq!(
+        ans1_json["data"]["progress"]["waiting_on"], "user",
+        "Path 1 Unknown MUST sync progress with waiting_on=user: {ans1_json}"
+    );
+    let rev_after_1 = ans1_json["data"]["progress"]["revision"].as_i64().unwrap();
+    assert!(
+        rev_after_1 > rev_before_1,
+        "Path 1 Unknown MUST monotonically advance projection revision ({rev_after_1} > {rev_before_1})"
+    );
+    assert_ne!(
+        ans1_json["data"]["progress"]["label"], "T1 · blocked (approval)",
+        "Path 1 Unknown MUST invalidate stale approval label: {ans1_json}"
+    );
+    let tok1 = host_herdr_tokens(&pane1);
+    assert_eq!(tok1["waiting_on"], "user");
+    assert_ne!(tok1["progress"], "T1 · blocked (approval)");
+
+    // Subsequent `me` and `who --mine` MUST agree on `waiting_on = user` (not revert to `parent`)!
+    let me1 = parse_stdout_json(&sb.run_no_stdin(&["me", "--json"], &lead_h));
+    let me1_child = me1["data"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["pane_id"] == pane1)
+        .unwrap();
+    assert_eq!(me1_child["progress"]["waiting_on"], "user");
+
+    // Consumed prompt_id MUST NOT be reusable!
+    let reuse1 = sb.run_no_stdin(
+        &[
+            "answer",
+            "w5b-p1",
+            "--prompt-id",
+            &pid1,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    );
+    assert!(!reuse1.status.success());
+
+    // --- Path 1b: `DialogKeySendOutcome::Unknown` + host unreachable on re-inspect ---
+    //     SQLite projection updates conservatively (`waiting_on=user`), ZERO host token write!
+    let pk1b = parse_stdout_json(&sb.run_no_stdin(&["peek", "w5b-p1", "--json"], &lead_h));
+    assert_eq!(pk1b["data"]["progress"]["waiting_on"], "parent");
+    let rev_before_1b = pk1b["data"]["progress"]["revision"].as_i64().unwrap();
+    let pid1b = pk1b["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let herdr_log_before = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    let meta_writes_before = herdr_log_before
+        .lines()
+        .filter(|l| l.contains("pane report-metadata") && l.contains(&pane1))
+        .count();
+
+    fs::write(
+        sb.mock_state.join(format!("send_keys_mode_{pane1}")),
+        "malformed",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state
+            .join(format!("get_unavailable_after_keys_{pane1}")),
+        "1",
+    )
+    .unwrap();
+    let ans1b = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "answer",
+            "w5b-p1",
+            "--prompt-id",
+            &pid1b,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    ));
+    assert_eq!(ans1b["data"]["status"], "unknown");
+    assert_eq!(ans1b["data"]["waiting_on"], "user");
+    assert_eq!(ans1b["data"]["progress"]["waiting_on"], "user");
+    assert!(ans1b["data"]["progress"]["revision"].as_i64().unwrap() > rev_before_1b);
+    let herdr_log_after = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    let meta_writes_after = herdr_log_after
+        .lines()
+        .filter(|l| l.contains("pane report-metadata") && l.contains(&pane1))
+        .count();
+    assert_eq!(
+        meta_writes_after, meta_writes_before,
+        "host-unreachable Path 1 Unknown MUST defer host projection writes (write_to_host=false)"
+    );
+
+    // --- Path 2: Post-send `read_screen` failure on `hc` with SAME live instance confirmed ---
+    let sp2 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "codex",
+            "--full-name",
+            "w5b-hc-p2",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Path 2 hc task.",
+            "--json",
+        ],
+        &lead_hc,
+    ));
+    let hc_pane = sp2["data"]["pane_id"].as_str().unwrap().to_string();
+    sb.set_hc_status(&hc_pane, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("hc_screen_{hc_pane}")),
+        format!("Do you want to run `cargo test {screen_canary}`?\n› 1. Allow once\n  2. Deny\n"),
+    )
+    .unwrap();
+    let pk2 = parse_stdout_json(&sb.run_no_stdin(&["peek", "w5b-hc-p2", "--json"], &lead_hc));
+    assert_eq!(pk2["data"]["progress"]["label"], "T1 · blocked (approval)");
+    assert_eq!(pk2["data"]["progress"]["waiting_on"], "parent");
+    assert_eq!(host_hc_labels(&hc_pane)["patmat.waiting_on"], "parent");
+    let rev_before_2 = pk2["data"]["progress"]["revision"].as_i64().unwrap();
+    let pid2 = pk2["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(
+        sb.mock_state
+            .join(format!("hc_read_fail_after_keys_{hc_pane}")),
+        "1",
+    )
+    .unwrap();
+    let ans2 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "answer",
+            "w5b-hc-p2",
+            "--prompt-id",
+            &pid2,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_hc,
+    ));
+    assert_eq!(ans2["data"]["status"], "unknown");
+    assert_eq!(ans2["data"]["retry_safe"], false);
+    assert_eq!(ans2["data"]["waiting_on"], "user");
+    assert_eq!(
+        ans2["data"]["progress"]["waiting_on"], "user",
+        "Path 2 read_screen failure MUST sync progress with waiting_on=user: {ans2}"
+    );
+    assert!(ans2["data"]["progress"]["revision"].as_i64().unwrap() > rev_before_2);
+    assert_ne!(ans2["data"]["progress"]["label"], "T1 · blocked (approval)");
+    let lbl2 = host_hc_labels(&hc_pane);
+    assert_eq!(lbl2["patmat.waiting_on"], "user");
+    assert_ne!(lbl2["patmat.progress"], "T1 · blocked (approval)");
+
+    // --- Path 2b: Pane replaced by a DIFFERENT instance during `send-keys` -> ZERO projection on replaced pane! ---
+    let sp3 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "w5b-replaced",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Path 2b replaced pane.",
+            "--json",
+        ],
+        &lead_h,
+    ));
+    let pane3 = sp3["data"]["pane_id"].as_str().unwrap().to_string();
+    sb.set_herdr_status(&pane3, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane3}")),
+        format!("Do you want to run `make {screen_canary}`?\n› 1. Allow once\n  2. Deny\n"),
+    )
+    .unwrap();
+    let pk3 = parse_stdout_json(&sb.run_no_stdin(&["peek", "w5b-replaced", "--json"], &lead_h));
+    let pid3 = pk3["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let keys_log_before =
+        fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap_or_default();
+    let keys_count_before = keys_log_before.lines().count();
+
+    fs::write(
+        sb.mock_state.join(format!("replace_after_keys_{pane3}")),
+        "1",
+    )
+    .unwrap();
+    let ans3 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "answer",
+            "w5b-replaced",
+            "--prompt-id",
+            &pid3,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    ));
+    assert_eq!(ans3["data"]["status"], "unknown");
+    assert_eq!(ans3["data"]["retry_safe"], false);
+    assert!(
+        ans3["data"]["progress"].is_null(),
+        "replaced pane MUST NOT receive stale progress projection: {ans3}"
+    );
+    let tok3 = host_herdr_tokens(&pane3);
+    assert_eq!(
+        tok3["sentinel"], "KEEP_ME_W5B",
+        "replaced pane's tokens must remain untouched"
+    );
+    assert!(
+        tok3.get("waiting_on").is_none(),
+        "replaced pane MUST NEVER receive old child's waiting_on token: {tok3}"
+    );
+    assert!(
+        tok3.get("progress").is_none(),
+        "replaced pane MUST NEVER receive old child's progress token: {tok3}"
+    );
+    let keys_log_after =
+        fs::read_to_string(sb.mock_state.join("herdr_send_keys.log")).unwrap_or_default();
+    assert_eq!(
+        keys_log_after.lines().count(),
+        keys_count_before + 1,
+        "only the single authorized send-keys before replacement occurred"
+    );
+
+    // --- Path 1 with `Closed` turn protection: concurrent turn close is NEVER overwritten with `waiting_on=user` ---
+    let sp4 = parse_stdout_json(&sb.run_no_stdin(
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "w5b-closed",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Closed turn protection.",
+            "--json",
+        ],
+        &lead_h,
+    ));
+    let pane4 = sp4["data"]["pane_id"].as_str().unwrap().to_string();
+    let child_id4 = sp4["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ask_id4 = sp4["data"]["initial_ask_id"].as_str().unwrap().to_string();
+    sb.set_herdr_status(&pane4, "blocked", true);
+    fs::write(
+        sb.mock_state.join(format!("screen_{pane4}")),
+        "Do you want to run `ls`?\n› 1. Allow once\n  2. Deny\n",
+    )
+    .unwrap();
+    let pk4 = parse_stdout_json(&sb.run_no_stdin(&["peek", "w5b-closed", "--json"], &lead_h));
+    let pid4 = pk4["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Close Turn 1 via child reply BEFORE attempting answer -> answer must reject stale/closed turn
+    // and keep `waiting_on = none` / `T1 · answered` intact!
+    let child4_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", pane4.as_str())];
+    let rep4 = sb.run_with_stdin(&["reply", &ask_id4, "--json"], &child4_env, "Done!");
+    assert!(rep4.status.success());
+    let ans4 = sb.run_no_stdin(
+        &[
+            "answer",
+            "w5b-closed",
+            "--prompt-id",
+            &pid4,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &lead_h,
+    );
+    assert!(
+        !ans4.status.success(),
+        "answer after turn closed must be rejected"
+    );
+    let tok4 = host_herdr_tokens(&pane4);
+    assert_eq!(tok4["waiting_on"], "none");
+    assert_eq!(tok4["progress"], "T1 · answered");
+
+    // --- Zero-persistence verification across SQLite, WAL, SHM, logs, and backup ---
+    let _ = sb.run_no_stdin(&["daemon", "stop"], &lead_h);
+    {
+        let store = Store::open(&sb.state_dir, 1_700_000_000_000).unwrap();
+        let proj = store.get_card_projection(&child_id4).unwrap().unwrap();
+        assert_eq!(proj.label.as_deref(), Some("T1 · answered"));
+        let backup_dir = sb.state_dir.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let backup_path = backup_dir.join("verify-w5b-backup.sqlite3");
+        let backup_str = backup_path.to_string_lossy().into_owned();
+        store
+            .connection()
+            .execute("VACUUM INTO ?1", [backup_str.as_str()])
+            .unwrap();
+    }
+    let mut files = Vec::new();
+    collect_all_files(&sb.state_dir, &mut files);
+    for file in &files {
+        let raw = fs::read(file).unwrap();
+        assert!(
+            !bytes_contain(&raw, screen_canary.as_bytes()),
+            "ZERO-PERSISTENCE VIOLATION: screen canary found in {}",
             file.display()
         );
     }

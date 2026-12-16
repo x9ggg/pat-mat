@@ -223,6 +223,28 @@
       "multiline_draft": false,
       "recognizable": true,
       "safe_to_submit": false
+    },
+    {
+      "name": "hc_codex_ask_prefix_user_draft",
+      "file": "hc_codex_ask_prefix_user_draft.ansi",
+      "supports_screen_ansi": false,
+      "input_state": "nonempty",
+      "prompt_kind": "none",
+      "has_placeholder": false,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": false
+    },
+    {
+      "name": "chat_folder_access_prose_empty",
+      "file": "chat_folder_access_prose_empty.ansi",
+      "supports_screen_ansi": true,
+      "input_state": "empty",
+      "prompt_kind": "none",
+      "has_placeholder": true,
+      "multiline_draft": false,
+      "recognizable": true,
+      "safe_to_submit": true
     }
   ]
 }

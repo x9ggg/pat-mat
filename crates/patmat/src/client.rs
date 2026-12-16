@@ -99,9 +99,12 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    /// Connect to an already-running daemon without starting one (`status`, `stop`, `doctor --no-start`).
+    /// Connect to an already-running daemon without starting one or creating any runtime
+    /// directories or lock files (`status`, `stop`, `doctor --no-start`).
     pub fn connect_existing(paths: &RuntimePaths, kind: ClientKind) -> Result<Self, PatmatError> {
-        paths.verify_socket_path_safe()?;
+        if !paths.verify_existing_socket_path_safe()? {
+            return Err(daemon_unavailable(paths));
+        }
         let stream =
             UnixStream::connect(&paths.socket_path).map_err(|_| daemon_unavailable(paths))?;
         Self::handshake(stream, paths.uid, kind)

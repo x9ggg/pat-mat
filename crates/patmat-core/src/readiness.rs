@@ -665,16 +665,14 @@ pub struct StartupObservation {
     /// In-memory zero-text screen assessment (computed with `assess_screen_for_host`), if screen was read.
     pub screen: Option<ScreenAssessment>,
     /// Whether two consecutive observations separated by the brief idle window agreed that the
-    /// agent is stably idle with an empty input box (or freshly spawned `hc` turn-0 clean plain
-    /// placeholder) and unchanged state_change_seq/turn.
+    /// agent is stably idle with an empty input box (`InputState::Empty`) and unchanged
+    /// state_change_seq/turn.
     pub brief_idle_confirmed: bool,
     /// Whether a verified Codex update dialog was safely skipped during startup.
     pub update_dialog_skipped: bool,
-    /// True ONLY for a freshly spawned isolated `hc` terminal (`reported == true`, `idle`/`done`,
-    /// `turn == Some(0)`) where `hc read` strips ANSI SGR (`supports_screen_ansi = false`), so a
-    /// clean single-line known placeholder (`is_clean_plain_placeholder()`) verified across
-    /// brief-idle may enter `Ready` without weakening `peek`, `turn > 0`, `NonEmpty`, dialog, or
-    /// unrecognized-screen fail-closed checks.
+    /// Reserved legacy flag (disabled under frozen SPEC:76). Automatic submission strictly
+    /// requires `InputState::Empty`; `InputState::Unknown` (including plain-text `hc` placeholders
+    /// without ANSI dim proof) ALWAYS fails closed even if this flag is set to `true`.
     pub fresh_hc_placeholder_allowed: bool,
 }
 
@@ -813,15 +811,11 @@ pub fn evaluate_startup_readiness(obs: &StartupObservation) -> StartupReadinessD
         };
     }
 
-    // 7. Identity verified + host idle/done + input box verified Empty (or freshly spawned
-    //    isolated `hc` turn-0 clean plain-text placeholder) + brief idle confirmed -> Ready!
+    // 7. Identity verified + host idle/done + input box STRICTLY verified Empty + brief idle
+    //    confirmed -> Ready! Frozen SPEC:76 forbids automatic submission on `InputState::Unknown`
+    //    (including plain-text `hc` placeholders without ANSI dim proof).
     let host_idle = obs.host_status == "idle" || obs.host_status == "done";
-    let fresh_placeholder_safe =
-        obs.fresh_hc_placeholder_allowed && screen.is_some_and(|s| s.is_clean_plain_placeholder());
-    if host_idle
-        && (input_state == InputState::Empty || fresh_placeholder_safe)
-        && obs.brief_idle_confirmed
-    {
+    if host_idle && input_state == InputState::Empty && obs.brief_idle_confirmed {
         return StartupReadinessDecision {
             identity_stage: StartupIdentityStage::IdentityVerifiedInputSafe,
             readiness: StartupReadinessKind::Ready,
@@ -1530,48 +1524,76 @@ mod tests {
         );
         assert!(!unv.safe_for_post_start_once);
 
-        // 5. Fresh isolated `hc` turn-0 plain placeholder + brief idle -> Ready (honest `input_state = Unknown`),
-        //    while non-fresh (`fresh_hc_placeholder_allowed = false`), unconfirmed brief-idle,
-        //    NonEmpty draft, blocking dialog, active work, or unrecognized screen stay fail-closed!
+        // 5. Frozen SPEC:76 strict `Empty`-only policy: plain-text `hc` placeholder is recognized
+        //    observationally (`is_clean_plain_placeholder() == true`, `input_state == Unknown`),
+        //    AND strictly refused for automatic submission (`readiness == Unknown`,
+        //    `safe_for_post_start_once == false`) regardless of `fresh_hc_placeholder_allowed`!
         let hc_plain_screen = assess_screen_for_host(
             "›⠁Ask Codex to do anything   ⠈     ⠈    ⠁\n\n  GPT-6.3-Astra · Context 0% used\n[hc] incomplete: older output may be missing\n",
             false,
         );
         assert!(hc_plain_screen.is_clean_plain_placeholder());
+        assert_eq!(hc_plain_screen.input_state, InputState::Unknown);
+        assert!(!hc_plain_screen.safe_to_submit());
 
-        let hc_fresh_ready = evaluate_startup_readiness(&StartupObservation {
-            identity_verified: true,
-            clean_pre_turn1_pending: false,
-            host_reported: true,
-            host_status: "idle".into(),
-            host_launch_blocked: false,
-            screen: Some(hc_plain_screen),
-            brief_idle_confirmed: true,
-            update_dialog_skipped: false,
-            fresh_hc_placeholder_allowed: true,
-        });
-        assert_eq!(
-            hc_fresh_ready.identity_stage,
-            StartupIdentityStage::IdentityVerifiedInputSafe
+        for fresh_flag in [true, false] {
+            let hc_refused = evaluate_startup_readiness(&StartupObservation {
+                identity_verified: true,
+                clean_pre_turn1_pending: false,
+                host_reported: true,
+                host_status: "idle".into(),
+                host_launch_blocked: false,
+                screen: Some(hc_plain_screen),
+                brief_idle_confirmed: true,
+                update_dialog_skipped: false,
+                fresh_hc_placeholder_allowed: fresh_flag,
+            });
+            assert_eq!(
+                hc_refused.identity_stage,
+                StartupIdentityStage::IdentityVerifiedNotReady,
+                "fresh_flag={fresh_flag}"
+            );
+            assert_eq!(
+                hc_refused.readiness,
+                StartupReadinessKind::Unknown,
+                "fresh_flag={fresh_flag}"
+            );
+            assert_eq!(
+                hc_refused.input_state,
+                InputState::Unknown,
+                "fresh_flag={fresh_flag}"
+            );
+            assert!(
+                !hc_refused.safe_for_post_start_once,
+                "Unknown input MUST NEVER permit automatic submission (fresh_flag={fresh_flag})"
+            );
+        }
+
+        // Truly blank prompt on `hc` (`supports_screen_ansi = false`) IS verified `Empty` and Ready!
+        let hc_blank_screen = assess_screen_for_host(
+            "────────────────────────────────────────\n› \n────────────────────────────────────────\n  GPT-6.3-Astra · Context 0% used\n",
+            false,
         );
-        assert_eq!(hc_fresh_ready.readiness, StartupReadinessKind::Ready);
-        assert_eq!(hc_fresh_ready.input_state, InputState::Unknown);
-        assert!(hc_fresh_ready.safe_for_post_start_once);
-
-        // Non-fresh (`turn > 0` or `herdr`) MUST stay fail-closed!
-        let hc_nonfresh = evaluate_startup_readiness(&StartupObservation {
+        assert_eq!(hc_blank_screen.input_state, InputState::Empty);
+        assert!(hc_blank_screen.safe_to_submit());
+        let hc_blank_ready = evaluate_startup_readiness(&StartupObservation {
             identity_verified: true,
             clean_pre_turn1_pending: false,
             host_reported: true,
             host_status: "idle".into(),
             host_launch_blocked: false,
-            screen: Some(hc_plain_screen),
+            screen: Some(hc_blank_screen),
             brief_idle_confirmed: true,
             update_dialog_skipped: false,
             fresh_hc_placeholder_allowed: false,
         });
-        assert_eq!(hc_nonfresh.readiness, StartupReadinessKind::Unknown);
-        assert!(!hc_nonfresh.safe_for_post_start_once);
+        assert_eq!(
+            hc_blank_ready.identity_stage,
+            StartupIdentityStage::IdentityVerifiedInputSafe
+        );
+        assert_eq!(hc_blank_ready.readiness, StartupReadinessKind::Ready);
+        assert_eq!(hc_blank_ready.input_state, InputState::Empty);
+        assert!(hc_blank_ready.safe_for_post_start_once);
 
         // Brief idle NOT confirmed MUST stay fail-closed!
         let hc_fresh_unconfirmed = evaluate_startup_readiness(&StartupObservation {
@@ -1591,8 +1613,7 @@ mod tests {
         );
         assert!(!hc_fresh_unconfirmed.safe_for_post_start_once);
 
-        // Even with `fresh_hc_placeholder_allowed = true`, NonEmpty / Trust / active_work /
-        // unrecognized screens / unreported MUST strictly fail closed!
+        // NonEmpty / Trust / active_work / unrecognized screens / unreported MUST strictly fail closed!
         let hc_draft = assess_screen_for_host("›⠁请检查超时问题  ⠈\n  ? for shortcuts\n", false);
         let d_draft = evaluate_startup_readiness(&StartupObservation {
             identity_verified: true,

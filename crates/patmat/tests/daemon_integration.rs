@@ -542,3 +542,190 @@ fn detached_daemon_closes_inherited_pipe_fds_so_caller_reaches_eof() {
         "daemon should remain alive after client EOF"
     );
 }
+
+#[test]
+fn passive_daemon_status_and_stop_create_zero_dirs_and_reject_unsafe_runtime_paths() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::Builder::new()
+        .prefix("patmat-t4-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"));
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Neither `absent_state` nor `absent_rt` (nor `absent_rt`'s parent) exists yet.
+    let absent_state = root.path().join("absent-state");
+    let absent_rt_parent = root.path().join("absent-parent");
+    let absent_rt = absent_rt_parent.join("rt");
+    let absent_sock = absent_rt.join("d.sock");
+
+    let run_cmd = |args: &[&str], state: &Path, sock: &Path| {
+        let mut c = Command::new(&bin);
+        c.args(args);
+        c.env_clear();
+        c.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        c.env("HOME", &home);
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", state);
+        c.env("PATMAT_SOCKET", sock);
+        c.output().unwrap()
+    };
+
+    // 1. `daemon status`, `daemon status --json`, `daemon stop`, and `doctor --no-start` must
+    //    create ZERO directories or lock files when runtime_dir and state_dir are absent.
+    let st_plain = run_cmd(&["daemon", "status"], &absent_state, &absent_sock);
+    assert_eq!(st_plain.status.code(), Some(4));
+    assert!(!absent_rt_parent.exists());
+    assert!(!absent_rt.exists());
+    assert!(!absent_state.exists());
+
+    let st_json = run_cmd(&["daemon", "status", "--json"], &absent_state, &absent_sock);
+    assert_eq!(st_json.status.code(), Some(4));
+    let st_doc: Value = serde_json::from_slice(&st_json.stdout).unwrap();
+    assert_eq!(st_doc["ok"], false);
+    assert_eq!(st_doc["error"]["code"], "daemon_unavailable");
+    assert!(!absent_rt_parent.exists());
+    assert!(!absent_rt.exists());
+    assert!(!absent_state.exists());
+
+    let stop_out = run_cmd(&["daemon", "stop"], &absent_state, &absent_sock);
+    assert_eq!(stop_out.status.code(), Some(4));
+    assert!(!absent_rt_parent.exists());
+    assert!(!absent_rt.exists());
+    assert!(!absent_state.exists());
+    assert!(!absent_state.join("daemon.lock").exists());
+    assert!(!absent_state.join("spawn.lock").exists());
+
+    let doc_out = run_cmd(
+        &["doctor", "--no-start", "--json"],
+        &absent_state,
+        &absent_sock,
+    );
+    assert!(
+        !doc_out.stdout.is_empty(),
+        "doctor --no-start --json should emit a JSON report"
+    );
+    assert!(!absent_rt_parent.exists());
+    assert!(!absent_rt.exists());
+    assert!(!absent_state.exists());
+
+    // 2. Bad permissions on existing runtime_dir -> rejected with auth_denied (exit 9), no chmod.
+    let bad_perms_rt = root.path().join("bad-perms-rt");
+    fs::create_dir(&bad_perms_rt).unwrap();
+    fs::set_permissions(&bad_perms_rt, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_perms_sock = bad_perms_rt.join("d.sock");
+
+    let st_bad_perms = run_cmd(
+        &["daemon", "status", "--json"],
+        &absent_state,
+        &bad_perms_sock,
+    );
+    assert_eq!(st_bad_perms.status.code(), Some(9));
+    let bp_doc: Value = serde_json::from_slice(&st_bad_perms.stdout).unwrap();
+    assert_eq!(bp_doc["error"]["code"], "auth_denied");
+    assert_eq!(
+        fs::symlink_metadata(&bad_perms_rt)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "passive daemon status must never chmod runtime_dir"
+    );
+    let stop_bad_perms = run_cmd(&["daemon", "stop"], &absent_state, &bad_perms_sock);
+    assert_eq!(stop_bad_perms.status.code(), Some(9));
+
+    // 3. Symlinked runtime_dir -> rejected with daemon_unavailable (exit 4) mentioning symlink.
+    let real_rt = root.path().join("real-rt");
+    fs::create_dir(&real_rt).unwrap();
+    fs::set_permissions(&real_rt, fs::Permissions::from_mode(0o700)).unwrap();
+    let link_rt = root.path().join("link-rt");
+    symlink(&real_rt, &link_rt).unwrap();
+    let link_rt_sock = link_rt.join("d.sock");
+
+    let st_link = run_cmd(
+        &["daemon", "status", "--json"],
+        &absent_state,
+        &link_rt_sock,
+    );
+    assert_eq!(st_link.status.code(), Some(4));
+    let link_doc: Value = serde_json::from_slice(&st_link.stdout).unwrap();
+    assert_eq!(link_doc["error"]["code"], "daemon_unavailable");
+    assert!(
+        link_doc["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("symlink"),
+        "expected symlink rejection message, got {link_doc}"
+    );
+    let stop_link = run_cmd(&["daemon", "stop"], &absent_state, &link_rt_sock);
+    assert_eq!(stop_link.status.code(), Some(4));
+
+    // 4. Non-directory runtime_dir (regular file) -> rejected with daemon_unavailable (exit 4).
+    let file_rt = root.path().join("file-rt");
+    fs::write(&file_rt, "not-a-dir").unwrap();
+    let file_rt_sock = file_rt.join("d.sock");
+
+    let st_file = run_cmd(
+        &["daemon", "status", "--json"],
+        &absent_state,
+        &file_rt_sock,
+    );
+    assert_eq!(st_file.status.code(), Some(4));
+    let file_doc: Value = serde_json::from_slice(&st_file.stdout).unwrap();
+    assert_eq!(file_doc["error"]["code"], "daemon_unavailable");
+    assert!(
+        file_doc["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not a directory"),
+        "expected non-directory rejection message, got {file_doc}"
+    );
+    let stop_file = run_cmd(&["daemon", "stop"], &absent_state, &file_rt_sock);
+    assert_eq!(stop_file.status.code(), Some(4));
+
+    // 5. Symlinked socket inside valid 0700 runtime_dir -> rejected mentioning symlink.
+    let sym_sock_path = real_rt.join("d.sock");
+    symlink(root.path().join("target.sock"), &sym_sock_path).unwrap();
+    let st_sym_sock = run_cmd(
+        &["daemon", "status", "--json"],
+        &absent_state,
+        &sym_sock_path,
+    );
+    assert_eq!(st_sym_sock.status.code(), Some(4));
+    let sym_doc: Value = serde_json::from_slice(&st_sym_sock.stdout).unwrap();
+    assert_eq!(sym_doc["error"]["code"], "daemon_unavailable");
+    assert!(
+        sym_doc["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("symlink"),
+        "expected symlinked socket rejection message, got {sym_doc}"
+    );
+    let stop_sym_sock = run_cmd(&["daemon", "stop"], &absent_state, &sym_sock_path);
+    assert_eq!(stop_sym_sock.status.code(), Some(4));
+
+    // 6. Active `daemon restart` still creates private 0700 dirs and starts cleanly; then stop.
+    let restart_out = run_cmd(&["daemon", "restart"], &absent_state, &absent_sock);
+    assert!(
+        restart_out.status.success(),
+        "daemon restart should still start from missing dirs: stderr={}",
+        String::from_utf8_lossy(&restart_out.stderr)
+    );
+    assert!(absent_rt.is_dir());
+    assert!(absent_state.is_dir());
+    assert_eq!(
+        fs::symlink_metadata(&absent_rt)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let st_live = run_cmd(&["daemon", "status"], &absent_state, &absent_sock);
+    assert!(st_live.status.success());
+    let stop_live = run_cmd(&["daemon", "stop"], &absent_state, &absent_sock);
+    assert!(stop_live.status.success());
+}

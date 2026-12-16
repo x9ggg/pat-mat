@@ -34,8 +34,9 @@ use crate::process::{
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DialogKeySendOutcome, DismissSpec,
     Envelope, HostAdapter, HostAddress, HostAgent, HostInterruptOutcome, HostResult,
-    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, ScreenSnapshot, SpawnEvidence,
-    SpawnSpec, SteerEvidence, VerifiedInstance, WorkspaceSession,
+    HostSpawnReadiness, InterruptEvidence, ProgressProjectionPatch, ScreenReadCoverage,
+    ScreenSnapshot, SpawnEvidence, SpawnSpec, SteerEvidence, VerifiedInstance, WorkspaceSession,
+    controlled_host_error_summary, sanitize_host_error_code,
 };
 
 pub struct HerdrAdapter {
@@ -641,8 +642,7 @@ impl HostAdapter for HerdrAdapter {
                 return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
             }
             Err(cmd_err) => {
-                let e = cmd_err.err;
-                let obs = if e.message.contains("timed out") {
+                let obs = if cmd_err.is_timeout() {
                     let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
                     HerdrDeliveryObservation::StalledOrTimeout {
                         host_code: "timeout".into(),
@@ -653,7 +653,7 @@ impl HostAdapter for HerdrAdapter {
                     }
                 } else {
                     HerdrDeliveryObservation::TransportLost {
-                        message: e.message.clone(),
+                        message: cmd_err.err.message.clone(),
                     }
                 };
                 return Ok(DeliveryEvidence {
@@ -688,20 +688,24 @@ impl HostAdapter for HerdrAdapter {
         }
 
         let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-            let code = v
+            let raw_code = v
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let msg = v
+            let raw_msg = v
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or(out.stderr.trim())
-                .to_string();
-            match code {
-                "agent_blocked" => HerdrDeliveryObservation::ExplicitBlocked { message: msg },
-                "agent_prompt_stalled" | "timeout" => {
+                .unwrap_or(out.stderr.trim());
+            let safe_code = sanitize_host_error_code(raw_code);
+            let safe_msg =
+                controlled_host_error_summary(HostKind::Herdr, safe_code.as_deref(), raw_msg);
+            match safe_code.as_deref() {
+                Some("agent_blocked") => {
+                    HerdrDeliveryObservation::ExplicitBlocked { message: safe_msg }
+                }
+                Some(code @ ("agent_prompt_stalled" | "timeout")) => {
                     // At most one read-only host inspection; NEVER auto-retry (rulings Q17).
                     let (seq_after, observed_status) = self.inspect_after_inconclusive(target);
                     HerdrDeliveryObservation::StalledOrTimeout {
@@ -712,15 +716,15 @@ impl HostAdapter for HerdrAdapter {
                         marker_on_screen: None,
                     }
                 }
-                "" => HerdrDeliveryObservation::TransportLost { message: msg },
-                other => HerdrDeliveryObservation::ExplicitRejected {
+                None => HerdrDeliveryObservation::TransportLost { message: safe_msg },
+                Some(other) => HerdrDeliveryObservation::ExplicitRejected {
                     host_code: Some(other.to_string()),
-                    message: msg,
+                    message: safe_msg,
                 },
             }
         } else {
             HerdrDeliveryObservation::TransportLost {
-                message: out.stderr.trim().to_string(),
+                message: controlled_host_error_summary(HostKind::Herdr, None, out.stderr.trim()),
             }
         };
 
@@ -1397,6 +1401,9 @@ impl HostAdapter for HerdrAdapter {
             host: HostKind::Herdr,
             pane_id: target.pane_id.clone(),
             raw_ansi: out.stdout,
+            coverage: ScreenReadCoverage::ScrollbackRequested,
+            degradation: None,
+            host_reported_incomplete: false,
         })
     }
 
@@ -1617,7 +1624,7 @@ impl HostAdapter for HerdrAdapter {
                 return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
             }
             Err(cmd_err) => {
-                let code = if cmd_err.err.message.contains("timed out") {
+                let code = if cmd_err.is_timeout() {
                     "timeout"
                 } else {
                     "transport_lost"
@@ -1708,22 +1715,22 @@ impl HostAdapter for HerdrAdapter {
         }
 
         if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-            let code = v
+            let raw_code = v
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let msg = v
+            let raw_msg = v
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or(out.stderr.trim())
-                .to_string();
-            return match code {
-                "agent_blocked" | "blocked" => Err(PatmatError::new(
+                .unwrap_or(out.stderr.trim());
+            let safe_code = sanitize_host_error_code(raw_code);
+            return match safe_code.as_deref() {
+                Some("agent_blocked" | "blocked") => Err(PatmatError::new(
                     ErrorCode::Blocked,
                     format!(
-                        "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered ({msg}).",
+                        "{} is stopped at a confirmation or question prompt (blocked); steer was not delivered.",
                         envelope.target_label
                     ),
                 )
@@ -1732,17 +1739,22 @@ impl HostAdapter for HerdrAdapter {
                 .with_target(&envelope.target_label)
                 .with_delivery(DeliveryCertainty::Failed)
                 .normalized()),
-                "unsupported" | "unimplemented" | "unknown_command" | "steer_unsupported"
-                | "not_supported" => Ok(SteerEvidence {
+                Some(
+                    code @ ("unsupported"
+                    | "unimplemented"
+                    | "unknown_command"
+                    | "steer_unsupported"
+                    | "not_supported"),
+                ) => Ok(SteerEvidence {
                     status: SteerStatus::Unsupported,
                     host_code: Some(code.to_string()),
                     detail: format!(
-                        "herdr does not support steering {} in its current state ({msg}).",
+                        "herdr does not support steering {} in its current state ({code}).",
                         envelope.target_label
                     ),
                     observed_working: live_status == "working",
                 }),
-                "agent_prompt_stalled" | "timeout" => Ok(SteerEvidence {
+                Some(code @ ("agent_prompt_stalled" | "timeout")) => Ok(SteerEvidence {
                     status: SteerStatus::Unknown,
                     host_code: Some(code.to_string()),
                     detail: format!(
@@ -1751,7 +1763,7 @@ impl HostAdapter for HerdrAdapter {
                     ),
                     observed_working: false,
                 }),
-                "" => Ok(SteerEvidence {
+                None => Ok(SteerEvidence {
                     status: SteerStatus::Unknown,
                     host_code: Some("transport_lost".into()),
                     detail: format!(
@@ -1760,11 +1772,15 @@ impl HostAdapter for HerdrAdapter {
                     ),
                     observed_working: false,
                 }),
-                other => Err(classify_host_error(HostKind::Herdr, Some(other), &msg)
-                    .with_stage("steer")
-                    .with_target(&envelope.target_label)
-                    .with_delivery(DeliveryCertainty::Failed)
-                    .normalized()),
+                Some(other) => {
+                    let safe_msg =
+                        controlled_host_error_summary(HostKind::Herdr, Some(other), raw_msg);
+                    Err(classify_host_error(HostKind::Herdr, Some(other), &safe_msg)
+                        .with_stage("steer")
+                        .with_target(&envelope.target_label)
+                        .with_delivery(DeliveryCertainty::Failed)
+                        .normalized())
+                }
             };
         }
 
@@ -1820,8 +1836,7 @@ impl HostAdapter for HerdrAdapter {
                 return Err(cmd_err.err.with_delivery(DeliveryCertainty::Failed));
             }
             Err(cmd_err) => {
-                let e = cmd_err.err;
-                let obs = if e.message.contains("timed out") {
+                let obs = if cmd_err.is_timeout() {
                     let (seq_after, observed_status) = self.inspect_addr_after_inconclusive(target);
                     HerdrDeliveryObservation::StalledOrTimeout {
                         host_code: "timeout".into(),
@@ -1832,7 +1847,7 @@ impl HostAdapter for HerdrAdapter {
                     }
                 } else {
                     HerdrDeliveryObservation::TransportLost {
-                        message: e.message.clone(),
+                        message: cmd_err.err.message.clone(),
                     }
                 };
                 return Ok(DeliveryEvidence {
@@ -1867,20 +1882,24 @@ impl HostAdapter for HerdrAdapter {
         }
 
         let obs = if let Ok(v) = serde_json::from_str::<Value>(out.stderr.trim()) {
-            let code = v
+            let raw_code = v
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let msg = v
+            let raw_msg = v
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or(out.stderr.trim())
-                .to_string();
-            match code {
-                "agent_blocked" => HerdrDeliveryObservation::ExplicitBlocked { message: msg },
-                "agent_prompt_stalled" | "timeout" => {
+                .unwrap_or(out.stderr.trim());
+            let safe_code = sanitize_host_error_code(raw_code);
+            let safe_msg =
+                controlled_host_error_summary(HostKind::Herdr, safe_code.as_deref(), raw_msg);
+            match safe_code.as_deref() {
+                Some("agent_blocked") => {
+                    HerdrDeliveryObservation::ExplicitBlocked { message: safe_msg }
+                }
+                Some(code @ ("agent_prompt_stalled" | "timeout")) => {
                     let (seq_after, observed_status) = self.inspect_addr_after_inconclusive(target);
                     HerdrDeliveryObservation::StalledOrTimeout {
                         host_code: code.to_string(),
@@ -1890,15 +1909,15 @@ impl HostAdapter for HerdrAdapter {
                         marker_on_screen: None,
                     }
                 }
-                "" => HerdrDeliveryObservation::TransportLost { message: msg },
-                other => HerdrDeliveryObservation::ExplicitRejected {
+                None => HerdrDeliveryObservation::TransportLost { message: safe_msg },
+                Some(other) => HerdrDeliveryObservation::ExplicitRejected {
                     host_code: Some(other.to_string()),
-                    message: msg,
+                    message: safe_msg,
                 },
             }
         } else {
             HerdrDeliveryObservation::TransportLost {
-                message: out.stderr.trim().to_string(),
+                message: controlled_host_error_summary(HostKind::Herdr, None, out.stderr.trim()),
             }
         };
 
@@ -2512,28 +2531,24 @@ fn classify_herdr_error(stderr: &str) -> PatmatError {
 
 fn classify_herdr_error_with_code(stderr: &str) -> (Option<String>, PatmatError) {
     if let Ok(v) = serde_json::from_str::<Value>(stderr.trim()) {
-        let code = v
+        let raw_code = v
             .get("error")
             .and_then(|e| e.get("code"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let msg = v
+        let raw_msg = v
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .unwrap_or(stderr.trim());
-        let host_code = if code.is_empty() {
-            None
-        } else {
-            Some(code.to_string())
-        };
-        let err = classify_host_error(HostKind::Herdr, host_code.as_deref(), msg);
+        let host_code = sanitize_host_error_code(raw_code);
+        let safe_msg =
+            controlled_host_error_summary(HostKind::Herdr, host_code.as_deref(), raw_msg);
+        let err = classify_host_error(HostKind::Herdr, host_code.as_deref(), &safe_msg);
         return (host_code, err);
     }
-    (
-        None,
-        classify_host_error(HostKind::Herdr, None, stderr.trim()),
-    )
+    let safe_msg = controlled_host_error_summary(HostKind::Herdr, None, stderr.trim());
+    (None, classify_host_error(HostKind::Herdr, None, &safe_msg))
 }
 
 #[cfg(test)]
@@ -3925,5 +3940,113 @@ esac
         let intr = adapter.interrupt_turn(&target).unwrap();
         assert_eq!(intr.outcome, HostInterruptOutcome::SignalSent);
         assert_eq!(intr.key.as_deref(), Some("ctrl+c"));
+    }
+
+    #[test]
+    fn x4_herdr_error_passthrough_never_leaks_screen_canary_in_steer_deliver_or_classify() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let canary = "HERDR_X4_SCREEN_CANARY_987654";
+        let dir = tempfile::tempdir().unwrap();
+        let mock_herdr = dir.path().join("herdr");
+        let mode_file = dir.path().join("mode");
+        let sock = dir.path().join("herdr.sock");
+        std::fs::write(&sock, b"").unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             mode=$(cat '{}' 2>/dev/null || echo blocked)\n\
+             if [ \"$1\" = \"agent\" ] && [ \"$2\" = \"prompt\" ]; then\n\
+               case \"$mode\" in\n\
+                 blocked) printf '{{\"error\":{{\"code\":\"agent_blocked\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 unsupported) printf '{{\"error\":{{\"code\":\"steer_unsupported\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 other) printf '{{\"error\":{{\"code\":\"pane_closed\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 bad_code) printf '{{\"error\":{{\"code\":\"bad {canary}\",\"message\":\"screen {canary}\"}}}}\\n' >&2; exit 1 ;;\n\
+                 raw_stderr) printf 'raw stderr dump {canary}\\n' >&2; exit 1 ;;\n\
+               esac\n\
+             fi\n\
+             printf '{{\"result\":{{}}}}\\n'\n",
+            mode_file.display(),
+            canary = canary,
+        );
+        std::fs::write(&mock_herdr, script).unwrap();
+        std::fs::set_permissions(&mock_herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HostExecEnv {
+            path: format!("{}:/usr/bin:/bin", dir.path().display()),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            mock_state: None,
+            herdr_bin: Some(mock_herdr),
+            hc_bin: None,
+        };
+        let adapter = HerdrAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), false);
+        let session = WorkspaceSession {
+            host: HostKind::Herdr,
+            endpoint: sock.to_string_lossy().into_owned(),
+            session_name: "default".into(),
+            host_generation: "1:1".into(),
+        };
+        let target = VerifiedInstance {
+            instance_id: "i_1".into(),
+            session,
+            pane_id: "w1:p3".into(),
+            kind: "claude".into(),
+            incarnation: Incarnation {
+                kind: "host_session".into(),
+                value: "s1".into(),
+                source: "herdr:claude".into(),
+            },
+        };
+        let env_msg = Envelope {
+            marker: "[pat&mat steer a1]".into(),
+            text: "check".into(),
+            seq_before: Some(1),
+            target_label: "rev".into(),
+        };
+
+        for mode in ["blocked", "unsupported", "other", "bad_code", "raw_stderr"] {
+            std::fs::write(&mode_file, mode).unwrap();
+            match adapter.steer(&target, &env_msg, "idle") {
+                Ok(ev) => {
+                    assert!(
+                        !ev.detail.contains(canary),
+                        "herdr steer Ok(detail) leaked canary in mode={mode}: {}",
+                        ev.detail
+                    );
+                    assert!(
+                        !ev.host_code.as_deref().unwrap_or("").contains(canary),
+                        "herdr steer host_code leaked canary in mode={mode}: {:?}",
+                        ev.host_code
+                    );
+                }
+                Err(err) => {
+                    assert!(
+                        !err.message.contains(canary),
+                        "herdr steer Err(message) leaked canary in mode={mode}: {}",
+                        err.message
+                    );
+                }
+            }
+            let deliv = adapter.deliver(&target, &env_msg).unwrap();
+            assert!(
+                !deliv.classification.message.contains(canary),
+                "herdr deliver classification leaked canary in mode={mode}: {}",
+                deliv.classification.message
+            );
+            assert!(
+                !deliv
+                    .classification
+                    .host_code
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(canary),
+                "herdr deliver host_code leaked canary in mode={mode}: {:?}",
+                deliv.classification.host_code
+            );
+        }
+
+        let eperm = classify_herdr_error(&format!("connect: Operation not permitted {canary}"));
+        assert_eq!(eperm.code, ErrorCode::HostUnavailable);
+        assert!(eperm.message.contains("Operation not permitted"));
+        assert!(!eperm.message.contains(canary));
     }
 }

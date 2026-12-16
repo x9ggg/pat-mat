@@ -347,6 +347,7 @@ pub fn apply_execution_plan(
     let mut output_lines: Vec<String> = Vec::new();
     let mut purged_paths: Vec<String> = Vec::new();
     let mut purged_active_pairings: Vec<String> = Vec::new();
+    let mut purged_pairings_verified = true;
 
     let mut manifest = match exec_plan.existing_manifest {
         Some(mut m) => {
@@ -457,6 +458,7 @@ pub fn apply_execution_plan(
                 section_sha256,
                 status_message,
                 preserve_existing_ownership,
+                adopt_legacy_ownership,
             } => {
                 ensure_header(
                     cli_header,
@@ -479,16 +481,21 @@ pub fn apply_execution_plan(
                                 p.section_sha256.or_else(|| section_sha256.clone()),
                             ),
                             _ => {
-                                // Symlinks already pointing directly to this checkout are ours;
-                                // other already-present config entries we didn't write are Preexisting.
-                                let own = if *entry_kind == EntryKind::Symlink {
-                                    EntryOwnership::Created
+                                // Only adopt untracked artifacts when migrating from a
+                                // manifest-less Phase 1 install explicitly verified by the
+                                // planner; all other already-present entries stay Preexisting.
+                                let (own, pre) = if *adopt_legacy_ownership {
+                                    if *entry_kind == EntryKind::Symlink {
+                                        (EntryOwnership::Created, false)
+                                    } else {
+                                        (EntryOwnership::Modified, true)
+                                    }
                                 } else {
-                                    EntryOwnership::Preexisting
+                                    (EntryOwnership::Preexisting, true)
                                 };
                                 (
                                     own,
-                                    true,
+                                    pre,
                                     None,
                                     content_sha256.clone(),
                                     section_sha256.clone(),
@@ -938,15 +945,22 @@ pub fn apply_execution_plan(
                 for file in files {
                     if file.preserve_user_modified {
                         any_skipped_user = true;
-                        output_lines.push(format!(
-                            "  skipped    {} was modified by user since install; left unchanged",
-                            file.snapshot.logical_path.display()
-                        ));
+                        if let Some(ref reason) = file.preserve_reason {
+                            output_lines.push(format!("  skipped    {reason}"));
+                        } else {
+                            output_lines.push(format!(
+                                "  skipped    {} was modified by user since install; left unchanged",
+                                file.snapshot.logical_path.display()
+                            ));
+                        }
                         // Leave existing manifest entry and its original digest untouched so
                         // subsequent installs/uninstalls continue to detect and preserve local edits.
                         continue;
                     }
                     if !file.changed {
+                        if !file.track_in_manifest {
+                            continue;
+                        }
                         let prev = manifest.find_entry(&file.id).cloned();
                         let (existing_own, prev_sha, prev_preexisting, prev_bak) = match prev {
                             Some(p) => (
@@ -957,9 +971,13 @@ pub fn apply_execution_plan(
                                 p.backup_path,
                             ),
                             None => (
-                                EntryOwnership::Created,
+                                if file.adopt_legacy_ownership {
+                                    EntryOwnership::Modified
+                                } else {
+                                    EntryOwnership::Preexisting
+                                },
                                 file.snapshot.orig_sha256.clone(),
-                                false,
+                                true,
                                 None,
                             ),
                         };
@@ -1161,8 +1179,12 @@ pub fn apply_execution_plan(
                 for (fidx, f) in files.iter().enumerate() {
                     if !f.owned_and_unmodified {
                         skipped_any = true;
+                        let reason = f
+                            .preserve_reason
+                            .as_deref()
+                            .unwrap_or("was modified by user since install; left unchanged");
                         output_lines.push(format!(
-                            "  skipped    {} was modified by user since install; left unchanged",
+                            "  skipped    {} {reason}",
                             f.snapshot.logical_path.display()
                         ));
                         continue;
@@ -1331,6 +1353,7 @@ pub fn apply_execution_plan(
                 state_dir,
                 install_state_dir,
                 active_pairings,
+                pairings_verified,
             } => {
                 ensure_header(
                     &Some("personal data".to_string()),
@@ -1355,6 +1378,7 @@ pub fn apply_execution_plan(
                     ));
                 }
                 purged_active_pairings = active_pairings.clone();
+                purged_pairings_verified = *pairings_verified;
 
                 let mut targets: Vec<(&str, &Path)> = vec![
                     ("personal:config", config_dir.as_path()),
@@ -1460,17 +1484,20 @@ pub fn apply_execution_plan(
         }
     } else if purge_data {
         None
-    } else if manifest_existed_before {
+    } else if !applied_steps.is_empty() {
+        // SPEC-W1: Retain `install-manifest.json` even when `entries` becomes empty after default
+        // uninstall so a subsequent `patmat uninstall` never re-enters legacy Phase 1 mode.
         let mpath = InstallManifest::manifest_path(&env.install_state_dir);
-        if manifest.entries.is_empty() {
-            let _ = fs::remove_file(&mpath);
-            None
-        } else {
-            match manifest.save_atomic(&env.install_state_dir) {
-                Ok(p) => Some(p.to_string_lossy().into_owned()),
-                Err(_) => Some(mpath.to_string_lossy().into_owned()),
-            }
+        match manifest.save_atomic(&env.install_state_dir) {
+            Ok(p) => Some(p.to_string_lossy().into_owned()),
+            Err(_) => Some(mpath.to_string_lossy().into_owned()),
         }
+    } else if manifest_existed_before {
+        Some(
+            InstallManifest::manifest_path(&env.install_state_dir)
+                .to_string_lossy()
+                .into_owned(),
+        )
     } else {
         None
     };
@@ -1489,7 +1516,7 @@ pub fn apply_execution_plan(
     let left_in_place = if is_install {
         Vec::new()
     } else if purge_data {
-        build_purged_left_in_place(env, &purged_active_pairings)
+        build_purged_left_in_place(env, &purged_active_pairings, purged_pairings_verified)
     } else {
         // Re-read strictly read-only after apply so newly created install backups are reflected.
         inspect_personal_data_for_uninstall(env).entries
@@ -1537,6 +1564,16 @@ pub fn apply_execution_plan(
 fn verify_purge_preconditions(
     env: &InstallEnv,
 ) -> Result<(), (&'static str, Option<std::path::PathBuf>, String)> {
+    if let Some(ref raw) = env.ignored_install_state_dir_env {
+        return Err((
+            "personal:unsupported_env_override",
+            Some(env.install_state_dir.clone()),
+            format!(
+                "PATMAT_INSTALL_STATE_DIR={raw:?} is unsupported in this build/mode; refusing `patmat uninstall --purge-data` so neither the default state directory nor the override path is deleted"
+            ),
+        ));
+    }
+
     #[cfg(feature = "test-support")]
     if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
         for (step, path) in [
@@ -1830,6 +1867,7 @@ mod tests {
             install_state_dir: home.join(".local/state/patmat"),
             patmat_config_dir: home.join(".config/patmat"),
             patmat_state_dir: home.join(".local/state/patmat"),
+            ignored_install_state_dir_env: None,
             pinned_ref: Some("v0.1.0".to_string()),
             has_herdr: true,
             has_hc: false,

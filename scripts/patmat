@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # patmat: messenger between coding agents on herdr and in the Herdr app. See `patmat help` for usage.
 set -euo pipefail
+# patmat-capability: zero-write-dry-run-v1
 
 VERSION=0.1.0
 
@@ -371,11 +372,24 @@ basic_path_attrs() {
 }
 
 # Read-only PATH conflict scan for basic pre-build --dry-run preview (Bash 3.2 compatible).
+# Iterates PATH via parameter expansion (no unquoted word splitting) so glob characters
+# (*, ?, [...]) and spaces in PATH segments never trigger pathname expansion.
 basic_scan_path_conflicts() {
-  local self=$1 old_ifs=$IFS dir cand count=0 list=""
-  IFS=':'
-  for dir in $PATH; do
+  local self=$1 rest="${PATH-}:" dir cand count=0 list="" s dup
+  local seen=()
+  while [ -n "$rest" ]; do
+    dir=${rest%%:*}
+    rest=${rest#*:}
     [ -n "$dir" ] || continue
+    dup=0
+    for s in ${seen[@]+"${seen[@]}"}; do
+      if [ "$s" = "$dir" ]; then
+        dup=1
+        break
+      fi
+    done
+    [ "$dup" = "1" ] && continue
+    seen+=("$dir")
     cand="$dir/patmat"
     if [ -f "$cand" ] && [ -x "$cand" ]; then
       count=$((count + 1))
@@ -383,7 +397,6 @@ basic_scan_path_conflicts() {
       list="${list}${cand}"
     fi
   done
-  IFS=$old_ifs
   if [ "$count" -gt 1 ]; then
     printf 'multiple patmat entries on PATH: %s' "$list"
   elif [ "$count" -eq 1 ] && [ "$list" != "$HOME/.local/bin/patmat" ] && [ "$list" != "$self" ]; then
@@ -405,8 +418,8 @@ json_escape() {
 # Never runs cargo build, never writes files or dirs, never wakes herdr or the daemon.
 preview_basic_no_binary() {
   local mode=$1 want_json=$2 invalid_patmat_bin=$3 self=$4 root=$5 purge_data=${6:-0}
-  local state_dir=${PATMAT_INSTALL_STATE_DIR:-$HOME/.local/state/patmat}
-  local data_state_dir=$state_dir
+  local state_dir="$HOME/.local/state/patmat"
+  local data_state_dir="$HOME/.local/state/patmat"
   local config_dir="$HOME/.config/patmat"
   if [ "${PATMAT_TEST_MODE:-}" = "1" ]; then
     [ -n "${PATMAT_STATE_DIR:-}" ] && data_state_dir=$PATMAT_STATE_DIR
@@ -420,7 +433,9 @@ preview_basic_no_binary() {
   local has_herdr=0 has_hc=0 path_conflict="" has_blocking=0
   local cfg_present="false" db_present="false" cred_present="false" state_present="false"
   [ -e "$config_dir/config.toml" ] || [ -L "$config_dir" ] && cfg_present="true"
-  [ -e "$data_state_dir/state.sqlite3" ] && db_present="true"
+  if [ -e "$data_state_dir/state.sqlite3" ] || [ -e "$data_state_dir/state.sqlite3-wal" ]; then
+    db_present="true"
+  fi
   [ -d "$data_state_dir/credentials" ] && cred_present="true"
   if [ "$db_present" = "true" ] || [ -d "$data_state_dir/logs" ] || [ -d "$data_state_dir/backups" ]; then
     state_present="true"
@@ -600,7 +615,7 @@ EOF
               {category:"config_presets", label:"config & presets", path:$cfg, present:$cfg_p, summary:(if $cfg_p then "config/presets preserved" else "none found" end), items:[]},
               {category:"long_term_cards", label:"long-term cards", path:$db, present:$db_p, summary:(if $db_p then "state.sqlite3 present (compile patmat-rs for exact card count)" else "none found" end), items:[]},
               {category:"history_and_logs", label:"history, logs & state", path:$st, present:$st_p, summary:(if $st_p then "state/logs/backups preserved" else "none found" end), items:[]},
-              {category:"active_management_pairings", label:"management pairings", path:$cr, present:$cr_p, summary:(if $cr_p then "credentials directory present (compile patmat-rs for active pairing list)" else "no active pairings found" end), items:[]},
+              {category:"active_management_pairings", label:"management pairings", path:$cr, present:($cr_p or $db_p), summary:(if $cr_p then "credentials directory present (compile patmat-rs for active pairing list)" elif $db_p then "state.sqlite3 present (compile patmat-rs to inspect active pairings)" else "no active pairings found" end), items:[]},
               {category:"repository", label:"repository checkout", path:$root, present:true, summary:"left intact; remove manually if no longer needed", items:[]}
             ]')
         fi
@@ -844,7 +859,13 @@ EOF
       printf '  config & presets        : %s — %s\n' "$config_dir" "$([ "$cfg_present" = "true" ] && printf 'config/presets preserved' || printf 'none found')"
       printf '  long-term cards         : %s/state.sqlite3 — %s\n' "$data_state_dir" "$([ "$db_present" = "true" ] && printf 'database present (build patmat-rs for exact card count)' || printf 'none found')"
       printf '  history, logs & state   : %s — %s\n' "$data_state_dir" "$([ "$state_present" = "true" ] && printf 'state/logs/backups preserved' || printf 'none found')"
-      printf '  management pairings     : %s/credentials — %s\n' "$data_state_dir" "$([ "$cred_present" = "true" ] && printf 'credentials directory present (build patmat-rs for active pairing list)' || printf 'no active pairings found')"
+      local pairings_summary="no active pairings found"
+      if [ "$cred_present" = "true" ]; then
+        pairings_summary="credentials directory present (build patmat-rs for active pairing list)"
+      elif [ "$db_present" = "true" ]; then
+        pairings_summary="state.sqlite3 present (build patmat-rs to inspect active pairings)"
+      fi
+      printf '  management pairings     : %s/credentials — %s\n' "$data_state_dir" "$pairings_summary"
       printf '  repository checkout     : %s — left intact; remove manually if no longer needed\n' "$root"
       printf '  note                    : To preview removing patmat personal data, run `patmat uninstall --purge-data --dry-run`.\n'
     fi

@@ -14,6 +14,57 @@ use sha2::{Digest, Sha256};
 /// Must match `scripts/patmat:pointer_text` and contain literal `patmat card`.
 pub const POINTER_TEXT: &str = "## pat&mat\n\nInside herdr or the Herdr app (`HERDR_ENV=1` or `HC_TERMINAL_ID` set), post your card on receiving a task: `patmat card --name \"<topic, <=12 cols>\" --role \"<what you own>\" --doing \"<current task>\"` (update `--doing` on task switch; use the user's language, key point in first ~20 cols). For multi-agent work, `patmat`/`pat&mat` requests, or `[pat&mat` messages, use the `pat-mat` skill (or `patmat help`).";
 
+/// Legacy Phase 1 (`v0.1.0` / `e26067a` / `0060b45`) canonical card pointer section.
+pub const LEGACY_V010_POINTER_TEXT: &str = "## pat&mat\n\nWhen working inside herdr or the Herdr app (environment variable HERDR_ENV=1, or HC_TERMINAL_ID set), on receiving a task first run `patmat card --name \"<a name that lets the user recognize this session at a glance, at most 12 columns wide: about 6 CJK characters or 12 Latin letters>\" --role \"<what you own>\" --doing \"<what you are doing>\"` to post your card, and update --doing when you switch tasks. Write the name, role, and doing in the user's language, putting the key point first: the sidebar shows only the first ~20 columns of role and doing. To collaborate with other agents, or when you receive a message starting with [pat&mat (the Herdr app wraps it in an <hc> tag), use the pat-mat skill; if that skill is not available, run `patmat help`.";
+
+/// Known SHA-256 digests of released Phase 1 (`938b06b`, `v0.1.0`, `0060b45`) Herdr app cards
+/// mod files used strictly for `LegacyWithoutManifest` compatibility (SPEC-W1).
+pub const PHASE1_MOD_MAIN_JS_SHA256S: &[&str] = &[
+    "903b48017180dec357158d379d2805c5f3d863a8de19304584d34f8281db86df", // 938b06b / b47756b
+    "f9e51223ccc73f4cb00f421a3996d3449dc50fe5947fb6323d9514c131852942", // v0.1.0 / e26067a
+    "54e76b4e72ac11d460f1aa2542b98fdf2bb57fbe7580fb17abf06b33c92a2754", // 0060b45
+];
+pub const PHASE1_MOD_JSON_SHA256S: &[&str] = &[
+    "9230c13c36a3a67f1ba358f2a86c8320d37853155d1f4d013fb607856b82d6b2", // 938b06b / v0.1.0 / 0060b45
+];
+
+/// Return true when `(filename, sha256)` matches a known released Phase 1 Herdr app cards mod file.
+pub fn is_known_phase1_mod_file(filename: &str, sha256: Option<&str>) -> bool {
+    let Some(sha) = sha256 else {
+        return false;
+    };
+    match filename {
+        "main.js" => PHASE1_MOD_MAIN_JS_SHA256S.contains(&sha),
+        "mod.json" => PHASE1_MOD_JSON_SHA256S.contains(&sha),
+        _ => false,
+    }
+}
+
+/// Pure ownership classification passed from manifest evidence to uninstall config patchers
+/// (SPEC-W1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninstallOwnership<'a> {
+    /// No `install-manifest.json` exists (`Ok(None)`): remove only if the existing section matches
+    /// a known Phase 1 (`938b06b` / `v0.1.0`) standard shape.
+    LegacyWithoutManifest,
+    /// Manifest exists (or is corrupt) and lacks a matching installer-owned entry: ALWAYS preserve.
+    Untracked,
+    /// Manifest recorded this artifact as pre-existing before install: ALWAYS preserve.
+    Preexisting,
+    /// Manifest tracks this artifact as `Created`/`Modified`; `expected_sha` MUST be `Some(...)`
+    /// and match the current section/rule digest (missing digest preserves conservatively).
+    Managed { expected_sha: Option<&'a str> },
+}
+
+/// Pure ownership classification passed from manifest evidence to install pointer patchers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOwnership<'a> {
+    LegacyWithoutManifest,
+    Untracked,
+    Preexisting,
+    Managed { expected_sha: Option<&'a str> },
+}
+
 /// Required environment variables passed through Codex's `[mcp_servers.patmat]` sandbox config.
 pub const CODEX_MCP_ENV_VARS: &[&str] = &[
     "HERDR_ENV",
@@ -1557,23 +1608,85 @@ pub enum TomlUninstallPatch {
     PreservedUserModified,
     PreservedCustom,
     PreservedPreexisting,
+    PreservedUntracked,
+    PreservedInsufficientEvidence,
+}
+
+/// Return `true` when `src` defines a standard Phase 1 (`938b06b`) `[mcp_servers.patmat]`
+/// table (only `command`, `args = ["mcp"]`, optional standard `env_vars`, and `command` matching
+/// `legacy_allowed_commands`). Used strictly under `LegacyWithoutManifest`.
+pub fn is_legacy_phase1_codex_mcp_config(src: &str, legacy_allowed_commands: &[&str]) -> bool {
+    let Ok(doc) = parse_toml(src) else {
+        return false;
+    };
+    let Ok(info) = inspect_codex_mcp(src) else {
+        return false;
+    };
+    info.present && is_legacy_phase1_codex_mcp(&doc, &info, legacy_allowed_commands)
+}
+
+fn is_legacy_phase1_codex_mcp(
+    doc: &TomlDocument,
+    info: &CodexMcpInspection,
+    legacy_allowed_commands: &[&str],
+) -> bool {
+    let Some(sec) = doc.find_table(&["mcp_servers", "patmat"]) else {
+        return false;
+    };
+    if !sec.entries.iter().all(|e| {
+        e.key_path.len() == 1 && matches!(e.key_path[0].as_str(), "command" | "args" | "env_vars")
+    }) {
+        return false;
+    }
+    if info.args.as_deref() != Some(&["mcp".to_string()][..]) {
+        return false;
+    }
+    let Some(cmd) = info.command.as_deref() else {
+        return false;
+    };
+    if !legacy_allowed_commands.iter().any(|allowed| {
+        *allowed == cmd
+            || crate::paths::normalize_tmp_path(std::path::Path::new(allowed))
+                == crate::paths::normalize_tmp_path(std::path::Path::new(cmd))
+    }) {
+        return false;
+    }
+    if let Some(ref vars) = info.env_vars {
+        if !vars
+            .iter()
+            .all(|v| CODEX_MCP_ENV_VARS.contains(&v.as_str()))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn patch_codex_mcp_uninstall(
     src: &str,
-    manifest_section_sha: Option<&str>,
-    owned_by_installer: bool,
+    ownership: UninstallOwnership<'_>,
+    legacy_allowed_commands: &[&str],
 ) -> Result<TomlUninstallPatch, ConfigParseError> {
+    let doc = parse_toml(src)?;
     let info = inspect_codex_mcp(src)?;
     if !info.present {
         return Ok(TomlUninstallPatch::AlreadyAbsent);
     }
-    if !owned_by_installer {
-        return Ok(TomlUninstallPatch::PreservedPreexisting);
-    }
-    if let (Some(expected), Some(actual)) = (manifest_section_sha, info.section_sha256.as_deref()) {
-        if expected != actual {
-            return Ok(TomlUninstallPatch::PreservedUserModified);
+    match ownership {
+        UninstallOwnership::Preexisting => return Ok(TomlUninstallPatch::PreservedPreexisting),
+        UninstallOwnership::Untracked => return Ok(TomlUninstallPatch::PreservedUntracked),
+        UninstallOwnership::Managed { expected_sha } => {
+            let Some(expected) = expected_sha else {
+                return Ok(TomlUninstallPatch::PreservedInsufficientEvidence);
+            };
+            if info.section_sha256.as_deref() != Some(expected) {
+                return Ok(TomlUninstallPatch::PreservedUserModified);
+            }
+        }
+        UninstallOwnership::LegacyWithoutManifest => {
+            if !is_legacy_phase1_codex_mcp(&doc, &info, legacy_allowed_commands) {
+                return Ok(TomlUninstallPatch::PreservedCustom);
+            }
         }
     }
     match remove_toml_table_section(src, &["mcp_servers", "patmat"])? {
@@ -1752,22 +1865,31 @@ pub fn patch_herdr_sidebar_install(
 
 pub fn patch_herdr_sidebar_uninstall(
     src: &str,
-    manifest_section_sha: Option<&str>,
-    owned_by_installer: bool,
+    ownership: UninstallOwnership<'_>,
 ) -> Result<TomlUninstallPatch, ConfigParseError> {
     let info = inspect_herdr_sidebar(src)?;
     if !info.has_section {
         return Ok(TomlUninstallPatch::AlreadyAbsent);
     }
-    if !owned_by_installer {
-        return Ok(TomlUninstallPatch::PreservedPreexisting);
-    }
-    if !info.is_default && !info.is_legacy_default {
-        return Ok(TomlUninstallPatch::PreservedCustom);
-    }
-    if let (Some(expected), Some(actual)) = (manifest_section_sha, info.section_sha256.as_deref()) {
-        if expected != actual {
-            return Ok(TomlUninstallPatch::PreservedUserModified);
+    match ownership {
+        UninstallOwnership::Preexisting => return Ok(TomlUninstallPatch::PreservedPreexisting),
+        UninstallOwnership::Untracked => return Ok(TomlUninstallPatch::PreservedUntracked),
+        UninstallOwnership::Managed { expected_sha } => {
+            let Some(expected) = expected_sha else {
+                return Ok(TomlUninstallPatch::PreservedInsufficientEvidence);
+            };
+            if !info.is_default && !info.is_legacy_default {
+                return Ok(TomlUninstallPatch::PreservedCustom);
+            }
+            if info.section_sha256.as_deref() != Some(expected) {
+                return Ok(TomlUninstallPatch::PreservedUserModified);
+            }
+        }
+        UninstallOwnership::LegacyWithoutManifest => {
+            // Only the exact Phase 1 (`938b06b`) default sidebar matches legacy uninstall.
+            if !info.is_legacy_default {
+                return Ok(TomlUninstallPatch::PreservedCustom);
+            }
         }
     }
     match remove_toml_table_section(src, &["ui", "sidebar", "agents"])? {
@@ -1793,6 +1915,9 @@ pub enum AgyUninstallPatch {
     AlreadyAbsent,
     Removed { new_content: String },
     PreservedPreexisting,
+    PreservedUntracked,
+    PreservedInsufficientEvidence,
+    PreservedAmbiguousDuplicate,
 }
 
 fn parse_and_validate_agy_json(src: &str) -> Result<Value, ConfigParseError> {
@@ -1891,22 +2016,42 @@ pub fn patch_agy_settings_install(src: Option<&str>) -> Result<AgyInstallPatch, 
 
 pub fn patch_agy_settings_uninstall(
     src: &str,
-    owned_by_installer: bool,
+    ownership: UninstallOwnership<'_>,
 ) -> Result<AgyUninstallPatch, ConfigParseError> {
     if src.trim().is_empty() {
         return Ok(AgyUninstallPatch::AlreadyAbsent);
     }
     let mut root = parse_and_validate_agy_json(src)?;
-    let has_rule = root
+    let match_count = root
         .get("permissions")
         .and_then(|p| p.get("allow"))
         .and_then(|a| a.as_array())
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(AGY_ALLOW_RULE)));
-    if !has_rule {
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v.as_str() == Some(AGY_ALLOW_RULE))
+                .count()
+        })
+        .unwrap_or(0);
+    if match_count == 0 {
         return Ok(AgyUninstallPatch::AlreadyAbsent);
     }
-    if !owned_by_installer {
-        return Ok(AgyUninstallPatch::PreservedPreexisting);
+    match ownership {
+        UninstallOwnership::Preexisting => return Ok(AgyUninstallPatch::PreservedPreexisting),
+        UninstallOwnership::Untracked => return Ok(AgyUninstallPatch::PreservedUntracked),
+        UninstallOwnership::LegacyWithoutManifest => {
+            // Phase 1 never recorded Agy rule ownership and a bare allow string cannot prove
+            // installer provenance; preserve conservatively with manual cleanup guidance.
+            return Ok(AgyUninstallPatch::PreservedInsufficientEvidence);
+        }
+        UninstallOwnership::Managed { expected_sha } => {
+            let rule_sha = sha256_hex(AGY_ALLOW_RULE.as_bytes());
+            if expected_sha != Some(rule_sha.as_str()) {
+                return Ok(AgyUninstallPatch::PreservedInsufficientEvidence);
+            }
+            if match_count > 1 {
+                return Ok(AgyUninstallPatch::PreservedAmbiguousDuplicate);
+            }
+        }
     }
     if let Some(arr) = root
         .get_mut("permissions")
@@ -1914,7 +2059,9 @@ pub fn patch_agy_settings_uninstall(
         .and_then(|p| p.get_mut("allow"))
         .and_then(Value::as_array_mut)
     {
-        arr.retain(|v| v.as_str() != Some(AGY_ALLOW_RULE));
+        if let Some(pos) = arr.iter().rposition(|v| v.as_str() == Some(AGY_ALLOW_RULE)) {
+            arr.remove(pos);
+        }
     }
     let mut rendered = serde_json::to_string_pretty(&root)
         .map_err(|e| ConfigParseError::new("json", e.to_string()))?;
@@ -1994,9 +2141,17 @@ pub enum PointerInstallPatch {
     PreservedUserModified,
 }
 
+pub fn is_known_phase1_pointer_sha256(section_sha256: Option<&str>) -> bool {
+    let Some(sha) = section_sha256 else {
+        return false;
+    };
+    sha == normalized_section_sha256(POINTER_TEXT)
+        || sha == normalized_section_sha256(LEGACY_V010_POINTER_TEXT)
+}
+
 pub fn patch_pointer_install(
     src: Option<&str>,
-    manifest_section_sha: Option<&str>,
+    ownership: InstallOwnership<'_>,
 ) -> PointerInstallPatch {
     let expected_sha = normalized_section_sha256(POINTER_TEXT);
     let existing = src.unwrap_or("");
@@ -2010,14 +2165,20 @@ pub fn patch_pointer_install(
 
     if let Some((start, end)) = find_pointer_section_span(existing) {
         let cur_sha = info.section_sha256.as_deref().unwrap_or("");
-        // If the manifest recorded the exact section digest we previously installed, and the user
-        // has since modified it, preserve the user's customization rather than clobbering it.
-        if let Some(exp) = manifest_section_sha {
-            if cur_sha != exp {
+        match ownership {
+            InstallOwnership::Managed { expected_sha } => {
+                if expected_sha != Some(cur_sha) {
+                    return PointerInstallPatch::PreservedUserModified;
+                }
+            }
+            InstallOwnership::Preexisting | InstallOwnership::Untracked => {
                 return PointerInstallPatch::PreservedUserModified;
             }
-        } else if !existing[start..end].contains("patmat card") {
-            return PointerInstallPatch::PreservedUserModified;
+            InstallOwnership::LegacyWithoutManifest => {
+                if !existing[start..end].contains("patmat card") {
+                    return PointerInstallPatch::PreservedUserModified;
+                }
+            }
         }
 
         let before = &existing[..start];
@@ -2062,23 +2223,31 @@ pub enum PointerUninstallPatch {
     PreservedUserModified,
     PreservedCustomPointer,
     PreservedPreexisting,
+    PreservedUntracked,
+    PreservedInsufficientEvidence,
 }
 
 pub fn patch_pointer_uninstall(
     src: &str,
-    manifest_section_sha: Option<&str>,
-    owned_by_installer: bool,
+    ownership: UninstallOwnership<'_>,
 ) -> PointerUninstallPatch {
     let info = inspect_pointer(src);
     if let Some((start, end)) = find_pointer_section_span(src) {
-        if !owned_by_installer {
-            return PointerUninstallPatch::PreservedPreexisting;
-        }
-        if let (Some(expected), Some(actual)) =
-            (manifest_section_sha, info.section_sha256.as_deref())
-        {
-            if expected != actual {
-                return PointerUninstallPatch::PreservedUserModified;
+        match ownership {
+            UninstallOwnership::Preexisting => return PointerUninstallPatch::PreservedPreexisting,
+            UninstallOwnership::Untracked => return PointerUninstallPatch::PreservedUntracked,
+            UninstallOwnership::Managed { expected_sha } => {
+                let Some(expected) = expected_sha else {
+                    return PointerUninstallPatch::PreservedInsufficientEvidence;
+                };
+                if info.section_sha256.as_deref() != Some(expected) {
+                    return PointerUninstallPatch::PreservedUserModified;
+                }
+            }
+            UninstallOwnership::LegacyWithoutManifest => {
+                if !is_known_phase1_pointer_sha256(info.section_sha256.as_deref()) {
+                    return PointerUninstallPatch::PreservedCustomPointer;
+                }
             }
         }
         let mut cut_start = start;
@@ -2219,7 +2388,14 @@ network_access = false
         assert!(matches!(rerun, CodexMcpInstallPatch::Ready { .. }));
 
         // Uninstall with unchanged section removes only [mcp_servers.patmat]
-        let removed = patch_codex_mcp_uninstall(&new_content, Some(&section_sha256), true).unwrap();
+        let removed = patch_codex_mcp_uninstall(
+            &new_content,
+            UninstallOwnership::Managed {
+                expected_sha: Some(&section_sha256),
+            },
+            &[],
+        )
+        .unwrap();
         let TomlUninstallPatch::Removed {
             new_content: cleaned,
         } = removed
@@ -2233,9 +2409,40 @@ network_access = false
         // Uninstall after user edits [mcp_servers.patmat] preserves user's edit!
         let user_edited =
             new_content.replace("startup_timeout_sec = 45", "startup_timeout_sec = 90");
-        let preserved =
-            patch_codex_mcp_uninstall(&user_edited, Some(&section_sha256), true).unwrap();
+        let preserved = patch_codex_mcp_uninstall(
+            &user_edited,
+            UninstallOwnership::Managed {
+                expected_sha: Some(&section_sha256),
+            },
+            &[],
+        )
+        .unwrap();
         assert_eq!(preserved, TomlUninstallPatch::PreservedUserModified);
+
+        // Missing digest or Untracked ALWAYS preserves!
+        assert_eq!(
+            patch_codex_mcp_uninstall(
+                &new_content,
+                UninstallOwnership::Managed { expected_sha: None },
+                &[],
+            )
+            .unwrap(),
+            TomlUninstallPatch::PreservedInsufficientEvidence
+        );
+        assert_eq!(
+            patch_codex_mcp_uninstall(&new_content, UninstallOwnership::Untracked, &[]).unwrap(),
+            TomlUninstallPatch::PreservedUntracked
+        );
+        // Custom user keys (startup_timeout_sec, CUSTOM_USER_VAR) are NEVER removed by legacy branch!
+        assert_eq!(
+            patch_codex_mcp_uninstall(
+                &new_content,
+                UninstallOwnership::LegacyWithoutManifest,
+                &["/Users/dev/.local/bin/patmat"],
+            )
+            .unwrap(),
+            TomlUninstallPatch::PreservedCustom
+        );
     }
 
     #[test]
@@ -2259,8 +2466,15 @@ network_access = false
             new_content.find("\"theme\"").unwrap() < new_content.find("\"permissions\"").unwrap()
         );
 
-        // Uninstall removes only command(patmat)
-        let un = patch_agy_settings_uninstall(&new_content, true).unwrap();
+        // Uninstall removes only command(patmat) when Managed with matching rule digest
+        let rule_sha = sha256_hex(AGY_ALLOW_RULE.as_bytes());
+        let un = patch_agy_settings_uninstall(
+            &new_content,
+            UninstallOwnership::Managed {
+                expected_sha: Some(&rule_sha),
+            },
+        )
+        .unwrap();
         let AgyUninstallPatch::Removed {
             new_content: cleaned,
         } = un
@@ -2273,9 +2487,40 @@ network_access = false
             serde_json::json!(["command(zsh)", "command(alpha)"])
         );
 
-        // Preexisting rule is never removed on uninstall
-        let pre = patch_agy_settings_uninstall(&new_content, false).unwrap();
-        assert_eq!(pre, AgyUninstallPatch::PreservedPreexisting);
+        // Preexisting, Untracked, missing-digest, legacy-without-manifest, and duplicate-rule cases
+        // are all preserved conservatively!
+        assert_eq!(
+            patch_agy_settings_uninstall(&new_content, UninstallOwnership::Preexisting).unwrap(),
+            AgyUninstallPatch::PreservedPreexisting
+        );
+        assert_eq!(
+            patch_agy_settings_uninstall(&new_content, UninstallOwnership::Untracked).unwrap(),
+            AgyUninstallPatch::PreservedUntracked
+        );
+        assert_eq!(
+            patch_agy_settings_uninstall(
+                &new_content,
+                UninstallOwnership::Managed { expected_sha: None },
+            )
+            .unwrap(),
+            AgyUninstallPatch::PreservedInsufficientEvidence
+        );
+        assert_eq!(
+            patch_agy_settings_uninstall(&new_content, UninstallOwnership::LegacyWithoutManifest)
+                .unwrap(),
+            AgyUninstallPatch::PreservedInsufficientEvidence
+        );
+        let dup_rules = "{\"permissions\":{\"allow\":[\"command(git)\",\"command(patmat)\",\"command(patmat)\"]}}\n";
+        assert_eq!(
+            patch_agy_settings_uninstall(
+                dup_rules,
+                UninstallOwnership::Managed {
+                    expected_sha: Some(&rule_sha),
+                },
+            )
+            .unwrap(),
+            AgyUninstallPatch::PreservedAmbiguousDuplicate
+        );
 
         // Malformed JSON and wrong-typed permissions.allow are rejected cleanly
         assert!(patch_agy_settings_install(Some("{ broken json")).is_err());
@@ -2289,7 +2534,7 @@ network_access = false
     #[test]
     fn pointer_patch_preserves_h1_headings_and_user_modifications() {
         let orig = "# Intro\n\nBefore.\n\n## pat&mat\n\nOld patmat card line.\n\n# Critical H1\n\nKeep me.\n";
-        let updated = patch_pointer_install(Some(orig), None);
+        let updated = patch_pointer_install(Some(orig), InstallOwnership::LegacyWithoutManifest);
         let PointerInstallPatch::Updated {
             new_content,
             section_sha256,
@@ -2304,7 +2549,12 @@ network_access = false
 
         // User edits outside ## pat&mat (appending footer) -> uninstall still removes ## pat&mat cleanly!
         let with_footer = format!("{new_content}\n# Footer\n\nKeep footer.\n");
-        let un = patch_pointer_uninstall(&with_footer, Some(&section_sha256), true);
+        let un = patch_pointer_uninstall(
+            &with_footer,
+            UninstallOwnership::Managed {
+                expected_sha: Some(&section_sha256),
+            },
+        );
         let PointerUninstallPatch::Removed {
             new_content: cleaned,
         } = un
@@ -2319,13 +2569,49 @@ network_access = false
         // User edits INSIDE ## pat&mat -> BOTH install and uninstall preserve user's edit!
         let user_custom = new_content.replace("post your card", "post your CUSTOM card");
         assert_eq!(
-            patch_pointer_install(Some(&user_custom), Some(&section_sha256)),
+            patch_pointer_install(
+                Some(&user_custom),
+                InstallOwnership::Managed {
+                    expected_sha: Some(&section_sha256),
+                },
+            ),
             PointerInstallPatch::PreservedUserModified
         );
         assert_eq!(
-            patch_pointer_uninstall(&user_custom, Some(&section_sha256), true),
+            patch_pointer_uninstall(
+                &user_custom,
+                UninstallOwnership::Managed {
+                    expected_sha: Some(&section_sha256),
+                },
+            ),
             PointerUninstallPatch::PreservedUserModified
         );
+        // Untracked, missing digest, and custom legacy pointer are NEVER removed!
+        assert_eq!(
+            patch_pointer_uninstall(&with_footer, UninstallOwnership::Untracked),
+            PointerUninstallPatch::PreservedUntracked
+        );
+        assert_eq!(
+            patch_pointer_uninstall(
+                &with_footer,
+                UninstallOwnership::Managed { expected_sha: None },
+            ),
+            PointerUninstallPatch::PreservedInsufficientEvidence
+        );
+        assert_eq!(
+            patch_pointer_uninstall(&user_custom, UninstallOwnership::LegacyWithoutManifest),
+            PointerUninstallPatch::PreservedCustomPointer
+        );
+        // Known Phase 1 (938b06b and v0.1.0) pointer sections DO match LegacyWithoutManifest.
+        assert!(matches!(
+            patch_pointer_uninstall(&with_footer, UninstallOwnership::LegacyWithoutManifest),
+            PointerUninstallPatch::Removed { .. }
+        ));
+        let v010_doc = format!("# Top\n\n{LEGACY_V010_POINTER_TEXT}\n");
+        assert!(matches!(
+            patch_pointer_uninstall(&v010_doc, UninstallOwnership::LegacyWithoutManifest),
+            PointerUninstallPatch::Removed { .. }
+        ));
     }
 
     #[test]
@@ -2345,7 +2631,13 @@ network_access = false
         assert!(info.is_default);
 
         // Uninstall removes default sidebar
-        let un = patch_herdr_sidebar_uninstall(&new_content, Some(&section_sha256), true).unwrap();
+        let un = patch_herdr_sidebar_uninstall(
+            &new_content,
+            UninstallOwnership::Managed {
+                expected_sha: Some(&section_sha256),
+            },
+        )
+        .unwrap();
         let TomlUninstallPatch::Removed {
             new_content: cleaned,
         } = un
@@ -2354,6 +2646,26 @@ network_access = false
         };
         assert!(cleaned.contains("theme = \"dark\""));
         assert!(!cleaned.contains("[ui.sidebar.agents]"));
+
+        // Untracked or missing digest preserves even default sidebar!
+        assert_eq!(
+            patch_herdr_sidebar_uninstall(&new_content, UninstallOwnership::Untracked).unwrap(),
+            TomlUninstallPatch::PreservedUntracked
+        );
+        assert_eq!(
+            patch_herdr_sidebar_uninstall(
+                &new_content,
+                UninstallOwnership::Managed { expected_sha: None },
+            )
+            .unwrap(),
+            TomlUninstallPatch::PreservedInsufficientEvidence
+        );
+        // Phase 2 default sidebar does NOT match Phase 1 legacy branch when manifest is absent.
+        assert_eq!(
+            patch_herdr_sidebar_uninstall(&new_content, UninstallOwnership::LegacyWithoutManifest)
+                .unwrap(),
+            TomlUninstallPatch::PreservedCustom
+        );
 
         // Custom sidebar missing $doing -> CustomTodo on install, PreservedCustom on uninstall
         let custom = "[ui.sidebar.agents]\nrows = [[\"state_icon\", \"$short\", \"$role\"]]\n";
@@ -2364,7 +2676,13 @@ network_access = false
             SidebarInstallPatch::CustomTodo
         );
         assert_eq!(
-            patch_herdr_sidebar_uninstall(custom, Some(&section_sha256), true).unwrap(),
+            patch_herdr_sidebar_uninstall(
+                custom,
+                UninstallOwnership::Managed {
+                    expected_sha: Some(&section_sha256),
+                },
+            )
+            .unwrap(),
             TomlUninstallPatch::PreservedCustom
         );
 
@@ -2376,6 +2694,12 @@ network_access = false
         assert!(!linfo.has_progress);
         assert!(linfo.is_legacy_default);
         assert!(!linfo.has_phase2_progress());
+        // Phase 1 legacy default sidebar DOES match LegacyWithoutManifest uninstall.
+        assert!(matches!(
+            patch_herdr_sidebar_uninstall(&legacy_file, UninstallOwnership::LegacyWithoutManifest)
+                .unwrap(),
+            TomlUninstallPatch::Removed { .. }
+        ));
 
         let upgraded = patch_herdr_sidebar_install(Some(&legacy_file)).unwrap();
         let SidebarInstallPatch::Wrote {
@@ -2458,8 +2782,14 @@ writable_roots = ["/tmp"]
         );
 
         // 3. Removing [mcp_servers.patmat] must preserve the comment above [sandbox_workspace_write]!
-        let removed =
-            patch_codex_mcp_uninstall(&edited_comment, Some(&section_sha256), true).unwrap();
+        let removed = patch_codex_mcp_uninstall(
+            &edited_comment,
+            UninstallOwnership::Managed {
+                expected_sha: Some(&section_sha256),
+            },
+            &[],
+        )
+        .unwrap();
         let TomlUninstallPatch::Removed {
             new_content: cleaned,
         } = removed
