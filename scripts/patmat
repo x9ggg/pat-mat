@@ -19,8 +19,8 @@ patmat: messenger between coding agents on herdr and in the Herdr app
   patmat find [QUERY...] [--peers|--mine] [--json]
                                           alias for patmat who to find agents by responsibility, directory, or task
   patmat daemon <run|status|stop|restart> manage the resident per-user patmat daemon
-  patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT]
-                                          post or update your own card (--doing "" clears it).
+  patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT] [--remember|--forget]
+                                          post or update your own card (--doing "" clears it; Main Agents may --remember/--forget a long-term card).
                                           NAME is for the user and leads the sidebar row; full name N is the address between agents
   patmat ask <target> [-s SUBJECT] [--wait SECONDS]
                                           ask a question or request work; body on stdin; prints this ask's id (async by default)

@@ -1155,6 +1155,24 @@ fn parse_tool_arguments(
                             _ => unreachable!(),
                         }
                     }
+                    "remember" | "forget" => {
+                        let b = match v {
+                            Value::Null => continue,
+                            Value::Bool(b) => b,
+                            _ => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!("card: {k} must be a boolean"),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        };
+                        if k == "remember" {
+                            card_args.remember = b;
+                        } else {
+                            card_args.forget = b;
+                        }
+                    }
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -1163,6 +1181,13 @@ fn parse_tool_arguments(
                         .with_stage("mcp"));
                     }
                 }
+            }
+            if card_args.remember && card_args.forget {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "card: remember and forget cannot both be true",
+                )
+                .with_stage("mcp"));
             }
             Ok(ParsedTool::Card(card_args))
         }
@@ -2129,9 +2154,37 @@ mod tests {
             ParsedTool::Card(args) => {
                 assert_eq!(args.name, None);
                 assert_eq!(args.role.as_deref(), Some("api"));
+                assert!(!args.remember);
+                assert!(!args.forget);
             }
             _ => panic!("expected ParsedTool::Card"),
         }
+
+        // #22: remember & forget boolean parsing and mutual exclusion
+        let mut bad_remember = Map::new();
+        bad_remember.insert("remember".into(), json!("yes"));
+        let Err(err) = parse_tool_arguments("card", bad_remember) else {
+            panic!("expected non-boolean remember to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut both_flags = Map::new();
+        both_flags.insert("remember".into(), json!(true));
+        both_flags.insert("forget".into(), json!(true));
+        let Err(err) = parse_tool_arguments("card", both_flags) else {
+            panic!("expected remember+forget together to fail");
+        };
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let mut rem_args = Map::new();
+        rem_args.insert("role".into(), json!("payments"));
+        rem_args.insert("remember".into(), json!(true));
+        rem_args.insert("forget".into(), Value::Null);
+        let Ok(ParsedTool::Card(parsed_rem)) = parse_tool_arguments("card", rem_args) else {
+            panic!("expected valid card remember args");
+        };
+        assert!(parsed_rem.remember);
+        assert!(!parsed_rem.forget);
     }
 
     #[test]

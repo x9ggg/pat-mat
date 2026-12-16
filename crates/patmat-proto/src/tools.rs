@@ -78,7 +78,7 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "card",
-            "description": "Post or update your roster card. Write name, role, doing in the user's language.",
+            "description": "Post or update your roster card. Write name, role, doing in the user's language. Main Agents can optionally pass remember or forget to manage the long-term card for this project/worktree/CLI.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -101,6 +101,16 @@ pub fn ordinary_mcp_tools() -> Value {
                     "doing": {
                         "type": "string",
                         "description": "Current task (empty clears it)."
+                    },
+                    "remember": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Main Agent only: explicitly save full_name, name, and role as the long-term card for this project, worktree, and CLI (never saves doing; forbidden for sub-agents)."
+                    },
+                    "forget": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Main Agent only: clear the saved long-term card for this project, worktree, and CLI (forbidden for sub-agents)."
                     }
                 }
             }
@@ -408,6 +418,16 @@ mod tests {
         );
         assert_eq!(who["inputSchema"]["properties"]["peers"]["type"], "boolean");
         assert_eq!(who["inputSchema"]["properties"]["mine"]["type"], "boolean");
+        let card = arr.iter().find(|t| t["name"] == "card").unwrap();
+        assert_eq!(card["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            card["inputSchema"]["properties"]["remember"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            card["inputSchema"]["properties"]["forget"]["type"],
+            "boolean"
+        );
         let list_presets = arr.iter().find(|t| t["name"] == "list_presets").unwrap();
         assert_eq!(list_presets["inputSchema"]["additionalProperties"], false);
         assert_eq!(

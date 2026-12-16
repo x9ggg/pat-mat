@@ -265,6 +265,9 @@ pub mod capability {
     pub const WHO_QUERY_V1: &str = "who.query.v1";
     /// Optional `[naming]` (`project-cli`) and `[card]` missing-card hint/strict policy (#21).
     pub const NAMING_CARD_POLICY: &str = "card.policy.v1";
+    /// Main Agent explicit long-term cards (`card --remember` / `--forget`), conflict-safe
+    /// auto-restore, and atomic rename with session locking (#22).
+    pub const LONG_TERM_CARDS_V1: &str = "card.long_term.v1";
     /// Daemon supports `presets` listing/validation and `spawn --preset <name>` (#23).
     pub const PRESETS_V1: &str = "presets.v1";
     /// Daemon supports fine-grained CLI startup readiness, Q14 first-session initialization,
@@ -285,6 +288,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::ME_READONLY,
     capability::WHO_QUERY_V1,
     capability::NAMING_CARD_POLICY,
+    capability::LONG_TERM_CARDS_V1,
     capability::PRESETS_V1,
     capability::SPAWN_READINESS_V1,
 ];
@@ -627,6 +631,41 @@ pub struct CardArgs {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
+    /// Explicitly save this Main Agent's `full_name` + `short` + `role` as a long-term card
+    /// keyed by `(project_root, worktree_root, kind)` (Phase 2 #22). Omitted when false for
+    /// Phase 1 daemon wire compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remember: bool,
+    /// Explicitly clear any saved long-term card for this Main Agent's
+    /// `(project_root, worktree_root, kind)` (Phase 2 #22). Omitted when false for Phase 1
+    /// daemon wire compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forget: bool,
+}
+
+impl CardArgs {
+    /// True when this `card` call requests a Phase 2 `#22` long-term card operation
+    /// (`--remember` or `--forget`, requiring `capability::LONG_TERM_CARDS_V1`).
+    pub fn uses_long_term_card(&self) -> bool {
+        self.remember || self.forget
+    }
+}
+
+/// Structured summary of an explicit long-term card mutation performed by `card --remember` or
+/// `card --forget` (Phase 2 #22). Never includes `doing`, `instance_id`, or open requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongTermCardSummary {
+    /// `"remembered"`, `"forgotten"`, or `"not_found"`.
+    pub action: String,
+    pub project_root: String,
+    pub worktree_root: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Result of the `card` IPC method.
@@ -644,6 +683,8 @@ pub struct CardResult {
     pub session: SessionSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_term_card: Option<LongTermCardSummary>,
 }
 
 impl CardResult {
@@ -663,10 +704,16 @@ impl CardResult {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("(none)");
-        format!(
+        let base = format!(
             "card: {}{}  |  role: {}  |  doing: {}",
             self.full_name, short_part, role, doing
-        )
+        );
+        match self.long_term_card.as_ref().map(|l| l.action.as_str()) {
+            Some("remembered") => format!("{base}  [remembered]"),
+            Some("forgotten") => format!("{base}  [forgotten]"),
+            Some("not_found") => format!("{base}  [nothing to forget]"),
+            _ => base,
+        }
     }
 }
 
@@ -1538,10 +1585,35 @@ mod tests {
             vec!["error.recovery.v1".to_string()]
         );
 
-        // #21 capabilities are advertised and default WhoArgs serializes as empty `{}` for Phase 1 compat.
+        // #21 & #22 capabilities are advertised; default WhoArgs/CardArgs serialize as `{}` for Phase 1 compat.
         assert!(populated.supports(capability::ME_READONLY));
         assert!(populated.supports(capability::WHO_QUERY_V1));
         assert!(populated.supports(capability::NAMING_CARD_POLICY));
+        assert!(populated.supports(capability::LONG_TERM_CARDS_V1));
+        let ltc_err = legacy
+            .require_capability(capability::LONG_TERM_CARDS_V1, "card --remember")
+            .unwrap_err();
+        assert_eq!(ltc_err.code, ErrorCode::DaemonCapabilityUnsupported);
+        assert_eq!(ltc_err.exit_code, 12);
+        assert_eq!(
+            serde_json::to_value(CardArgs::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(!CardArgs::default().uses_long_term_card());
+        assert!(
+            CardArgs {
+                remember: true,
+                ..CardArgs::default()
+            }
+            .uses_long_term_card()
+        );
+        assert!(
+            CardArgs {
+                forget: true,
+                ..CardArgs::default()
+            }
+            .uses_long_term_card()
+        );
         assert_eq!(
             serde_json::to_value(WhoArgs::default()).unwrap(),
             serde_json::json!({})
