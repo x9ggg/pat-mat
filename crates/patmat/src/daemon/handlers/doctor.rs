@@ -567,8 +567,25 @@ fn classify_identity_evidence(
             .then_some(a.incarnation.as_ref())
             .flatten()
     });
+    let delivery_eligible = evidence.agent.as_ref().is_none_or(|a| a.delivery_eligible);
 
     if let Some(inc) = verified_inc {
+        if host_kind == HostKind::Hc && !delivery_eligible {
+            let msg = format!(
+                "this session is {name} ({kind}), in {pane_word} {pane} ({pane_word} located; incarnation verified via {}; host has not reported native status — read-only discovery only, inbound delivery disabled{thread_note})",
+                inc.source
+            );
+            return DoctorCheck::new(DoctorLayer::Identity, host_str, CheckStatus::Warn, msg)
+                .with_code("capability_unverified")
+                .with_reason("unreported_hc_agent")
+                .with_target(pane.to_string())
+                .with_pane_located(true)
+                .with_incarnation_verified(true)
+                .with_wakes_service(true)
+                .with_next_step(
+                    "Unreported hc agents are discoverable read-only; inbound ask/tell delivery stays disabled (capability_unverified, exit 12) until the host reports native status.",
+                );
+        }
         let msg = format!(
             "this session is {name} ({kind}), in {pane_word} {pane} ({pane_word} located; incarnation verified via {}{thread_note})",
             inc.source
@@ -679,6 +696,40 @@ mod tests {
         assert_eq!(chk_fail.status, CheckStatus::Fail);
         assert_eq!(chk_fail.pane_located, Some(false));
         assert_eq!(chk_fail.incarnation_verified, Some(false));
+
+        // 4. Unreported `hc` Kimi with verified incarnation -> non-blocking Warn surfacing the
+        //    read-only discovery / no-delivery boundary (`capability_unverified`).
+        let hc_claims = CallerClaims {
+            host: Some(HostKind::Hc),
+            pane_id: Some("t4".into()),
+            ..CallerClaims::default()
+        };
+        let hc_kimi = CallerEvidence {
+            session: sample_session(HostKind::Hc),
+            pane_id: Some("t4".into()),
+            agent: Some(HostAgent {
+                pane_id: "t4".into(),
+                name: Some("kimi-dev".into()),
+                kind: "kimi".into(),
+                status: "unknown".into(),
+                incarnation: Some(Incarnation {
+                    kind: "process".into(),
+                    value: "4201:1700000000000".into(),
+                    source: "hc:foreground_pid_created".into(),
+                }),
+                listed: true,
+                identity_verified: true,
+                delivery_eligible: false,
+                raw: json!({}),
+            }),
+        };
+        let chk_kimi = classify_identity_evidence(HostKind::Hc, &hc_claims, &hc_kimi);
+        assert_eq!(chk_kimi.status, CheckStatus::Warn);
+        assert_eq!(chk_kimi.code.as_deref(), Some("capability_unverified"));
+        assert_eq!(chk_kimi.reason.as_deref(), Some("unreported_hc_agent"));
+        assert_eq!(chk_kimi.pane_located, Some(true));
+        assert_eq!(chk_kimi.incarnation_verified, Some(true));
+        assert!(chk_kimi.message.contains("read-only discovery only"));
     }
 
     #[test]

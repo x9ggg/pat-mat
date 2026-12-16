@@ -707,11 +707,16 @@ fn validate_resolved_preset(preset: &ResolvedPreset, issues: &mut Vec<ConfigVali
 
 /// Evaluate `allowed`, `installed`, and `verified` for one CLI kind.
 pub fn evaluate_client_status(kind: &str, installed_map: &InstalledCliMap) -> PresetClientStatus {
-    let allowed = normalize_spawn_kind(kind).is_ok();
-    let binary_path = installed_map.binary_of(kind).map(str::to_string);
+    let normalized = normalize_spawn_kind(kind);
+    let allowed = normalized.is_ok();
+    let lookup_kind = normalized.unwrap_or(kind);
+    let binary_path = installed_map
+        .binary_of(lookup_kind)
+        .or_else(|| installed_map.binary_of(kind))
+        .map(str::to_string);
     let installed = binary_path.is_some();
 
-    let (verified, verified_version, note) = match lookup_tested_version_baseline(kind) {
+    let (verified, verified_version, note) = match lookup_tested_version_baseline(lookup_kind) {
         Some(entry) => {
             let is_verified = entry.evidence == BaselineEvidence::HistoricalLivePass;
             let ver = entry.tested_version.map(str::to_string);
@@ -1445,6 +1450,7 @@ pub fn detect_arg_safety_conflicts(
             "-y" | "--yes"
                 | "--yolo"
                 | "--turbo"
+                | "--auto"
                 | "--dangerously-skip-permissions"
                 | "--allow-dangerously-skip-permissions"
                 | "--dangerously-bypass-approvals-and-sandbox"
@@ -1456,6 +1462,7 @@ pub fn detect_arg_safety_conflicts(
         ) || lower.starts_with("--yes=")
             || lower.starts_with("--yolo=")
             || lower.starts_with("--turbo=")
+            || lower.starts_with("--auto=")
             || lower.starts_with("--dangerously-skip-permissions=")
             || lower.starts_with("--allow-dangerously-skip-permissions=")
             || lower.starts_with("--dangerously-bypass-approvals-and-sandbox=")
@@ -2448,5 +2455,109 @@ mode = "totally-bogus-mode"
             grok_plan.effective_args,
             vec!["--permission-mode", "plan", "-s", "sess-123"]
         );
+    }
+
+    #[test]
+    fn kimi_presets_normalize_aliases_reject_bypass_flags_and_stay_unverified() {
+        let cfg = crate::config::parse_config_toml(
+            r#"
+[presets.kimi_review]
+scope = "sub"
+kind = "kimi-code"
+permission = "read_only"
+mode = "read_only"
+
+[presets.kimi_impl]
+scope = "sub"
+kind = "kimi-cli"
+"#,
+        )
+        .unwrap();
+
+        let (resolved, issues) = resolve_and_validate_presets(&cfg);
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+
+        // Without explicit model: ZERO hardcoded paid fallback model and ZERO unverified flags!
+        let rev_plan = resolve_spawn_with_preset(
+            &cfg,
+            "kimi_review",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            HostKind::Hc,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rev_plan.canonical_kind, "kimi");
+        assert!(rev_plan.effective_args.is_empty());
+        assert!(
+            rev_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("no verified native read-only launch flag")),
+            "expected honest read-only warning: {:?}",
+            rev_plan.warnings
+        );
+
+        let impl_plan = resolve_spawn_with_preset(
+            &cfg,
+            "kimi_impl",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            HostKind::Herdr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(impl_plan.canonical_kind, "kimi");
+        assert!(impl_plan.effective_args.is_empty());
+
+        // Approval-bypass flags (`-y`, `--yolo`, `--auto`, `--auto-approve`) are rejected on
+        // conservative baselines for Kimi.
+        for bad_flag in ["-y", "--yolo", "--auto", "--auto=true", "--auto-approve"] {
+            let err = resolve_spawn_with_preset(
+                &cfg,
+                "kimi_impl",
+                None,
+                None,
+                None,
+                None,
+                &[bad_flag.into()],
+                HostKind::Herdr,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "flag {bad_flag} must be rejected under default_approval"
+            );
+        }
+
+        // `allowed` / `installed` / `verified` tri-state honors aliases and stays honestly unverified.
+        let mut installed = InstalledCliMap::default();
+        installed
+            .binaries
+            .insert("kimi".into(), "/Users/demo/.kimi-code/bin/kimi".into());
+        for alias in ["kimi", "kimi-code", "kimi-cli"] {
+            let st = evaluate_client_status(alias, &installed);
+            assert!(st.allowed, "{alias} should be allowed");
+            assert!(st.installed, "{alias} should reflect installed kimi binary");
+            assert!(!st.verified, "{alias} MUST remain honestly unverified");
+            assert_eq!(
+                st.binary_path.as_deref(),
+                Some("/Users/demo/.kimi-code/bin/kimi")
+            );
+            assert!(st.verified_version.is_none());
+        }
+        let views = build_preset_views(&resolved, PresetScopeFilter::Sub, None, &installed);
+        let kr = views.iter().find(|v| v.name == "kimi_review").unwrap();
+        assert!(kr.allowed);
+        assert_eq!(kr.installed, Some(true));
+        assert_eq!(kr.verified, Some(false));
     }
 }

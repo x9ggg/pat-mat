@@ -45,9 +45,16 @@ pub const KNOWN_AGENT_NAMES: &[&str] = &[
 /// Exact recognizable aliases (`alias -> canonical`).
 pub const RECOGNIZABLE_AGENT_ALIASES: &[(&str, &str)] = &[
     ("claude-code", "claude"),
+    ("kimi-code", "kimi"),
+    ("kimi-cli", "kimi"),
+    ("kimi code", "kimi"),
     ("antigravity", "agy"),
     ("antigravity-cli", "agy"),
 ];
+
+/// Known Kimi process titles that may be truncated by OS `setproctitle` / short `argv` buffers
+/// when launched without `--model` or extra flags (Phase 2 Issue #25).
+const KIMI_TRUNCATABLE_PROCESS_TITLES: &[&str] = &["kimi code", "kimi-code", "kimi-cli"];
 
 /// Generic runtimes, interpreters, editors, and unmanaged CLIs that must never be classified as
 /// coding agents on `hc` via stale `reported=true` or self-matching `status.app` (excludes `dsh`
@@ -57,10 +64,11 @@ pub const EXCLUDED_NON_AGENT_NAMES: &[&str] = &[
     "nvim", "vi", "nano", "less", "more", "cat", "git", "cargo", "make", "ssh", "tmux", "screen",
 ];
 
-/// Normalize a host process name: basename, strip one leading `-`, ASCII lowercase.
+/// Normalize a host process name: trim, basename, strip one leading `-`, ASCII lowercase.
 /// No argv parsing, no version/wrapper stripping.
 pub fn normalize_process_name(raw: &str) -> String {
-    let base = raw.rsplit('/').next().unwrap_or(raw);
+    let trimmed = raw.trim();
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let stripped = base.strip_prefix('-').unwrap_or(base);
     stripped.to_ascii_lowercase()
 }
@@ -87,6 +95,63 @@ pub fn recognize_agent_name(raw: &str) -> Option<&'static str> {
         .iter()
         .find(|&&(alias, _)| alias == norm)
         .map(|&(_, canonical)| canonical)
+}
+
+/// True when `raw` normalizes to a strict proper prefix (length >= 3) of a known Kimi process
+/// title (`"kimi code"`, `"kimi-code"`, `"kimi-cli"`), such as `"kim"`, `"kimi c"`, `"kimi co"`,
+/// `"kimi cod"`, `"kimi-c"`, `"kimi-co"`, `"kimi-cod"`, or `"kimi-cl"`.
+///
+/// Explicitly rejects exact known names (handled by [`recognize_agent_name`]), versioned/wrapper
+/// binaries (`"kimi-1.2"`, `"kimi-wrapper"`, `"kimi-code-worker"`), shells, and excluded runtimes.
+/// Callers MUST require independent corroboration (`program.name` resolving to `"kimi"` or
+/// `reported == true` with `status.app` resolving to `"kimi"`) before treating a truncated title
+/// as Kimi.
+pub fn is_kimi_truncated_process_title(raw: &str) -> bool {
+    let norm = normalize_process_name(raw);
+    if norm.len() < 3
+        || is_shell_name(&norm)
+        || is_excluded_non_agent_name(&norm)
+        || recognize_agent_name(&norm).is_some()
+    {
+        return false;
+    }
+    KIMI_TRUNCATABLE_PROCESS_TITLES
+        .iter()
+        .any(|&title| title.len() > norm.len() && title.starts_with(norm.as_str()))
+}
+
+/// Recognize a live terminal's canonical agent kind from `foreground.name` and optional
+/// `program.name`, supporting exact known names/aliases (including `kimi`, `kimi-code`,
+/// `kimi-cli`, and `Kimi Code`) plus program-corroborated truncated Kimi process titles
+/// (Issue #25) without loosening shell, excluded-runtime, versioned-binary (`kimi-1.2`), or
+/// uncorroborated-name rejection.
+pub fn recognize_agent_process(
+    foreground_name: Option<&str>,
+    program_name: Option<&str>,
+) -> Option<&'static str> {
+    let fg = foreground_name.map(str::trim).filter(|s| !s.is_empty());
+    let prog = program_name.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(fg_name) = fg {
+        if is_shell_name(fg_name) || is_excluded_non_agent_name(fg_name) {
+            return None;
+        }
+        if let Some(known) = recognize_agent_name(fg_name) {
+            return Some(known);
+        }
+        if is_kimi_truncated_process_title(fg_name)
+            && prog.and_then(recognize_agent_name) == Some("kimi")
+        {
+            return Some("kimi");
+        }
+        return None;
+    }
+
+    let prog_name = prog?;
+    if is_shell_name(prog_name) || is_excluded_non_agent_name(prog_name) {
+        return None;
+    }
+    recognize_agent_name(prog_name)
 }
 
 /// Canonicalize a `status.app` identifier for corroboration against live process names.
@@ -131,6 +196,47 @@ pub fn corroborated_reported_agent_kind(
     }
 
     recognized_proc.map(str::to_string)
+}
+
+/// Program-aware variant of [`corroborated_reported_agent_kind`] that also accepts truncated Kimi
+/// process titles when independently corroborated by a Kimi `program.name` and/or matching
+/// `status.app = "kimi"` (or Kimi alias), while still rejecting stale `reported=true` /
+/// mismatched `status.app`, shells, excluded runtimes, and uncorroborated truncated names.
+pub fn corroborated_reported_agent_kind_with_program(
+    foreground_name: Option<&str>,
+    program_name: Option<&str>,
+    status_app: Option<&str>,
+) -> Option<String> {
+    let fg = foreground_name.map(str::trim).filter(|s| !s.is_empty());
+    let prog = program_name.map(str::trim).filter(|s| !s.is_empty());
+    let proc_name = fg.or(prog).unwrap_or("");
+    if proc_name.is_empty() || is_shell_name(proc_name) || is_excluded_non_agent_name(proc_name) {
+        return None;
+    }
+
+    if let Some(kind) = corroborated_reported_agent_kind(proc_name, status_app) {
+        return Some(kind);
+    }
+
+    if let Some(fg_name) = fg {
+        if is_kimi_truncated_process_title(fg_name) {
+            let prog_is_kimi = prog.and_then(recognize_agent_name) == Some("kimi");
+            if let Some(raw_app) = status_app.map(str::trim).filter(|s| !s.is_empty()) {
+                if !is_shell_name(raw_app)
+                    && !is_excluded_non_agent_name(raw_app)
+                    && canonical_status_app_name(raw_app) == "kimi"
+                {
+                    return Some("kimi".to_string());
+                }
+                return None;
+            }
+            if prog_is_kimi {
+                return Some("kimi".to_string());
+            }
+        }
+    }
+
+    None
 }
 
 /// Separate classification dimensions for a host terminal/agent (board #25 Q1).
@@ -195,8 +301,9 @@ pub fn classify_hc_terminal_with_status(
     }
 
     let proc_name = foreground_name
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| program_name.filter(|s| !s.is_empty()))
+        .or_else(|| program_name.map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("");
 
     // Require live non-shell, non-excluded process evidence FIRST, even when reported=true or patmat.name is set.
@@ -204,7 +311,10 @@ pub fn classify_hc_terminal_with_status(
         return none;
     }
 
-    if reported && corroborated_reported_agent_kind(proc_name, status_app).is_some() {
+    if reported
+        && corroborated_reported_agent_kind_with_program(foreground_name, program_name, status_app)
+            .is_some()
+    {
         return HcTerminalClassification {
             listed: true,
             identity_verified: has_incarnation,
@@ -213,7 +323,7 @@ pub fn classify_hc_terminal_with_status(
     }
 
     let has_label = patmat_name.is_some_and(|s| !s.is_empty());
-    if has_label && recognize_agent_name(proc_name).is_some() {
+    if has_label && recognize_agent_process(foreground_name, program_name).is_some() {
         return HcTerminalClassification {
             listed: true,
             identity_verified: has_incarnation,
@@ -671,6 +781,159 @@ mod tests {
                     delivery_eligible: true,
                 },
                 "corroborated alias {proc_name} / {app} must remain eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_aliases_truncated_process_titles_and_hc_readonly_boundary() {
+        // 1. Exact Kimi aliases and process titles normalize to canonical "kimi".
+        for alias in [
+            "kimi",
+            "/Users/alice/.kimi-code/bin/kimi",
+            "kimi-code",
+            "/Users/alice/.kimi-code/bin/kimi-code",
+            "-KIMI-CODE",
+            "kimi-cli",
+            "/opt/homebrew/bin/kimi-cli",
+            "Kimi Code",
+            "Kimi ",
+        ] {
+            assert_eq!(recognize_agent_name(alias), Some("kimi"), "alias={alias:?}");
+            assert!(
+                !is_kimi_truncated_process_title(alias),
+                "exact alias {alias:?} must not be classified as truncated"
+            );
+        }
+
+        // 2. Strict truncated Kimi process titles require independent corroboration.
+        for truncated in [
+            "kim", "Kimi C", "Kimi Co", "Kimi Cod", "kimi-c", "kimi-co", "kimi-cod", "kimi-cl",
+        ] {
+            assert!(
+                is_kimi_truncated_process_title(truncated),
+                "expected truncated Kimi title: {truncated:?}"
+            );
+            assert_eq!(
+                recognize_agent_name(truncated),
+                None,
+                "truncated {truncated:?} must NOT match standalone without corroboration"
+            );
+            // Uncorroborated (no Kimi program) -> rejected on hc!
+            let uncorroborated = classify_hc_terminal(
+                "live",
+                false,
+                Some(truncated),
+                Some("zsh"),
+                Some("kimi-dev"),
+                true,
+            );
+            assert!(
+                !uncorroborated.listed && !uncorroborated.delivery_eligible,
+                "uncorroborated truncated {truncated:?} must fail closed"
+            );
+            // Corroborated by Kimi program.name -> listed read-only ONLY when labeled, NEVER delivery_eligible!
+            let corroborated = classify_hc_terminal(
+                "live",
+                false,
+                Some(truncated),
+                Some("/Users/alice/.kimi-code/bin/kimi"),
+                Some("kimi-dev"),
+                true,
+            );
+            assert_eq!(
+                corroborated,
+                HcTerminalClassification {
+                    listed: true,
+                    identity_verified: true,
+                    delivery_eligible: false,
+                },
+                "program-corroborated {truncated:?} must be listed read-only"
+            );
+            assert_eq!(
+                recognize_agent_process(Some(truncated), Some("kimi-code")),
+                Some("kimi")
+            );
+            // Unlabeled even with Kimi program -> stays unlisted!
+            let unlabeled =
+                classify_hc_terminal("live", false, Some(truncated), Some("kimi"), None, true);
+            assert!(!unlabeled.listed && !unlabeled.delivery_eligible);
+        }
+
+        // 3. Versioned/wrapper/worker binaries and shells MUST stay rejected even with Kimi program.
+        for rejected in [
+            "ki",
+            "kimi-1.2",
+            "kimi-wrapper",
+            "kimi-helper",
+            "kimi-code-worker",
+            "zsh",
+            "bash",
+            "node",
+            "dsh",
+            "python3",
+        ] {
+            assert!(
+                !is_kimi_truncated_process_title(rejected),
+                "{rejected:?} must not match truncated Kimi title"
+            );
+            assert_eq!(
+                recognize_agent_process(Some(rejected), Some("kimi")),
+                None,
+                "{rejected:?} must fail closed even with program=kimi"
+            );
+            let c = classify_hc_terminal(
+                "live",
+                false,
+                Some(rejected),
+                Some("kimi"),
+                Some("kimi-dev"),
+                true,
+            );
+            assert!(!c.listed && !c.delivery_eligible, "{rejected:?} rejected");
+        }
+
+        // 4. Stale `reported=true` + `status.app="claude"` on reused terminal running Kimi alias or
+        //    corroborated truncated title downgrades to read-only (never inherits claude delivery!).
+        for fg in ["kimi-code", "kimi-cli", "Kimi Code", "Kimi Cod"] {
+            let stale = classify_hc_terminal_with_status(
+                "live",
+                true,
+                Some(fg),
+                Some("kimi"),
+                Some("kimi-dev"),
+                Some("claude"),
+                true,
+            );
+            assert_eq!(
+                stale,
+                HcTerminalClassification {
+                    listed: true,
+                    identity_verified: true,
+                    delivery_eligible: false,
+                },
+                "stale claude status must never make Kimi ({fg}) delivery_eligible"
+            );
+        }
+
+        // 5. Genuine host-reported Kimi (`reported=true` + matching `status.app`) IS delivery-eligible.
+        for (fg, prog, app) in [
+            ("kimi-code", None, Some("kimi")),
+            ("kimi-cli", None, Some("kimi_cli")),
+            ("Kimi Code", Some("zsh"), Some("kimi_code")),
+            ("Kimi Cod", Some("kimi"), Some("kimi")),
+            ("kimi-cod", Some("kimi-code"), None),
+        ] {
+            let ok =
+                classify_hc_terminal_with_status("live", true, Some(fg), prog, None, app, true);
+            assert_eq!(
+                ok,
+                HcTerminalClassification {
+                    listed: true,
+                    identity_verified: true,
+                    delivery_eligible: true,
+                },
+                "reported Kimi fg={fg} prog={prog:?} app={app:?}"
             );
         }
     }

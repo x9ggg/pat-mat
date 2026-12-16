@@ -108,7 +108,7 @@ pub fn handle_presets(
     }
     let mut installed_map = InstalledCliMap::default();
     for kind in probe_kinds {
-        if let Some(bin) = state.exec_env.find_binary(&kind) {
+        if let Some(bin) = state.exec_env.find_cli_binary(&kind) {
             installed_map
                 .binaries
                 .insert(kind, bin.to_string_lossy().into_owned());

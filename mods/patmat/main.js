@@ -9,15 +9,27 @@ import { agents, terminals, theme, run, props, closeOverlay } from "herdr";
 const DOING_TTL_MS = 6 * 60 * 60 * 1000;
 const SHELL_RE = /^(sh|bash|zsh|fish|dash|ash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh)$/;
 const isShell = (name) => SHELL_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
-const KNOWN_AGENT_RE = /^(claude|claude-code|codex|gemini|grok|kimi|agy|antigravity|antigravity-cli|pi|cursor|devin|cline|omp|mastracode|opencode|copilot|kiro|droid|amp|hermes|kilo|qodercli|qwen|letta|maki|muse)$/;
-const isKnownAgent = (name) => KNOWN_AGENT_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
+const KNOWN_AGENT_RE = /^(claude|claude-code|codex|gemini|grok|kimi|kimi-code|kimi-cli|kimi code|agy|antigravity|antigravity-cli|pi|cursor|devin|cline|omp|mastracode|opencode|copilot|kiro|droid|amp|hermes|kilo|qodercli|qwen|letta|maki|muse)$/;
+const KIMI_NAME_RE = /^(kimi|kimi-code|kimi-cli|kimi code)$/;
+const KIMI_TRUNCATED_RE = /^(kim|kimi c|kimi co|kimi cod|kimi-c|kimi-co|kimi-cod|kimi-cl)$/;
+const normProc = (name) => String(name ?? "").trim().replace(/^.*\//, "").replace(/^-/, "").toLowerCase();
+const isKnownTerminalAgent = (k) => {
+  const fg = normProc(k.foreground?.name);
+  const prog = normProc(k.program?.name);
+  if (fg) {
+    if (isShell(fg)) return false;
+    if (KNOWN_AGENT_RE.test(fg)) return true;
+    return KIMI_TRUNCATED_RE.test(fg) && KIMI_NAME_RE.test(prog);
+  }
+  return Boolean(prog) && !isShell(prog) && KNOWN_AGENT_RE.test(prog);
+};
 const procName = (k) => (k.foreground?.name ? k.foreground.name : (k.program?.name ?? ""));
 const isListedTerminal = (k) => {
   if (k.state !== "live") return false;
   const p = procName(k);
   if (p && isShell(p)) return false;
   if (k.reported === true || (k.reported === undefined && Boolean(k.status))) return true;
-  return Boolean(k.labels?.["patmat.name"]) && Boolean(p) && isKnownAgent(p);
+  return Boolean(k.labels?.["patmat.name"]) && isKnownTerminalAgent(k);
 };
 
 export default class PatMat extends View {

@@ -719,12 +719,15 @@ fn is_known_plain_text_placeholder(trimmed: &str) -> bool {
             | "send a message…"
             | "message claude..."
             | "message claude…"
+            | "message kimi..."
+            | "message kimi…"
             | "what would you like to do?"
     ) || lc.starts_with("try \"")
         || lc.starts_with("ask codex ")
         || lc.starts_with("ask claude ")
         || lc.starts_with("ask grok ")
         || lc.starts_with("ask gemini ")
+        || lc.starts_with("ask kimi ")
 }
 
 struct InputBoxResult {
@@ -1182,5 +1185,21 @@ mod tests {
             let decoded: InputState = serde_json::from_value(encoded).unwrap();
             assert_eq!(decoded, variant);
         }
+    }
+
+    #[test]
+    fn kimi_plain_text_placeholder_fails_closed_on_hc_and_dim_succeeds_on_herdr() {
+        let dim =
+            "────────────────────\n› \x1b[2mAsk Kimi anything...\x1b[0m\n────────────────────\n";
+        let on_herdr = assess_screen_for_host(dim, true);
+        assert_eq!(on_herdr.input_state, InputState::Empty);
+        assert!(on_herdr.has_placeholder);
+        assert!(on_herdr.safe_to_submit());
+
+        let plain = "────────────────────\n› Ask Kimi anything...\n────────────────────\n";
+        let on_hc = assess_screen_for_host(plain, false);
+        assert_eq!(on_hc.input_state, InputState::Unknown);
+        assert!(on_hc.has_placeholder);
+        assert!(!on_hc.safe_to_submit());
     }
 }
