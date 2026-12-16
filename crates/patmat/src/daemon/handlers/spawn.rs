@@ -9,7 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use patmat_core::config::{AfterStartConfig, AfterStartMode, PatmatConfig, parse_config_toml};
+use patmat_core::config::{
+    AfterStartConfig, AfterStartMode, PatmatConfig, PermissionPolicy, parse_config_toml,
+};
 use patmat_core::envelope::{
     SubjectSource, derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
 };
@@ -31,6 +33,10 @@ use patmat_core::spawn::{
     build_spawn_cli_args, check_display_name_width, derive_spawn_base, is_hc_reserved_name,
     is_valid_full_name, normalize_spawn_kind, sanitize_one_line, tilde_path,
 };
+use patmat_core::worktree::{
+    ActiveWritePeer, classify_spawn_write_mode, detect_worktree_conflicts,
+    format_worktree_conflict_warning,
+};
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::process::run_host_command;
 use patmat_host::{
@@ -39,10 +45,11 @@ use patmat_host::{
 };
 use patmat_proto::{
     AfterStartSummary, AskFromInfo, AskToInfo, OrdinaryParams, RequestRecord, RpcError, SpawnArgs,
-    SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
+    SpawnCapacitySummary, SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
 };
 use patmat_store::{
-    AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, OperationReservation,
+    AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, NewSpawnReservationParams,
+    OperationReservation, SpawnAdmission, SpawnReservationState,
 };
 use serde_json::{Value, json};
 
@@ -51,6 +58,9 @@ use crate::daemon::handlers::ask::{
 };
 use crate::daemon::handlers::card::evaluate_collab_card_policy;
 use crate::daemon::handlers::isolation;
+use crate::daemon::handlers::reservations::{
+    resolve_worktree_identity_fs, should_release_reservation_on_spawn_error, to_capacity_summary,
+};
 use crate::daemon::state::DaemonState;
 use crate::paths::read_config_file;
 use crate::selftest::check_agy_spawn_preflight;
@@ -156,6 +166,7 @@ pub fn handle_spawn(
 
     let (
         resolved_preset,
+        preset_permission,
         canonical_kind,
         short,
         role,
@@ -193,6 +204,7 @@ pub fn handle_spawn(
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
         (
             Some(plan.preset_name),
+            Some(plan.permission),
             plan.canonical_kind,
             plan.display_name,
             plan.role,
@@ -259,6 +271,7 @@ pub fn handle_spawn(
         let effective_args = build_spawn_cli_args(host_kind, canonical_kind, &parsed.args.args);
         (
             None,
+            None::<PermissionPolicy>,
             canonical_kind,
             short,
             role,
@@ -346,6 +359,9 @@ pub fn handle_spawn(
     let client_cwd = parsed.caller.cwd.as_deref().filter(|s| !s.is_empty());
     let resolved_cwd = resolve_spawn_cwd(requested_cwd.as_deref(), client_cwd, agent_cwd)
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+    let worktree_identity = resolve_worktree_identity_fs(&resolved_cwd)
+        .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+    let write_mode = classify_spawn_write_mode(preset_permission, canonical_kind, &effective_args);
 
     // 3b. Enforce Phase 1 `agy` safety precheck BEFORE reserving or launching any host pane,
     //     ensuring presets and CLI flags can never bypass it (#23 AC2).
@@ -413,7 +429,7 @@ pub fn handle_spawn(
     //     external CLI probes, `adapter.spawn()` (up to 55s), and Stage 3 Turn-1 delivery!
     //     This prevents blocking concurrent spawns from the same parent AND prevents blocking
     //     child reply notifications targeting the parent (Issue #27).
-    {
+    let spawn_cfg = {
         let parent_lock = state.instance_locks.lock_for(&parent_rec.instance_id);
         let _parent_guard = parent_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -482,7 +498,8 @@ pub fn handle_spawn(
                 )
                 .map_err(|e| RpcError::application(&e))?;
         }
-    }
+        cfg
+    };
 
     // 5. Plan hybrid non-intrusive context injection, validate `after_start` payloads, AND
     //    pre-validate Turn-1 rendered envelope size (<= 98,304B including `first_prompt_prefix`)
@@ -574,28 +591,86 @@ pub fn handle_spawn(
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
     }
 
-    // 5b. Stage 1 admission: atomically reserve `operation_id` in SQLite (no parent lock held).
-    let reservation = {
+    // 5b. Stage 1 admission (#31): atomically reserve `operation_id` AND a `spawn_reservations`
+    //     concurrency slot (`max_per_parent` / `max_global`, pat&mat sub-agents only) in ONE
+    //     `BEGIN IMMEDIATE` SQLite transaction (ZERO parent instance lock held), and snapshot
+    //     overlapping write-task worktrees in the exact same transaction.
+    let admission = {
         let mut store = state.store();
         store
-            .reserve_operation(
-                &operation_id,
-                &parent_rec.instance_id,
-                "spawn",
-                &canonical_bytes,
-                now,
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &operation_id,
+                    parent_instance_id: &parent_rec.instance_id,
+                    session_id: &sess_rec.session_id,
+                    canonical_args: &canonical_bytes,
+                    kind: canonical_kind,
+                    worktree_root: Some(&worktree_identity.worktree_root),
+                    is_write_task: write_mode.is_write(),
+                    now_ms: now,
+                },
+                &spawn_cfg.concurrency,
+                random_16,
             )
-            .map_err(|e| RpcError::application(&e))?
+            .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?
     };
 
-    if let OperationReservation::Replay {
-        state: op_state,
-        outcome_json,
-        ..
-    } = reservation
-    {
-        return replay_spawn_outcome(&operation_id, &op_state, outcome_json.as_deref(), host_kind);
-    }
+    let (spawn_reservation, capacity_summary, worktree_warning) = match admission {
+        SpawnAdmission::Replay {
+            state: op_state,
+            outcome_json,
+            ..
+        } => {
+            return replay_spawn_outcome(
+                &operation_id,
+                &op_state,
+                outcome_json.as_deref(),
+                host_kind,
+            );
+        }
+        SpawnAdmission::Reserved {
+            reservation,
+            capacity,
+            other_write_reservations,
+        } => {
+            let write_peers: Vec<ActiveWritePeer> = other_write_reservations
+                .into_iter()
+                .filter_map(|r| {
+                    let wt = r.worktree_root?;
+                    Some(ActiveWritePeer {
+                        reservation_id: r.reservation_id,
+                        state: r.state.as_str().to_string(),
+                        kind: r.kind,
+                        pane_id: r.pane_id,
+                        child_instance_id: r.child_instance_id,
+                        parent_instance_id: r.parent_instance_id,
+                        worktree_root: wt,
+                    })
+                })
+                .collect();
+            let conflicts = detect_worktree_conflicts(
+                &worktree_identity.worktree_root,
+                write_mode,
+                &write_peers,
+            );
+            let wt_warn = format_worktree_conflict_warning(
+                &worktree_identity,
+                &conflicts,
+                canonical_kind,
+                resolved_preset.as_deref(),
+            );
+            if let Some(ref w) = wt_warn {
+                preset_warnings.push(w.clone());
+            }
+            {
+                let mut store = state.store();
+                let _ = store
+                    .mark_spawn_reservation_creating(&reservation.reservation_id, now_utc_ms());
+            }
+            (reservation, to_capacity_summary(&capacity), wt_warn)
+        }
+    };
+    let reservation_id = spawn_reservation.reservation_id.clone();
 
     let mut after_start_seeds: Vec<NewAfterStartSeed> = Vec::new();
     if let Some(ref post_text) = preset_post_start {
@@ -634,16 +709,47 @@ pub fn handle_spawn(
 
     let evidence = match adapter.spawn(&parent_verified, &spec) {
         Ok(ev) => ev,
-        Err(err) => {
-            let err_json = Some(err.to_persisted_json().to_string());
+        Err(mut err) => {
+            let release_slot = should_release_reservation_on_spawn_error(&err);
+            let (op_state, err_json) = if release_slot {
+                let json_s = Some(err.to_persisted_json().to_string());
+                ("failed", json_s)
+            } else {
+                let orphan_hint = format!(
+                    "Reservation {reservation_id} was kept as orphan (pat&mat never auto-kills unknown terminals). Inspect the host, run `patmat who --orphans`, and release manually with `patmat dismiss --reservation {reservation_id}` once verified."
+                );
+                let next_step = match err.next_step.take() {
+                    Some(existing) if !existing.is_empty() => format!("{existing} {orphan_hint}"),
+                    _ => orphan_hint,
+                };
+                err = err.with_next_step(next_step);
+                let json_s = Some(err.to_persisted_json().to_string());
+                let state_str = if err.code == ErrorCode::OperationUnknown {
+                    "unknown"
+                } else {
+                    "failed"
+                };
+                (state_str, json_s)
+            };
             {
                 let mut store = state.store();
+                let fail_now = now_utc_ms();
+                if release_slot {
+                    let _ = store.release_spawn_reservation_by_id(&reservation_id, fail_now);
+                } else {
+                    let _ = store.mark_spawn_reservation_state(
+                        &reservation_id,
+                        SpawnReservationState::Orphan,
+                        err.target.as_deref(),
+                        fail_now,
+                    );
+                }
                 let _ = store.finish_operation(
                     &operation_id,
-                    "failed",
+                    op_state,
                     None,
                     err_json.as_deref(),
-                    now_utc_ms(),
+                    fail_now,
                 );
             }
             state.waiters.notify_ask(&operation_id);
@@ -675,6 +781,7 @@ pub fn handle_spawn(
         let reconcile = json!({
             "status": "created_unverified_incarnation",
             "identity_stage": StartupIdentityStage::IdentityUnverifiable.as_str(),
+            "reservation_id": reservation_id,
             "pane_id": evidence.pane_id,
             "tab_id": evidence.tab_id,
             "full_name": evidence.name,
@@ -683,27 +790,32 @@ pub fn handle_spawn(
         .to_string();
         {
             let mut store = state.store();
-            let _ = store.finish_operation(
-                &operation_id,
-                "unknown",
-                None,
-                Some(&reconcile),
-                now_utc_ms(),
+            let fail_now = now_utc_ms();
+            let _ = store.mark_spawn_reservation_state(
+                &reservation_id,
+                SpawnReservationState::UnverifiedIdentity,
+                Some(&evidence.pane_id),
+                fail_now,
             );
+            let _ =
+                store.finish_operation(&operation_id, "unknown", None, Some(&reconcile), fail_now);
         }
         state.waiters.notify_ask(&operation_id);
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::IdentityUnverified,
                 format!(
-                    "Sub-agent {} was created at {}, but lacks verified incarnation evidence (Q11); parent-child ownership could not be recorded.",
+                    "Sub-agent {} was created at {}, but lacks verified incarnation evidence (Q11); parent-child ownership could not be recorded (reservation {reservation_id} kept unreleased).",
                     evidence.name, evidence.pane_id
                 ),
             )
             .with_stage("identity")
             .with_host(host_kind.as_str())
             .with_target(&evidence.pane_id)
-            .with_next_step("Inspect the created terminal before taking further action; do not blindly spawn another."),
+            .with_next_step(format!(
+                "Inspect terminal {} before taking further action; do not blindly spawn another. Run `patmat who --orphans` and release quota manually with `patmat dismiss --reservation {reservation_id}` after verifying or closing it.",
+                evidence.pane_id
+            )),
         ));
     };
 
@@ -721,17 +833,21 @@ pub fn handle_spawn(
         state: AfterStartState::Pending.as_str().to_string(),
         error_code: None,
     });
-    let message = format_spawn_message(
-        host_kind,
-        readiness,
-        evidence.reported,
-        evidence.blocking_prompt,
-        &evidence.name,
-        canonical_kind,
-        resolved_preset.as_deref(),
-        &display_name,
-        &evidence.pane_id,
-        &tilde_cwd,
+    let message = append_capacity_and_worktree_notes(
+        &format_spawn_message(
+            host_kind,
+            readiness,
+            evidence.reported,
+            evidence.blocking_prompt,
+            &evidence.name,
+            canonical_kind,
+            resolved_preset.as_deref(),
+            &display_name,
+            &evidence.pane_id,
+            &tilde_cwd,
+        ),
+        &capacity_summary,
+        worktree_warning.as_deref(),
     );
 
     // 7. Atomically commit child instance + authoritative `spawn_relations` row + persisted
@@ -802,6 +918,10 @@ pub fn handle_spawn(
                     },
                     context_injection: Some(context_plan.summary.clone()),
                     after_start: initial_after_start_summary.clone(),
+                    reservation_id: Some(reservation_id.clone()),
+                    worktree_root: Some(worktree_identity.worktree_root.clone()),
+                    is_write_task: Some(write_mode.is_write()),
+                    capacity: Some(capacity_summary.clone()),
                     warnings: preset_warnings.clone(),
                 };
                 let s = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
@@ -812,9 +932,12 @@ pub fn handle_spawn(
     };
 
     if let Err(store_err) = commit_res {
-        // Q24: report `store_failure` with exact created address and mark operation for reconciliation.
+        // Q24 + #31: report `store_failure` with exact created address, mark reservation as
+        // `persist_failed` (`released_at IS NULL` so quota remains occupied), and mark operation
+        // for reconciliation.
         let reconcile = json!({
             "status": "created_unpersisted",
+            "reservation_id": reservation_id,
             "pane_id": evidence.pane_id,
             "tab_id": evidence.tab_id,
             "full_name": evidence.name,
@@ -823,27 +946,32 @@ pub fn handle_spawn(
         .to_string();
         {
             let mut store = state.store();
-            let _ = store.finish_operation(
-                &operation_id,
-                "unknown",
-                None,
-                Some(&reconcile),
-                now_utc_ms(),
+            let fail_now = now_utc_ms();
+            let _ = store.mark_spawn_reservation_state(
+                &reservation_id,
+                SpawnReservationState::PersistFailed,
+                Some(&evidence.pane_id),
+                fail_now,
             );
+            let _ =
+                store.finish_operation(&operation_id, "unknown", None, Some(&reconcile), fail_now);
         }
         state.waiters.notify_ask(&operation_id);
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::StoreFailure,
                 format!(
-                    "Sub-agent {} was created at {}, but persisting parent-child ownership failed: {}",
+                    "Sub-agent {} was created at {}, but persisting parent-child ownership failed (reservation {reservation_id} kept unreleased): {}",
                     evidence.name, evidence.pane_id, store_err.message
                 ),
             )
             .with_stage("store")
             .with_host(host_kind.as_str())
             .with_target(&evidence.pane_id)
-            .with_next_step("Inspect the created terminal before taking further action; do not blindly spawn another."),
+            .with_next_step(format!(
+                "Inspect terminal {} before taking further action; do not blindly spawn another. Run `patmat who --orphans` and release quota manually with `patmat dismiss --reservation {reservation_id}` after verifying or closing it.",
+                evidence.pane_id
+            )),
         ));
     }
 
@@ -1142,17 +1270,21 @@ pub fn handle_spawn(
                             } else {
                                 None
                             };
-                            result.message = format_spawn_message(
-                                host_kind,
-                                readiness,
-                                evidence.reported,
-                                result.blocking_prompt,
-                                &evidence.name,
-                                canonical_kind,
-                                resolved_preset.as_deref(),
-                                &display_name,
-                                &evidence.pane_id,
-                                &tilde_cwd,
+                            result.message = append_capacity_and_worktree_notes(
+                                &format_spawn_message(
+                                    host_kind,
+                                    readiness,
+                                    evidence.reported,
+                                    result.blocking_prompt,
+                                    &evidence.name,
+                                    canonical_kind,
+                                    resolved_preset.as_deref(),
+                                    &display_name,
+                                    &evidence.pane_id,
+                                    &tilde_cwd,
+                                ),
+                                &capacity_summary,
+                                worktree_warning.as_deref(),
                             );
                         }
                     }
@@ -1230,6 +1362,8 @@ pub fn handle_spawn(
             &normalized_prompt,
             &stored_subject,
             subject_source,
+            &capacity_summary,
+            worktree_warning.as_deref(),
             &mut result,
         );
     }
@@ -1260,6 +1394,8 @@ fn deliver_initial_prompt_turn1(
     normalized_prompt: &str,
     stored_subject: &str,
     subject_source: SubjectSource,
+    capacity_summary: &SpawnCapacitySummary,
+    worktree_warning: Option<&str>,
     result: &mut SpawnResult,
 ) {
     let host_kind = session.host;
@@ -1901,8 +2037,12 @@ fn deliver_initial_prompt_turn1(
                 result.initial_delivery = Some(DeliveryCertainty::Delivered.as_str().to_string());
                 result.initial_ask = Some(ask_record);
                 result.initial_prompt_error = None;
-                result.message = format!(
-                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}) and delivered turn 1 ({ask_id}). Wait or inspect with `patmat result {ask_id} --wait` or `patmat result --child {child_name}`."
+                result.message = append_capacity_and_worktree_notes(
+                    &format!(
+                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}) and delivered turn 1 ({ask_id}). Wait or inspect with `patmat result {ask_id} --wait` or `patmat result --child {child_name}`."
+                    ),
+                    capacity_summary,
+                    worktree_warning,
                 );
             }
             DeliveryState::Failed => {
@@ -1910,8 +2050,12 @@ fn deliver_initial_prompt_turn1(
                 result.initial_delivery = Some(DeliveryCertainty::Failed.as_str().to_string());
                 result.initial_ask = Some(ask_record);
                 result.initial_prompt_error = stage_err;
-                result.message = format!(
-                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery failed ({ask_id}); sub-agent address is preserved."
+                result.message = append_capacity_and_worktree_notes(
+                    &format!(
+                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery failed ({ask_id}); sub-agent address is preserved."
+                    ),
+                    capacity_summary,
+                    worktree_warning,
                 );
             }
             _ => {
@@ -1919,8 +2063,12 @@ fn deliver_initial_prompt_turn1(
                 result.initial_delivery = Some(DeliveryCertainty::Unknown.as_str().to_string());
                 result.initial_ask = Some(ask_record);
                 result.initial_prompt_error = stage_err;
-                result.message = format!(
-                    "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery ({ask_id}, turn 1) could not be confirmed; no automatic retry was performed."
+                result.message = append_capacity_and_worktree_notes(
+                    &format!(
+                        "Started sub-agent {child_name} ({canonical_kind}, pane {child_pane}), but initial prompt delivery ({ask_id}, turn 1) could not be confirmed; no automatic retry was performed."
+                    ),
+                    capacity_summary,
+                    worktree_warning,
                 );
             }
         }
@@ -1966,6 +2114,19 @@ fn deliver_initial_prompt_turn1(
 
     persist_spawn_result(result, Some(&linked_ask_id));
     state.waiters.notify_ask(&linked_ask_id);
+}
+
+fn append_capacity_and_worktree_notes(
+    base_message: &str,
+    capacity: &SpawnCapacitySummary,
+    worktree_warning: Option<&str>,
+) -> String {
+    let mut out = format!("{base_message} {}", capacity.summary_line());
+    if let Some(w) = worktree_warning {
+        out.push_str("\nWarning: ");
+        out.push_str(w);
+    }
+    out
 }
 
 fn map_spawn_readiness(r: HostSpawnReadiness) -> SpawnReadiness {

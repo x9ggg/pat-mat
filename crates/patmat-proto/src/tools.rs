@@ -72,6 +72,11 @@ pub fn ordinary_mcp_tools() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Shorthand for scope=\"mine\" (list sub-agents you started)."
+                    },
+                    "orphans": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "List unreleased orphan/failed spawn reservations and remaining sub-agent concurrency capacity (never auto-kills terminals)."
                     }
                 }
             }
@@ -298,18 +303,24 @@ pub fn ordinary_mcp_tools() -> Value {
         },
         {
             "name": "dismiss",
-            "description": "Close a sub-agent you started after verifying its work.",
+            "description": "Close a sub-agent you started after verifying its work, or pass reservation_id to manually release an unreleased orphan spawn reservation without killing any terminal.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["full_name"],
                 "properties": {
                     "full_name": {
-                        "type": "string"
+                        "type": "string",
+                        "description": "Live sub-agent full name, label, or pane id to close (mutually exclusive with reservation_id)."
+                    },
+                    "reservation_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Unreleased orphan spawn reservation id (from who with orphans=true) to release quota manually without closing any host terminal (mutually exclusive with full_name)."
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "Close even if still working."
+                        "description": "For full_name: close even if still working. For reservation_id: release quota even if the unverified/orphan pane is still present (never kills the pane)."
                     }
                 }
             }
@@ -449,6 +460,17 @@ mod tests {
         );
         assert_eq!(who["inputSchema"]["properties"]["peers"]["type"], "boolean");
         assert_eq!(who["inputSchema"]["properties"]["mine"]["type"], "boolean");
+        assert_eq!(
+            who["inputSchema"]["properties"]["orphans"]["type"],
+            "boolean"
+        );
+        let dismiss = arr.iter().find(|t| t["name"] == "dismiss").unwrap();
+        assert_eq!(dismiss["inputSchema"]["additionalProperties"], false);
+        assert!(dismiss["inputSchema"].get("required").is_none());
+        assert_eq!(
+            dismiss["inputSchema"]["properties"]["reservation_id"]["type"],
+            "string"
+        );
         let card = arr.iter().find(|t| t["name"] == "card").unwrap();
         assert_eq!(card["inputSchema"]["additionalProperties"], false);
         assert_eq!(

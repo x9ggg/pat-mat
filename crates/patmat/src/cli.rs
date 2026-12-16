@@ -21,8 +21,9 @@ use patmat_core::roster::{
 use patmat_proto::{
     AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
     GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams,
-    PresetsParams, PresetsResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
-    TellArgs, TellResult, WhoArgs, WhoResult, capability,
+    PresetsParams, PresetsResult, ReleaseReservationArgs, ReleaseReservationResult, ReplyArgs,
+    ReplyResult, RequestRecord, SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult,
+    capability,
 };
 use serde_json::{Value, json};
 
@@ -235,6 +236,9 @@ pub(crate) fn fetch_who(
     if args.has_filters() {
         client.require_capability(capability::WHO_QUERY_V1, "who query/scope filters")?;
     }
+    if args.requires_reservations_cap() {
+        client.require_capability(capability::SPAWN_RESERVATIONS_V1, "who --orphans")?;
+    }
     let params = OrdinaryParams {
         operation_id: None,
         caller: claims,
@@ -245,14 +249,58 @@ pub(crate) fn fetch_who(
 
 pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
     let filtered = res.scope != RosterScope::All || !res.query.is_empty();
+    let rich = filtered || res.orphans_only;
     if as_json {
-        if !filtered {
+        if !rich {
             // Preserve exact Phase 1 bare-array JSON output for unfiltered `patmat who --json`.
             serde_json::to_string_pretty(&res.agents).unwrap_or_else(|_| "[]".into())
         } else {
             let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
         }
+    } else if res.orphans_only {
+        let mut lines = Vec::new();
+        if let Some(ref cap) = res.capacity {
+            lines.push(cap.summary_line());
+        }
+        if res.orphan_reservations.is_empty() {
+            lines.push("No unreleased orphan spawn reservations.".to_string());
+        } else {
+            lines.push(format!(
+                "Unreleased orphan spawn reservations ({}):",
+                res.orphan_reservations.len()
+            ));
+            for r in &res.orphan_reservations {
+                let pane = r.pane_id.as_deref().unwrap_or("(none)");
+                let wt = r.worktree_root.as_deref().unwrap_or("(unknown)");
+                let owner = if r.owned_by_caller {
+                    "yours".to_string()
+                } else if r.parent_ended {
+                    format!("other ({}, parent ended)", r.parent_instance_id)
+                } else {
+                    format!("other ({}, parent live)", r.parent_instance_id)
+                };
+                let live = match r.live_on_host {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                };
+                let task_mode = if r.is_write_task {
+                    "write"
+                } else {
+                    "read_only"
+                };
+                lines.push(format!(
+                    "  {}  |  state: {}  |  {} ({})  |  pane: {} (live: {})  |  worktree: {}  |  owner: {}",
+                    r.reservation_id, r.state, r.kind, task_mode, pane, live, wt, owner
+                ));
+            }
+            lines.push(
+                "Manual cleanup (never auto-kills terminals): inspect the host pane first, then run `patmat dismiss --reservation <reservation_id>` (add `--force` only to release quota while leaving an unverified/orphan pane untouched)."
+                    .to_string(),
+            );
+        }
+        lines.join("\n")
     } else if !filtered {
         let home = std::env::var("HOME").unwrap_or_default();
         let session_label = match res.session.host {
@@ -309,14 +357,23 @@ pub(crate) fn format_who_output(res: &WhoResult, as_json: bool) -> String {
             auto_dispatched: nm.auto_dispatched,
         });
         let session_name = res.session.name.as_deref().unwrap_or("default");
-        render_who_filtered_text(
+        let base = render_who_filtered_text(
             &entries,
             no_match.as_ref(),
             res.session.host,
             session_name,
             &home,
             !res.query.is_empty(),
-        )
+        );
+        if res.scope == RosterScope::Mine {
+            if let Some(ref cap) = res.capacity {
+                if base.is_empty() {
+                    return cap.summary_line();
+                }
+                return format!("{base}\n{}", cap.summary_line());
+            }
+        }
+        base
     }
 }
 
@@ -324,6 +381,7 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
     let mut as_json = false;
     let mut peers = false;
     let mut mine = false;
+    let mut orphans = false;
     let mut query: Vec<String> = Vec::new();
     let mut after_sep = false;
 
@@ -344,6 +402,10 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
                 }
                 "--mine" => {
                     mine = true;
+                    continue;
+                }
+                "--orphans" => {
+                    orphans = true;
                     continue;
                 }
                 other if other.starts_with('-') => {
@@ -379,7 +441,14 @@ fn parse_cli_who(cmd_name: &str, args: &[String]) -> Result<(WhoArgs, bool), Pat
     } else {
         RosterScope::All
     };
-    Ok((WhoArgs { query, scope }, as_json))
+    Ok((
+        WhoArgs {
+            query,
+            scope,
+            orphans,
+        },
+        as_json,
+    ))
 }
 
 fn run_who(cmd_name: &str, args: &[String]) -> i32 {
@@ -660,6 +729,46 @@ pub(crate) fn call_spawn(
                 .with_operation_id(&op_id)
                 .with_next_step(
                     "Run patmat who to check whether the sub-agent was started before retrying.",
+                )
+            } else {
+                err
+            }
+        })
+}
+
+pub(crate) fn call_release_reservation(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: ReleaseReservationArgs,
+) -> Result<ReleaseReservationResult, PatmatError> {
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(
+        capability::SPAWN_RESERVATIONS_V1,
+        "dismiss --reservation (manual orphan cleanup)",
+    )?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args,
+    };
+    client
+        .call_with_timeout("release_reservation", &params, DISMISS_IPC_TIMEOUT)
+        .map_err(|err| {
+            if err.code == ErrorCode::IpcError {
+                PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!(
+                        "Lost connection to patmat daemon during release_reservation (operation_id={op_id}): {}",
+                        err.message
+                    ),
+                )
+                .with_stage("ipc")
+                .with_operation_id(&op_id)
+                .with_next_step(
+                    "Run patmat who --orphans to check whether the reservation was released before retrying.",
                 )
             } else {
                 err
@@ -1189,14 +1298,56 @@ fn run_spawn(args: &[String]) -> i32 {
     }
 }
 
-fn parse_cli_dismiss(args: &[String]) -> Result<(DismissArgs, bool), PatmatError> {
+enum CliDismissTarget {
+    Child(DismissArgs),
+    Reservation(ReleaseReservationArgs),
+}
+
+fn parse_cli_dismiss(args: &[String]) -> Result<(CliDismissTarget, bool), PatmatError> {
     let mut target: Option<String> = None;
+    let mut reservation_id: Option<String> = None;
     let mut force = false;
     let mut as_json = false;
-    for arg in args {
-        match arg.as_str() {
-            "--force" => force = true,
-            "--json" => as_json = true,
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--reservation" => {
+                let val = need_nonempty_val("--reservation", args.get(i + 1))?;
+                if reservation_id.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "dismiss: duplicate --reservation option",
+                    ));
+                }
+                reservation_id = Some(val);
+                i += 2;
+            }
+            _ if arg.starts_with("--reservation=") => {
+                let val = &arg["--reservation=".len()..];
+                if val.is_empty() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "--reservation needs a value",
+                    ));
+                }
+                if reservation_id.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "dismiss: duplicate --reservation option",
+                    ));
+                }
+                reservation_id = Some(val.to_string());
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 return Err(PatmatError::new(
                     ErrorCode::Usage,
@@ -1211,16 +1362,31 @@ fn parse_cli_dismiss(args: &[String]) -> Result<(DismissArgs, bool), PatmatError
                     ));
                 }
                 target = Some(pos.to_string());
+                i += 1;
             }
         }
     }
-    let Some(full_name) = target.filter(|s| !s.is_empty()) else {
-        return Err(PatmatError::new(
+    match (target.filter(|s| !s.is_empty()), reservation_id) {
+        (Some(_), Some(_)) => Err(PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat dismiss <full name> [--force]",
-        ));
-    };
-    Ok((DismissArgs { full_name, force }, as_json))
+            "dismiss: cannot combine <full name> with --reservation <id>",
+        )),
+        (Some(full_name), None) => Ok((
+            CliDismissTarget::Child(DismissArgs { full_name, force }),
+            as_json,
+        )),
+        (None, Some(res_id)) => Ok((
+            CliDismissTarget::Reservation(ReleaseReservationArgs {
+                reservation_id: res_id,
+                force,
+            }),
+            as_json,
+        )),
+        (None, None) => Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat dismiss (<full name> | --reservation <id>) [--force] [--json]",
+        )),
+    }
 }
 
 fn run_dismiss(args: &[String]) -> i32 {
@@ -1232,24 +1398,53 @@ fn run_dismiss(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    match call_dismiss(ClientKind::Cli, None, spec) {
-        Ok(res) => {
-            if as_json {
-                let doc = json!({ "ok": true, "data": res, "warnings": [] });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-            } else {
-                println!("{}", res.message);
+    match spec {
+        CliDismissTarget::Child(dismiss_args) => {
+            match call_dismiss(ClientKind::Cli, None, dismiss_args) {
+                Ok(res) => {
+                    if as_json {
+                        let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    } else {
+                        println!("{}", res.message);
+                    }
+                    0
+                }
+                Err(err) => {
+                    let err = err.normalized();
+                    if as_json {
+                        let doc = json!({ "ok": false, "error": err });
+                        println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+                    }
+                    eprintln!("{}", err.cli_text());
+                    err.exit_code
+                }
             }
-            0
         }
-        Err(err) => {
-            let err = err.normalized();
-            if as_json {
-                let doc = json!({ "ok": false, "error": err });
-                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+        CliDismissTarget::Reservation(rel_args) => {
+            match call_release_reservation(ClientKind::Cli, None, rel_args) {
+                Ok(res) => {
+                    if as_json {
+                        let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                    } else {
+                        println!("{}", res.message);
+                        for w in &res.warnings {
+                            eprintln!("patmat: warning: {w}");
+                        }
+                    }
+                    0
+                }
+                Err(err) => {
+                    let err = err.normalized();
+                    if as_json {
+                        let doc = json!({ "ok": false, "error": err });
+                        println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+                    }
+                    eprintln!("{}", err.cli_text());
+                    err.exit_code
+                }
             }
-            eprintln!("{}", err.cli_text());
-            err.exit_code
         }
     }
 }

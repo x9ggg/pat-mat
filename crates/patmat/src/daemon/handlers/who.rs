@@ -14,8 +14,9 @@ use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_i
 use patmat_host::process::{is_process_descendant, process_start_time_and_ppid};
 use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
-    ClientKind, OrdinaryParams, RpcError, SessionSummary, WhoArgs, WhoCandidateSummary, WhoMatch,
-    WhoNoMatchInfo, WhoResult, rpc_code,
+    ClientKind, OrdinaryParams, RpcError, SessionSummary, SpawnCapacitySummary,
+    SpawnReservationSummary, WhoArgs, WhoCandidateSummary, WhoMatch, WhoNoMatchInfo, WhoResult,
+    rpc_code,
 };
 use patmat_store::{InstanceReconcileStatus, InstanceRecord, LongTermCardKey, Store};
 use serde_json::Value;
@@ -23,8 +24,9 @@ use serde_json::Value;
 use crate::daemon::dsh;
 use crate::daemon::handlers::card::{
     RosterRestoreCandidate, apply_long_term_cards_for_roster, effective_current_name,
-    has_patmat_card, has_stale_ephemeral_card_fields,
+    has_patmat_card, has_stale_ephemeral_card_fields, load_patmat_config_or_warn,
 };
+use crate::daemon::handlers::reservations::{to_capacity_summary, to_reservation_summary};
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
@@ -202,6 +204,7 @@ pub fn handle_who(
         }
     }
     let scope = parsed.args.scope;
+    let orphans_only = parsed.args.orphans;
     let has_filters = !normalized_query.is_empty() || scope != RosterScope::All;
 
     let now = now_utc_ms();
@@ -227,7 +230,15 @@ pub fn handle_who(
                 .map(|inc| (pane, agent, inc))
         })
     });
-    let (agents, meta_by_pane, caller_instance_id, caller_is_sub_agent, restore_warnings) = {
+    let (
+        agents,
+        meta_by_pane,
+        caller_instance_id,
+        caller_is_sub_agent,
+        restore_warnings,
+        capacity_summary,
+        orphan_reservations,
+    ) = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -241,6 +252,7 @@ pub fn handle_who(
         let mut active_relations = Vec::new();
         let mut parent_pane_by_inst: HashMap<String, String> = HashMap::new();
         let mut restore_candidates: Vec<RosterRestoreCandidate> = Vec::new();
+        let mut sess_id_opt: Option<String> = None;
 
         let mut store = state.store();
         let sess_rec_opt = match store.upsert_workspace_session(
@@ -256,6 +268,7 @@ pub fn handle_who(
             Err(_) => None,
         };
         if let Some(sess_rec) = sess_rec_opt {
+            sess_id_opt = Some(sess_rec.session_id.clone());
             let preserved_panes = collect_preserved_live_panes(
                 &store,
                 caller.session.host,
@@ -292,6 +305,13 @@ pub fn handle_who(
                     }
                 }
             }
+            // Phase 2 #31: transition active reservations whose child disappeared from roster to
+            // `orphan` (keeping quota occupied without auto-killing or prematurely releasing).
+            let _ = store.mark_missing_active_reservations_orphan(
+                &sess_rec.session_id,
+                &live_panes,
+                now,
+            );
             for a in &agents {
                 if let Some(inc) = &a.incarnation {
                     match store.reconcile_instance_full(
@@ -304,6 +324,14 @@ pub fn handle_who(
                         random_16,
                     ) {
                         Ok((rec, status, mut rep_archived)) => {
+                            if let InstanceReconcileStatus::Replaced {
+                                ref previous_instance_id,
+                            } = status
+                            {
+                                // Pane holds a confirmed new incarnation -> previous child definitely exited.
+                                let _ = store
+                                    .release_spawn_reservation_for_child(previous_instance_id, now);
+                            }
                             archived_asks.append(&mut rep_archived);
                             inst_by_pane.insert(a.pane_id.clone(), rec);
                             status_by_pane.insert(a.pane_id.clone(), status);
@@ -500,14 +528,59 @@ pub fn handle_who(
             );
         }
 
+        let (cfg, _) = load_patmat_config_or_warn(&state.paths);
+        let (capacity_summary, orphan_reservations): (
+            Option<SpawnCapacitySummary>,
+            Vec<SpawnReservationSummary>,
+        ) = {
+            let store = state.store();
+            let cap = store
+                .get_spawn_capacity(caller_instance_id.as_deref(), &cfg.concurrency)
+                .ok()
+                .map(|s| to_capacity_summary(&s));
+            let raw_orphans = store
+                .list_unreleased_reservations(None, true)
+                .unwrap_or_default();
+            let mut summaries: Vec<SpawnReservationSummary> = raw_orphans
+                .iter()
+                .map(|(rec, parent_ended)| {
+                    to_reservation_summary(
+                        rec,
+                        *parent_ended,
+                        caller_instance_id.as_deref(),
+                        sess_id_opt.as_deref(),
+                        Some(&agents),
+                    )
+                })
+                .collect();
+            if orphans_only && scope == RosterScope::Mine {
+                summaries.retain(|s| s.owned_by_caller);
+            }
+            (cap, summaries)
+        };
+
         (
             agents,
             meta_by_pane,
             caller_instance_id,
             caller_is_sub_agent,
             restore_warnings,
+            capacity_summary,
+            orphan_reservations,
         )
     };
+
+    let mut warnings = restore_warnings;
+    if !orphans_only && !orphan_reservations.is_empty() {
+        let cap_note = match capacity_summary.as_ref() {
+            Some(c) => format!(" (global {}/{})", c.global_used, c.global_limit),
+            None => String::new(),
+        };
+        warnings.push(format!(
+            "{} unreleased orphan spawn reservation(s) currently hold quota{cap_note}; inspect with `patmat who --orphans` or release manually with `patmat dismiss --reservation <id>` after checking the terminal.",
+            orphan_reservations.len()
+        ));
+    }
 
     let raw_agents: Vec<Value> = agents.into_iter().map(|a| a.raw).collect();
 
@@ -525,7 +598,14 @@ pub fn handle_who(
             matches: Vec::new(),
             ambiguous: false,
             no_match: None,
-            warnings: restore_warnings,
+            orphans_only,
+            capacity: if orphans_only || !orphan_reservations.is_empty() {
+                capacity_summary
+            } else {
+                None
+            },
+            orphan_reservations,
+            warnings,
         }
     } else {
         let outcome = search_roster(
@@ -604,7 +684,17 @@ pub fn handle_who(
             matches,
             ambiguous: outcome.ambiguous,
             no_match,
-            warnings: restore_warnings,
+            orphans_only,
+            capacity: if orphans_only
+                || scope == RosterScope::Mine
+                || !orphan_reservations.is_empty()
+            {
+                capacity_summary
+            } else {
+                None
+            },
+            orphan_reservations,
+            warnings,
         }
     };
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
@@ -1575,6 +1665,7 @@ esac
                 args: WhoArgs {
                     query: Vec::new(),
                     scope: RosterScope::Peers,
+                    orphans: false,
                 },
             })
             .unwrap();

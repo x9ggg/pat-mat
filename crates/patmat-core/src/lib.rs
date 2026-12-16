@@ -17,9 +17,11 @@ pub mod readiness;
 pub mod roster;
 pub mod screen;
 pub mod spawn;
+pub mod worktree;
 
 pub use config::{
-    CardConfig, CardRequirementMode, DefaultFullNameRule, NamingConfig, PatmatConfig,
+    CardConfig, CardRequirementMode, ConcurrencyConfig, DefaultFullNameRule, NamingConfig,
+    PatmatConfig,
 };
 pub use error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 pub use evidence::{ManagedTurnOutcome, ManagedTurnState};

@@ -3,6 +3,7 @@
 
 pub mod after_start;
 pub mod cards;
+pub mod reservations;
 pub mod turns;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
@@ -11,6 +12,10 @@ pub use cards::{
     canonicalize_card_kind,
 };
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
+pub use reservations::{
+    NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
+    SpawnReservationRecord, SpawnReservationState,
+};
 pub use turns::{ChildTurnCandidate, ManagedTurnRecord};
 
 use std::collections::BTreeSet;
@@ -1459,6 +1464,12 @@ impl Store {
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end stale child pane instance: {e}")))?;
         for stale_id in stale_ids {
             turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, &stale_id, now_ms)?;
+            reservations::release_reservation_for_child_in_tx(
+                &tx,
+                self.schema_version,
+                &stale_id,
+                now_ms,
+            )?;
         }
 
         let child_instance_id = format_id(IdKind::Instance, new_random());
@@ -1503,6 +1514,15 @@ impl Store {
                 now_ms,
             )?;
         }
+
+        reservations::activate_reservation_in_tx(
+            &tx,
+            self.schema_version,
+            operation_id,
+            &child_instance_id,
+            child_pane_id,
+            now_ms,
+        )?;
 
         let outcome_json = build_outcome_json(&child_instance_id);
         validate_persisted_outcome_json(&outcome_json)?;

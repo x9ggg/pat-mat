@@ -31,15 +31,15 @@ use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
-    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, WhoArgs, management_mcp_tools,
-    ordinary_mcp_tools, rpc_code,
+    ReleaseReservationArgs, ReplyArgs, RequestRecord, SpawnArgs, TellArgs, WhoArgs,
+    management_mcp_tools, ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_ask, call_card, call_dismiss, call_get_result, call_presets, call_reply, call_spawn,
-    call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
-    format_who_output, lookup_durable_ask_record,
+    call_ask, call_card, call_dismiss, call_get_result, call_presets, call_release_reservation,
+    call_reply, call_spawn, call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask,
+    fetch_me, fetch_who, format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -750,6 +750,7 @@ enum ParsedTool {
         wait_seconds: u64,
     },
     Dismiss(DismissArgs),
+    ReleaseReservation(ReleaseReservationArgs),
     Doctor {
         no_start: bool,
     },
@@ -1010,6 +1011,7 @@ fn parse_tool_arguments(
             let mut explicit_scope: Option<RosterScope> = None;
             let mut peers = false;
             let mut mine = false;
+            let mut orphans = false;
             for (k, v) in map {
                 match k.as_str() {
                     "json" => match v {
@@ -1086,6 +1088,17 @@ fn parse_tool_arguments(
                             .with_stage("mcp"));
                         }
                     },
+                    "orphans" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => orphans = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "who: orphans must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
                     other => {
                         return Err(PatmatError::new(
                             ErrorCode::InvalidArgument,
@@ -1130,6 +1143,7 @@ fn parse_tool_arguments(
                 args: WhoArgs {
                     query: query_terms,
                     scope,
+                    orphans,
                 },
             })
         }
@@ -1651,7 +1665,7 @@ fn parse_tool_arguments(
             })
         }
         "dismiss" => {
-            const ALLOWED: &[&str] = &["full_name", "force"];
+            const ALLOWED: &[&str] = &["full_name", "reservation_id", "force"];
             for k in map.keys() {
                 if !ALLOWED.contains(&k.as_str()) {
                     return Err(PatmatError::new(
@@ -1661,16 +1675,20 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             }
-            let full_name = match map.get("full_name").and_then(Value::as_str) {
-                Some(s) if !s.is_empty() => s.to_string(),
-                _ => {
-                    return Err(PatmatError::new(
+            let opt_str = |key: &str| -> Result<Option<String>, PatmatError> {
+                match map.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if s.is_empty() => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(PatmatError::new(
                         ErrorCode::InvalidArgument,
-                        "dismiss requires a non-empty string \"full_name\"",
+                        format!("dismiss: {key} must be a string"),
                     )
-                    .with_stage("mcp"));
+                    .with_stage("mcp")),
                 }
             };
+            let full_name = opt_str("full_name")?;
+            let reservation_id = opt_str("reservation_id")?;
             let force = match map.get("force") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
@@ -1682,7 +1700,27 @@ fn parse_tool_arguments(
                     .with_stage("mcp"));
                 }
             };
-            Ok(ParsedTool::Dismiss(DismissArgs { full_name, force }))
+            match (full_name, reservation_id) {
+                (Some(_), Some(_)) => Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "dismiss: cannot combine \"full_name\" with \"reservation_id\"",
+                )
+                .with_stage("mcp")),
+                (Some(full_name), None) => {
+                    Ok(ParsedTool::Dismiss(DismissArgs { full_name, force }))
+                }
+                (None, Some(reservation_id)) => {
+                    Ok(ParsedTool::ReleaseReservation(ReleaseReservationArgs {
+                        reservation_id,
+                        force,
+                    }))
+                }
+                (None, None) => Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "dismiss requires a non-empty string \"full_name\" or \"reservation_id\"",
+                )
+                .with_stage("mcp")),
+            }
         }
         "doctor" => {
             let mut no_start = false;
@@ -1983,11 +2021,11 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
             Err(err) => ToolOutcome::err(&err),
         },
         ParsedTool::Who { as_json, args } => {
-            let filtered = args.has_filters();
+            let rich = args.has_filters() || args.orphans;
             match fetch_who(ClientKind::Mcp, call.thread_override, args) {
                 Ok(res) => {
                     let text = format_who_output(&res, as_json);
-                    let data = if filtered {
+                    let data = if rich {
                         serde_json::to_value(&res).unwrap_or(Value::Null)
                     } else {
                         json!({
@@ -2162,6 +2200,16 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                     let text = res.message.clone();
                     let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                     ToolOutcome::ok(text, data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedTool::ReleaseReservation(args) => {
+            match call_release_reservation(ClientKind::Mcp, call.thread_override, args) {
+                Ok(res) => {
+                    let text = append_mcp_warnings(res.message.clone(), &res.warnings);
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, res.warnings)
                 }
                 Err(err) => ToolOutcome::err(&err),
             }

@@ -809,12 +809,13 @@ pub fn handle_dismiss(
     //    waiters immediately after releasing SQLite lock.
     let archived_asks = {
         let mut store = state.store();
-        store
+        let close_now = now_utc_ms();
+        let archived = store
             .end_spawn_relation_and_archive_turns(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,
-                now_utc_ms(),
+                close_now,
             )
             .map_err(|e| {
                 RpcError::application(
@@ -833,7 +834,9 @@ pub fn handle_dismiss(
                         "Inspect the roster before taking further action; do not automatically retry closing.",
                     ),
                 )
-            })?
+            })?;
+        let _ = store.release_spawn_reservation_for_child(&child_rec.instance_id, close_now);
+        archived
     };
     for ask_id in archived_asks {
         state.waiters.notify_ask(&ask_id);
