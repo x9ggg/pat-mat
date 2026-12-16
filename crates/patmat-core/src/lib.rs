@@ -4,6 +4,7 @@
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
 pub mod address;
+pub mod answer;
 pub mod config;
 pub mod doctor;
 pub mod envelope;
@@ -20,6 +21,10 @@ pub mod screen;
 pub mod spawn;
 pub mod worktree;
 
+pub use answer::{
+    ALLOWED_DIALOG_KEY_NAMES, AnswerStatus, DialogAnalysis, ParsedAnswerableDialog,
+    analyze_blocking_dialog, normalize_structured_choice, validate_dialog_keys,
+};
 pub use config::{
     CardConfig, CardRequirementMode, ConcurrencyConfig, DefaultFullNameRule, NamingConfig,
     PatmatConfig,

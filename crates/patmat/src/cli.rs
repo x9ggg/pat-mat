@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use patmat_core::VERSION;
+use patmat_core::answer::normalize_structured_choice;
 use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, format_id, is_id, validate_opaque_id};
@@ -20,11 +21,11 @@ use patmat_core::roster::{
     render_who_filtered_text, render_who_lines_with_session,
 };
 use patmat_proto::{
-    AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs, DismissResult,
-    GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult, OrdinaryParams, PeekArgs,
-    PeekResult, PresetsParams, PresetsResult, ProgressProjectionInfo, ReleaseReservationArgs,
-    ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord, SpawnArgs, SpawnResult,
-    TellArgs, TellResult, WhoArgs, WhoResult, capability,
+    AnswerArgs, AnswerResult, AskArgs, AskResult, CardArgs, CardResult, ClientKind, DismissArgs,
+    DismissResult, GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, MeArgs, MeResult,
+    OrdinaryParams, PeekArgs, PeekResult, PresetsParams, PresetsResult, ProgressProjectionInfo,
+    ReleaseReservationArgs, ReleaseReservationResult, ReplyArgs, ReplyResult, RequestRecord,
+    SpawnArgs, SpawnResult, TellArgs, TellResult, WhoArgs, WhoResult, capability,
 };
 use serde_json::{Value, json};
 
@@ -42,6 +43,7 @@ const TELL_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 const SPAWN_IPC_TIMEOUT: Duration = Duration::from_secs(65);
 const DISMISS_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const PEEK_IPC_TIMEOUT: Duration = Duration::from_secs(15);
+const ANSWER_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_IPC_HEADROOM_SECS: u64 = 5;
 /// Q7 / MF-16: Allow the full 60s daemon graceful shutdown drain window plus teardown margin.
 const DAEMON_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
@@ -121,7 +123,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
+            "patmat-rs requires a subcommand (me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, answer, presets, manage, daemon, doctor, selftest, install, uninstall, mcp, version)",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -140,6 +142,7 @@ pub fn run(args: &[String]) -> i32 {
         "spawn" => run_spawn(&args[1..]),
         "dismiss" => run_dismiss(&args[1..]),
         "peek" => run_peek(&args[1..]),
+        "answer" => run_answer(&args[1..]),
         "presets" => run_presets(&args[1..]),
         "manage" => crate::manage::run_manage(&args[1..]),
         "daemon" => run_daemon(&args[1..]),
@@ -1704,6 +1707,239 @@ fn run_peek(args: &[String]) -> i32 {
             }
             0
         }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+pub(crate) fn call_answer(
+    client_kind: ClientKind,
+    thread_override: Option<String>,
+    args: AnswerArgs,
+) -> Result<AnswerResult, PatmatError> {
+    if !is_id(IdKind::Prompt, args.prompt_id.trim()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidId,
+            "answer requires a valid daemon-issued prompt_id (prm_<32 hex>); run `patmat peek <child>` first.",
+        )
+        .with_stage("input"));
+    }
+    let normalized_choice = normalize_structured_choice(&args.choice)?;
+    let clean_args = AnswerArgs {
+        child: args.child.trim().to_string(),
+        prompt_id: args.prompt_id.trim().to_string(),
+        choice: normalized_choice,
+    };
+    let claims = collect_caller_claims(thread_override)?;
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    client.require_capability(capability::MANAGED_ANSWER_V1, "answer")?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = OrdinaryParams {
+        operation_id: Some(op_id.clone()),
+        caller: claims,
+        args: clean_args,
+    };
+    client
+        .call_with_timeout("answer", &params, ANSWER_IPC_TIMEOUT)
+        .map_err(|err| {
+            if err.code == ErrorCode::IpcError {
+                PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!(
+                        "Lost connection to patmat daemon during answer (operation_id={op_id}); inspect target with `patmat peek` before retrying."
+                    ),
+                )
+                .with_stage("ipc")
+                .with_operation_id(&op_id)
+                .with_retry_safe(false)
+                .normalized()
+            } else {
+                err
+            }
+        })
+}
+
+fn parse_cli_answer(args: &[String]) -> Result<Option<(AnswerArgs, bool)>, PatmatError> {
+    let mut child: Option<String> = None;
+    let mut prompt_id: Option<String> = None;
+    let mut choice: Option<String> = None;
+    let mut as_json = false;
+    let mut positional_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !positional_only {
+            match arg {
+                "--" => {
+                    positional_only = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => return Ok(None),
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--prompt-id" => {
+                    let Some(raw) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "answer: --prompt-id requires a value (prm_<32 hex>)",
+                        )
+                        .with_stage("input")
+                        .with_next_step("Run `patmat answer --help` for usage."));
+                    };
+                    prompt_id = Some(raw.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--prompt-id=") => {
+                    prompt_id = Some(s["--prompt-id=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                "--choice" => {
+                    let Some(raw) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "answer: --choice requires a structured action from `patmat peek` allowed_actions",
+                        )
+                        .with_stage("input")
+                        .with_next_step("Run `patmat answer --help` for usage."));
+                    };
+                    choice = Some(raw.clone());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--choice=") => {
+                    choice = Some(s["--choice=".len()..].to_string());
+                    i += 1;
+                    continue;
+                }
+                "--keys" => {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "answer: raw --keys is not supported; pass a structured --choice from `patmat peek` allowed_actions.",
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat answer --help` for usage."));
+                }
+                s if s.starts_with("--keys=") => {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        "answer: raw --keys is not supported; pass a structured --choice from `patmat peek` allowed_actions.",
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat answer --help` for usage."));
+                }
+                s if s.starts_with('-') => {
+                    return Err(PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("answer: unknown argument {s}"),
+                    )
+                    .with_stage("input")
+                    .with_next_step("Run `patmat answer --help` for usage."));
+                }
+                _ => {}
+            }
+        }
+        if child.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::Usage,
+                "usage: patmat answer <child> --prompt-id ID --choice ACTION [--json]",
+            )
+            .with_stage("input")
+            .with_next_step("Run `patmat answer --help` for usage."));
+        }
+        child = Some(arg.to_string());
+        i += 1;
+    }
+
+    let Some(child) = child.filter(|s| !s.trim().is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat answer <child> --prompt-id ID --choice ACTION [--json]",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat answer --help` for usage."));
+    };
+    let Some(prompt_id) = prompt_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "answer requires --prompt-id <prm_...> obtained from `patmat peek <child>`",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat peek <child>` first to obtain a one-time prompt_id."));
+    };
+    if !is_id(IdKind::Prompt, prompt_id.trim()) {
+        return Err(PatmatError::new(
+            ErrorCode::InvalidId,
+            "answer requires a valid daemon-issued prompt_id (prm_<32 hex>)",
+        )
+        .with_stage("input"));
+    }
+    let Some(raw_choice) = choice else {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "answer requires --choice <action> from `patmat peek` allowed_actions",
+        )
+        .with_stage("input")
+        .with_next_step("Run `patmat answer --help` for usage."));
+    };
+    let canonical_choice = normalize_structured_choice(&raw_choice)?;
+    Ok(Some((
+        AnswerArgs {
+            child,
+            prompt_id: prompt_id.trim().to_string(),
+            choice: canonical_choice,
+        },
+        as_json,
+    )))
+}
+
+fn run_answer(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let (spec, as_json) = match parse_cli_answer(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            print_subcommand_help("answer");
+            return 0;
+        }
+        Err(err) => {
+            print_daemon_err(&err, want_json);
+            return err.exit_code;
+        }
+    };
+    match call_answer(ClientKind::Cli, None, spec) {
+        Ok(res) => match &res.error {
+            None => {
+                if as_json {
+                    let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                    for w in &res.warnings {
+                        eprintln!("patmat: warning: {w}");
+                    }
+                }
+                0
+            }
+            Some(err) => {
+                let err = err.clone().normalized();
+                if as_json {
+                    let doc = json!({ "ok": false, "data": res, "error": err });
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                } else {
+                    println!("{}", res.render_text());
+                }
+                eprintln!("{}", err.cli_text());
+                err.exit_code
+            }
+        },
         Err(err) => {
             print_daemon_err(&err, as_json);
             err.exit_code
@@ -3298,7 +3534,7 @@ fn print_subcommand_help(cmd: &str) {
 usage: patmat <subcommand> [options]
 
 Subcommands:
-  me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, presets,
+  me, who, find, card, ask, reply, result, tell, spawn, dismiss, peek, answer, presets,
   manage, daemon, doctor, selftest, install, uninstall, pointer, mcp, version
 
 Run `patmat <subcommand> --help` for options, `--` separator rules, examples, and common failures.
@@ -3577,6 +3813,37 @@ Common failures:
   exit 5 (target_not_found) No live sub-agent owned by this parent matches `<child>`
   exit 9 (not_authorized)   Only the spawning parent agent inside a host may peek its own sub-agent
   exit 12 (daemon_capability_unsupported) Running daemon lacks `peek.progress.v1`; restart daemon",
+
+        "answer" => "\
+usage: patmat answer <child> --prompt-id ID --choice ACTION [--json] [--help]
+
+Answer a parent-answerable blocking dialog (approval, choice, update) on a sub-agent you started
+using a short-lived one-time `prompt_id` from `patmat peek <child>`. Reads back the target state
+and returns `unblocked`, `still_blocked` (with fresh screen summary, new `prompt_id` if answerable,
+and human jump-in path), or `unknown` (`retry_safe=false`). Login, directory trust, hook, and
+security confirmation dialogs always remain human-handled. Answer inputs and screen text are NEVER
+persisted to SQLite, WAL, logs, or backups.
+
+Options:
+  --prompt-id ID     Required one-time `prm_<32 hex>` credential issued in daemon memory by `peek`
+  --choice ACTION    Required structured action from `allowed_actions` (e.g. 1..9, yes, no, always, cancel)
+  --json             Emit structured JSON output
+  --                 End option parsing; next argument is `<child>`
+  -h, --help         Show this help message
+
+Examples:
+  patmat peek review-codex --json
+  patmat answer review-codex --prompt-id prm_0123456789abcdef0123456789abcdef --choice 1
+  patmat answer review-codex --prompt-id prm_0123456789abcdef0123456789abcdef --choice cancel --json
+
+Common failures:
+  exit 2 (usage/invalid_argument) Missing `--prompt-id`/`--choice`, raw `--keys` attempt, or disallowed choice
+  exit 5 (unknown_id/request_expired) Unknown or expired `prompt_id`; rerun `patmat peek <child>`
+  exit 6 (blocked)          Prompt escalated to human-only (login/trust/hook); follow `human_handoff`
+  exit 7 (operation_unknown) Key delivery or readback uncertain (`retry_safe=false`); inspect target first
+  exit 9 (not_authorized/not_parent) Only the spawning parent agent may answer its own sub-agent
+  exit 11 (operation_conflict) One-time `prompt_id` already consumed, or prompt/turn changed before send
+  exit 12 (daemon_capability_unsupported) Running daemon lacks `managed.answer.v1`; restart daemon",
 
         "presets" => "\
 usage: patmat presets [--scope main|sub|all] [--validate] [--json] [--help]
@@ -4201,6 +4468,47 @@ mod tests {
         assert!(!peek_json);
         assert_eq!(peek_after.child, "--help");
         assert_eq!(peek_after.lines, Some(12));
+
+        // `answer --help` before `--` returns Ok(None); `--help` after `--` is positional `<child>`.
+        assert!(parse_cli_answer(&s(&["--help"])).unwrap().is_none());
+        assert!(parse_cli_answer(&s(&["-h"])).unwrap().is_none());
+        let (ans_after, ans_json) = parse_cli_answer(&s(&[
+            "--prompt-id",
+            "prm_0123456789abcdef0123456789abcdef",
+            "--choice",
+            "Y",
+            "--json",
+            "--",
+            "--help",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(ans_json);
+        assert_eq!(ans_after.child, "--help");
+        assert_eq!(ans_after.choice, "yes");
+        // `--keys` rejected cleanly; invalid `--choice` never echoes canary.
+        assert_eq!(
+            parse_cli_answer(&s(&[
+                "worker",
+                "--prompt-id",
+                "prm_0123456789abcdef0123456789abcdef",
+                "--keys",
+                "enter"
+            ]))
+            .unwrap_err()
+            .code,
+            ErrorCode::Usage
+        );
+        let bad_choice_err = parse_cli_answer(&s(&[
+            "worker",
+            "--prompt-id",
+            "prm_0123456789abcdef0123456789abcdef",
+            "--choice",
+            "CANARY_CLI_BAD_CHOICE",
+        ]))
+        .unwrap_err();
+        assert_eq!(bad_choice_err.code, ErrorCode::InvalidArgument);
+        assert!(!bad_choice_err.message.contains("CANARY_CLI_BAD_CHOICE"));
 
         let (result_after, _) =
             parse_cli_result(&s(&["--", "web-0123456789abcdef0123456789abcdef"]))

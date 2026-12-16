@@ -4,6 +4,7 @@
 //! #9 `get_result`, #10 `spawn`/`dismiss`, #11 management, #12 `doctor`) can add handlers in
 //! parallel with minimal edits to the dispatch table below.
 
+pub mod answer;
 pub mod ask;
 pub mod card;
 pub mod control;
@@ -84,6 +85,7 @@ pub fn dispatch(
             reservations::handle_release_reservation(state, peer, req.params)
         }
         Method::Peek => peek::handle_peek(state, client_kind, peer, req.params),
+        Method::Answer => answer::handle_answer(state, client_kind, peer, req.params),
         Method::Presets => presets::handle_presets(state, client_kind, peer, req.params),
         Method::Doctor => doctor::handle_doctor(state, client_kind, peer, req.params),
         Method::ManageAuthorize => {

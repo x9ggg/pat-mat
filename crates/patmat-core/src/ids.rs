@@ -37,6 +37,8 @@ pub enum IdKind {
     Conversation,
     /// `res_` spawn capacity reservation (Phase 2 #31).
     Reservation,
+    /// `prm_` short-lived one-time blocking-prompt credential (Phase 2 #30; RAM-only).
+    Prompt,
 }
 
 impl IdKind {
@@ -49,6 +51,7 @@ impl IdKind {
             IdKind::Connection => "c_",
             IdKind::Conversation => "v_",
             IdKind::Reservation => "res_",
+            IdKind::Prompt => "prm_",
         }
     }
 }
