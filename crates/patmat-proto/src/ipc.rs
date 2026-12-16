@@ -1,11 +1,13 @@
 //! JSON-RPC 2.0 envelopes, the `hello` handshake and the method payloads shared by client and
 //! daemon. Request arguments reject unknown fields; readers ignore unknown response fields.
 
-use patmat_core::config::ConfigValidationIssue;
+use patmat_core::config::{AfterStartMode, ConfigValidationIssue};
 use patmat_core::envelope::SubjectSource;
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
+use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
+use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -265,6 +267,10 @@ pub mod capability {
     pub const NAMING_CARD_POLICY: &str = "card.policy.v1";
     /// Daemon supports `presets` listing/validation and `spawn --preset <name>` (#23).
     pub const PRESETS_V1: &str = "presets.v1";
+    /// Daemon supports fine-grained CLI startup readiness, Q14 first-session initialization,
+    /// hybrid non-intrusive context injection, verified Codex update-dialog skip, and persisted
+    /// `after_start_states` (#24).
+    pub const SPAWN_READINESS_V1: &str = "spawn.readiness.v1";
     /// Reserved capability for Phase 2 `#27` (`spawn` with initial prompt & `initial_ask_id`).
     /// Not advertised until `#27` lands; clients requiring `spawn --wait` fail closed until then.
     pub const SPAWN_INITIAL_PROMPT: &str = "spawn.initial_prompt.v1";
@@ -280,6 +286,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::WHO_QUERY_V1,
     capability::NAMING_CARD_POLICY,
     capability::PRESETS_V1,
+    capability::SPAWN_READINESS_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -941,13 +948,25 @@ pub struct SpawnArgs {
     pub args: Vec<String>,
 }
 
-/// Observed readiness after spawning a child agent (rulings Q24).
+/// Observed readiness after spawning a child agent (rulings Q24 & Phase 2 #24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnReadiness {
     Ready,
+    IdentityPending,
     Blocked,
+    Working,
+    InputBusy,
     Unknown,
+}
+
+/// Persist-safe summary of a child's `after_start` action (`post_start_once` / `first_prompt_prefix`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfterStartSummary {
+    pub mode: AfterStartMode,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 /// Result returned by the `spawn` RPC method.
@@ -975,6 +994,27 @@ pub struct SpawnResult {
     /// Final expanded CLI arguments passed to the spawned agent binary (#23).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effective_args: Vec<String>,
+    /// Four-state startup identity & input-safety stage (#24 Q14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_stage: Option<StartupIdentityStage>,
+    /// Observed tri-state input box status (`empty` / `nonempty` / `unknown`, #24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_state: Option<InputState>,
+    /// Blocking interactive prompt kind when stopped at a dialog (#24; zero screen text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_prompt: Option<ScreenPromptKind>,
+    /// True when the CLI or a native background subagent/Swarm is still working (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_working: Option<bool>,
+    /// True when a verified Codex update dialog was safely skipped during startup (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_dialog_skipped: Option<bool>,
+    /// Hybrid non-intrusive context injection outcome metadata (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_injection: Option<ContextInjectionSummary>,
+    /// Persisted `after_start` action outcome summary, if configured (#24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_start: Option<AfterStartSummary>,
     /// Non-blocking launch warnings (e.g. missing card hint, elevated custom preset, or CLI without native read-only flag).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -1447,6 +1487,7 @@ mod tests {
         assert!(populated.supports(capability::STRUCTURED_ERROR_RECOVERY));
         assert!(populated.supports(capability::HOST_ERROR_PARITY));
         assert!(populated.supports(capability::PRESETS_V1));
+        assert!(populated.supports(capability::SPAWN_READINESS_V1));
         assert!(!populated.supports(capability::SPAWN_INITIAL_PROMPT));
 
         // Legacy daemon without `presets.v1` must fail closed on presets / spawn --preset.

@@ -265,6 +265,8 @@ pub struct SpawnPresetPlan {
     pub effective_args: Vec<String>,
     /// Provenance matching `effective_args` 1-to-1.
     pub arg_sources: Vec<ArgProvenance>,
+    /// Optional validated `after_start` action (`post_start_once` or `first_prompt_prefix`, #24).
+    pub after_start: Option<AfterStartConfig>,
     pub warnings: Vec<String>,
 }
 
@@ -1051,6 +1053,17 @@ pub fn resolve_spawn_with_preset(
         ));
     }
 
+    let after_start = match preset.after_start.as_ref() {
+        Some(cfg_as) => {
+            let clean_text = crate::readiness::validate_after_start_payload(&cfg_as.text)?;
+            Some(AfterStartConfig {
+                mode: cfg_as.mode,
+                text: clean_text,
+            })
+        }
+        None => None,
+    };
+
     Ok(SpawnPresetPlan {
         preset_name: preset.name.clone(),
         canonical_kind,
@@ -1060,6 +1073,7 @@ pub fn resolve_spawn_with_preset(
         spawn_spec_args: expanded.spawn_spec_args,
         effective_args: expanded.effective_args,
         arg_sources: expanded.arg_sources,
+        after_start,
         warnings,
     })
 }

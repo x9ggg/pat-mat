@@ -73,14 +73,18 @@ pub struct ScreenAssessment {
     pub has_placeholder: bool,
     pub multiline_draft: bool,
     pub recognizable: bool,
+    #[serde(default)]
+    pub active_work: bool,
 }
 
 impl ScreenAssessment {
-    /// True ONLY when the screen was reliably recognized, no blocking dialog is present, and the
-    /// input box is verified empty (never submit on `NonEmpty` or `Unknown`).
+    /// True ONLY when the screen was reliably recognized, no blocking dialog is present,
+    /// no active/background work indicator is showing, and the input box is verified empty
+    /// (never submit on `NonEmpty` or `Unknown`).
     pub fn safe_to_submit(&self) -> bool {
         self.recognizable
             && self.prompt_kind == ScreenPromptKind::None
+            && !self.active_work
             && self.input_state == InputState::Empty
     }
 }
@@ -312,11 +316,37 @@ fn apply_sgr(params: &str, sgr_dim: &mut bool, fg_muted: &mut bool) {
     }
 }
 
-/// Classify a terminal screen snapshot into tri-state input readiness + blocking prompt category.
+/// Strip ANSI styling into trimmed plain lines strictly in memory (used by `readiness` dialog
+/// layout analysis; never persisted).
+pub(crate) fn strip_ansi_to_plain_lines(raw_ansi: &str) -> Vec<String> {
+    parse_ansi_lines(raw_ansi)
+        .lines
+        .into_iter()
+        .map(|l| l.plain_trimmed)
+        .collect()
+}
+
+/// Classify a terminal screen snapshot into tri-state input readiness + blocking prompt category
+/// assuming ANSI styling is preserved (`herdr`).
 ///
 /// Strictly fail-closed: unrecognizable, empty, streaming-only, garbled, or active-working screens
 /// return `InputState::Unknown` (never `Empty`).
 pub fn assess_screen(raw_ansi: &str) -> ScreenAssessment {
+    assess_screen_for_host(raw_ansi, true)
+}
+
+/// Host-aware screen classifier accounting for `HostCapabilities::supports_screen_ansi`
+/// (`herdr` = `true`, `hc 0.1.23` plain text = `false`).
+///
+/// When `supports_screen_ansi == false`:
+/// - Blocking dialogs (`Login`, `DirectoryTrust`, `Hook`, `Update`, `Approval`, `Choice`) and
+///   background work indicators (including `agy` native subagent/Swarm) remain fully detectable.
+/// - A literally blank prompt line is verified `InputState::Empty`.
+/// - Single-line text matching a known CLI dim placeholder cannot be proved dimmed without ANSI
+///   SGR, so it fails closed as `InputState::Unknown` (with `has_placeholder = true`) rather than
+///   falsely claiming `Empty`.
+/// - Multiline or non-placeholder text is classified `InputState::NonEmpty`.
+pub fn assess_screen_for_host(raw_ansi: &str, supports_screen_ansi: bool) -> ScreenAssessment {
     let report = parse_ansi_lines(raw_ansi);
     let unknown_unrecognized = ScreenAssessment {
         input_state: InputState::Unknown,
@@ -324,6 +354,7 @@ pub fn assess_screen(raw_ansi: &str) -> ScreenAssessment {
         has_placeholder: false,
         multiline_draft: false,
         recognizable: false,
+        active_work: false,
     };
 
     if report.total_chars == 0 {
@@ -358,6 +389,7 @@ pub fn assess_screen(raw_ansi: &str) -> ScreenAssessment {
             has_placeholder: false,
             multiline_draft: false,
             recognizable: true,
+            active_work: false,
         };
     }
 
@@ -373,13 +405,32 @@ pub fn assess_screen(raw_ansi: &str) -> ScreenAssessment {
             has_user_text: true,
             has_placeholder,
             multiline,
-        }) => ScreenAssessment {
-            input_state: InputState::NonEmpty,
-            prompt_kind: ScreenPromptKind::None,
-            has_placeholder,
-            multiline_draft: multiline,
-            recognizable: true,
-        },
+            plain_content,
+        }) => {
+            if !supports_screen_ansi
+                && !multiline
+                && is_known_plain_text_placeholder(&plain_content)
+            {
+                // Plain-text host (`hc`): cannot prove dimness without ANSI SGR; fail closed.
+                ScreenAssessment {
+                    input_state: InputState::Unknown,
+                    prompt_kind: ScreenPromptKind::None,
+                    has_placeholder: true,
+                    multiline_draft: false,
+                    recognizable: true,
+                    active_work: active_work_indicator,
+                }
+            } else {
+                ScreenAssessment {
+                    input_state: InputState::NonEmpty,
+                    prompt_kind: ScreenPromptKind::None,
+                    has_placeholder,
+                    multiline_draft: multiline,
+                    recognizable: true,
+                    active_work: active_work_indicator,
+                }
+            }
+        }
         Some(InputBoxResult {
             has_user_text: false,
             has_placeholder,
@@ -393,6 +444,7 @@ pub fn assess_screen(raw_ansi: &str) -> ScreenAssessment {
                     has_placeholder,
                     multiline_draft: false,
                     recognizable: true,
+                    active_work: true,
                 }
             } else {
                 ScreenAssessment {
@@ -401,10 +453,24 @@ pub fn assess_screen(raw_ansi: &str) -> ScreenAssessment {
                     has_placeholder,
                     multiline_draft: false,
                     recognizable: true,
+                    active_work: false,
                 }
             }
         }
-        None => unknown_unrecognized,
+        None => {
+            if active_work_indicator {
+                ScreenAssessment {
+                    input_state: InputState::Unknown,
+                    prompt_kind: ScreenPromptKind::None,
+                    has_placeholder: false,
+                    multiline_draft: false,
+                    recognizable: true,
+                    active_work: true,
+                }
+            } else {
+                unknown_unrecognized
+            }
+        }
     }
 }
 
@@ -487,31 +553,8 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
         return ScreenPromptKind::Hook;
     }
 
-    // 4. Version update prompts (e.g. Codex startup update dialog).
-    if contains_any(
-        &combined,
-        &[
-            "update available",
-            "new version available",
-            "a new version of",
-            "upgrade available",
-        ],
-    ) && contains_any(
-        &combined,
-        &[
-            "skip",
-            "update now",
-            "later",
-            "press enter",
-            "1.",
-            "2.",
-            "remind me",
-        ],
-    ) {
-        return ScreenPromptKind::Update;
-    }
-
-    // 5. Command / tool / file edit approval prompts.
+    // 4. Command / tool / file edit approval prompts (MUST take precedence over Update so a
+    //    historical "Update available" banner above an active approval dialog never masks Approval!).
     if contains_any(
         &combined,
         &[
@@ -538,6 +581,30 @@ fn detect_blocking_prompt(window: &[ParsedLine]) -> ScreenPromptKind {
         ],
     ) {
         return ScreenPromptKind::Approval;
+    }
+
+    // 5. Version update prompts (e.g. Codex startup update dialog).
+    if contains_any(
+        &combined,
+        &[
+            "update available",
+            "new version available",
+            "a new version of",
+            "upgrade available",
+        ],
+    ) && contains_any(
+        &combined,
+        &[
+            "skip",
+            "update now",
+            "later",
+            "press enter",
+            "1.",
+            "2.",
+            "remind me",
+        ],
+    ) {
+        return ScreenPromptKind::Update;
     }
 
     // 6. Generic interactive selection menu (`↑/↓` + numbered options or `Enter to select`).
@@ -598,16 +665,30 @@ fn has_active_work_indicator(window: &[ParsedLine]) -> bool {
             &lc,
             &[
                 "esc to interrupt",
+                "esc to stop",
                 "ctrl+c to interrupt",
                 "ctrl+c to cancel",
                 "working…",
                 "working...",
                 "thinking…",
                 "thinking...",
+                "delegating…",
+                "delegating...",
                 "running subagent",
+                "subagent running",
+                "subagents running",
+                "subagent working",
+                "waiting for subagent",
                 "swarm running",
+                "swarm active",
+                "swarm working",
+                "waiting for swarm",
+                "workers active",
                 "background task running",
+                "background tasks running",
+                "background agent",
                 "agents working",
+                "waiting for agents",
             ],
         ) {
             return true;
@@ -616,10 +697,41 @@ fn has_active_work_indicator(window: &[ParsedLine]) -> bool {
     false
 }
 
+/// Known single-line placeholder strings rendered dimmed inside coding-agent input boxes.
+/// Used ONLY when `supports_screen_ansi == false` (`hc`) so plain-text placeholders degrade to
+/// `InputState::Unknown` (fail-closed) rather than falsely reporting `Empty` or `NonEmpty`.
+fn is_known_plain_text_placeholder(trimmed: &str) -> bool {
+    let lc = trimmed.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return false;
+    }
+    matches!(
+        lc.as_str(),
+        "ask codex to do anything"
+            | "ask anything"
+            | "ask anything..."
+            | "ask anything…"
+            | "type your message..."
+            | "type your message…"
+            | "type a message..."
+            | "type a message…"
+            | "send a message..."
+            | "send a message…"
+            | "message claude..."
+            | "message claude…"
+            | "what would you like to do?"
+    ) || lc.starts_with("try \"")
+        || lc.starts_with("ask codex ")
+        || lc.starts_with("ask claude ")
+        || lc.starts_with("ask grok ")
+        || lc.starts_with("ask gemini ")
+}
+
 struct InputBoxResult {
     has_user_text: bool,
     has_placeholder: bool,
     multiline: bool,
+    plain_content: String,
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -785,6 +897,7 @@ fn assess_boxed_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
     let mut has_user_text = false;
     let mut has_placeholder = false;
     let mut user_lines = 0usize;
+    let mut plain_parts: Vec<String> = Vec::new();
 
     for line in inner {
         let interior = strip_box_borders(&line.chars);
@@ -802,6 +915,15 @@ fn assess_boxed_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
         if u {
             has_user_text = true;
             user_lines += 1;
+            let txt: String = content
+                .iter()
+                .map(|sc| sc.ch)
+                .filter(|c| !matches!(c, '█' | '▉' | '▊' | '▋' | '▌' | '▍' | '▎' | '▏' | '▕'))
+                .collect();
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                plain_parts.push(trimmed.to_string());
+            }
         }
         if d {
             has_placeholder = true;
@@ -818,6 +940,7 @@ fn assess_boxed_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
         has_user_text,
         has_placeholder,
         multiline: user_lines >= 2,
+        plain_content: plain_parts.join("\n"),
     })
 }
 
@@ -885,6 +1008,18 @@ fn assess_ruled_prompt_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
     let mut has_user_text = u0;
     let mut has_placeholder = d0;
     let mut user_lines = usize::from(u0);
+    let mut plain_parts: Vec<String> = Vec::new();
+    if u0 {
+        let txt: String = first_after
+            .iter()
+            .map(|sc| sc.ch)
+            .filter(|c| !matches!(c, '█' | '▉' | '▊' | '▋' | '▌' | '▍' | '▎' | '▏' | '▕'))
+            .collect();
+        let trimmed = txt.trim();
+        if !trimmed.is_empty() {
+            plain_parts.push(trimmed.to_string());
+        }
+    }
 
     // Inspect continuation lines between the prompt line and `area_end` (multiline drafts,
     // including CJK multiline drafts, indented continuations, or trailing-backslash continuations).
@@ -900,6 +1035,9 @@ fn assess_ruled_prompt_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
         if u {
             has_user_text = true;
             user_lines += 1;
+            if !line.plain_trimmed.is_empty() {
+                plain_parts.push(line.plain_trimmed.clone());
+            }
         }
         if d {
             has_placeholder = true;
@@ -910,6 +1048,7 @@ fn assess_ruled_prompt_input(window: &[ParsedLine]) -> Option<InputBoxResult> {
         has_user_text,
         has_placeholder,
         multiline: user_lines >= 2,
+        plain_content: plain_parts.join("\n"),
     })
 }
 
@@ -1000,6 +1139,18 @@ mod tests {
         let h = assess_screen(hook);
         assert_eq!(h.prompt_kind, ScreenPromptKind::Hook);
         assert!(!h.safe_to_submit());
+
+        // Historical "Update available" banner above an active Approval dialog MUST classify as
+        // Approval (NEVER Update!), preventing auto-skip from ever touching an approval prompt.
+        let stale_update_with_approval = concat!(
+            "Update available! 0.177.3 -> 0.178.0\n",
+            "Do you want to run this command?\n",
+            "› 1. Allow once\n",
+            "  2. Skip\n"
+        );
+        let su = assess_screen(stale_update_with_approval);
+        assert_eq!(su.prompt_kind, ScreenPromptKind::Approval);
+        assert!(!su.safe_to_submit());
     }
 
     #[test]

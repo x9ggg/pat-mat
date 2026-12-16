@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use patmat_core::address::{
     RosterCandidate, TargetQuery, auto_name_candidates_with_rule, parse_target, resolve_target,
 };
-use patmat_core::config::DefaultFullNameRule;
+use patmat_core::config::{AfterStartMode, DefaultFullNameRule};
 use patmat_core::envelope::{
     derive_stored_subject, format_sender_desc, normalize_body, render_ask_envelope,
 };
@@ -18,6 +18,8 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{AcceptanceState, AnswerState, DeliveryState, ExecutionState};
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
 use patmat_core::ids::{IdKind, derive_message_prefix, format_message_id, is_id};
+use patmat_core::readiness::compose_first_prompt_body;
+use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
 use patmat_host::{
     CardPatch, Envelope, HostAdapter, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession,
 };
@@ -25,7 +27,9 @@ use patmat_proto::{
     AskArgs, AskFromInfo, AskResult, AskToInfo, ClientKind, OrdinaryParams, RequestRecord,
     RpcError, rpc_code,
 };
-use patmat_store::{AskAdmission, InstanceRecord, NewAskParams, OperationReservation};
+use patmat_store::{
+    AfterStartState, AskAdmission, InstanceRecord, NewAskParams, OperationReservation,
+};
 use serde_json::Value;
 
 use crate::daemon::dsh;
@@ -621,18 +625,24 @@ pub fn handle_ask(
         target_host_agent.incarnation.clone(),
         inst_by_pane.get(&target_host_agent.pane_id).cloned(),
     ) else {
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::IdentityUnverified,
-                format!(
-                    "{} ({}) lacks verified agent incarnation evidence; the message was not delivered.",
-                    parsed.args.to, target_host_agent.pane_id
-                ),
-            )
-            .with_stage("identity")
-            .with_host(host_kind.as_str())
-            .with_target(&parsed.args.to),
-        ));
+        let mut err = PatmatError::new(
+            ErrorCode::IdentityUnverified,
+            format!(
+                "{} ({}) lacks verified agent incarnation evidence; the message was not delivered.",
+                parsed.args.to, target_host_agent.pane_id
+            ),
+        )
+        .with_stage("identity")
+        .with_host(host_kind.as_str())
+        .with_target(&parsed.args.to);
+        if host_kind == HostKind::Herdr
+            && herdr_codex_spawn_terminal_incarnation(target_host_agent).is_some()
+        {
+            err = err.with_next_step(
+                "This Codex child is in created_identity_pending awaiting first-session initialization; ordinary ask requires a verified agent_session.",
+            );
+        }
+        return Err(RpcError::application(&err));
     };
 
     // 7. Serialize deliveries targeting the same instance (never hold SQLite tx across host calls).
@@ -754,7 +764,19 @@ pub fn handle_ask(
         ));
     }
 
-    // 9. Prepare sender description & validate rendered message size BEFORE Transaction A.
+    // 9. Check any pending persisted `first_prompt_prefix` (from preset `after_start` or degraded
+    //    hybrid context injection, #24 AC2) & validate FINAL rendered message size BEFORE Tx A!
+    let pending_prefix = {
+        let store = state.store();
+        store
+            .get_pending_first_prompt_prefix(&target_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+    };
+    let prefixed_body = pending_prefix
+        .as_ref()
+        .map(|rec| compose_first_prompt_body(&rec.payload, &normalized_body));
+    let probe_body = prefixed_body.as_deref().unwrap_or(&normalized_body);
+
     let home = std::env::var("HOME").ok();
     let caller_cwd = caller_agent
         .raw
@@ -777,7 +799,7 @@ pub fn handle_ask(
         &from_qualified,
         &stored_subject,
         subject_source,
-        &normalized_body,
+        probe_body,
     )
     .map_err(|e| RpcError::application(&e))?;
 
@@ -842,24 +864,26 @@ pub fn handle_ask(
         }
     };
 
-    // 11. Render final ask envelope with the admitted unique Q14 ask ID.
-    let rendered = render_ask_envelope(
-        &ask_id,
-        &caller_addr,
-        &from_desc,
-        &from_qualified,
-        &stored_subject,
-        subject_source,
-        &normalized_body,
-    )
-    .map_err(|e| RpcError::application(&e))?;
-
-    // 12. Transaction B: conditionally claim `deliveries.state = 'sending'`.
-    let claimed = {
+    // 11. Transaction B: conditionally claim `deliveries.state = 'sending'` and (when present)
+    //     atomically claim `after_start_states(first_prompt_prefix)` `pending -> sending` so the
+    //     prefix is applied at most once and never duplicated across turns or daemon restarts (#24).
+    let (claimed, claimed_prefix) = {
         let mut store = state.store();
-        store
+        let deliv_claimed = store
             .claim_delivery_sending(&ask_id, now_utc_ms())
-            .map_err(|e| RpcError::application(&e))?
+            .map_err(|e| RpcError::application(&e))?;
+        let pref_claimed = if deliv_claimed && pending_prefix.is_some() {
+            store
+                .claim_after_start_sending(
+                    &target_inst.instance_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    now_utc_ms(),
+                )
+                .map_err(|e| RpcError::application(&e))?
+        } else {
+            false
+        };
+        (deliv_claimed, pref_claimed)
     };
     if !claimed {
         return Err(RpcError::application(
@@ -874,6 +898,23 @@ pub fn handle_ask(
             .with_operation_id(op_id),
         ));
     }
+
+    // 12. Render final ask envelope with the admitted unique Q14 ask ID (attaching claimed prefix once).
+    let final_body = if claimed_prefix {
+        prefixed_body.as_deref().unwrap_or(&normalized_body)
+    } else {
+        &normalized_body
+    };
+    let rendered = render_ask_envelope(
+        &ask_id,
+        &caller_addr,
+        &from_desc,
+        &from_qualified,
+        &stored_subject,
+        subject_source,
+        final_body,
+    )
+    .map_err(|e| RpcError::application(&e))?;
 
     // 13. External host delivery (ONCE, no SQLite tx held, never auto-retried).
     let seq_before = fresh_target
@@ -920,6 +961,20 @@ pub fn handle_ask(
             .to_string();
             {
                 let mut store = state.store();
+                if claimed_prefix {
+                    let as_state = if deliv_state == DeliveryState::Failed {
+                        AfterStartState::Failed
+                    } else {
+                        AfterStartState::Unknown
+                    };
+                    let _ = store.finish_after_start_state(
+                        &target_inst.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        as_state,
+                        Some(err.code.as_str()),
+                        now_utc_ms(),
+                    );
+                }
                 if let Err(e) = store.record_ask_delivery_outcome(
                     &ask_id,
                     op_id,
@@ -1022,6 +1077,26 @@ pub fn handle_ask(
     // 14. Transaction C: persist observed delivery & execution evidence.
     {
         let mut store = state.store();
+        if claimed_prefix {
+            let (as_state, as_err) = match class.delivery {
+                DeliveryState::Delivered => (AfterStartState::Confirmed, None),
+                DeliveryState::Failed => (
+                    AfterStartState::Failed,
+                    class.host_code.as_deref().or(Some("delivery_failed")),
+                ),
+                _ => (
+                    AfterStartState::Unknown,
+                    class.host_code.as_deref().or(Some("delivery_unknown")),
+                ),
+            };
+            let _ = store.finish_after_start_state(
+                &target_inst.instance_id,
+                AfterStartMode::FirstPromptPrefix,
+                as_state,
+                as_err,
+                now_utc_ms(),
+            );
+        }
         if let Err(e) = store.record_ask_delivery_outcome(
             &ask_id,
             op_id,

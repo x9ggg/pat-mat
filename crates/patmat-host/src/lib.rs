@@ -12,7 +12,10 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::DeliveryClassification;
 use patmat_core::host::HostCapabilities;
 use patmat_core::identity::{CallerClaims, HostKind, Incarnation};
-use patmat_core::screen::{ScreenAssessment, assess_screen};
+use patmat_core::readiness::{StartupIdentityStage, StartupReadinessKind};
+use patmat_core::screen::{
+    InputState, ScreenAssessment, ScreenPromptKind, assess_screen, assess_screen_for_host,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,9 +33,16 @@ pub struct ScreenSnapshot {
 }
 
 impl ScreenSnapshot {
-    /// Classify input readiness and blocking dialogs strictly in memory without retaining text.
+    /// Classify input readiness and blocking dialogs strictly in memory assuming ANSI SGR.
     pub fn assess(&self) -> ScreenAssessment {
         assess_screen(&self.raw_ansi)
+    }
+
+    /// Classify input readiness and blocking dialogs strictly in memory using this host's
+    /// `supports_screen_ansi` capability (`herdr` = `true`, `hc` = `false`).
+    pub fn assess_for_host(&self) -> ScreenAssessment {
+        let caps = HostCapabilities::for_host(self.host);
+        assess_screen_for_host(&self.raw_ansi, caps.supports_screen_ansi)
     }
 
     /// Return at most the last `max_lines` lines for ephemeral read-only display.
@@ -153,12 +163,28 @@ pub struct DeliveryEvidence {
     pub classification: DeliveryClassification,
 }
 
-/// Observed readiness after spawning a child agent on a host (rulings Q24).
+/// Observed readiness after spawning a child agent on a host (rulings Q24 & Phase 2 #24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostSpawnReadiness {
     Ready,
+    IdentityPending,
     Blocked,
+    Working,
+    InputBusy,
     Unknown,
+}
+
+impl From<StartupReadinessKind> for HostSpawnReadiness {
+    fn from(kind: StartupReadinessKind) -> Self {
+        match kind {
+            StartupReadinessKind::Ready => HostSpawnReadiness::Ready,
+            StartupReadinessKind::IdentityPending => HostSpawnReadiness::IdentityPending,
+            StartupReadinessKind::Blocked => HostSpawnReadiness::Blocked,
+            StartupReadinessKind::Working => HostSpawnReadiness::Working,
+            StartupReadinessKind::InputBusy => HostSpawnReadiness::InputBusy,
+            StartupReadinessKind::Unknown => HostSpawnReadiness::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +196,12 @@ pub struct SpawnSpec {
     pub cwd: String,
     pub role: Option<String>,
     pub args: Vec<String>,
+    /// Native non-intrusive context injection CLI args appended after preset/host/override args (#24).
+    pub context_injection_args: Vec<String>,
+    /// Optional positional prompt passed at startup for Q14 Stage 3a first-session initialization.
+    pub initial_prompt: Option<String>,
+    /// Optional probed CLI version string (used strictly for verified Codex update-dialog skip).
+    pub cli_version: Option<String>,
     pub hc_scope: Option<String>,
 }
 
@@ -179,6 +211,14 @@ pub struct SpawnEvidence {
     pub tab_id: Option<String>,
     pub name: String,
     pub readiness: HostSpawnReadiness,
+    pub identity_stage: StartupIdentityStage,
+    pub input_state: InputState,
+    pub blocking_prompt: Option<ScreenPromptKind>,
+    pub background_working: bool,
+    pub brief_idle_confirmed: bool,
+    pub update_dialog_skipped: bool,
+    pub reported: bool,
+    pub safe_for_post_start_once: bool,
     pub child_agent: Option<HostAgent>,
     pub native_parent: Option<String>,
 }
@@ -292,5 +332,34 @@ pub trait HostAdapter: Send + Sync {
         )
         .with_stage("host")
         .with_host(self.host_kind().as_str()))
+    }
+
+    /// Dispatch a single `after_start` (`post_start_once`) startup action to a freshly spawned
+    /// child after input safety has been verified (Phase 2 #24; never sends blind Enter and never
+    /// relaxes ordinary `deliver` / `ask` verification).
+    fn send_post_start_once(
+        &self,
+        _target: &HostAddress,
+        _target_label: &str,
+        _seq_before: Option<i64>,
+        _text: &str,
+    ) -> HostResult<DeliveryEvidence> {
+        Err(PatmatError::new(
+            ErrorCode::CapabilityUnverified,
+            "post_start_once dispatch not enabled on this adapter",
+        )
+        .with_stage("spawn")
+        .with_host(self.host_kind().as_str()))
+    }
+
+    /// Poll briefly for a freshly spawned `herdr` `codex` child to emit its verified
+    /// `herdr:codex` `agent_session` on the exact same `terminal_id` during Q14 first-session
+    /// initialization (Stage 3a / Stage 3b).
+    fn await_herdr_codex_first_session(
+        &self,
+        _target: &HostAddress,
+        _expected_terminal_id: &str,
+    ) -> HostResult<Option<HostAgent>> {
+        Ok(None)
     }
 }

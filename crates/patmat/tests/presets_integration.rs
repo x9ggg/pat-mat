@@ -627,9 +627,15 @@ args = ["--bare"]
     assert_eq!(doc["data"]["preset"], "review");
     assert_eq!(doc["data"]["kind"], "codex");
     assert_eq!(doc["data"]["display_name"], "评审");
+    let eff_review: Vec<&str> = doc["data"]["effective_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     assert_eq!(
-        doc["data"]["effective_args"],
-        json!([
+        &eff_review[..8],
+        &[
             "-c",
             "check_for_update_on_startup=false",
             "-s",
@@ -638,8 +644,11 @@ args = ["--bare"]
             "model_reasoning_effort=\"high\"",
             "-m",
             "o3"
-        ])
+        ]
     );
+    assert_eq!(eff_review.len(), 10);
+    assert_eq!(eff_review[8], "-c");
+    assert!(eff_review[9].starts_with("developer_instructions=\""));
     let hlog = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap();
     assert!(hlog.contains(
         "agent start alice-codex --kind codex --pane w1:p51 -- -c check_for_update_on_startup=false -s read-only -c model_reasoning_effort=\"high\" -m o3"
@@ -670,17 +679,26 @@ args = ["--bare"]
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["data"]["kind"], "claude");
     assert_eq!(doc["data"]["display_name"], "安全审");
+    let eff_claude: Vec<&str> = doc["data"]["effective_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     assert_eq!(
-        doc["data"]["effective_args"],
-        json!([
+        &eff_claude[..6],
+        &[
             "--permission-mode",
             "plan",
             "--model",
             "gpt-5.4-mini",
             "--effort",
             "high"
-        ])
+        ]
     );
+    assert_eq!(eff_claude.len(), 8);
+    assert_eq!(eff_claude[6], "--append-system-prompt");
+    assert!(eff_claude[7].contains("role: 安全审计"));
 
     // 3. Safety baseline conflicts on `--` override MUST fail BEFORE any host call.
     fs::write(sb.mock_state.join("herdr.log"), "").unwrap();
@@ -751,10 +769,19 @@ args = ["--bare"]
         String::from_utf8_lossy(&hc_out.stderr)
     );
     let hc_doc: Value = serde_json::from_slice(&hc_out.stdout).unwrap();
+    let eff_hc: Vec<&str> = hc_doc["data"]["effective_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     assert_eq!(
-        hc_doc["data"]["effective_args"],
-        json!(["--no-daemon", "-c", "check_for_update_on_startup=false"])
+        &eff_hc[..3],
+        &["--no-daemon", "-c", "check_for_update_on_startup=false"]
     );
+    assert_eq!(eff_hc.len(), 5);
+    assert_eq!(eff_hc[3], "-c");
+    assert!(eff_hc[4].starts_with("developer_instructions=\""));
     let hclog = fs::read_to_string(sb.mock_state.join("hc.log")).unwrap();
     assert!(hclog.contains("-- codex --no-daemon -c check_for_update_on_startup=false"));
 
@@ -790,10 +817,16 @@ args = ["--bare"]
         resp["result"]["structuredContent"]["data"]["kind"],
         "claude"
     );
-    assert_eq!(
-        resp["result"]["structuredContent"]["data"]["effective_args"],
-        json!(["--permission-mode", "plan", "--bare"])
-    );
+    let eff_mcp: Vec<&str> = resp["result"]["structuredContent"]["data"]["effective_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(&eff_mcp[..3], &["--permission-mode", "plan", "--bare"]);
+    assert_eq!(eff_mcp.len(), 5);
+    assert_eq!(eff_mcp[3], "--append-system-prompt");
+    assert!(eff_mcp[4].contains("pat&mat sub-agent"));
 }
 
 #[test]
@@ -1071,10 +1104,19 @@ fn adversarial_validation_and_baseline_override_regressions() {
         String::from_utf8_lossy(&grok_ok.stderr)
     );
     let doc: Value = serde_json::from_slice(&grok_ok.stdout).unwrap();
+    let eff_grok: Vec<&str> = doc["data"]["effective_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     assert_eq!(
-        doc["data"]["effective_args"],
-        json!(["--permission-mode", "plan", "-s", "sess-123"])
+        &eff_grok[..4],
+        &["--permission-mode", "plan", "-s", "sess-123"]
     );
+    assert_eq!(eff_grok.len(), 6);
+    assert_eq!(eff_grok[4], "--rules");
+    assert!(eff_grok[5].contains("pat&mat sub-agent"));
 }
 
 #[test]
@@ -1140,6 +1182,13 @@ fn legacy_daemon_without_presets_capability_fails_closed() {
                             initial_ask_id: None,
                             preset: None,
                             effective_args: Vec::new(),
+                            identity_stage: None,
+                            input_state: None,
+                            blocking_prompt: None,
+                            background_working: None,
+                            update_dialog_skipped: None,
+                            context_injection: None,
+                            after_start: None,
                             warnings: Vec::new(),
                         };
                         RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())

@@ -1,6 +1,10 @@
 //! SQLite WAL persistence, forward-only migrations, online backups, session/instance
 //! reconciliation, durable operation admission and retention cleanup (rulings Q8–Q11).
 
+pub mod after_start;
+
+pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
+
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
@@ -24,9 +28,12 @@ use rusqlite::{
 use sha2::{Digest, Sha256};
 
 /// Current schema `PRAGMA user_version` supported by this build.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("migrations/0001_initial.sql")),
+    (2, include_str!("migrations/0002_phase2.sql")),
+];
 
 const DAY_MS: i64 = 86_400_000;
 /// Retention windows (rulings Q10).
@@ -265,9 +272,13 @@ pub struct ManagementConnectionRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
     pub expired_asks: usize,
+    pub expired_managed_turns: usize,
     pub expired_notices: usize,
     pub expired_tombstones: usize,
     pub expired_spawn_relations: usize,
+    pub expired_after_start_states: usize,
+    pub expired_card_projections: usize,
+    pub expired_spawn_reservations: usize,
     pub expired_instances: usize,
     pub expired_operations: usize,
     pub expired_management_connections: usize,
@@ -586,6 +597,55 @@ impl Store {
                 format!("recover management connections: {e}"),
             )
         })?;
+        if self.schema_version >= 2 {
+            // Phase 2 #24: recover interrupted after_start actions without ever resending.
+            // - `sending -> unknown` for ALL modes (crash mid-dispatch must never re-send).
+            // - `pending -> failed` ONLY for `post_start_once` (which runs during `spawn`) or
+            //   already-ended child instances. Live children legitimately keep `first_prompt_prefix`
+            //   in `pending` across normal daemon restart/upgrade until their first `ask` atomically
+            //   consumes it once.
+            tx.execute(
+                "UPDATE after_start_states
+                 SET state = 'unknown', error_code = COALESCE(error_code, 'interrupted_during_after_start'), updated_at = ?1
+                 WHERE state = 'sending'",
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("recover sending after_start_states: {e}"),
+                )
+            })?;
+            tx.execute(
+                "UPDATE after_start_states
+                 SET state = 'failed', error_code = COALESCE(error_code, 'interrupted_before_after_start'), updated_at = ?1
+                 WHERE state = 'pending'
+                   AND (
+                       mode = 'post_start_once'
+                       OR child_instance_id IN (SELECT instance_id FROM instances WHERE ended_at IS NOT NULL)
+                   )",
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("recover pending after_start_states: {e}"),
+                )
+            })?;
+            // Phase 2 #31: mark in-flight spawn reservations as orphan for visibility & manual cleanup.
+            tx.execute(
+                "UPDATE spawn_reservations
+                 SET state = 'orphan', updated_at = ?1
+                 WHERE state IN ('reserving', 'creating') AND released_at IS NULL",
+                params![now_ms],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("recover in-flight spawn_reservations: {e}"),
+                )
+            })?;
+        }
         tx.commit().map_err(|e| {
             store_err(
                 ErrorCode::StoreFailure,
@@ -1179,6 +1239,41 @@ impl Store {
         new_random: impl FnOnce() -> [u8; 16],
         build_outcome_json: impl FnOnce(&str) -> String,
     ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
+        self.commit_spawn_child_with_after_start(
+            parent_instance_id,
+            session_id,
+            child_pane_id,
+            child_kind,
+            child_incarnation,
+            child_name,
+            operation_id,
+            created_tab_id,
+            &[],
+            now_ms,
+            new_random,
+            build_outcome_json,
+        )
+    }
+
+    /// Atomically bind a newly spawned child instance, `spawn_relations`, optional Phase 2
+    /// `after_start_states` seeds (`post_start_once` and/or `first_prompt_prefix`), and the
+    /// completed `spawn` operation in one transaction (Phase 2 Issue #24).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_spawn_child_with_after_start(
+        &mut self,
+        parent_instance_id: &str,
+        session_id: &str,
+        child_pane_id: &str,
+        child_kind: &str,
+        child_incarnation: &Incarnation,
+        child_name: Option<&str>,
+        operation_id: &str,
+        created_tab_id: Option<&str>,
+        after_start_seeds: &[NewAfterStartSeed],
+        now_ms: i64,
+        new_random: impl FnOnce() -> [u8; 16],
+        build_outcome_json: impl FnOnce(&str) -> String,
+    ) -> Result<(InstanceRecord, SpawnRelationRecord), PatmatError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1227,6 +1322,17 @@ impl Store {
             ],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert spawn_relation: {e}")))?;
+
+        for seed in after_start_seeds {
+            after_start::insert_after_start_in_tx(
+                &tx,
+                &child_instance_id,
+                operation_id,
+                seed.mode,
+                &seed.payload,
+                now_ms,
+            )?;
+        }
 
         let outcome_json = build_outcome_json(&child_instance_id);
         validate_persisted_outcome_json(&outcome_json)?;
@@ -3809,7 +3915,7 @@ impl Store {
         })?;
 
         // MF-08 (rulings Q10): bump `operations.updated_at = now_ms` for every operation detaching
-        // from an expiring ask/reply/notice or closing spawn_relation right now, so detached
+        // from an expiring ask/reply/notice or closing spawn_relation/v2 row right now, so detached
         // operations survive for 7 additional days post-expiry (`result --operation` tombstone window).
         tx.execute(
             "UPDATE operations
@@ -3832,6 +3938,29 @@ impl Store {
             )
         })?;
 
+        if self.schema_version >= 2 {
+            tx.execute(
+                "UPDATE operations
+                 SET updated_at = ?1
+                 WHERE operation_id IN (
+                     SELECT operation_id FROM after_start_states
+                     WHERE child_instance_id IN (
+                         SELECT instance_id FROM instances WHERE ended_at IS NOT NULL AND ended_at <= ?2
+                     )
+                     UNION
+                     SELECT operation_id FROM spawn_reservations
+                     WHERE released_at IS NOT NULL AND released_at <= ?2
+                 )",
+                params![now_ms, inst_cutoff],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("extend detaching v2 operations retention: {e}"),
+                )
+            })?;
+        }
+
         tx.execute(
             "DELETE FROM notifications WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
             params![now_ms],
@@ -3843,6 +3972,18 @@ impl Store {
             params![now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup ask replies: {e}")))?;
+
+        if self.schema_version >= 2 {
+            // Delete managed_turns referencing expiring asks BEFORE deleting asks to satisfy FK.
+            report.expired_managed_turns = tx
+                .execute(
+                    "DELETE FROM managed_turns WHERE ask_id IN (SELECT id FROM asks WHERE expires_at <= ?1)",
+                    params![now_ms],
+                )
+                .map_err(|e| {
+                    store_err(ErrorCode::StoreFailure, format!("cleanup managed_turns: {e}"))
+                })?;
+        }
 
         tx.execute(
             "DELETE FROM deliveries
@@ -3896,35 +4037,109 @@ impl Store {
                 )
             })?;
 
+        if self.schema_version >= 2 {
+            // Phase 2 v2 cleanup in strict FK order; `long_term_cards` is strictly EXEMPT!
+            report.expired_after_start_states = tx
+                .execute(
+                    "DELETE FROM after_start_states
+                     WHERE child_instance_id IN (
+                         SELECT instance_id FROM instances WHERE ended_at IS NOT NULL AND ended_at <= ?1
+                     )",
+                    params![inst_cutoff],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("cleanup after_start_states: {e}"),
+                    )
+                })?;
+
+            report.expired_card_projections = tx
+                .execute(
+                    "DELETE FROM card_projections
+                     WHERE instance_id IN (
+                         SELECT instance_id FROM instances WHERE ended_at IS NOT NULL AND ended_at <= ?1
+                     )",
+                    params![inst_cutoff],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("cleanup card_projections: {e}"),
+                    )
+                })?;
+
+            report.expired_spawn_reservations = tx
+                .execute(
+                    "DELETE FROM spawn_reservations
+                     WHERE released_at IS NOT NULL AND released_at <= ?1",
+                    params![inst_cutoff],
+                )
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("cleanup spawn_reservations: {e}"),
+                    )
+                })?;
+        }
+
+        let instances_cleanup_sql = if self.schema_version >= 2 {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM after_start_states)
+               AND instance_id NOT IN (SELECT child_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM managed_turns)
+               AND instance_id NOT IN (SELECT instance_id FROM card_projections)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_reservations)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_reservations WHERE child_instance_id IS NOT NULL)"
+        } else {
+            "DELETE FROM instances
+             WHERE ended_at IS NOT NULL AND ended_at <= ?1
+               AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
+               AND instance_id NOT IN (SELECT to_instance_id FROM asks)
+               AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
+               AND instance_id NOT IN (SELECT by_instance_id FROM replies)
+               AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
+               AND instance_id NOT IN (SELECT from_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT to_instance_id FROM notices)
+               AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
+               AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)"
+        };
         report.expired_instances = tx
-            .execute(
-                "DELETE FROM instances
-                 WHERE ended_at IS NOT NULL AND ended_at <= ?1
-                   AND instance_id NOT IN (SELECT from_id FROM asks WHERE from_type = 'agent')
-                   AND instance_id NOT IN (SELECT to_instance_id FROM asks)
-                   AND instance_id NOT IN (SELECT target_instance_id FROM deliveries)
-                   AND instance_id NOT IN (SELECT by_instance_id FROM replies)
-                   AND instance_id NOT IN (SELECT target_instance_id FROM notifications WHERE target_instance_id IS NOT NULL)
-                   AND instance_id NOT IN (SELECT from_instance_id FROM notices)
-                   AND instance_id NOT IN (SELECT to_instance_id FROM notices)
-                   AND instance_id NOT IN (SELECT child_instance_id FROM spawn_relations)
-                   AND instance_id NOT IN (SELECT parent_instance_id FROM spawn_relations)",
-                params![inst_cutoff],
-            )
+            .execute(instances_cleanup_sql, params![inst_cutoff])
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup instances: {e}")))?;
 
         let op_cutoff = now_ms - RETENTION_NOTICE_MS;
+        let ops_cleanup_sql = if self.schema_version >= 2 {
+            "DELETE FROM operations
+             WHERE updated_at <= ?1
+               AND operation_id NOT IN (SELECT operation_id FROM asks)
+               AND operation_id NOT IN (SELECT operation_id FROM deliveries)
+               AND operation_id NOT IN (SELECT operation_id FROM replies)
+               AND operation_id NOT IN (SELECT operation_id FROM notices)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_relations)
+               AND operation_id NOT IN (SELECT operation_id FROM after_start_states)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_reservations)"
+        } else {
+            "DELETE FROM operations
+             WHERE updated_at <= ?1
+               AND operation_id NOT IN (SELECT operation_id FROM asks)
+               AND operation_id NOT IN (SELECT operation_id FROM deliveries)
+               AND operation_id NOT IN (SELECT operation_id FROM replies)
+               AND operation_id NOT IN (SELECT operation_id FROM notices)
+               AND operation_id NOT IN (SELECT operation_id FROM spawn_relations)"
+        };
         report.expired_operations = tx
-            .execute(
-                "DELETE FROM operations
-                 WHERE updated_at <= ?1
-                   AND operation_id NOT IN (SELECT operation_id FROM asks)
-                   AND operation_id NOT IN (SELECT operation_id FROM deliveries)
-                   AND operation_id NOT IN (SELECT operation_id FROM replies)
-                   AND operation_id NOT IN (SELECT operation_id FROM notices)
-                   AND operation_id NOT IN (SELECT operation_id FROM spawn_relations)",
-                params![op_cutoff],
-            )
+            .execute(ops_cleanup_sql, params![op_cutoff])
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cleanup operations: {e}")))?;
 
         // Q10: Disconnected management connections and revoked client metadata expire after 30 days
@@ -6732,8 +6947,9 @@ mod tests {
         //    reports backup_path and preserves the original v1 DB.
         let dir_up = tempfile::tempdir().unwrap();
         let t0 = 1_700_000_000_000i64;
+        let v1_only: &[(i64, &str)] = &[(1, include_str!("migrations/0001_initial.sql"))];
         {
-            let mut st = Store::open(dir_up.path(), t0).unwrap();
+            let mut st = Store::open_with_migrations(dir_up.path(), t0, 1, v1_only).unwrap();
             // Keep WAL uncheckpointed while writing a row.
             st.connection()
                 .execute_batch("PRAGMA wal_autocheckpoint = 0;")
@@ -6787,12 +7003,7 @@ mod tests {
         assert_eq!(count, 1, "WAL contents must survive online backup");
 
         // Verify a valid v1 -> v2 upgrade succeeds and leaves no stray `.tmp` backup files.
-        let ok_migrations: &[(i64, &str)] = &[
-            (1, include_str!("migrations/0001_initial.sql")),
-            (2, "CREATE TABLE extra_v2 (id INTEGER PRIMARY KEY);"),
-        ];
-        let upgraded =
-            Store::open_with_migrations(dir_up.path(), t0 + 20, 2, ok_migrations).unwrap();
+        let upgraded = Store::open(dir_up.path(), t0 + 20).unwrap();
         assert_eq!(upgraded.schema_version(), 2);
         let entries: Vec<_> = fs::read_dir(dir_up.path().join("backups"))
             .unwrap()
@@ -8100,6 +8311,707 @@ mod tests {
             .has_ended_spawn_relation(&child.instance_id, &parent.instance_id, &sess.session_id)
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::StoreFailure);
+    }
+
+    #[test]
+    fn phase2_v1_populated_upgrade_creates_backup_zero_data_loss_and_v1_probe_refuses_v2() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let v1_only: &[(i64, &str)] = &[(1, include_str!("migrations/0001_initial.sql"))];
+
+        // 1. Seed a real populated v1 database with sessions, instances, operations, asks,
+        //    deliveries, replies, notifications, notices, and spawn_relations.
+        let (sess_id, parent_id, child_id, ask_id, op_spawn) = {
+            let mut st = Store::open_with_migrations(dir.path(), t0, 1, v1_only).unwrap();
+            assert_eq!(st.schema_version(), 1);
+            let sess = st
+                .upsert_workspace_session(
+                    HostKind::Herdr,
+                    "prod",
+                    "/tmp/prod.sock",
+                    "gen-p1",
+                    t0,
+                    || [11u8; 16],
+                )
+                .unwrap();
+            let parent = st
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:term_p:uuid-p".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("lead"),
+                    t0,
+                    || [12u8; 16],
+                )
+                .unwrap();
+            let op_sp = "op_11111111111111111111111111111111";
+            st.reserve_operation(op_sp, &parent.instance_id, "spawn", b"{}", t0 + 1)
+                .unwrap();
+            let (child, _rel) = st
+                .commit_spawn_child(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p2",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "sess-c".into(),
+                        source: "herdr:claude".into(),
+                    },
+                    Some("sub"),
+                    op_sp,
+                    Some("tab-2"),
+                    t0 + 2,
+                    || [13u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+            let adm = st
+                .admit_ask(
+                    &NewAskParams {
+                        operation_id: "op_22222222222222222222222222222222",
+                        principal_id: &parent.instance_id,
+                        canonical_args: b"{}",
+                        from_type: "agent",
+                        from_id: &parent.instance_id,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "lead@w1:p1",
+                        from_session_id: Some(&sess.session_id),
+                        from_pane_id: Some("w1:p1"),
+                        to_instance_id: &child.instance_id,
+                        to_session_id: &sess.session_id,
+                        to_pane_id: "w1:p2",
+                        to_address: "sub@w1:p2",
+                        subject: "v1 question",
+                        subject_source: SubjectSource::Explicit,
+                        body: "preserve me across v1 -> v2",
+                        id_prefix: "lead",
+                        now_ms: t0 + 3,
+                    },
+                    || Ok([14u8; 16]),
+                )
+                .unwrap();
+            let ask_id = match adm {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                _ => panic!("expected admitted"),
+            };
+            (
+                sess.session_id,
+                parent.instance_id,
+                child.instance_id,
+                ask_id,
+                op_sp.to_string(),
+            )
+        };
+
+        // 2. Open with production `Store::open` (SCHEMA_VERSION = 2): MUST auto-backup v1,
+        //    upgrade to v2, pass `PRAGMA foreign_key_check`, and preserve 100% of v1 rows.
+        let store = Store::open(dir.path(), t0 + 100).unwrap();
+        assert_eq!(store.schema_version(), 2);
+        let user_ver: i64 = store
+            .connection()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, 2);
+
+        let backup_path = dir
+            .path()
+            .join("backups")
+            .join(format!("state-v1-{}.sqlite3", t0 + 100));
+        assert!(backup_path.exists(), "online v1 backup must be created");
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fk_violations: usize = store
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0, "PRAGMA foreign_key_check must be clean");
+
+        // All v1 rows survive untouched.
+        assert_eq!(
+            store
+                .get_instance(&parent_id)
+                .unwrap()
+                .unwrap()
+                .current_name
+                .as_deref(),
+            Some("lead")
+        );
+        assert!(
+            store
+                .get_active_spawn_relation(&child_id)
+                .unwrap()
+                .is_some()
+        );
+        let ask = store.get_ask_record(&ask_id).unwrap().unwrap();
+        assert_eq!(ask.body, "preserve me across v1 -> v2");
+
+        // Verify all 5 Phase 2 shared tables exist and enforce key constraints.
+        let conn = store.connection();
+        conn.execute(
+            "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, short, role, created_at, updated_at)
+             VALUES ('/repo', '/repo', 'codex', 'repo-codex', '主手', 'reviewer', ?1, ?1)",
+            params![t0 + 100],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, short, role, created_at, updated_at)
+                 VALUES ('/repo', '/repo', 'codex', 'dup', NULL, NULL, ?1, ?1)",
+                params![t0 + 101],
+            )
+            .is_err(),
+            "long_term_cards must enforce unique (project_root, worktree_root, kind)"
+        );
+
+        conn.execute(
+            "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, 1, 'active', NULL, ?4, ?4, NULL)",
+            params![ask_id, child_id, parent_id, t0 + 100],
+        )
+        .unwrap();
+        // Partial unique index `one_open_managed_turn` must block a second open turn for same child.
+        let op_ask2 = "op_33333333333333333333333333333333";
+        conn.execute(
+            "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, created_at, updated_at)
+             VALUES (?1, ?2, 'ask', 'abc', 'completed', ?3, ?3)",
+            params![op_ask2, parent_id, t0 + 101],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asks (id, operation_id, from_type, from_id, from_address, from_session_id, from_pane_id, to_instance_id, to_session_id, to_pane_id, to_address, subject, subject_source, body, created_at, expires_at, execution, acceptance)
+             VALUES ('lead-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?1, 'agent', ?2, 'lead@w1:p1', ?3, 'w1:p1', ?4, ?3, 'w1:p2', 'sub@w1:p2', 's2', 'explicit', 'b2', ?5, ?6, 'unknown', 'unverified')",
+            params![op_ask2, parent_id, sess_id, child_id, t0 + 101, t0 + RETENTION_OPEN_MS],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
+                 VALUES ('lead-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?1, ?2, 2, 'active', NULL, ?3, ?3, NULL)",
+                params![child_id, parent_id, t0 + 102],
+            )
+            .is_err(),
+            "one_open_managed_turn partial unique index must forbid two open turns"
+        );
+
+        conn.execute(
+            "INSERT INTO card_projections (instance_id, turn, revision, label, updated_at)
+             VALUES (?1, 1, 1, 'turn 1 active', ?2)",
+            params![child_id, t0 + 100],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO spawn_reservations (reservation_id, operation_id, parent_instance_id, session_id, child_instance_id, pane_id, kind, worktree_root, is_write_task, state, created_at, updated_at, released_at)
+             VALUES ('res_1', ?1, ?2, ?3, ?4, 'w1:p2', 'claude', '/repo', 1, 'active', ?5, ?5, NULL)",
+            params![op_spawn, parent_id, sess_id, child_id, t0 + 100],
+        )
+        .unwrap();
+
+        // Checkpoint & switch to DELETE mode cleanly so we can test v1 read-only probe creates ZERO -wal/-shm.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        drop(store);
+        let _ = fs::remove_file(dir.path().join("state.sqlite3-wal"));
+        let _ = fs::remove_file(dir.path().join("state.sqlite3-shm"));
+        let v2_bytes = fs::read(dir.path().join("state.sqlite3")).unwrap();
+
+        // 3. A v1 probe encountering this v2 DB MUST return SchemaTooNew (exit 10) with ZERO
+        //    -wal/-shm sidecars created and ZERO byte mutation!
+        let v1_err = Store::open_with_migrations(dir.path(), t0 + 200, 1, v1_only)
+            .err()
+            .expect("v1 probe must reject v2 DB");
+        assert_eq!(v1_err.code, ErrorCode::SchemaTooNew);
+        assert_eq!(v1_err.exit_code, 10);
+        assert!(!dir.path().join("state.sqlite3-wal").exists());
+        assert!(!dir.path().join("state.sqlite3-shm").exists());
+        assert_eq!(
+            fs::read(dir.path().join("state.sqlite3")).unwrap(),
+            v2_bytes,
+            "v1 probe must not mutate v2 DB bytes"
+        );
+    }
+
+    #[test]
+    fn after_start_states_lifecycle_startup_recovery_and_v2_cleanup_exempt_long_term_cards() {
+        use patmat_core::config::AfterStartMode;
+
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let (sess_id, parent_id, child1_id, child2_id, child3_id, child4_id, res_op_id) = {
+            let mut store = Store::open(dir.path(), t0).unwrap();
+            let sess = store
+                .upsert_workspace_session(HostKind::Herdr, "s", "/tmp/s.sock", "g1", t0, || {
+                    [21u8; 16]
+                })
+                .unwrap();
+            let parent = store
+                .reconcile_instance(
+                    &sess.session_id,
+                    "w1:p1",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:tp:up".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("parent"),
+                    t0,
+                    || [22u8; 16],
+                )
+                .unwrap();
+
+            // Child 1: has BOTH post_start_once (will be claimed -> sending) and first_prompt_prefix (stays pending).
+            let op1 = "op_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            store
+                .reserve_operation(op1, &parent.instance_id, "spawn", b"c1", t0)
+                .unwrap();
+            let (c1, _) = store
+                .commit_spawn_child_with_after_start(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p2",
+                    "claude",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "sc1".into(),
+                        source: "herdr:claude".into(),
+                    },
+                    Some("c1"),
+                    op1,
+                    None,
+                    &[
+                        NewAfterStartSeed {
+                            mode: AfterStartMode::PostStartOnce,
+                            payload: "/compact".into(),
+                        },
+                        NewAfterStartSeed {
+                            mode: AfterStartMode::FirstPromptPrefix,
+                            payload: "Focus on bugs.".into(),
+                        },
+                    ],
+                    t0,
+                    || [23u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+            assert!(
+                store
+                    .get_pending_first_prompt_prefix(&c1.instance_id)
+                    .unwrap()
+                    .is_some()
+            );
+            // Claim post_start_once -> sending; second claim must fail!
+            assert!(
+                store
+                    .claim_after_start_sending(
+                        &c1.instance_id,
+                        AfterStartMode::PostStartOnce,
+                        t0 + 1
+                    )
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .claim_after_start_sending(
+                        &c1.instance_id,
+                        AfterStartMode::PostStartOnce,
+                        t0 + 2
+                    )
+                    .unwrap()
+            );
+
+            // Child 2: confirmed post_start_once + sending first_prompt_prefix (interrupted mid-ask!).
+            let op2 = "op_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            store
+                .reserve_operation(op2, &parent.instance_id, "spawn", b"c2", t0)
+                .unwrap();
+            let (c2, _) = store
+                .commit_spawn_child_with_after_start(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p3",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:tc2:uc2".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("c2"),
+                    op2,
+                    None,
+                    &[
+                        NewAfterStartSeed {
+                            mode: AfterStartMode::PostStartOnce,
+                            payload: "init".into(),
+                        },
+                        NewAfterStartSeed {
+                            mode: AfterStartMode::FirstPromptPrefix,
+                            payload: "mid-ask-prefix".into(),
+                        },
+                    ],
+                    t0,
+                    || [24u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+            assert!(
+                store
+                    .claim_after_start_sending(
+                        &c2.instance_id,
+                        AfterStartMode::PostStartOnce,
+                        t0 + 1
+                    )
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .finish_after_start_state(
+                        &c2.instance_id,
+                        AfterStartMode::PostStartOnce,
+                        AfterStartState::Confirmed,
+                        None,
+                        t0 + 2,
+                    )
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .claim_after_start_sending(
+                        &c2.instance_id,
+                        AfterStartMode::FirstPromptPrefix,
+                        t0 + 3
+                    )
+                    .unwrap()
+            );
+
+            // Child 3 (live): pending post_start_once -> MUST recover to failed!
+            let op3 = "op_33333333333333333333333333333333";
+            store
+                .reserve_operation(op3, &parent.instance_id, "spawn", b"c3", t0)
+                .unwrap();
+            let (c3, _) = store
+                .commit_spawn_child_with_after_start(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p4",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:tc3:uc3".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("c3"),
+                    op3,
+                    None,
+                    &[NewAfterStartSeed {
+                        mode: AfterStartMode::PostStartOnce,
+                        payload: "never-dispatched".into(),
+                    }],
+                    t0,
+                    || [26u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+
+            // Child 4 (ended): pending first_prompt_prefix -> MUST recover to failed!
+            let op4 = "op_44444444444444444444444444444444";
+            store
+                .reserve_operation(op4, &parent.instance_id, "spawn", b"c4", t0)
+                .unwrap();
+            let (c4, _) = store
+                .commit_spawn_child_with_after_start(
+                    &parent.instance_id,
+                    &sess.session_id,
+                    "w1:p5",
+                    "codex",
+                    &Incarnation {
+                        kind: "host_session".into(),
+                        value: "v1:tc4:uc4".into(),
+                        source: "herdr:codex".into(),
+                    },
+                    Some("c4"),
+                    op4,
+                    None,
+                    &[NewAfterStartSeed {
+                        mode: AfterStartMode::FirstPromptPrefix,
+                        payload: "ended-child-prefix".into(),
+                    }],
+                    t0,
+                    || [27u8; 16],
+                    |_| r#"{"ok":true}"#.into(),
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                    params![t0 + 5, c4.instance_id],
+                )
+                .unwrap();
+
+            let op_res = "op_cccccccccccccccccccccccccccccccc";
+            store
+                .reserve_operation(op_res, &parent.instance_id, "spawn", b"res", t0)
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO spawn_reservations (reservation_id, operation_id, parent_instance_id, session_id, child_instance_id, pane_id, kind, worktree_root, is_write_task, state, created_at, updated_at, released_at)
+                     VALUES ('res_crash', ?1, ?2, ?3, NULL, NULL, 'codex', '/repo', 1, 'creating', ?4, ?4, NULL)",
+                    params![op_res, parent.instance_id, sess.session_id, t0],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, short, role, created_at, updated_at)
+                     VALUES ('/repo', '/repo', 'codex', 'forever-card', '长期卡', 'architect', ?1, ?1)",
+                    params![t0],
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO card_projections (instance_id, turn, revision, label, updated_at)
+                     VALUES (?1, 1, 2, 'idle', ?2)",
+                    params![c1.instance_id, t0],
+                )
+                .unwrap();
+
+            (
+                sess.session_id,
+                parent.instance_id,
+                c1.instance_id,
+                c2.instance_id,
+                c3.instance_id,
+                c4.instance_id,
+                op_res.to_string(),
+            )
+        };
+
+        // Reopen -> startup recovery MUST:
+        // - turn sending->unknown for BOTH post_start_once & first_prompt_prefix;
+        // - turn pending->failed for post_start_once (live c3) and ended-child first_prompt_prefix (c4);
+        // - PRESERVE live child's unused pending first_prompt_prefix (c1) so normal daemon restarts
+        //   never drop role context / first-prompt prefixes before the first ask;
+        // - keep confirmed (c2 post_start_once) untouched and mark creating reservation orphan!
+        let mut store = Store::open(dir.path(), t0 + 1_000).unwrap();
+        let c1_post = store
+            .get_after_start_state(&child1_id, AfterStartMode::PostStartOnce)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1_post.state, AfterStartState::Unknown);
+        assert_eq!(
+            c1_post.error_code.as_deref(),
+            Some("interrupted_during_after_start")
+        );
+
+        let c1_pref = store
+            .get_after_start_state(&child1_id, AfterStartMode::FirstPromptPrefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c1_pref.state,
+            AfterStartState::Pending,
+            "live child's unused first_prompt_prefix must survive normal daemon restart"
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child1_id)
+                .unwrap()
+                .is_some(),
+            "live child's pending first_prompt_prefix must remain available for first ask"
+        );
+        // Once consumed by first ask, it MUST NEVER re-fire!
+        assert!(
+            store
+                .claim_after_start_sending(
+                    &child1_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    t0 + 1_010
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_after_start_state(
+                    &child1_id,
+                    AfterStartMode::FirstPromptPrefix,
+                    AfterStartState::Confirmed,
+                    None,
+                    t0 + 1_020,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child1_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let c2_post = store
+            .get_after_start_state(&child2_id, AfterStartMode::PostStartOnce)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2_post.state, AfterStartState::Confirmed);
+        let c2_pref = store
+            .get_after_start_state(&child2_id, AfterStartMode::FirstPromptPrefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            c2_pref.state,
+            AfterStartState::Unknown,
+            "in-flight first_prompt_prefix (sending) must become unknown and never re-send"
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child2_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let c3_post = store
+            .get_after_start_state(&child3_id, AfterStartMode::PostStartOnce)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c3_post.state, AfterStartState::Failed);
+        assert_eq!(
+            c3_post.error_code.as_deref(),
+            Some("interrupted_before_after_start")
+        );
+
+        let c4_pref = store
+            .get_after_start_state(&child4_id, AfterStartMode::FirstPromptPrefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c4_pref.state, AfterStartState::Failed);
+        assert_eq!(
+            c4_pref.error_code.as_deref(),
+            Some("interrupted_before_after_start")
+        );
+        assert!(
+            store
+                .get_pending_first_prompt_prefix(&child4_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let res_state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM spawn_reservations WHERE reservation_id = 'res_crash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(res_state, "orphan");
+
+        // End child1, release reservation, add an expiring ask + managed_turn, then run cleanup
+        // 120 days later -> v2 ephemeral tables cleaned in FK order, FK check clean, and
+        // `long_term_cards` MUST survive untouched!
+        let op_ask = "op_dddddddddddddddddddddddddddddddd";
+        let adm = store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: op_ask,
+                    principal_id: &parent_id,
+                    canonical_args: b"ask1",
+                    from_type: "agent",
+                    from_id: &parent_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "parent@w1:p1",
+                    from_session_id: Some(&sess_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child1_id,
+                    to_session_id: &sess_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "c1@w1:p2",
+                    subject: "turn 1",
+                    subject_source: SubjectSource::Explicit,
+                    body: "work",
+                    id_prefix: "parent",
+                    now_ms: t0 + 1_100,
+                },
+                || Ok([25u8; 16]),
+            )
+            .unwrap();
+        let ask_id = match adm {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted"),
+        };
+        store
+            .connection()
+            .execute(
+                "INSERT INTO managed_turns (ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at)
+                 VALUES (?1, ?2, ?3, 1, 'closed', 'answered', ?4, ?4, ?4)",
+                params![ask_id, child1_id, parent_id, t0 + 1_200],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE instances SET ended_at = ?1 WHERE instance_id = ?2",
+                params![t0 + 1_300, child1_id],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id IN (?2, ?3)",
+                params![t0 + 1_300, child1_id, child4_id],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE spawn_reservations SET state = 'released', released_at = ?1 WHERE operation_id = ?2",
+                params![t0 + 1_300, res_op_id],
+            )
+            .unwrap();
+
+        let far_future = t0 + 120 * DAY_MS;
+        let report = store.run_cleanup(far_future).unwrap();
+        assert_eq!(report.expired_managed_turns, 1);
+        assert_eq!(report.expired_asks, 1);
+        assert_eq!(report.expired_after_start_states, 3);
+        assert_eq!(report.expired_card_projections, 1);
+        assert_eq!(report.expired_spawn_reservations, 1);
+        assert_eq!(report.expired_instances, 2);
+
+        let fk_violations: usize = store
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0);
+
+        // `long_term_cards` MUST remain exempt from auto-expiration!
+        let card_name: String = store
+            .connection()
+            .query_row(
+                "SELECT full_name FROM long_term_cards WHERE project_root = '/repo' AND worktree_root = '/repo' AND kind = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(card_name, "forever-card");
     }
 
     #[test]

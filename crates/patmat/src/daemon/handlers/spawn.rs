@@ -5,21 +5,33 @@
 //! authoritative parent-child ownership (`spawn_relations`) atomically in SQLite, and preserves
 //! `dsh` exclusion (Q25).
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use patmat_core::config::{PatmatConfig, parse_config_toml};
-use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::config::{AfterStartConfig, AfterStartMode, PatmatConfig, parse_config_toml};
+use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
+use patmat_core::evidence::DeliveryState;
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id};
 use patmat_core::presets::resolve_spawn_with_preset;
+use patmat_core::readiness::{
+    StartupIdentityStage, StartupObservation, UserInstructionProbe, build_subagent_context_text,
+    codex_config_defines_developer_instructions, combine_first_prompt_prefixes,
+    evaluate_startup_readiness, plan_context_injection, validate_after_start_payload,
+};
+use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_core::spawn::{
     build_spawn_cli_args, check_display_name_width, derive_spawn_base, is_hc_reserved_name,
     is_valid_full_name, normalize_spawn_kind, sanitize_one_line, tilde_path,
 };
 use patmat_host::herdr::herdr_codex_spawn_terminal_incarnation;
-use patmat_host::{HostSpawnReadiness, SpawnSpec, VerifiedInstance};
-use patmat_proto::{OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnResult, rpc_code};
-use patmat_store::OperationReservation;
+use patmat_host::process::run_host_command;
+use patmat_host::{HostAddress, HostSpawnReadiness, SpawnSpec, VerifiedInstance};
+use patmat_proto::{
+    AfterStartSummary, OrdinaryParams, RpcError, SpawnArgs, SpawnReadiness, SpawnResult, rpc_code,
+};
+use patmat_store::{AfterStartState, NewAfterStartSeed, OperationReservation};
 use serde_json::{Value, json};
 
 use crate::daemon::handlers::ask::project_codex_caller_identity_with_rule;
@@ -100,8 +112,9 @@ pub fn handle_spawn(
         role,
         requested_cwd,
         spawn_spec_args,
-        effective_args,
-        preset_warnings,
+        mut effective_args,
+        preset_after_start,
+        mut preset_warnings,
     ) = if let Some(preset_name) = preset_name_opt {
         let config_path = state.paths.config_path();
         let config_path_str = config_path.to_string_lossy().into_owned();
@@ -137,6 +150,7 @@ pub fn handle_spawn(
             plan.cwd,
             plan.spawn_spec_args,
             plan.effective_args,
+            plan.after_start,
             plan.warnings,
         )
     } else {
@@ -202,6 +216,7 @@ pub fn handle_spawn(
             parsed.args.cwd.clone(),
             parsed.args.args,
             effective_args,
+            None::<AfterStartConfig>,
             Vec::new(),
         )
     };
@@ -373,6 +388,7 @@ pub fn handle_spawn(
     let (cfg, card_warnings) =
         evaluate_collab_card_policy(&state.paths, &caller_agent.raw, "spawn", host_kind.as_str())
             .map_err(|e| RpcError::application(&e))?;
+    preset_warnings.splice(0..0, card_warnings);
     let prev_name = caller_agent.name.clone();
     caller_agent = project_codex_caller_identity_with_rule(
         adapter,
@@ -423,13 +439,70 @@ pub fn handle_spawn(
         return replay_spawn_outcome(&operation_id, &op_state, outcome_json.as_deref(), host_kind);
     }
 
-    // 5. Launch child on host (NO SQLite lock held during host subprocesses!).
+    // 5. Plan hybrid non-intrusive context injection & validate any `after_start` payloads BEFORE
+    //    launching any host terminal (Phase 2 #24 AC2; read-only config/version probes only).
     let parent_addr = caller_agent
         .name
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&caller_pane);
     let base_name = derive_spawn_base(explicit_full_name.as_deref(), parent_addr, canonical_kind);
+
+    let user_probe = if canonical_kind == "codex" {
+        probe_user_codex_instructions(state.exec_env.home.as_deref())
+    } else {
+        UserInstructionProbe::clean()
+    };
+    let cli_version = if canonical_kind == "codex" {
+        probe_cli_version(state, "codex")
+    } else {
+        None
+    };
+    let subagent_context = build_subagent_context_text(role.as_deref(), parent_addr)
+        .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+    let context_plan = plan_context_injection(
+        canonical_kind,
+        &effective_args,
+        user_probe,
+        &subagent_context,
+    );
+    // Merge actual native context-injection flags into `SpawnResult.effective_args` so it matches
+    // the exact final CLI arguments passed to the spawned agent binary (#24 MUST-FIX #6).
+    effective_args.extend(context_plan.cli_args.iter().cloned());
+
+    let preset_post_start: Option<String> = match preset_after_start.as_ref() {
+        Some(cfg) if cfg.mode == AfterStartMode::PostStartOnce => Some(
+            validate_after_start_payload(&cfg.text)
+                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?,
+        ),
+        _ => None,
+    };
+    let preset_first_prompt: Option<String> = match preset_after_start.as_ref() {
+        Some(cfg) if cfg.mode == AfterStartMode::FirstPromptPrefix => Some(
+            validate_after_start_payload(&cfg.text)
+                .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?,
+        ),
+        _ => None,
+    };
+    let combined_first_prompt = combine_first_prompt_prefixes(
+        context_plan.first_prompt_context.as_deref(),
+        preset_first_prompt.as_deref(),
+    )
+    .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
+
+    let mut after_start_seeds: Vec<NewAfterStartSeed> = Vec::new();
+    if let Some(ref post_text) = preset_post_start {
+        after_start_seeds.push(NewAfterStartSeed {
+            mode: AfterStartMode::PostStartOnce,
+            payload: post_text.clone(),
+        });
+    }
+    if let Some(ref prefix_text) = combined_first_prompt {
+        after_start_seeds.push(NewAfterStartSeed {
+            mode: AfterStartMode::FirstPromptPrefix,
+            payload: prefix_text.clone(),
+        });
+    }
 
     let parent_verified = VerifiedInstance {
         instance_id: parent_rec.instance_id.clone(),
@@ -446,6 +519,9 @@ pub fn handle_spawn(
         cwd: resolved_cwd.clone(),
         role,
         args: spawn_spec_args,
+        context_injection_args: context_plan.cli_args,
+        initial_prompt: None,
+        cli_version,
         hc_scope: parsed.caller.hc_scope.clone(),
     };
 
@@ -488,6 +564,7 @@ pub fn handle_spawn(
     else {
         let reconcile = json!({
             "status": "created_unverified_incarnation",
+            "identity_stage": StartupIdentityStage::IdentityUnverifiable.as_str(),
             "pane_id": evidence.pane_id,
             "tab_id": evidence.tab_id,
             "full_name": evidence.name,
@@ -517,38 +594,42 @@ pub fn handle_spawn(
         ));
     };
 
-    let readiness = match evidence.readiness {
-        HostSpawnReadiness::Ready => SpawnReadiness::Ready,
-        HostSpawnReadiness::Blocked => SpawnReadiness::Blocked,
-        HostSpawnReadiness::Unknown => SpawnReadiness::Unknown,
-    };
+    let mut readiness = map_spawn_readiness(evidence.readiness);
+    let mut identity_stage = evidence.identity_stage;
     let display_name = short
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&evidence.name)
         .to_string();
     let home = std::env::var("HOME").unwrap_or_default();
+    let tilde_cwd = tilde_path(&resolved_cwd, &home);
+    let initial_after_start_summary = preset_after_start.as_ref().map(|cfg| AfterStartSummary {
+        mode: cfg.mode,
+        state: AfterStartState::Pending.as_str().to_string(),
+        error_code: None,
+    });
     let message = format_spawn_message(
         host_kind,
         readiness,
+        evidence.reported,
+        evidence.blocking_prompt,
         &evidence.name,
         canonical_kind,
         resolved_preset.as_deref(),
         &display_name,
         &evidence.pane_id,
-        &tilde_path(&resolved_cwd, &home),
+        &tilde_cwd,
     );
 
-    // 7. Atomically commit child instance + authoritative `spawn_relations` row + completed op
-    //    under the session reconciliation lock (MF-10) so no concurrent stale roster snapshot can
-    //    mark the newly-spawned child ended.
+    // 7. Atomically commit child instance + authoritative `spawn_relations` row + persisted
+    //    `after_start_states` seeds + completed op under the session reconciliation lock (MF-10).
     let commit_now = now_utc_ms();
     let mut final_result: Option<SpawnResult> = None;
     let commit_res = {
         let sess_lock = state.session_reconcile_lock(&caller.session);
         let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = state.store();
-        store.commit_spawn_child(
+        store.commit_spawn_child_with_after_start(
             &parent_rec.instance_id,
             &sess_rec.session_id,
             &evidence.pane_id,
@@ -557,6 +638,7 @@ pub fn handle_spawn(
             Some(&evidence.name),
             &operation_id,
             evidence.tab_id.as_deref(),
+            &after_start_seeds,
             commit_now,
             random_16,
             |child_id| {
@@ -577,11 +659,22 @@ pub fn handle_spawn(
                     initial_ask_id: None,
                     preset: resolved_preset.clone(),
                     effective_args: effective_args.clone(),
-                    warnings: {
-                        let mut combined = card_warnings.clone();
-                        combined.extend(preset_warnings.iter().cloned());
-                        combined
+                    identity_stage: Some(identity_stage),
+                    input_state: Some(evidence.input_state),
+                    blocking_prompt: evidence.blocking_prompt,
+                    background_working: if evidence.background_working {
+                        Some(true)
+                    } else {
+                        None
                     },
+                    update_dialog_skipped: if evidence.update_dialog_skipped {
+                        Some(true)
+                    } else {
+                        None
+                    },
+                    context_injection: Some(context_plan.summary.clone()),
+                    after_start: initial_after_start_summary.clone(),
+                    warnings: preset_warnings.clone(),
                 };
                 let s = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
                 final_result = Some(res);
@@ -623,8 +716,399 @@ pub fn handle_spawn(
         ));
     }
 
-    let result = final_result.expect("commit_spawn_child invoked outcome closure");
+    let mut result = final_result.expect("commit_spawn_child invoked outcome closure");
+
+    // 8. Execute persisted `after_start` (`post_start_once`) at most once when input-safe, and
+    //    handle Q14 Stage 3b `herdr` Codex first-session identity upgrade without relaxing `ask`.
+    if let Some(ref post_payload) = preset_post_start {
+        let child_id = result.child_instance_id.clone();
+        if !evidence.safe_for_post_start_once {
+            let reason = if readiness == SpawnReadiness::Blocked {
+                "blocked"
+            } else if evidence.background_working {
+                "working"
+            } else if evidence.input_state == InputState::NonEmpty {
+                "input_nonempty"
+            } else {
+                "not_ready"
+            };
+            {
+                let mut store = state.store();
+                let _ = store.finish_after_start_state(
+                    &child_id,
+                    AfterStartMode::PostStartOnce,
+                    AfterStartState::Failed,
+                    Some(reason),
+                    now_utc_ms(),
+                );
+            }
+            preset_warnings.push(format!(
+                "Skipped after_start (post_start_once) because sub-agent {} is not input-safe ({reason}).",
+                evidence.name
+            ));
+            result.warnings = preset_warnings.clone();
+            result.after_start = Some(AfterStartSummary {
+                mode: AfterStartMode::PostStartOnce,
+                state: AfterStartState::Failed.as_str().to_string(),
+                error_code: Some(reason.to_string()),
+            });
+            let updated_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+            let mut store = state.store();
+            let _ = store.finish_operation(
+                &operation_id,
+                "completed",
+                None,
+                Some(&updated_json),
+                now_utc_ms(),
+            );
+        } else {
+            let child_addr = HostAddress {
+                session: caller.session.clone(),
+                pane_id: evidence.pane_id.clone(),
+            };
+            // Re-verify live child continuity immediately before claiming & dispatching `post_start_once`.
+            let continuity_fail: Option<&str> = match adapter.inspect(&child_addr, now_utc_ms()) {
+                Ok(live) => {
+                    let same_inc = live.incarnation.as_ref() == Some(&child_incarnation)
+                        || (host_kind == HostKind::Herdr
+                            && canonical_kind == "codex"
+                            && herdr_codex_spawn_terminal_incarnation(&live).as_ref()
+                                == Some(&child_incarnation));
+                    if !live.listed || live.kind != canonical_kind || !same_inc {
+                        Some("stale_instance")
+                    } else if live.status == "blocked" {
+                        Some("blocked")
+                    } else if live.status == "working" {
+                        Some("working")
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => Some("target_gone"),
+            };
+            if let Some(reason) = continuity_fail {
+                {
+                    let mut store = state.store();
+                    let _ = store.finish_after_start_state(
+                        &child_id,
+                        AfterStartMode::PostStartOnce,
+                        AfterStartState::Failed,
+                        Some(reason),
+                        now_utc_ms(),
+                    );
+                }
+                preset_warnings.push(format!(
+                    "Skipped after_start (post_start_once) because sub-agent {} changed state before dispatch ({reason}).",
+                    evidence.name
+                ));
+                result.warnings = preset_warnings.clone();
+                result.after_start = Some(AfterStartSummary {
+                    mode: AfterStartMode::PostStartOnce,
+                    state: AfterStartState::Failed.as_str().to_string(),
+                    error_code: Some(reason.to_string()),
+                });
+                let updated_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+                let mut store = state.store();
+                let _ = store.finish_operation(
+                    &operation_id,
+                    "completed",
+                    None,
+                    Some(&updated_json),
+                    now_utc_ms(),
+                );
+            } else {
+                let claimed = {
+                    let mut store = state.store();
+                    store
+                        .claim_after_start_sending(
+                            &child_id,
+                            AfterStartMode::PostStartOnce,
+                            now_utc_ms(),
+                        )
+                        .unwrap_or(false)
+                };
+                if claimed {
+                    let seq_before = evidence.child_agent.as_ref().and_then(|a| {
+                        a.raw
+                            .get("state_change_seq")
+                            .or_else(|| a.raw.get("turn"))
+                            .and_then(Value::as_i64)
+                    });
+                    let (as_state, as_err) = match adapter.send_post_start_once(
+                        &child_addr,
+                        &evidence.name,
+                        seq_before,
+                        post_payload,
+                    ) {
+                        Ok(deliv) => match deliv.classification.delivery {
+                            DeliveryState::Delivered => (AfterStartState::Confirmed, None),
+                            DeliveryState::Failed => (
+                                AfterStartState::Failed,
+                                deliv
+                                    .classification
+                                    .host_code
+                                    .or_else(|| Some("delivery_failed".to_string())),
+                            ),
+                            DeliveryState::Unknown => (
+                                AfterStartState::Unknown,
+                                deliv
+                                    .classification
+                                    .host_code
+                                    .or_else(|| Some("delivery_unknown".to_string())),
+                            ),
+                            DeliveryState::Queued | DeliveryState::Sending => (
+                                AfterStartState::Unknown,
+                                Some("delivery_unknown".to_string()),
+                            ),
+                        },
+                        Err(err) => {
+                            let st = if err.delivery == Some(DeliveryCertainty::Failed) {
+                                AfterStartState::Failed
+                            } else {
+                                AfterStartState::Unknown
+                            };
+                            (st, Some(err.code.as_str().to_string()))
+                        }
+                    };
+                    {
+                        let mut store = state.store();
+                        let _ = store.finish_after_start_state(
+                            &child_id,
+                            AfterStartMode::PostStartOnce,
+                            as_state,
+                            as_err.as_deref(),
+                            now_utc_ms(),
+                        );
+                    }
+
+                    // Q14 Stage 3b: if `post_start_once` ran on a clean pre-turn-1 `herdr` `codex`
+                    // child, poll for its verified `herdr:codex` `agent_session`, upgrade in place,
+                    // and re-evaluate real readiness via `read_screen` + brief idle confirmation +
+                    // `evaluate_startup_readiness` (NEVER blindly mark `Ready`!).
+                    if host_kind == HostKind::Herdr
+                        && canonical_kind == "codex"
+                        && identity_stage == StartupIdentityStage::CreatedIdentityPending
+                        && as_state != AfterStartState::Failed
+                    {
+                        if let Ok(Some(mut upgraded)) = adapter
+                            .await_herdr_codex_first_session(&child_addr, &child_incarnation.value)
+                        {
+                            if let Some(ref new_inc) = upgraded.incarnation {
+                                let sess_lock = state.session_reconcile_lock(&caller.session);
+                                let _sess_guard =
+                                    sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut store = state.store();
+                                let _ = store.reconcile_instance(
+                                    &sess_rec.session_id,
+                                    &evidence.pane_id,
+                                    canonical_kind,
+                                    new_inc,
+                                    upgraded.name.as_deref().or(Some(&evidence.name)),
+                                    now_utc_ms(),
+                                    random_16,
+                                );
+                            }
+
+                            let mut screen_assessment = adapter
+                                .read_screen(&child_addr, 40)
+                                .ok()
+                                .map(|snap| snap.assess_for_host());
+                            let mut brief_idle_confirmed = false;
+                            let upgraded_idle =
+                                upgraded.status == "idle" || upgraded.status == "done";
+                            if upgraded_idle
+                                && screen_assessment.is_some_and(|s| s.safe_to_submit())
+                            {
+                                let seq1 =
+                                    upgraded.raw.get("state_change_seq").and_then(Value::as_i64);
+                                let tid1 = upgraded
+                                    .raw
+                                    .get("terminal_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                let brief_delay = if state.paths.test_mode {
+                                    Duration::from_millis(20)
+                                } else {
+                                    Duration::from_millis(250)
+                                };
+                                std::thread::sleep(brief_delay);
+                                match adapter.inspect(&child_addr, now_utc_ms()) {
+                                    Ok(agent2) => {
+                                        let assess2 = adapter
+                                            .read_screen(&child_addr, 40)
+                                            .ok()
+                                            .map(|snap| snap.assess_for_host());
+                                        let seq2 = agent2
+                                            .raw
+                                            .get("state_change_seq")
+                                            .and_then(Value::as_i64);
+                                        let tid2 = agent2
+                                            .raw
+                                            .get("terminal_id")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string);
+                                        let same_inc = agent2.incarnation == upgraded.incarnation;
+                                        let status2_idle =
+                                            agent2.status == "idle" || agent2.status == "done";
+                                        let stable = same_inc
+                                            && agent2.listed
+                                            && agent2.identity_verified
+                                            && status2_idle
+                                            && seq2 == seq1
+                                            && tid2 == tid1
+                                            && assess2.is_some_and(|s| s.safe_to_submit());
+                                        upgraded = agent2;
+                                        screen_assessment = assess2;
+                                        brief_idle_confirmed = stable;
+                                    }
+                                    Err(e) if e.code == ErrorCode::TargetNotFound => {
+                                        upgraded.listed = false;
+                                        upgraded.identity_verified = false;
+                                        upgraded.status = "unknown".to_string();
+                                        screen_assessment = None;
+                                        brief_idle_confirmed = false;
+                                    }
+                                    Err(_) => {
+                                        brief_idle_confirmed = false;
+                                    }
+                                }
+                            }
+
+                            let upgraded_verified = upgraded.listed
+                                && upgraded.identity_verified
+                                && upgraded.incarnation.is_some();
+                            let decision = evaluate_startup_readiness(&StartupObservation {
+                                identity_verified: upgraded_verified,
+                                clean_pre_turn1_pending: !upgraded_verified
+                                    && herdr_codex_spawn_terminal_incarnation(&upgraded).is_some(),
+                                host_reported: true,
+                                host_status: upgraded.status.clone(),
+                                host_launch_blocked: false,
+                                screen: screen_assessment,
+                                brief_idle_confirmed,
+                                update_dialog_skipped: evidence.update_dialog_skipped,
+                            });
+                            readiness =
+                                map_spawn_readiness(HostSpawnReadiness::from(decision.readiness));
+                            identity_stage = decision.identity_stage;
+                            result.readiness = readiness;
+                            result.identity_stage = Some(identity_stage);
+                            result.input_state = Some(decision.input_state);
+                            result.blocking_prompt = decision.blocking_prompt;
+                            result.background_working = if decision.background_working {
+                                Some(true)
+                            } else {
+                                None
+                            };
+                            result.message = format_spawn_message(
+                                host_kind,
+                                readiness,
+                                evidence.reported,
+                                result.blocking_prompt,
+                                &evidence.name,
+                                canonical_kind,
+                                resolved_preset.as_deref(),
+                                &display_name,
+                                &evidence.pane_id,
+                                &tilde_cwd,
+                            );
+                        }
+                    }
+
+                    if as_state == AfterStartState::Unknown {
+                        preset_warnings.push(format!(
+                            "after_start (post_start_once) delivery outcome is unknown ({}); not resending automatically.",
+                            as_err.as_deref().unwrap_or("unknown")
+                        ));
+                        result.warnings = preset_warnings.clone();
+                    } else if as_state == AfterStartState::Failed {
+                        preset_warnings.push(format!(
+                            "after_start (post_start_once) failed to deliver ({}).",
+                            as_err.as_deref().unwrap_or("failed")
+                        ));
+                        result.warnings = preset_warnings.clone();
+                    }
+
+                    result.after_start = Some(AfterStartSummary {
+                        mode: AfterStartMode::PostStartOnce,
+                        state: as_state.as_str().to_string(),
+                        error_code: as_err,
+                    });
+                    let updated_json =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+                    let mut store = state.store();
+                    let _ = store.finish_operation(
+                        &operation_id,
+                        "completed",
+                        None,
+                        Some(&updated_json),
+                        now_utc_ms(),
+                    );
+                }
+            }
+        }
+    }
+
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+fn map_spawn_readiness(r: HostSpawnReadiness) -> SpawnReadiness {
+    match r {
+        HostSpawnReadiness::Ready => SpawnReadiness::Ready,
+        HostSpawnReadiness::IdentityPending => SpawnReadiness::IdentityPending,
+        HostSpawnReadiness::Blocked => SpawnReadiness::Blocked,
+        HostSpawnReadiness::Working => SpawnReadiness::Working,
+        HostSpawnReadiness::InputBusy => SpawnReadiness::InputBusy,
+        HostSpawnReadiness::Unknown => SpawnReadiness::Unknown,
+    }
+}
+
+/// Read-only inspection of `<home>/.codex/config.toml` to avoid clobbering user
+/// `developer_instructions` with `-c developer_instructions=...` (#24 AC2).
+fn probe_user_codex_instructions(home: Option<&str>) -> UserInstructionProbe {
+    let Some(home_dir) = home.filter(|s| !s.is_empty()) else {
+        return UserInstructionProbe {
+            codex_config_has_developer_instructions: None,
+        };
+    };
+    let path = Path::new(home_dir).join(".codex").join("config.toml");
+    match fs::read_to_string(&path) {
+        Ok(raw) => UserInstructionProbe {
+            codex_config_has_developer_instructions: codex_config_defines_developer_instructions(
+                &raw,
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UserInstructionProbe::clean(),
+        Err(_) => UserInstructionProbe {
+            codex_config_has_developer_instructions: None,
+        },
+    }
+}
+
+/// Read-only CLI version probe (`<cli> --version`) bounded to 2 seconds; used strictly to gate
+/// verified-version Codex update-dialog safe Skip (#24 AC3).
+fn probe_cli_version(state: &DaemonState, cli_name: &str) -> Option<String> {
+    let bin = state.exec_env.find_binary(cli_name)?;
+    let out = run_host_command(
+        &bin,
+        &["--version"],
+        &state.exec_env,
+        &[],
+        None,
+        Duration::from_secs(2),
+        &state.subprocess_limiter,
+    )
+    .ok()?;
+    if out.status != Some(0) {
+        return None;
+    }
+    let line = out
+        .stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    Some(line.to_string())
 }
 
 fn replay_spawn_outcome(
@@ -728,6 +1212,8 @@ fn resolve_spawn_cwd(
 fn format_spawn_message(
     host: HostKind,
     readiness: SpawnReadiness,
+    reported: bool,
+    blocking_prompt: Option<ScreenPromptKind>,
     started: &str,
     kind: &str,
     preset: Option<&str>,
@@ -739,21 +1225,54 @@ fn format_spawn_message(
         Some(p) => format!("{kind}, preset {p}"),
         None => kind.to_string(),
     };
+    let prompt_hint = match blocking_prompt {
+        Some(ScreenPromptKind::Login) => "login / authentication required",
+        Some(ScreenPromptKind::DirectoryTrust) => "directory trust confirmation",
+        Some(ScreenPromptKind::Hook) => "hook confirmation",
+        Some(ScreenPromptKind::Approval) => "approval confirmation",
+        Some(ScreenPromptKind::Update) => "version update prompt",
+        Some(ScreenPromptKind::Choice) => "interactive selection menu",
+        Some(ScreenPromptKind::None) | None => "e.g. whether to trust the directory",
+    };
     match (host, readiness) {
-        (HostKind::Herdr, SpawnReadiness::Ready | SpawnReadiness::Unknown) => format!(
+        (HostKind::Herdr, SpawnReadiness::Ready) => format!(
             "Started sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). Give it the task with patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
+        (HostKind::Herdr, SpawnReadiness::IdentityPending) => format!(
+            "Started sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). Created and awaiting first-session initialization (agent_session pending before ordinary patmat ask {started}); after you accept its work, patmat dismiss {started}."
+        ),
         (HostKind::Herdr, SpawnReadiness::Blocked) => format!(
-            "Sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it in that tab, then patmat ask {started} once it is ready."
+            "Sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}) started but is stopped at a confirmation prompt ({prompt_hint}). Ask the user to handle it in that tab, then patmat ask {started} once it is ready."
+        ),
+        (HostKind::Herdr, SpawnReadiness::Working) => format!(
+            "Started sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). It is still working or running background tasks; wait until idle before patmat ask {started}."
+        ),
+        (HostKind::Herdr, SpawnReadiness::InputBusy) => format!(
+            "Started sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). Its input box is not empty (draft detected); inspect pane {pane} before patmat ask {started}."
+        ),
+        (HostKind::Herdr, SpawnReadiness::Unknown) => format!(
+            "Started sub-agent {started} ({kind_desc}, new tab \"{disp}\", pane {pane}, cwd {tilde_cwd}). Input readiness is unknown; verify with herdr agent read {pane} before patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
         (HostKind::Hc, SpawnReadiness::Ready) => format!(
             "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}; listed under you in the Agents list). Give it the task with patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
+        (HostKind::Hc, SpawnReadiness::IdentityPending) => format!(
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}). Created and awaiting first-session initialization before patmat ask {started}."
+        ),
         (HostKind::Hc, SpawnReadiness::Blocked) => format!(
-            "Sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}) started but is stopped at a confirmation prompt (e.g. whether to trust the directory). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask {started} once it is ready."
+            "Sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}) started but is stopped at a confirmation prompt ({prompt_hint}). Ask the user to handle it (it is listed under you in the Agents list), then patmat ask {started} once it is ready."
+        ),
+        (HostKind::Hc, SpawnReadiness::Working) => format!(
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}; listed under you in the Agents list). It is still working or running background tasks; wait until idle before patmat ask {started}."
+        ),
+        (HostKind::Hc, SpawnReadiness::InputBusy) => format!(
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}). Its input box is not empty (draft detected); inspect terminal {pane} before patmat ask {started}."
+        ),
+        (HostKind::Hc, SpawnReadiness::Unknown) if !reported => format!(
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}). It reports no status, so check with hc read {pane} that it is ready before you patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
         (HostKind::Hc, SpawnReadiness::Unknown) => format!(
-            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}). It reports no status, so check with hc read {pane} that it is ready before you patmat ask {started}; after you accept its work, patmat dismiss {started}."
+            "Started sub-agent {started} ({kind_desc}, \"{disp}\", terminal {pane}, cwd {tilde_cwd}; listed under you in the Agents list). Input readiness is unknown; verify with hc read {pane} before patmat ask {started}; after you accept its work, patmat dismiss {started}."
         ),
     }
 }
