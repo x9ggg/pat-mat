@@ -260,7 +260,7 @@ EOF
   # Second uninstall is idempotent
   PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" "$PATMAT" uninstall >/dev/null
 
-  # Custom sidebar and unrelated ~/.local/bin/patmat symlink must be left untouched
+  # Custom/untracked sidebar and unrelated ~/.local/bin/patmat symlink added after uninstall must be left untouched
   ln -s /usr/bin/true "$MOCK_HOME/.local/bin/patmat"
   cat >>"$MOCK_HOME/.config/herdr/config.toml" <<'EOF'
 
@@ -269,7 +269,8 @@ rows = [["state_icon", "$short", "$role", "$doing", "custom"]]
 EOF
   out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" "$PATMAT" uninstall)
   assert_contains "$out" "skipped    $MOCK_HOME/.local/bin/patmat"
-  assert_contains "$out" "has a custom [ui.sidebar.agents]"
+  assert_contains "$out" "skipped    $MOCK_HOME/.config/herdr/config.toml"
+  assert_contains "$out" "not tracked in install-manifest.json"
   [ -L "$MOCK_HOME/.local/bin/patmat" ] || fail "unrelated symlink was deleted"
   assert_contains "$(cat "$MOCK_HOME/.config/herdr/config.toml")" "custom"
 }
