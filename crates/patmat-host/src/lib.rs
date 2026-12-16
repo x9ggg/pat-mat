@@ -148,6 +148,47 @@ pub struct CardPatch {
     pub now_ms: i64,
 }
 
+/// Daemon-owned one-way compact progress projection written to `herdr` tokens or `hc` labels
+/// (Phase 2 Issue #28). Compact metadata ONLY; raw/redacted screen text is strictly forbidden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressProjectionPatch {
+    pub instance_id: String,
+    /// Monotonic managed turn number (`0` clears `turn` / `turn_state` / `turn_started_at`).
+    pub turn: i64,
+    /// Monotonic per-instance projection revision (`>= 1` when projecting, `0` when clearing).
+    pub revision: i64,
+    /// Compact allowlisted progress label (`None` clears `progress`).
+    pub label: Option<String>,
+    /// Managed turn state (`active` / `awaiting_reply` / `stopping` / `closed`).
+    pub turn_state: Option<String>,
+    /// Who/what the sub-agent is waiting on (`none` / `child` / `parent` / `user`).
+    pub waiting_on: Option<String>,
+    /// Turn start timestamp in UTC ms (enables live elapsed rendering in `mods/patmat/main.js`).
+    pub turn_started_at: Option<i64>,
+    /// Monotonic projection update timestamp in UTC ms.
+    pub updated_at: i64,
+    /// When true, clears all `patmat.*` progress tokens/labels (used to scrub stale residue on
+    /// terminal reuse).
+    pub clear_only: bool,
+}
+
+impl ProgressProjectionPatch {
+    /// Build a patch that clears all progress projection tokens/labels from a reused pane/terminal.
+    pub fn clear(now_ms: i64) -> Self {
+        ProgressProjectionPatch {
+            instance_id: String::new(),
+            turn: 0,
+            revision: 0,
+            label: None,
+            turn_state: None,
+            waiting_on: None,
+            turn_started_at: None,
+            updated_at: now_ms,
+            clear_only: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub marker: String,
@@ -277,6 +318,18 @@ pub trait HostAdapter: Send + Sync {
             ErrorCode::CapabilityUnverified,
             "card migration not yet enabled on this adapter",
         ))
+    }
+
+    /// Unidirectionally project compact daemon-owned progress metadata (`instance_id`, `turn`,
+    /// `progress_rev`, `progress_at`, `progress`, `turn_state`, `waiting_on`, `turn_started_at`)
+    /// onto a live pane/terminal (`herdr` tokens / `hc` labels), or clear stale residue on
+    /// terminal reuse (Phase 2 Issue #28).
+    fn project_progress(
+        &self,
+        _target: &HostAddress,
+        _patch: &ProgressProjectionPatch,
+    ) -> HostResult<()> {
+        Ok(())
     }
 
     fn deliver(

@@ -17,6 +17,7 @@ use patmat_core::identity::{
     corroborated_reported_agent_kind, corroborated_reported_agent_kind_with_program, is_shell_name,
     normalize_process_name, recognize_agent_name, recognize_agent_process,
 };
+use patmat_core::projection::{HC_PROGRESS_LABEL_KEYS, validate_projection_label};
 use patmat_core::readiness::{
     CodexUpdateSkipPlan, StartupObservation, evaluate_startup_readiness, plan_codex_update_skip,
 };
@@ -31,8 +32,9 @@ use crate::process::{
 };
 use crate::{
     CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
-    HostAddress, HostAgent, HostResult, HostSpawnReadiness, RosterSnapshot, ScreenSnapshot,
-    SpawnEvidence, SpawnSpec, TransientLiveAgent, VerifiedInstance, WorkspaceSession,
+    HostAddress, HostAgent, HostResult, HostSpawnReadiness, ProgressProjectionPatch,
+    RosterSnapshot, ScreenSnapshot, SpawnEvidence, SpawnSpec, TransientLiveAgent, VerifiedInstance,
+    WorkspaceSession,
 };
 
 pub struct HcAdapter {
@@ -536,6 +538,72 @@ impl HostAdapter for HcAdapter {
             },
             card.now_ms,
         )
+    }
+
+    fn project_progress(
+        &self,
+        target: &HostAddress,
+        patch: &ProgressProjectionPatch,
+    ) -> HostResult<()> {
+        if !patch.clear_only {
+            if let Some(lbl) = patch.label.as_deref().filter(|s| !s.is_empty()) {
+                validate_projection_label(lbl)?;
+            }
+        }
+
+        let mut args: Vec<String> = vec!["label".into(), target.pane_id.clone()];
+        if patch.clear_only {
+            for &key in HC_PROGRESS_LABEL_KEYS {
+                args.push(format!("{key}="));
+            }
+        } else {
+            args.push(format!("patmat.instance_id={}", patch.instance_id));
+            args.push(format!("patmat.progress_rev={}", patch.revision));
+            args.push(format!("patmat.progress_at={}", patch.updated_at));
+            if patch.turn > 0 {
+                args.push(format!("patmat.turn={}", patch.turn));
+            } else {
+                args.push("patmat.turn=".into());
+            }
+            args.push(format!(
+                "patmat.progress={}",
+                patch.label.as_deref().unwrap_or("")
+            ));
+            args.push(format!(
+                "patmat.turn_state={}",
+                patch.turn_state.as_deref().unwrap_or("")
+            ));
+            args.push(format!(
+                "patmat.waiting_on={}",
+                patch.waiting_on.as_deref().unwrap_or("")
+            ));
+            if let Some(sa) = patch.turn_started_at.filter(|&v| v > 0) {
+                args.push(format!("patmat.turn_started_at={sa}"));
+            } else {
+                args.push("patmat.turn_started_at=".into());
+            }
+        }
+
+        let bin = self.bin()?;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !target.session.endpoint.is_empty() && target.session.endpoint != "default" {
+            extra.push(("HC_TERMINAL_SOCKET", &target.session.endpoint));
+            extra.push(("HC_SOCKET", &target.session.endpoint));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_host_command(
+            bin,
+            &arg_refs,
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            return Err(classify_hc_error(&out.stderr));
+        }
+        Ok(())
     }
 
     fn deliver(
@@ -1677,6 +1745,40 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
     }
     if let Some(p) = term.get("parent").filter(|v| !v.is_null()) {
         tokens.insert("parent".into(), p.clone());
+    }
+    // Phase 2 #28: read back daemon-owned compact progress projection labels into `tokens`
+    // (mirroring `herdr` token keys and `mods/patmat/main.js` TTL semantics).
+    if let Some(v) = labels
+        .and_then(|l| l.get("patmat.instance_id"))
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        tokens.insert("instance_id".into(), v.clone());
+    }
+    let progress_at_ms: i64 = labels
+        .and_then(|l| l.get("patmat.progress_at"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if progress_at_ms > 0 && progress_at_ms.saturating_add(DOING_TTL_MS) > now_ms {
+        for &(label_key, token_key) in &[
+            ("patmat.turn", "turn"),
+            ("patmat.progress_rev", "progress_rev"),
+            ("patmat.progress_at", "progress_at"),
+            ("patmat.progress", "progress"),
+            ("patmat.turn_state", "turn_state"),
+            ("patmat.waiting_on", "waiting_on"),
+            ("patmat.turn_started_at", "turn_started_at"),
+        ] {
+            if let Some(v) = labels
+                .and_then(|l| l.get(label_key))
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            {
+                tokens.insert(token_key.into(), v.clone());
+            }
+        }
     }
 
     // Exact baseline field order and keys for `who --json` compatibility!
@@ -2905,5 +3007,134 @@ printf '{{}}\n'
             !logged_after.lines().any(|l| l.starts_with("send ")),
             "unreported hc Kimi MUST trigger ZERO hc send calls: {logged_after}"
         );
+    }
+
+    #[test]
+    fn hc_project_progress_and_normalize_ttl_enforce_compact_allowlist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log_file = dir.path().join("hc.log");
+        let bin = dir.path().join("hc");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"ok\":true}}\\n'\n",
+            log_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = HostExecEnv::resolve(
+            &format!("{}:/usr/bin:/bin", dir.path().display()),
+            None,
+            None,
+            false,
+        );
+        let adapter = HcAdapter::new(env, Arc::new(SubprocessLimiter::new(4)), true);
+        let target = HostAddress {
+            session: WorkspaceSession {
+                host: HostKind::Hc,
+                session_name: "app".into(),
+                endpoint: "default".into(),
+                host_generation: "1:1".into(),
+            },
+            pane_id: "t9".into(),
+        };
+
+        // 1. Non-allowlisted screen text rejected BEFORE calling hc.
+        let bad = ProgressProjectionPatch {
+            instance_id: "i_hc1".into(),
+            turn: 1,
+            revision: 1,
+            label: Some("T1 · SECRET_CANARY_OUT".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("child".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_001_000,
+            clear_only: false,
+        };
+        assert!(adapter.project_progress(&target, &bad).is_err());
+        assert!(!log_file.exists());
+
+        // 2. Valid projection & clear patches invoke `hc label` cleanly.
+        let good = ProgressProjectionPatch {
+            instance_id: "i_hc1".into(),
+            turn: 1,
+            revision: 2,
+            label: Some("T1 · working".into()),
+            turn_state: Some("active".into()),
+            waiting_on: Some("child".into()),
+            turn_started_at: Some(1_700_000_000_000),
+            updated_at: 1_700_000_002_000,
+            clear_only: false,
+        };
+        adapter.project_progress(&target, &good).unwrap();
+        adapter
+            .project_progress(&target, &ProgressProjectionPatch::clear(1_700_000_003_000))
+            .unwrap();
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("patmat.instance_id=i_hc1"));
+        assert!(lines[0].contains("patmat.progress_rev=2"));
+        assert!(lines[0].contains("patmat.progress=T1 · working"));
+        assert!(lines[1].contains("patmat.instance_id="));
+        assert!(lines[1].contains("patmat.progress="));
+
+        // 3. `normalize_hc_terminal` projects fresh `patmat.progress*` labels into `tokens` and
+        //    expires stale ones past `DOING_TTL_MS` while retaining `instance_id` for scrubbing.
+        let now = 1_700_000_050_000i64;
+        let fresh_term = json!({
+            "address": "t9",
+            "state": "live",
+            "reported": true,
+            "pid": 9001,
+            "created_ms": 1_700_000_000_000i64,
+            "foreground": {"name": "claude"},
+            "status": {"app": "claude", "state": "working"},
+            "labels": {
+                "patmat.name": "worker",
+                "patmat.instance_id": "i_hc1",
+                "patmat.turn": "1",
+                "patmat.progress_rev": "2",
+                "patmat.progress_at": (now - 1000).to_string(),
+                "patmat.progress": "T1 · working",
+                "patmat.turn_state": "active",
+                "patmat.waiting_on": "child",
+                "patmat.turn_started_at": (now - 5000).to_string()
+            }
+        });
+        let norm_fresh = normalize_hc_terminal(&fresh_term, now).unwrap();
+        assert_eq!(norm_fresh.raw["tokens"]["instance_id"], "i_hc1");
+        assert_eq!(norm_fresh.raw["tokens"]["turn"], "1");
+        assert_eq!(norm_fresh.raw["tokens"]["progress_rev"], "2");
+        assert_eq!(norm_fresh.raw["tokens"]["progress"], "T1 · working");
+        assert_eq!(norm_fresh.raw["tokens"]["waiting_on"], "child");
+
+        let expired_term = json!({
+            "address": "t9",
+            "state": "live",
+            "reported": true,
+            "pid": 9001,
+            "created_ms": 1_700_000_000_000i64,
+            "foreground": {"name": "claude"},
+            "status": {"app": "claude", "state": "idle"},
+            "labels": {
+                "patmat.name": "worker",
+                "patmat.instance_id": "i_old",
+                "patmat.turn": "1",
+                "patmat.progress_rev": "2",
+                "patmat.progress_at": (now - DOING_TTL_MS).to_string(),
+                "patmat.progress": "T1 · working"
+            }
+        });
+        let norm_exp = normalize_hc_terminal(&expired_term, now).unwrap();
+        assert_eq!(norm_exp.raw["tokens"]["instance_id"], "i_old");
+        assert!(norm_exp.raw["tokens"].get("progress").is_none());
+        assert!(norm_exp.raw["tokens"].get("turn").is_none());
     }
 }

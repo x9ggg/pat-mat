@@ -95,9 +95,9 @@ test_mcp_schema_and_runtime_contract_sync() {
   tools=$(jq -c '.result.tools' <<<"$resp")
 
   # Every tool must declare type=object, additionalProperties=false, and valid required keys.
-  # Phase 2 exposes 11 ordinary tools (Phase 1 9 tools + #21 `me` + #23 `list_presets`).
+  # Phase 2 exposes 12 ordinary tools (Phase 1 9 tools + #21 `me` + #23 `list_presets` + #28 `peek`).
   jq -e '
-    length == 11 and
+    length == 12 and
     any(.[]; .name == "me" and (.inputSchema.properties | length == 0)) and
     any(.[]; .name == "who" and .inputSchema.properties.query.type == "string" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.peers.type == "boolean" and .inputSchema.properties.mine.type == "boolean") and
     any(.[]; .name == "card" and .inputSchema.properties.remember.type == "boolean" and .inputSchema.properties.forget.type == "boolean") and
@@ -105,6 +105,7 @@ test_mcp_schema_and_runtime_contract_sync() {
     any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer") and
     any(.[]; .name == "get_result" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.operation_id.type == "string" and .inputSchema.properties.child.type == "string" and .inputSchema.properties.turn.type == "integer") and
     any(.[]; .name == "list_presets" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.validate.type == "boolean") and
+    any(.[]; .name == "peek" and .inputSchema.required == ["child"] and .inputSchema.properties.child.type == "string" and .inputSchema.properties.lines.type == "integer" and .inputSchema.properties.lines.default == 30 and .inputSchema.properties.lines.maximum == 200) and
     any(.[]; .name == "spawn" and .inputSchema.properties.preset.type == "string" and .inputSchema.properties.prompt.type == "string" and .inputSchema.properties.subject.type == "string" and .inputSchema.properties.no_prompt.type == "boolean" and .inputSchema.properties.wait_seconds.type == "integer") and
     all(.[];
       .inputSchema.type == "object" and

@@ -1,0 +1,948 @@
+//! `peek` IPC handler and daemon-owned one-way compact progress projection engine
+//! (Phase 2 Issue #28; ADR 0006).
+//!
+//! Hard invariants:
+//! - Strictly parent-only: ONLY the original active parent instance (`spawn_relations.ended_at IS NULL`)
+//!   may `peek` its own live sub-agent (`NotParent` / `NotAuthorized`, exit 9).
+//! - ZERO writes to `operations`: `peek` never reserves or records an operation row.
+//! - ZERO screen persistence: `ScreenSnapshot` and extracted preview `lines` live strictly in memory
+//!   and are NEVER written to `card_projections`, `operations`, SQLite/WAL, logs, or backups.
+//! - Per-instance serialized monotonic projection (`card_projections` + `herdr` tokens / `hc` labels):
+//!   prevents delayed out-of-order overwrites and scrubs stale progress residue on terminal reuse.
+//! - Lock-hierarchy safe: NEVER acquires `instance_lock` while holding `session_reconcile_lock`,
+//!   and NEVER holds `store()` across any host subprocess call.
+
+use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::projection::{
+    HERDR_PROGRESS_TOKEN_KEYS, PEEK_MAX_BYTES, PEEK_MAX_LINES, WaitingOn, derive_waiting_on,
+    extract_peek_lines_and_blocking, format_compact_progress_label, format_peek_summary,
+    validate_peek_lines,
+};
+use patmat_core::screen::{InputState, ScreenPromptKind};
+use patmat_host::{HostAdapter, HostAddress, HostAgent, ProgressProjectionPatch, WorkspaceSession};
+use patmat_proto::{
+    ClientKind, OrdinaryParams, PeekArgs, PeekBlockingPrompt, PeekResult, ProgressProjectionInfo,
+    RpcError, SessionSummary, rpc_code,
+};
+use patmat_store::{InstanceRecord, ProjectionUpdateOutcome, Store};
+use serde_json::{Map, Value};
+
+use crate::daemon::dsh;
+use crate::daemon::handlers::me::live_agent_matches_instance;
+use crate::daemon::handlers::who::collect_preserved_live_panes;
+use crate::daemon::state::DaemonState;
+use crate::sys::{PeerCreds, now_utc_ms, random_16};
+
+/// True when `raw_agent["tokens"]` carries any daemon-projected progress token.
+pub(crate) fn has_any_progress_tokens(raw_agent: &Value) -> bool {
+    let Some(tokens) = raw_agent.get("tokens").and_then(Value::as_object) else {
+        return false;
+    };
+    HERDR_PROGRESS_TOKEN_KEYS.iter().any(|k| {
+        tokens
+            .get(*k)
+            .and_then(|v| match v {
+                Value::String(s) => Some(!s.trim().is_empty()),
+                Value::Number(_) => Some(true),
+                _ => None,
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn token_as_string(tokens: &Map<String, Value>, key: &str) -> Option<String> {
+    match tokens.get(key)? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// True when the host's live `raw_agent["tokens"]` already match `proj` identically (allowing us
+/// to skip redundant `herdr pane report-metadata` / `hc label` subprocess calls).
+pub(crate) fn host_tokens_match_projection(
+    raw_agent: &Value,
+    proj: &ProgressProjectionInfo,
+) -> bool {
+    let Some(tokens) = raw_agent.get("tokens").and_then(Value::as_object) else {
+        return false;
+    };
+    if token_as_string(tokens, "instance_id").as_deref() != Some(proj.instance_id.as_str()) {
+        return false;
+    }
+    if token_as_string(tokens, "progress_rev").as_deref()
+        != Some(proj.revision.to_string().as_str())
+    {
+        return false;
+    }
+    if token_as_string(tokens, "progress_at").is_none() {
+        return false;
+    }
+    let expected_turn = (proj.turn > 0).then(|| proj.turn.to_string());
+    if token_as_string(tokens, "turn") != expected_turn {
+        return false;
+    }
+    if token_as_string(tokens, "progress") != proj.label {
+        return false;
+    }
+    let expected_ts = proj.turn_state.map(|s| s.as_str().to_string());
+    if token_as_string(tokens, "turn_state") != expected_ts {
+        return false;
+    }
+    if token_as_string(tokens, "waiting_on").as_deref() != Some(proj.waiting_on.as_str()) {
+        return false;
+    }
+    let expected_started = proj.started_at.filter(|&v| v > 0).map(|v| v.to_string());
+    if token_as_string(tokens, "turn_started_at") != expected_started {
+        return false;
+    }
+    true
+}
+
+/// Mirror the daemon's authoritative progress projection (or cleared state) into an in-memory
+/// host-normalized `raw_agent["tokens"]` object so `who`, `who --mine`, `who --json`, and host
+/// cards always agree on the very same call.
+pub(crate) fn apply_projection_tokens_to_raw(
+    raw_agent: &mut Value,
+    proj: Option<&ProgressProjectionInfo>,
+) {
+    let Some(obj) = raw_agent.as_object_mut() else {
+        return;
+    };
+    let tokens = obj
+        .entry("tokens")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(map) = tokens.as_object_mut() else {
+        return;
+    };
+
+    for &key in HERDR_PROGRESS_TOKEN_KEYS {
+        map.remove(key);
+    }
+
+    let Some(p) = proj else {
+        return;
+    };
+    map.insert("instance_id".into(), Value::String(p.instance_id.clone()));
+    map.insert("progress_rev".into(), Value::String(p.revision.to_string()));
+    map.insert(
+        "progress_at".into(),
+        Value::String(p.updated_at.to_string()),
+    );
+    if p.turn > 0 {
+        map.insert("turn".into(), Value::String(p.turn.to_string()));
+    }
+    if let Some(lbl) = p.label.as_deref().filter(|s| !s.is_empty()) {
+        map.insert("progress".into(), Value::String(lbl.to_string()));
+    }
+    if let Some(ts) = p.turn_state {
+        map.insert("turn_state".into(), Value::String(ts.as_str().to_string()));
+    }
+    map.insert(
+        "waiting_on".into(),
+        Value::String(p.waiting_on.as_str().to_string()),
+    );
+    if let Some(sa) = p.started_at.filter(|&v| v > 0) {
+        map.insert("turn_started_at".into(), Value::String(sa.to_string()));
+    }
+}
+
+fn waiting_on_from_preserved_blocked_label(label: &str) -> Option<WaitingOn> {
+    if label.ends_with("blocked (login)")
+        || label.ends_with("blocked (trust)")
+        || label.ends_with("blocked (hook)")
+    {
+        Some(WaitingOn::User)
+    } else if label.ends_with("blocked (approval)")
+        || label.ends_with("blocked (choice)")
+        || label.ends_with("blocked (update)")
+    {
+        Some(WaitingOn::Parent)
+    } else {
+        None
+    }
+}
+
+fn is_specific_blocked_label_for_turn(label: &str, turn: i64) -> bool {
+    let prefix_ok = if turn > 0 {
+        label.starts_with(&format!("T{turn} · blocked ("))
+    } else {
+        label.starts_with("blocked (")
+    };
+    prefix_ok && waiting_on_from_preserved_blocked_label(label).is_some()
+}
+
+/// Read-only assembly of [`ProgressProjectionInfo`] from `&Store` (ZERO SQLite writes, ZERO host
+/// mutations; used by strictly read-only `me`).
+pub(crate) fn build_readonly_progress_info(
+    store: &Store,
+    child_instance_id: &str,
+    host_status: &str,
+    now: i64,
+) -> Option<ProgressProjectionInfo> {
+    let latest_turn = store
+        .get_latest_managed_turn_for_child(child_instance_id)
+        .ok()
+        .flatten();
+    let stored_proj = store.get_card_projection(child_instance_id).ok().flatten();
+
+    let turn = latest_turn.as_ref().map_or(0, |t| t.turn);
+    let turn_state = latest_turn.as_ref().map(|t| t.state);
+    let terminal_outcome = latest_turn.as_ref().and_then(|t| t.terminal_outcome);
+    let ask_id = latest_turn.as_ref().map(|t| t.ask_id.clone());
+    let started_at = latest_turn.as_ref().map(|t| t.started_at);
+    let elapsed_ms = latest_turn.as_ref().map(|t| {
+        t.closed_at
+            .unwrap_or(now)
+            .saturating_sub(t.started_at)
+            .max(0)
+    });
+    let mut waiting_on = derive_waiting_on(host_status, turn_state, None);
+    let computed_label =
+        format_compact_progress_label(turn, turn_state, terminal_outcome, host_status, None);
+
+    let (eff_turn, revision, label, updated_at) = match stored_proj {
+        Some(cp) => {
+            let lbl = if cp.turn == turn {
+                if let Some(prev) = cp.label.as_deref() {
+                    if host_status == "blocked" && is_specific_blocked_label_for_turn(prev, turn) {
+                        if let Some(wo) = waiting_on_from_preserved_blocked_label(prev) {
+                            waiting_on = wo;
+                        }
+                        prev.to_string()
+                    } else {
+                        prev.to_string()
+                    }
+                } else {
+                    computed_label
+                }
+            } else {
+                computed_label
+            };
+            (turn.max(cp.turn), cp.revision, Some(lbl), cp.updated_at)
+        }
+        None => (turn, 0, Some(computed_label), now),
+    };
+
+    Some(ProgressProjectionInfo {
+        instance_id: child_instance_id.to_string(),
+        turn: eff_turn,
+        revision,
+        label,
+        updated_at,
+        turn_state,
+        terminal_outcome,
+        ask_id,
+        started_at,
+        elapsed_ms,
+        waiting_on,
+    })
+}
+
+/// Advance monotonic `card_projections` and project one-way to the host while the caller ALREADY
+/// holds `state.instance_locks.lock_for(child_instance_id)` (and does NOT hold `store()` or
+/// `session_reconcile_lock`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_subagent_progress_under_lock(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    session: &WorkspaceSession,
+    child_instance_id: &str,
+    pane_id: &str,
+    host_status: &str,
+    prompt_kind: Option<ScreenPromptKind>,
+    live_raw_opt: Option<&Value>,
+    now: i64,
+) -> Option<ProgressProjectionInfo> {
+    let (info, needs_host_write) = {
+        let mut store = state.store();
+        let inst = store.get_instance(child_instance_id).ok().flatten()?;
+        if inst.ended_at.is_some() {
+            return None;
+        }
+        let latest_turn = store
+            .get_latest_managed_turn_for_child(child_instance_id)
+            .ok()
+            .flatten();
+        let turn = latest_turn.as_ref().map_or(0, |t| t.turn);
+        let turn_state = latest_turn.as_ref().map(|t| t.state);
+        let terminal_outcome = latest_turn.as_ref().and_then(|t| t.terminal_outcome);
+        let ask_id = latest_turn.as_ref().map(|t| t.ask_id.clone());
+        let started_at = latest_turn.as_ref().map(|t| t.started_at);
+        let elapsed_ms = latest_turn.as_ref().map(|t| {
+            t.closed_at
+                .unwrap_or(now)
+                .saturating_sub(t.started_at)
+                .max(0)
+        });
+        let mut waiting_on = derive_waiting_on(host_status, turn_state, prompt_kind);
+        let mut label = format_compact_progress_label(
+            turn,
+            turn_state,
+            terminal_outcome,
+            host_status,
+            prompt_kind,
+        );
+
+        // When caller did not read the screen (e.g. `who --mine`) and the child is still host-blocked
+        // on the exact same turn, preserve a more specific screen-classified `blocked (<kind>)` label
+        // previously recorded by `peek` so `who --mine` and sidebar never downgrade it.
+        if prompt_kind.is_none() && host_status == "blocked" {
+            if let Ok(Some(prev)) = store.get_card_projection(child_instance_id) {
+                if prev.turn == turn {
+                    if let Some(prev_lbl) = prev.label.as_deref() {
+                        if is_specific_blocked_label_for_turn(prev_lbl, turn) {
+                            label = prev_lbl.to_string();
+                            if let Some(wo) = waiting_on_from_preserved_blocked_label(prev_lbl) {
+                                waiting_on = wo;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let outcome =
+            match store.advance_card_projection(child_instance_id, turn, Some(&label), now) {
+                Ok(o) => o,
+                Err(_) => return None,
+            };
+        let rec = outcome.record().clone();
+        let info = ProgressProjectionInfo {
+            instance_id: rec.instance_id,
+            turn: rec.turn,
+            revision: rec.revision,
+            label: rec.label,
+            updated_at: rec.updated_at,
+            turn_state,
+            terminal_outcome,
+            ask_id,
+            started_at,
+            elapsed_ms,
+            waiting_on,
+        };
+        let host_stale = live_raw_opt.is_none_or(|raw| !host_tokens_match_projection(raw, &info));
+        let should_push = match outcome {
+            ProjectionUpdateOutcome::Updated(_) => true,
+            ProjectionUpdateOutcome::Unchanged(_) => host_stale,
+            ProjectionUpdateOutcome::StaleIgnored { .. } => host_stale,
+        };
+        (info, should_push)
+    };
+
+    if needs_host_write {
+        let patch = ProgressProjectionPatch {
+            instance_id: info.instance_id.clone(),
+            turn: info.turn,
+            revision: info.revision,
+            label: info.label.clone(),
+            turn_state: info.turn_state.map(|s| s.as_str().to_string()),
+            waiting_on: Some(info.waiting_on.as_str().to_string()),
+            turn_started_at: info.started_at,
+            updated_at: info.updated_at,
+            clear_only: false,
+        };
+        let addr = HostAddress {
+            session: session.clone(),
+            pane_id: pane_id.to_string(),
+        };
+        let _ = adapter.project_progress(&addr, &patch);
+    }
+
+    Some(info)
+}
+
+/// Acquire `instance_locks.lock_for(child_instance_id)` and synchronize monotonic progress
+/// projection to SQLite `card_projections` + host tokens/labels.
+///
+/// Caller MUST NOT hold `session_reconcile_lock`, another `instance_lock`, or `store()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_subagent_progress_with_lock(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    session: &WorkspaceSession,
+    child_instance_id: &str,
+    pane_id: &str,
+    host_status: &str,
+    prompt_kind: Option<ScreenPromptKind>,
+    live_raw_opt: Option<&Value>,
+    now: i64,
+) -> Option<ProgressProjectionInfo> {
+    let lock = state.instance_locks.lock_for(child_instance_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    sync_subagent_progress_under_lock(
+        state,
+        adapter,
+        session,
+        child_instance_id,
+        pane_id,
+        host_status,
+        prompt_kind,
+        live_raw_opt,
+        now,
+    )
+}
+
+/// Scrub leftover `patmat.*` progress tokens/labels from a reused pane/terminal now occupied by a
+/// Main Agent (acquires per-instance lock; caller MUST NOT hold `session_reconcile_lock` or `store()`).
+pub(crate) fn scrub_stale_progress_with_lock(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    session: &WorkspaceSession,
+    instance_id: &str,
+    pane_id: &str,
+    now: i64,
+) {
+    let lock = state.instance_locks.lock_for(instance_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = HostAddress {
+        session: session.clone(),
+        pane_id: pane_id.to_string(),
+    };
+    let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+}
+
+fn live_child_matches_selector(
+    selector: &str,
+    child_inst: &InstanceRecord,
+    live: &HostAgent,
+) -> bool {
+    if child_inst.instance_id == selector {
+        return true;
+    }
+    if let Some((want_name, want_pane)) = selector.split_once('@') {
+        if !want_name.is_empty() && !want_pane.is_empty() {
+            return live.pane_id == want_pane
+                && (live.name.as_deref() == Some(want_name)
+                    || child_inst.current_name.as_deref() == Some(want_name));
+        }
+    }
+    if live.pane_id == selector {
+        return true;
+    }
+    if live.name.as_deref() == Some(selector)
+        || child_inst.current_name.as_deref() == Some(selector)
+    {
+        return true;
+    }
+    live.raw
+        .get("tokens")
+        .and_then(|t| t.get("short"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == selector)
+}
+
+fn live_agent_matches_any_selector(selector: &str, live: &HostAgent) -> bool {
+    if let Some((want_name, want_pane)) = selector.split_once('@') {
+        if !want_name.is_empty() && !want_pane.is_empty() {
+            return live.pane_id == want_pane && live.name.as_deref() == Some(want_name);
+        }
+    }
+    live.pane_id == selector
+        || live.name.as_deref() == Some(selector)
+        || live
+            .raw
+            .get("tokens")
+            .and_then(|t| t.get("short"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == selector)
+}
+
+/// Strictly read-only bounded screen preview for parent-owned sub-agents (`Method::Peek`).
+///
+/// NEVER writes to `operations`, NEVER persists screen lines to SQLite/WAL/logs/backups.
+pub fn handle_peek(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    peer: PeerCreds,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let parsed: OrdinaryParams<PeekArgs> = serde_json::from_value(params).map_err(|e| {
+        RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            format!("invalid peek parameters: {e}"),
+        )
+    })?;
+
+    let child_sel = parsed.args.child.trim();
+    if child_sel.is_empty() || child_sel.starts_with('-') || child_sel.contains('\0') {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "peek requires a valid sub-agent target (<child>)",
+            )
+            .with_stage("input"),
+        ));
+    }
+    let requested_lines =
+        validate_peek_lines(parsed.args.lines).map_err(|e| RpcError::application(&e))?;
+
+    let Some(host_kind) = parsed.caller.host else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotInHost,
+                "Not inside herdr or the Herdr app (neither HERDR_ENV=1 nor HC_TERMINAL_ID is set). Start this agent inside one of them, then try again.",
+            )
+            .with_stage("identity"),
+        ));
+    };
+
+    let now = now_utc_ms();
+    let adapter = state.adapter(host_kind);
+
+    // 1. Verify live caller identity (read-only on host, no SQLite lock held).
+    let caller = match dsh::identify_caller_if_dsh(state, &parsed.caller, peer.pid, client_kind) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
+
+    let Some(caller_pane) = caller.pane_id.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                "caller pane could not be verified for peek",
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let Some(caller_agent) = caller.agent.clone() else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("no verified agent is running in {caller_pane}"),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+    let Some(caller_inc) = caller_agent
+        .identity_verified
+        .then(|| caller_agent.incarnation.clone())
+        .flatten()
+    else {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!(
+                    "caller in {caller_pane} lacks verified agent incarnation evidence; peek refused"
+                ),
+            )
+            .with_stage("identity")
+            .with_host(host_kind.as_str()),
+        ));
+    };
+
+    // 2. Resolve caller's live SQLite instance (read-only fast path first, ZERO `operations` write).
+    let existing_caller = {
+        let store = state.store();
+        store
+            .find_matching_live_instance(
+                caller.session.host,
+                &caller.session.session_name,
+                &caller.session.endpoint,
+                &caller.session.host_generation,
+                &caller_pane,
+                &caller_agent.kind,
+                &caller_inc,
+                caller_agent.name.as_deref(),
+            )
+            .map_err(|e| RpcError::application(&e))?
+    };
+    let caller_inst = match existing_caller {
+        Some(existing) => existing,
+        None => {
+            let (inst, archived) = {
+                let sess_lock = state.session_reconcile_lock(&caller.session);
+                let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = state.store();
+                let sess_rec = store
+                    .upsert_workspace_session(
+                        caller.session.host,
+                        &caller.session.session_name,
+                        &caller.session.endpoint,
+                        &caller.session.host_generation,
+                        now,
+                        random_16,
+                    )
+                    .map_err(|e| RpcError::application(&e))?;
+                store
+                    .reconcile_instance_with_archived_turns(
+                        &sess_rec.session_id,
+                        &caller_pane,
+                        &caller_agent.kind,
+                        &caller_inc,
+                        caller_agent.name.as_deref(),
+                        now,
+                        random_16,
+                    )
+                    .map_err(|e| RpcError::application(&e))?
+            };
+            for ask_id in archived {
+                state.waiters.notify_ask(&ask_id);
+            }
+            inst
+        }
+    };
+
+    // 3. Enforce ADR 0006 single-layer isolation: sub-agents cannot peek anyone.
+    {
+        let store = state.store();
+        if store
+            .get_spawn_relation_any(&caller_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?
+            .is_some()
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    "sub-agents cannot peek other agents; report back to your parent using `patmat reply <ask_id>`.",
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str()),
+            ));
+        }
+    }
+
+    // 4. Fetch live roster snapshot (no SQLite lock held) and verify parent->child ownership,
+    //    preserving `hc` sub-agents temporarily executing a foreground shell tool command.
+    let snapshot = adapter
+        .roster_snapshot(&caller.session, now)
+        .map_err(|e| RpcError::application(&e))?;
+    let live_roster = dsh::augment_roster(state, &caller.session, snapshot.agents);
+
+    let (active_children, historical_own, other_parent_owns, preserved_panes) = {
+        let store = state.store();
+        let active = store
+            .list_active_child_relations_for_parent(&caller_inst.instance_id)
+            .map_err(|e| RpcError::application(&e))?;
+        let hist = store
+            .find_child_instances_for_parent_selector(&caller_inst.instance_id, child_sel)
+            .map_err(|e| RpcError::application(&e))?;
+        let other = store
+            .other_parent_owns_child_selector(
+                &caller_inst.instance_id,
+                &caller_inst.session_id,
+                child_sel,
+            )
+            .map_err(|e| RpcError::application(&e))?;
+        let preserved = collect_preserved_live_panes(
+            &store,
+            caller.session.host,
+            &caller_inst.session_id,
+            &live_roster,
+            &snapshot.transient_live,
+        )
+        .map_err(|e| RpcError::application(&e))?;
+        (active, hist, other, preserved)
+    };
+
+    let mut matched: Vec<(InstanceRecord, HostAgent)> = Vec::new();
+    for (_rel, child_inst) in active_children {
+        if let Some(live) = live_roster
+            .iter()
+            .find(|a| live_agent_matches_instance(caller.session.host, a, &child_inst))
+        {
+            if live_child_matches_selector(child_sel, &child_inst, live) {
+                matched.push((child_inst, live.clone()));
+            }
+        } else if preserved_panes.iter().any(|p| p == &child_inst.pane_id) {
+            let synth = HostAgent {
+                pane_id: child_inst.pane_id.clone(),
+                name: child_inst.current_name.clone(),
+                kind: child_inst.kind.clone(),
+                status: "working".to_string(),
+                incarnation: None,
+                listed: true,
+                identity_verified: true,
+                delivery_eligible: false,
+                raw: serde_json::json!({
+                    "pane_id": child_inst.pane_id,
+                    "name": child_inst.current_name,
+                    "agent": child_inst.kind,
+                    "agent_status": "working",
+                    "tokens": {}
+                }),
+            };
+            if live_child_matches_selector(child_sel, &child_inst, &synth) {
+                matched.push((child_inst, synth));
+            }
+        }
+    }
+
+    if matched.len() > 1 {
+        let summary = matched
+            .iter()
+            .map(|(inst, live)| {
+                let lbl = live
+                    .name
+                    .as_deref()
+                    .or(inst.current_name.as_deref())
+                    .unwrap_or(&live.pane_id);
+                format!("{} ({lbl}@{})", inst.instance_id, live.pane_id)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::AmbiguousTarget,
+                format!(
+                    "multiple live sub-agents match '{child_sel}': {summary}; specify instance_id or fullname@pane."
+                ),
+            )
+            .with_stage("resolution")
+            .with_host(host_kind.as_str())
+            .with_target(child_sel),
+        ));
+    }
+
+    let Some((child_inst, live_child)) = matched.into_iter().next() else {
+        if child_sel == caller_inst.instance_id
+            || live_agent_matches_any_selector(child_sel, &caller_agent)
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotParent,
+                    "cannot peek yourself; peek only inspects live sub-agents you started.",
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str())
+                .with_target(child_sel),
+            ));
+        }
+        if other_parent_owns {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotParent,
+                    format!("only the original parent agent can peek sub-agent '{child_sel}'."),
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str())
+                .with_target(child_sel),
+            ));
+        }
+        if !historical_own.is_empty() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!(
+                        "sub-agent '{child_sel}' is no longer live (exited or terminal replaced); screen cannot be peeked."
+                    ),
+                )
+                .with_stage("peek")
+                .with_host(host_kind.as_str())
+                .with_target(child_sel)
+                .with_next_step(format!(
+                    "Inspect preserved turn results with `patmat result --child {child_sel}`."
+                )),
+            ));
+        }
+        if live_roster
+            .iter()
+            .any(|a| live_agent_matches_any_selector(child_sel, a))
+        {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::NotParent,
+                    format!(
+                        "cannot peek '{child_sel}': only live sub-agents started by you can be peeked."
+                    ),
+                )
+                .with_stage("auth")
+                .with_host(host_kind.as_str())
+                .with_target(child_sel),
+            ));
+        }
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("no sub-agent matching '{child_sel}' was found under this parent agent."),
+            )
+            .with_stage("resolution")
+            .with_host(host_kind.as_str())
+            .with_target(child_sel),
+        ));
+    };
+
+    // 5. Read bounded screen strictly in memory (ZERO locks held, ZERO SQLite/log persistence).
+    //    Request at least 32 lines (or requested+1) so the offline dialog classifier and truncation
+    //    flag stay accurate even when the caller asks for a small `--lines N` preview.
+    let read_lines = requested_lines
+        .saturating_add(1)
+        .clamp(32, PEEK_MAX_LINES + 1);
+    let child_addr = HostAddress {
+        session: caller.session.clone(),
+        pane_id: live_child.pane_id.clone(),
+    };
+    let snap = adapter.read_screen(&child_addr, read_lines).map_err(|e| {
+        if e.code == ErrorCode::TargetNotFound || e.code == ErrorCode::TargetGone {
+            RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::TargetGone,
+                    format!(
+                        "sub-agent '{}' ({}) is no longer live; screen cannot be peeked.",
+                        child_sel, live_child.pane_id
+                    ),
+                )
+                .with_stage("peek")
+                .with_host(host_kind.as_str())
+                .with_target(&live_child.pane_id),
+            )
+        } else {
+            RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::ReadFailed,
+                    format!(
+                        "failed to read live screen for sub-agent '{}' ({}): {}",
+                        child_sel, live_child.pane_id, e.message
+                    ),
+                )
+                .with_stage("peek")
+                .with_host(host_kind.as_str())
+                .with_target(&live_child.pane_id)
+                .with_retry_safe(true),
+            )
+        }
+    })?;
+
+    let caps = adapter.capabilities();
+    let screen = snap.assess_for_host();
+    let extracted = extract_peek_lines_and_blocking(
+        &snap.raw_ansi,
+        requested_lines,
+        PEEK_MAX_BYTES,
+        &screen,
+        &live_child.status,
+    );
+    drop(snap);
+
+    // 6. Synchronize monotonic compact progress projection (strictly allowlisted metadata ONLY).
+    let sync_now = now_utc_ms();
+    let progress = sync_subagent_progress_with_lock(
+        state,
+        adapter,
+        &caller.session,
+        &child_inst.instance_id,
+        &live_child.pane_id,
+        &live_child.status,
+        Some(screen.prompt_kind),
+        Some(&live_child.raw),
+        sync_now,
+    );
+
+    let (turn, turn_state, terminal_outcome, ask_id, elapsed_ms, waiting_on) = match &progress {
+        Some(p) => (
+            (p.turn > 0).then_some(p.turn),
+            p.turn_state,
+            p.terminal_outcome,
+            p.ask_id.clone(),
+            p.elapsed_ms,
+            p.waiting_on,
+        ),
+        None => {
+            let store = state.store();
+            let latest = store
+                .get_latest_managed_turn_for_child(&child_inst.instance_id)
+                .ok()
+                .flatten();
+            let t = latest.as_ref().map(|m| m.turn);
+            let ts = latest.as_ref().map(|m| m.state);
+            let out = latest.as_ref().and_then(|m| m.terminal_outcome);
+            let aid = latest.as_ref().map(|m| m.ask_id.clone());
+            let el = latest.as_ref().map(|m| {
+                m.closed_at
+                    .unwrap_or(sync_now)
+                    .saturating_sub(m.started_at)
+                    .max(0)
+            });
+            let wo = derive_waiting_on(&live_child.status, ts, Some(screen.prompt_kind));
+            (t, ts, out, aid, el, wo)
+        }
+    };
+
+    let summary = format_peek_summary(
+        turn,
+        turn_state,
+        terminal_outcome,
+        elapsed_ms,
+        &live_child.status,
+        waiting_on,
+        extracted.blocking.as_ref(),
+        &screen,
+    );
+
+    let blocking = extracted.blocking.map(|b| PeekBlockingPrompt {
+        kind: b.kind,
+        requires_human: b.requires_human,
+        parent_answerable: b.parent_answerable,
+        line_start: b.line_start,
+        line_end: b.line_end,
+        location: b.location,
+    });
+
+    let full_name = live_child
+        .name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| child_inst.current_name.clone());
+    let short = live_child
+        .raw
+        .get("tokens")
+        .and_then(|t| t.get("short"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let address = match full_name.as_deref() {
+        Some(n) => format!("{n}@{}", live_child.pane_id),
+        None => live_child.pane_id.clone(),
+    };
+
+    let mut warnings = Vec::new();
+    if !caps.supports_screen_ansi
+        && screen.has_placeholder
+        && screen.input_state == InputState::Unknown
+    {
+        warnings.push(
+            "Host hc strips ANSI styling; dim input placeholder could not be proved empty (input_state=unknown)."
+                .to_string(),
+        );
+    }
+
+    let returned_lines = extracted.lines.len();
+    let result = PeekResult {
+        host: caller.session.host,
+        session: SessionSummary {
+            host: caller.session.host,
+            name: Some(caller.session.session_name),
+            endpoint: Some(caller.session.endpoint),
+        },
+        child_instance_id: child_inst.instance_id,
+        parent_instance_id: caller_inst.instance_id,
+        pane_id: live_child.pane_id,
+        full_name,
+        short,
+        address,
+        kind: live_child.kind,
+        host_status: live_child.status,
+        supports_screen_ansi: caps.supports_screen_ansi,
+        turn,
+        turn_state,
+        terminal_outcome,
+        ask_id,
+        elapsed_ms,
+        waiting_on,
+        progress,
+        screen,
+        blocking,
+        summary,
+        requested_lines,
+        returned_lines,
+        total_lines: extracted.total_lines,
+        truncated: extracted.truncated,
+        lines: extracted.lines,
+        warnings,
+    };
+
+    serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}

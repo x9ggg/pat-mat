@@ -3,6 +3,7 @@
 //! Both `patmat-rs mcp` (and any transitional shim) and the contract tests derive tool schemas from
 //! this single source of truth so Bash and Rust never drift.
 
+use patmat_core::projection::{PEEK_DEFAULT_LINES, PEEK_MAX_LINES, PEEK_MIN_LINES};
 use patmat_core::spawn::{SPAWN_KIND_ALIASES, SPAWNABLE_KINDS};
 use serde_json::{Value, json};
 
@@ -29,7 +30,8 @@ pub fn spawn_kind_enum() -> Vec<&'static str> {
     out
 }
 
-/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets` = 11 tools).
+/// Ordinary in-host MCP tools (Phase 1 9 tools + Phase 2 #21 `me` + Phase 2 #23 `list_presets`
+/// + Phase 2 #28 `peek` = 12 tools).
 pub fn ordinary_mcp_tools() -> Value {
     let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     json!([
@@ -315,6 +317,30 @@ pub fn ordinary_mcp_tools() -> Value {
             }
         },
         {
+            "name": "peek",
+            "description": "Read-only bounded screen preview and live progress/blocking status for a sub-agent you started (default 30 lines, max 200; screen content is never persisted).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["child"],
+                "properties": {
+                    "child": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Sub-agent full name, full_name@pane, unique label, pane id, or instance_id (parent-owned only)."
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "minimum": PEEK_MIN_LINES,
+                        "maximum": PEEK_MAX_LINES,
+                        "default": PEEK_DEFAULT_LINES,
+                        "description": "Maximum trailing screen lines to return (default 30, max 200)."
+                    }
+                }
+            }
+        },
+        {
             "name": "doctor",
             "description": "Run layered pat&mat diagnostics (install, version, daemon, host, identity, login, management) without calling paid models.",
             "inputSchema": {
@@ -434,10 +460,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_tools_include_me_list_presets_doctor_get_result_and_exclude_dsh() {
+    fn ordinary_tools_include_me_list_presets_peek_doctor_get_result_and_exclude_dsh() {
         let tools = ordinary_mcp_tools();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 11);
+        assert_eq!(arr.len(), 12);
         let me = arr.iter().find(|t| t["name"] == "me").unwrap();
         assert_eq!(me["inputSchema"]["additionalProperties"], false);
         assert_eq!(me["inputSchema"]["properties"], json!({}));
@@ -553,6 +579,27 @@ mod tests {
             "boolean"
         );
         assert_eq!(reply["inputSchema"]["properties"]["to"]["type"], "string");
+
+        let peek = arr.iter().find(|t| t["name"] == "peek").unwrap();
+        assert_eq!(peek["inputSchema"]["additionalProperties"], false);
+        assert_eq!(peek["inputSchema"]["required"], json!(["child"]));
+        assert_eq!(peek["inputSchema"]["properties"]["child"]["type"], "string");
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["minimum"],
+            PEEK_MIN_LINES
+        );
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["maximum"],
+            PEEK_MAX_LINES
+        );
+        assert_eq!(
+            peek["inputSchema"]["properties"]["lines"]["default"],
+            PEEK_DEFAULT_LINES
+        );
     }
 
     #[test]

@@ -28,18 +28,19 @@ use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_core::presets::{PresetScopeFilter, render_presets_text};
+use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs, MAX_WAIT_SECONDS, ManagementAuth,
-    ReplyArgs, RequestRecord, SpawnArgs, TellArgs, WhoArgs, management_mcp_tools,
+    PeekArgs, ReplyArgs, RequestRecord, SpawnArgs, TellArgs, WhoArgs, management_mcp_tools,
     ordinary_mcp_tools, rpc_code,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    call_ask, call_card, call_dismiss, call_get_result, call_presets, call_reply, call_spawn,
-    call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me, fetch_who,
-    format_who_output, lookup_durable_ask_record,
+    call_ask, call_card, call_dismiss, call_get_result, call_peek, call_presets, call_reply,
+    call_spawn, call_tell, durable_ask_lookup_args, enrich_wait_error_for_known_ask, fetch_me,
+    fetch_who, format_who_output, lookup_durable_ask_record,
 };
 use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
@@ -71,6 +72,7 @@ pub const ORDINARY_TOOL_NAMES: &[&str] = &[
     "tell",
     "spawn",
     "dismiss",
+    "peek",
     "doctor",
     "list_presets",
 ];
@@ -750,6 +752,7 @@ enum ParsedTool {
         wait_seconds: u64,
     },
     Dismiss(DismissArgs),
+    Peek(PeekArgs),
     Doctor {
         no_start: bool,
     },
@@ -1684,6 +1687,63 @@ fn parse_tool_arguments(
             };
             Ok(ParsedTool::Dismiss(DismissArgs { full_name, force }))
         }
+        "peek" => {
+            const ALLOWED: &[&str] = &["child", "lines"];
+            for k in map.keys() {
+                if !ALLOWED.contains(&k.as_str()) {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("peek: unknown argument {k}"),
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            let child = match map.get("child").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "peek requires a non-empty string \"child\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            let lines = match map.get("lines") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp"));
+                    };
+                    let parsed = usize::try_from(u).map_err(|_| {
+                        PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "peek: lines must be between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                            ),
+                        )
+                        .with_stage("mcp")
+                    })?;
+                    validate_peek_lines(Some(parsed))?;
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "peek: lines must be an integer between {PEEK_MIN_LINES} and {PEEK_MAX_LINES}"
+                        ),
+                    )
+                    .with_stage("mcp"));
+                }
+            };
+            Ok(ParsedTool::Peek(PeekArgs { child, lines }))
+        }
         "doctor" => {
             let mut no_start = false;
             for (k, v) in map {
@@ -2166,6 +2226,15 @@ fn execute_ordinary_tool(call: OrdinaryToolCall, cancel: Option<&CancelToken>) -
                 Err(err) => ToolOutcome::err(&err),
             }
         }
+        ParsedTool::Peek(args) => match call_peek(ClientKind::Mcp, call.thread_override, args) {
+            Ok(res) => {
+                let text = res.render_text();
+                let warnings = res.warnings.clone();
+                let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                ToolOutcome::ok(text, data, warnings)
+            }
+            Err(err) => ToolOutcome::err(&err),
+        },
         ParsedTool::Doctor { no_start } => {
             let report = run_doctor(&DoctorOptions {
                 no_start,

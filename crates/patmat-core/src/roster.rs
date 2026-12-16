@@ -43,6 +43,18 @@ fn token_text(agent: &Value, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Format compact projected sub-agent progress tokens (`progress`, `waiting_on`) when present on
+/// an agent's host token map. Returns `None` for Main Agents without projected progress so Phase 1
+/// roster rows remain byte-for-byte unchanged.
+fn format_token_progress_summary(agent: &Value) -> Option<String> {
+    let label = token_text(agent, "progress")?;
+    let waiting = token_text(agent, "waiting_on").filter(|w| w != "none");
+    match waiting {
+        Some(w) => Some(format!("{label} (wait: {w})")),
+        None => Some(label),
+    }
+}
+
 fn non_empty_str(agent: &Value, key: &str) -> Option<String> {
     truthy(agent.get(key))
         .map(jq_text)
@@ -221,6 +233,7 @@ pub struct RosterSearchEntry {
     pub duplicate_name: bool,
     pub match_kind: Option<RosterMatchKind>,
     pub matched_fields: Vec<String>,
+    pub progress_text: Option<String>,
 }
 
 /// Concise summary of an available candidate listed when a query returns zero matches.
@@ -451,6 +464,7 @@ pub fn search_roster(
         let parent_pane_id = meta.and_then(|m| m.parent_pane_id.clone());
         let is_me = ctx.caller_pane_id.is_some_and(|me| me == pane_id);
         let duplicate_name = full_name.as_deref().is_some_and(|n| dup_names.contains(n));
+        let progress_text = format_token_progress_summary(a);
 
         RosterSearchEntry {
             index,
@@ -470,6 +484,7 @@ pub fn search_roster(
             duplicate_name,
             match_kind: None,
             matched_fields: Vec::new(),
+            progress_text,
         }
     };
 
@@ -733,6 +748,9 @@ pub fn render_who_lines_with_session(
                 let p = jq_text(p);
                 format!("sub-agent of {}", name_of(&p).unwrap_or(p))
             });
+            let progress_col = format_token_progress_summary(a)
+                .map(|p| format!("progress: {p}"))
+                .unwrap_or_default();
             let dup_addr = if is_dup {
                 match (full_name.as_deref(), pane) {
                     (Some(n), Some(p)) => match session_label {
@@ -752,6 +770,7 @@ pub fn render_who_lines_with_session(
                 Some(tilde_path(&cwd, home)),
                 Some(format!("role: {role}")),
                 Some(format!("doing: {doing}")),
+                Some(progress_col),
                 Some(parent.unwrap_or_default()),
                 Some(dup_addr),
             ];
@@ -843,6 +862,9 @@ pub fn render_who_filtered_text(
         ];
         if !show_qualified_lead {
             cols.push(format!("addr: {}", e.qualified_address));
+        }
+        if let Some(prog) = e.progress_text.as_deref().filter(|s| !s.is_empty()) {
+            cols.push(format!("progress: {prog}"));
         }
         cols.push(format!("session: {session_label}"));
         if e.is_sub_agent {

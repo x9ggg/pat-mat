@@ -893,17 +893,53 @@ fn observe_open_managed_turn(
             }
 
             if live.status == "working" && ask.turn_state == Some(ManagedTurnState::AwaitingReply) {
-                let mut store = state.store();
-                if store.mark_turn_active(&ask.id, now_utc_ms())? {
-                    return store.get_ask_record(&ask.id);
+                let updated_opt = {
+                    let mut store = state.store();
+                    if store.mark_turn_active(&ask.id, now_utc_ms())? {
+                        store.get_ask_record(&ask.id)?
+                    } else {
+                        None
+                    }
+                };
+                if let Some(updated) = updated_opt {
+                    let _ = crate::daemon::handlers::peek::sync_subagent_progress_with_lock(
+                        state,
+                        adapter,
+                        &addr.session,
+                        &ask.to_instance_id,
+                        &ask.to_pane_id,
+                        &live.status,
+                        None,
+                        Some(&live.raw),
+                        now_utc_ms(),
+                    );
+                    return Ok(Some(updated));
                 }
             } else if (live.status == "idle" || live.status == "done")
                 && (ask.execution == "turn_ended" || ask.execution == "started")
                 && ask.turn_state == Some(ManagedTurnState::Active)
             {
-                let mut store = state.store();
-                if store.mark_turn_awaiting_reply(&ask.id, now_utc_ms())? {
-                    return store.get_ask_record(&ask.id);
+                let updated_opt = {
+                    let mut store = state.store();
+                    if store.mark_turn_awaiting_reply(&ask.id, now_utc_ms())? {
+                        store.get_ask_record(&ask.id)?
+                    } else {
+                        None
+                    }
+                };
+                if let Some(updated) = updated_opt {
+                    let _ = crate::daemon::handlers::peek::sync_subagent_progress_with_lock(
+                        state,
+                        adapter,
+                        &addr.session,
+                        &ask.to_instance_id,
+                        &ask.to_pane_id,
+                        &live.status,
+                        None,
+                        Some(&live.raw),
+                        now_utc_ms(),
+                    );
+                    return Ok(Some(updated));
                 }
             }
             Ok(None)

@@ -6,9 +6,10 @@ use patmat_core::envelope::SubjectSource;
 use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::presets::{PresetClientStatus, PresetScopeFilter, PresetView};
+use patmat_core::projection::{WaitingOn, format_elapsed_compact};
 use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
-use patmat_core::screen::{InputState, ScreenPromptKind};
+use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +45,7 @@ pub enum Method {
     GetResult,
     Spawn,
     Dismiss,
+    Peek,
     Presets,
     Doctor,
     DaemonStatus,
@@ -70,6 +72,7 @@ impl Method {
         Method::GetResult,
         Method::Spawn,
         Method::Dismiss,
+        Method::Peek,
         Method::Presets,
         Method::Doctor,
         Method::DaemonStatus,
@@ -96,6 +99,7 @@ impl Method {
             Method::GetResult => "get_result",
             Method::Spawn => "spawn",
             Method::Dismiss => "dismiss",
+            Method::Peek => "peek",
             Method::Presets => "presets",
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
@@ -282,6 +286,9 @@ pub mod capability {
     /// tracking, `result --child [--turn N]`, and `--wait` late-reply observation on
     /// `delivery_unknown` (`#27`).
     pub const MANAGED_TURNS_V1: &str = "managed.turns.v1";
+    /// Daemon supports read-only bounded `peek` (`Method::Peek`), monotonic compact sub-agent
+    /// progress projections (`card_projections`), and unified progress display (`#28`).
+    pub const PEEK_AND_PROGRESS_V1: &str = "peek.progress.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -298,6 +305,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_READINESS_V1,
     capability::SPAWN_INITIAL_PROMPT,
     capability::MANAGED_TURNS_V1,
+    capability::PEEK_AND_PROGRESS_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -408,7 +416,52 @@ pub struct MeParentInfo {
     pub address: Option<String>,
 }
 
-/// Live sub-agent owned by the caller returned by `me` (Issue #21).
+/// Monotonic compact progress projection metadata for a sub-agent (Phase 2 #28).
+/// Strictly compact metadata ONLY; never carries raw or redacted screen excerpts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressProjectionInfo {
+    pub instance_id: String,
+    pub turn: i64,
+    pub revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(default)]
+    pub waiting_on: WaitingOn,
+}
+
+impl ProgressProjectionInfo {
+    /// Compact human-readable progress string shared by `who --mine`, `me`, and `peek`.
+    pub fn render_compact(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(lbl) = self.label.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(lbl.to_string());
+        } else if self.turn > 0 {
+            parts.push(format!("T{}", self.turn));
+        }
+        if let Some(ms) = self.elapsed_ms.filter(|&v| v >= 0) {
+            if self.turn > 0 {
+                parts.push(format_elapsed_compact(ms));
+            }
+        }
+        if self.waiting_on != WaitingOn::None {
+            parts.push(format!("wait:{}", self.waiting_on.as_str()));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Live sub-agent owned by the caller returned by `me` (Issue #21, extended with `#28` progress).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeChildSummary {
     pub instance_id: String,
@@ -417,6 +470,8 @@ pub struct MeChildSummary {
     pub address: String,
     pub kind: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
 }
 
 /// Strictly read-only identity self-inspection payload returned by IPC `me` (Issue #21).
@@ -516,7 +571,17 @@ impl MeResult {
             let child_list = self
                 .children
                 .iter()
-                .map(|c| format!("{} ({}, {})", c.address, c.kind, c.status))
+                .map(|c| {
+                    match c
+                        .progress
+                        .as_ref()
+                        .map(ProgressProjectionInfo::render_compact)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(prog) => format!("{} ({}, {}, {})", c.address, c.kind, c.status, prog),
+                        None => format!("{} ({}, {})", c.address, c.kind, c.status),
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             lines.push(format!(
@@ -569,6 +634,9 @@ pub struct WhoMatch {
     pub match_kind: Option<RosterMatchKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_fields: Vec<String>,
+    /// Authoritative daemon-owned compact sub-agent progress projection (Phase 2 #28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
 }
 
 /// Concise summary of an available candidate when a search matches zero agents (Issue #21).
@@ -1217,6 +1285,148 @@ pub struct DismissArgs {
     pub force: bool,
 }
 
+/// Arguments for the strictly read-only bounded `peek` IPC method (Phase 2 #28).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekArgs {
+    /// Sub-agent target owned by the caller (`full_name`, `full_name@pane`, unique short label,
+    /// `pane_id`, or `instance_id`).
+    pub child: String,
+    /// Optional trailing screen line count (default 30, bounded to 1..=200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+}
+
+/// Structured blocking-dialog classification returned by `peek` (Phase 2 #28; reserved for #30).
+/// Deliberately omits `#30`'s in-memory `prompt_id` / `allowed_actions` while preserving a clean
+/// extension point for `#30`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekBlockingPrompt {
+    pub kind: ScreenPromptKind,
+    pub requires_human: bool,
+    pub parent_answerable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<usize>,
+    pub location: String,
+}
+
+/// Ephemeral in-memory response returned by IPC `peek` (Phase 2 #28).
+/// NEVER persisted to SQLite (`operations`, `card_projections`), WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekResult {
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub child_instance_id: String,
+    pub parent_instance_id: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub host_status: String,
+    pub supports_screen_ansi: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    pub screen: ScreenAssessment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub summary: String,
+    pub requested_lines: usize,
+    pub returned_lines: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl PeekResult {
+    /// Human-readable bounded preview summary for CLI and MCP `peek`.
+    pub fn render_text(&self) -> String {
+        let short_part = match self.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let turn_part = match self.turn {
+            Some(t) => {
+                let st = self
+                    .turn_state
+                    .map(ManagedTurnState::as_str)
+                    .unwrap_or("unknown");
+                match self.elapsed_ms {
+                    Some(ms) => format!("turn {t} ({st}, {})", format_elapsed_compact(ms)),
+                    None => format!("turn {t} ({st})"),
+                }
+            }
+            None => "no managed turn".to_string(),
+        };
+        let ansi = if self.supports_screen_ansi {
+            "yes"
+        } else {
+            "no"
+        };
+        let trunc = if self.truncated { " (truncated)" } else { "" };
+        let mut out = vec![
+            format!(
+                "peek: {}{} ({}, {})  |  {}  |  waiting_on: {}",
+                self.address,
+                short_part,
+                self.kind,
+                self.host_status,
+                turn_part,
+                self.waiting_on.as_str()
+            ),
+            format!("summary: {}", self.summary),
+            format!(
+                "screen: input={}  prompt={}  ansi={}  lines={}/{}{}",
+                self.screen.input_state.as_str(),
+                self.screen.prompt_kind.as_str(),
+                ansi,
+                self.returned_lines,
+                self.total_lines,
+                trunc
+            ),
+        ];
+        if let Some(blk) = &self.blocking {
+            let range = match (blk.line_start, blk.line_end) {
+                (Some(s), Some(e)) if s == e => format!(" (line {s})"),
+                (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+                _ => String::new(),
+            };
+            out.push(format!(
+                "blocking: {} at {}{}  |  requires_human={}  parent_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                range,
+                if blk.requires_human { "yes" } else { "no" },
+                if blk.parent_answerable { "yes" } else { "no" }
+            ));
+        }
+        out.push("---".to_string());
+        if self.lines.is_empty() {
+            out.push("(screen empty)".to_string());
+        } else {
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
 /// Result returned by the `dismiss` RPC method.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DismissResult {
@@ -1758,5 +1968,95 @@ mod tests {
             }
             .has_filters()
         );
+    }
+
+    #[test]
+    fn peek_and_progress_types_round_trip_and_advertise_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&capability::PEEK_AND_PROGRESS_V1));
+        assert_eq!(Method::parse("peek"), Some(Method::Peek));
+
+        // PeekArgs rejects unknown fields (deny_unknown_fields).
+        assert!(
+            serde_json::from_str::<PeekArgs>(r#"{"child":"worker","lines":10,"extra":1}"#).is_err()
+        );
+        let args: PeekArgs = serde_json::from_str(r#"{"child":"worker","lines":15}"#).unwrap();
+        assert_eq!(args.child, "worker");
+        assert_eq!(args.lines, Some(15));
+
+        let proj = ProgressProjectionInfo {
+            instance_id: "i_0123456789abcdef0123456789abcdef".into(),
+            turn: 2,
+            revision: 4,
+            label: Some("T2 · blocked (approval)".into()),
+            updated_at: 1_700_000_005_000,
+            turn_state: Some(ManagedTurnState::Active),
+            terminal_outcome: None,
+            ask_id: Some("ask-2".into()),
+            started_at: Some(1_700_000_000_000),
+            elapsed_ms: Some(5_000),
+            waiting_on: WaitingOn::Parent,
+        };
+        assert_eq!(
+            proj.render_compact(),
+            "T2 · blocked (approval) · 5s · wait:parent"
+        );
+
+        let res = PeekResult {
+            host: HostKind::Herdr,
+            session: SessionSummary {
+                host: HostKind::Herdr,
+                name: Some("default".into()),
+                endpoint: Some("/tmp/h.sock".into()),
+            },
+            child_instance_id: proj.instance_id.clone(),
+            parent_instance_id: "i_parent".into(),
+            pane_id: "w1:p9".into(),
+            full_name: Some("worker".into()),
+            short: Some("审查".into()),
+            address: "worker@w1:p9".into(),
+            kind: "claude".into(),
+            host_status: "blocked".into(),
+            supports_screen_ansi: true,
+            turn: Some(2),
+            turn_state: Some(ManagedTurnState::Active),
+            terminal_outcome: None,
+            ask_id: Some("ask-2".into()),
+            elapsed_ms: Some(5_000),
+            waiting_on: WaitingOn::Parent,
+            progress: Some(proj),
+            screen: ScreenAssessment {
+                input_state: InputState::Unknown,
+                prompt_kind: ScreenPromptKind::Approval,
+                has_placeholder: false,
+                multiline_draft: false,
+                recognizable: true,
+                active_work: false,
+            },
+            blocking: Some(PeekBlockingPrompt {
+                kind: ScreenPromptKind::Approval,
+                requires_human: false,
+                parent_answerable: true,
+                line_start: Some(1),
+                line_end: Some(2),
+                location: "bottom_modal".into(),
+            }),
+            summary: "turn 2 active (5s), blocked: approval at lines 1-2, waiting on parent".into(),
+            requested_lines: 30,
+            returned_lines: 2,
+            total_lines: 40,
+            truncated: true,
+            lines: vec![
+                "Do you want to run cargo test?".into(),
+                "› 1. Allow once".into(),
+            ],
+            warnings: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&res).unwrap();
+        let decoded: PeekResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, res);
+        let text = res.render_text();
+        assert!(text.contains("peek: worker@w1:p9 \"审查\""));
+        assert!(text.contains("blocking: approval at bottom_modal (lines 1-2)"));
+        assert!(text.contains("requires_human=no  parent_answerable=yes"));
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod after_start;
 pub mod cards;
+pub mod projections;
 pub mod turns;
 
 pub use after_start::{AfterStartRecord, AfterStartState, NewAfterStartSeed};
@@ -11,6 +12,7 @@ pub use cards::{
     canonicalize_card_kind,
 };
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
+pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use turns::{ChildTurnCandidate, ManagedTurnRecord};
 
 use std::collections::BTreeSet;

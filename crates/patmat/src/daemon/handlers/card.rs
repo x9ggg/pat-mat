@@ -31,7 +31,10 @@ use patmat_core::ids::{IdKind, is_id};
 use patmat_core::roster::{
     card_incomplete_error, evaluate_card_completeness, format_missing_card_hint,
 };
-use patmat_host::{CardPatch, HostAdapter, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_host::{
+    CardPatch, HostAdapter, HostAddress, HostAgent, ProgressProjectionPatch, VerifiedInstance,
+    WorkspaceSession,
+};
 use patmat_proto::{
     CardArgs, CardResult, ClientKind, LongTermCardSummary, OrdinaryParams, RpcError,
     SessionSummary, rpc_code,
@@ -43,6 +46,7 @@ use patmat_store::{
 use serde_json::Value;
 
 use crate::daemon::dsh;
+use crate::daemon::handlers::peek::{apply_projection_tokens_to_raw, has_any_progress_tokens};
 use crate::daemon::state::DaemonState;
 use crate::paths::{RuntimePaths, read_config_file};
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
@@ -1086,7 +1090,7 @@ pub fn handle_card(
         Some(res) => res,
         None => adapter.update_card(&verified, &patch),
     };
-    let updated = match update_attempt {
+    let mut updated = match update_attempt {
         Ok(a) => a,
         Err(e)
             if e.code == ErrorCode::OperationConflict
@@ -1170,6 +1174,17 @@ pub fn handle_card(
             return Err(RpcError::application(&unknown_err));
         }
     };
+
+    // 13b. Phase 2 #28: scrub any leftover sub-agent progress tokens if a Main Agent now
+    //      occupies a reused pane/terminal.
+    if !is_sub_agent && has_any_progress_tokens(&updated.raw) {
+        let addr = HostAddress {
+            session: caller.session.clone(),
+            pane_id: caller_pane.clone(),
+        };
+        let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+        apply_projection_tokens_to_raw(&mut updated.raw, None);
+    }
 
     // 14. Verify host projection matches the requested update.
     let projected_name = updated

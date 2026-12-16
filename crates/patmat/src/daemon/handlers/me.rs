@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use crate::daemon::dsh;
 use crate::daemon::handlers::card::load_patmat_config_or_warn;
+use crate::daemon::handlers::peek::build_readonly_progress_info;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, now_utc_ms};
 
@@ -294,6 +295,15 @@ pub fn handle_me(
                     Some(n) => format!("{n}@{}", live_child.pane_id),
                     None => live_child.pane_id.clone(),
                 };
+                let progress = {
+                    let store = state.store();
+                    build_readonly_progress_info(
+                        &store,
+                        &child_inst.instance_id,
+                        &live_child.status,
+                        now,
+                    )
+                };
                 children.push(MeChildSummary {
                     instance_id: child_inst.instance_id,
                     pane_id: live_child.pane_id.clone(),
@@ -301,6 +311,7 @@ pub fn handle_me(
                     address,
                     kind: live_child.kind.clone(),
                     status: live_child.status.clone(),
+                    progress,
                 });
             }
         }
