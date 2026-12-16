@@ -1490,7 +1490,21 @@ pub fn apply_execution_plan(
         let mpath = InstallManifest::manifest_path(&env.install_state_dir);
         match manifest.save_atomic(&env.install_state_dir) {
             Ok(p) => Some(p.to_string_lossy().into_owned()),
-            Err(_) => Some(mpath.to_string_lossy().into_owned()),
+            Err(e) => {
+                return Err(build_failure(
+                    env,
+                    &mode,
+                    "manifest:uninstall",
+                    Some(&mpath),
+                    format!("failed to persist ownership manifest after uninstall: {e}"),
+                    &backups,
+                    &applied_steps,
+                    Vec::new(),
+                    &mut manifest,
+                    is_install,
+                    output_lines,
+                ));
+            }
         }
     } else if manifest_existed_before {
         Some(
@@ -1695,7 +1709,9 @@ fn build_failure(
     output_lines: Vec<String>,
 ) -> Box<ApplyFailure> {
     // Best-effort persist partial ownership manifest so already-applied entries remain tracked.
+    // Skip when the failure itself was persisting the ownership manifest to avoid double-saving.
     if !applied_steps.is_empty()
+        && !matches!(failed_step, "manifest:install" | "manifest:uninstall")
         && (is_install || InstallManifest::manifest_path(&env.install_state_dir).is_file())
     {
         let _ = manifest.save_atomic(&env.install_state_dir);
@@ -1717,12 +1733,16 @@ fn build_failure(
     // Only persist `recovery-manifest.json` when disk side effects actually occurred (a backup
     // directory exists or at least one step was applied). Pre-flight rejections before any write
     // MUST remain strictly zero-write and never create `install_state_dir` or recovery files.
+    // Clear `saved_manifest_path` if persisting fails so we never fabricate a saved path.
     if let Some(dir) = backups.run_dir() {
-        let _ = recovery.save_to_dir(dir);
+        if recovery.save_to_dir(dir).is_err() {
+            recovery.saved_manifest_path = None;
+        }
     } else if !applied_steps.is_empty()
         && ensure_private_install_dir(&env.install_state_dir).is_ok()
+        && recovery.save_to_dir(&env.install_state_dir).is_err()
     {
-        let _ = recovery.save_to_dir(&env.install_state_dir);
+        recovery.saved_manifest_path = None;
     }
 
     Box::new(ApplyFailure {
