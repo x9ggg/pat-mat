@@ -749,6 +749,34 @@ fn kimi_hc_dual_host_readonly_boundary_truncated_title_and_resolved_launch() {
                         "foreground": {"name": "kimi-cli", "pid": 5107},
                         "status": {"app": "claude", "state": "idle"},
                         "labels": {"patmat.name": "k-stale"}
+                    },
+                    {
+                        "address": "t8",
+                        "name": "t8",
+                        "state": "live",
+                        "reported": false,
+                        "turn": 1,
+                        "pid": 5108,
+                        "created_ms": 1700000000108_i64,
+                        "cwd": "/tmp",
+                        "foreground": {"name": "kimi-", "pid": 5108},
+                        "program": {"name": kimi_code_bin.to_string_lossy(), "pid": 5108},
+                        "status": null,
+                        "labels": {"patmat.name": "k-dash-trunc", "patmat.short": "K五字"}
+                    },
+                    {
+                        "address": "t9",
+                        "name": "t9",
+                        "state": "live",
+                        "reported": true,
+                        "turn": 1,
+                        "pid": 5109,
+                        "created_ms": 1700000000109_i64,
+                        "cwd": "/tmp",
+                        "foreground": {"name": "Kimi Cod", "pid": 5109},
+                        "program": {"name": "zsh", "pid": 5109},
+                        "status": {"app": "kimi", "state": "idle"},
+                        "labels": {"patmat.name": "k-rep-trunc", "patmat.short": "K上报"}
                     }
                 ]
             }
@@ -757,8 +785,9 @@ fn kimi_hc_dual_host_readonly_boundary_truncated_title_and_resolved_launch() {
     )
     .unwrap();
 
-    // 1. `who --json` lists `alice`, `k-alias`, `k-trunc`, `k-stale` (canonical `kimi` + `unknown`),
-    //    and strictly excludes uncorroborated `spoof-trunc`, versioned `k-versioned`, and unlabeled `t6`.
+    // 1. `who --json` lists `alice`, `k-alias`, `k-trunc`, `k-stale`, `k-dash-trunc` (canonical
+    //    `kimi` + `unknown`), and `k-rep-trunc` (canonical `kimi` + `idle`), while strictly
+    //    excluding uncorroborated `spoof-trunc`, versioned `k-versioned`, and unlabeled `t6`.
     let who_out = sb
         .cmd(&["who", "--json"])
         .env("HERDR_ENV", "0")
@@ -772,18 +801,45 @@ fn kimi_hc_dual_host_readonly_boundary_truncated_title_and_resolved_launch() {
     assert!(names.contains(&"k-alias"));
     assert!(names.contains(&"k-trunc"));
     assert!(names.contains(&"k-stale"));
+    assert!(names.contains(&"k-dash-trunc"));
+    assert!(names.contains(&"k-rep-trunc"));
     assert!(!names.contains(&"spoof-trunc"));
     assert!(!names.contains(&"k-versioned"));
-    assert_eq!(roster.len(), 4, "unexpected roster entries: {roster:?}");
-    for target in ["k-alias", "k-trunc", "k-stale"] {
+    assert_eq!(roster.len(), 6, "unexpected roster entries: {roster:?}");
+    for target in ["k-alias", "k-trunc", "k-stale", "k-dash-trunc"] {
         let entry = roster.iter().find(|a| a["name"] == target).unwrap();
         assert_eq!(entry["agent"], "kimi", "{target}: {entry}");
         assert_eq!(entry["agent_status"], "unknown", "{target}: {entry}");
     }
+    let rep_entry = roster.iter().find(|a| a["name"] == "k-rep-trunc").unwrap();
+    assert_eq!(rep_entry["agent"], "kimi", "k-rep-trunc: {rep_entry}");
+    assert_eq!(
+        rep_entry["agent_status"], "idle",
+        "k-rep-trunc: {rep_entry}"
+    );
+
+    // 1b. `me --json` from `t9` (`reported=true`, `status.app="kimi"`, `fg="Kimi Cod"`,
+    //     `program="zsh"`) MUST normalize `kind` to canonical `"kimi"`, never `"kimi cod"`.
+    let me_out = sb
+        .cmd(&["me", "--json"])
+        .env("HERDR_ENV", "0")
+        .env("HC_TERMINAL_ID", "t9")
+        .output()
+        .unwrap();
+    assert!(
+        me_out.status.success(),
+        "me from t9 failed: {}",
+        String::from_utf8_lossy(&me_out.stderr)
+    );
+    let me_doc: Value = serde_json::from_slice(&me_out.stdout).unwrap();
+    assert_eq!(me_doc["data"]["kind"], "kimi");
+    assert_eq!(me_doc["data"]["agent"]["agent"], "kimi");
+    assert_eq!(me_doc["data"]["identity_verified"], true);
+    assert_eq!(me_doc["data"]["delivery_eligible"], true);
 
     // 2. Delivering via `ask` or `tell` to ANY unreported/stale `hc` Kimi MUST fail with
     //    `capability_unverified` (exit 12) and emit ZERO `hc send` calls!
-    for target in ["k-alias", "k-trunc", "k-stale"] {
+    for target in ["k-alias", "k-trunc", "k-stale", "k-dash-trunc"] {
         let ask_err = sb.run_with_stdin(
             &["ask", target, "--json"],
             &[("HERDR_ENV", "0"), ("HC_TERMINAL_ID", "t1")],
@@ -1172,4 +1228,165 @@ fn kimi_doctor_layered_diagnostics_unverified_honesty_and_dual_host_identity() {
     );
     assert_eq!(mcp_id, cli_id);
     assert!(!sb.mock_state.join("paid_model.log").exists());
+}
+
+#[test]
+fn kimi_mods_main_js_and_rust_identity_parity() {
+    use patmat_core::identity::{
+        classify_hc_terminal_with_status, is_shell_name, recognize_agent_process,
+    };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main_js = manifest_dir.join("../../mods/patmat/main.js");
+    assert!(
+        main_js.is_file(),
+        "missing mods/patmat/main.js at {}",
+        main_js.display()
+    );
+
+    // Exhaustively test every prefix (len 1..full) of all Kimi truncatable titles, whitespace
+    // trimming, path prefixes, shells, excluded runtimes, and versioned binaries so Rust and
+    // `mods/patmat/main.js` stay mathematically locked together.
+    let mut fg_candidates: Vec<String> = vec![
+        "".into(),
+        "   ".into(),
+        "zsh".into(),
+        "  zsh  ".into(),
+        "/bin/bash ".into(),
+        " -zsh ".into(),
+        "kimi-1.2".into(),
+        "kimi-wrapper".into(),
+        "kimi-code-worker".into(),
+        "node".into(),
+        "dsh".into(),
+        "python3".into(),
+        "Kimi ".into(),
+        "  kimi-  ".into(),
+        "/Users/demo/.kimi-code/bin/kimi-code".into(),
+        "/Users/demo/.local/bin/kimi-cli ".into(),
+    ];
+    for full in ["kimi code", "kimi-code", "kimi-cli", "Kimi Code"] {
+        for len in 1..=full.len() {
+            fg_candidates.push(full[..len].to_string());
+        }
+    }
+
+    let prog_candidates: &[Option<&str>] = &[
+        None,
+        Some("   "),
+        Some("zsh"),
+        Some(" /bin/zsh "),
+        Some("/Users/demo/.kimi-code/bin/kimi"),
+        Some("/Users/demo/.kimi-code/bin/kimi-code"),
+        Some("/opt/homebrew/bin/kimi-cli"),
+        Some("Kimi Code"),
+    ];
+
+    let mut cases: Vec<Value> = Vec::new();
+    for fg in &fg_candidates {
+        for &prog in prog_candidates {
+            for labeled in [false, true] {
+                cases.push(json!({
+                    "state": "live",
+                    "reported": false,
+                    "foreground": { "name": fg },
+                    "program": prog.map(|p| json!({ "name": p })),
+                    "labels": if labeled { json!({ "patmat.name": "k-case" }) } else { json!({}) },
+                }));
+            }
+        }
+    }
+
+    let shell_samples = [
+        "zsh",
+        "  zsh  ",
+        "/bin/bash ",
+        " -zsh",
+        "FISH",
+        "pwsh",
+        "kimi",
+        "kimi-",
+        "Kimi Cod",
+        "   ",
+        "",
+    ];
+
+    let payload = json!({
+        "cases": cases,
+        "shells": shell_samples,
+    });
+
+    let js_driver = r#"
+import fs from "node:fs";
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("const SHELL_RE =");
+const end = src.indexOf("export default class PatMat");
+if (start < 0 || end < 0) throw new Error("failed to locate helper block in mods/patmat/main.js");
+const helpers = new Function(
+  `${src.slice(start, end)}; return { isShell, isKnownTerminalAgent, isListedTerminal };`
+)();
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const shellResults = input.shells.map((s) => Boolean(helpers.isShell(s)));
+const caseResults = input.cases.map((k) => ({
+  known: Boolean(helpers.isKnownTerminalAgent(k)),
+  listed: Boolean(helpers.isListedTerminal(k)),
+}));
+process.stdout.write(JSON.stringify({ shellResults, caseResults }));
+"#;
+
+    let mut child = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(js_driver)
+        .arg(&main_js)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("node must be available to verify mods/patmat/main.js parity");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "node parity harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let js_out: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let js_shells = js_out["shellResults"].as_array().unwrap();
+    for (s, js_val) in shell_samples.iter().zip(js_shells.iter()) {
+        assert_eq!(
+            js_val.as_bool().unwrap(),
+            is_shell_name(s),
+            "isShell mismatch between mods/patmat/main.js and Rust is_shell_name for {s:?}"
+        );
+    }
+
+    let js_cases = js_out["caseResults"].as_array().unwrap();
+    for (case, js_res) in cases.iter().zip(js_cases.iter()) {
+        let fg = case["foreground"]["name"].as_str();
+        let prog = case["program"].get("name").and_then(Value::as_str);
+        let patmat_name = case["labels"].get("patmat.name").and_then(Value::as_str);
+
+        let rust_known = recognize_agent_process(fg, prog).is_some();
+        let rust_listed =
+            classify_hc_terminal_with_status("live", false, fg, prog, patmat_name, None, true)
+                .listed;
+
+        assert_eq!(
+            js_res["known"].as_bool().unwrap(),
+            rust_known,
+            "isKnownTerminalAgent mismatch for fg={fg:?} prog={prog:?}"
+        );
+        assert_eq!(
+            js_res["listed"].as_bool().unwrap(),
+            rust_listed,
+            "isListedTerminal mismatch for fg={fg:?} prog={prog:?} label={patmat_name:?}"
+        );
+    }
 }

@@ -8,10 +8,10 @@ import { agents, terminals, theme, run, props, closeOverlay } from "herdr";
 // Labels never expire, so patmat stamps doing with the time it was set and drops it after this long.
 const DOING_TTL_MS = 6 * 60 * 60 * 1000;
 const SHELL_RE = /^(sh|bash|zsh|fish|dash|ash|ksh|mksh|csh|tcsh|nu|elvish|xonsh|pwsh)$/;
-const isShell = (name) => SHELL_RE.test(String(name ?? "").replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
+const isShell = (name) => SHELL_RE.test(String(name ?? "").trim().replace(/^.*\//, "").replace(/^-/, "").toLowerCase());
 const KNOWN_AGENT_RE = /^(claude|claude-code|codex|gemini|grok|kimi|kimi-code|kimi-cli|kimi code|agy|antigravity|antigravity-cli|pi|cursor|devin|cline|omp|mastracode|opencode|copilot|kiro|droid|amp|hermes|kilo|qodercli|qwen|letta|maki|muse)$/;
 const KIMI_NAME_RE = /^(kimi|kimi-code|kimi-cli|kimi code)$/;
-const KIMI_TRUNCATED_RE = /^(kim|kimi c|kimi co|kimi cod|kimi-c|kimi-co|kimi-cod|kimi-cl)$/;
+const KIMI_TRUNCATED_RE = /^(kim|kimi c|kimi co|kimi cod|kimi-|kimi-c|kimi-co|kimi-cod|kimi-cl)$/;
 const normProc = (name) => String(name ?? "").trim().replace(/^.*\//, "").replace(/^-/, "").toLowerCase();
 const isKnownTerminalAgent = (k) => {
   const fg = normProc(k.foreground?.name);
@@ -23,7 +23,7 @@ const isKnownTerminalAgent = (k) => {
   }
   return Boolean(prog) && !isShell(prog) && KNOWN_AGENT_RE.test(prog);
 };
-const procName = (k) => (k.foreground?.name ? k.foreground.name : (k.program?.name ?? ""));
+const procName = (k) => normProc(k.foreground?.name) || normProc(k.program?.name);
 const isListedTerminal = (k) => {
   if (k.state !== "live") return false;
   const p = procName(k);

@@ -99,7 +99,7 @@ pub fn recognize_agent_name(raw: &str) -> Option<&'static str> {
 
 /// True when `raw` normalizes to a strict proper prefix (length >= 3) of a known Kimi process
 /// title (`"kimi code"`, `"kimi-code"`, `"kimi-cli"`), such as `"kim"`, `"kimi c"`, `"kimi co"`,
-/// `"kimi cod"`, `"kimi-c"`, `"kimi-co"`, `"kimi-cod"`, or `"kimi-cl"`.
+/// `"kimi cod"`, `"kimi-"`, `"kimi-c"`, `"kimi-co"`, `"kimi-cod"`, or `"kimi-cl"`.
 ///
 /// Explicitly rejects exact known names (handled by [`recognize_agent_name`]), versioned/wrapper
 /// binaries (`"kimi-1.2"`, `"kimi-wrapper"`, `"kimi-code-worker"`), shells, and excluded runtimes.
@@ -808,7 +808,8 @@ mod tests {
 
         // 2. Strict truncated Kimi process titles require independent corroboration.
         for truncated in [
-            "kim", "Kimi C", "Kimi Co", "Kimi Cod", "kimi-c", "kimi-co", "kimi-cod", "kimi-cl",
+            "kim", "Kimi C", "Kimi Co", "Kimi Cod", "kimi-", "kimi-c", "kimi-co", "kimi-cod",
+            "kimi-cl",
         ] {
             assert!(
                 is_kimi_truncated_process_title(truncated),
@@ -916,12 +917,15 @@ mod tests {
             );
         }
 
-        // 5. Genuine host-reported Kimi (`reported=true` + matching `status.app`) IS delivery-eligible.
+        // 5. Genuine host-reported Kimi (`reported=true` + matching `status.app`) IS delivery-eligible,
+        //    including truncated `Kimi Cod` with `program=zsh` when `status.app` corroborates Kimi.
         for (fg, prog, app) in [
             ("kimi-code", None, Some("kimi")),
             ("kimi-cli", None, Some("kimi_cli")),
             ("Kimi Code", Some("zsh"), Some("kimi_code")),
+            ("Kimi Cod", Some("zsh"), Some("kimi")),
             ("Kimi Cod", Some("kimi"), Some("kimi")),
+            ("kimi-", Some("zsh"), Some("kimi-code")),
             ("kimi-cod", Some("kimi-code"), None),
         ] {
             let ok =

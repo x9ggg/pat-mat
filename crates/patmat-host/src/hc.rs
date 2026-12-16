@@ -14,8 +14,8 @@ use patmat_core::host::{
 };
 use patmat_core::identity::{
     CallerClaims, HostKind, Incarnation, classify_hc_terminal_with_status,
-    corroborated_reported_agent_kind, is_shell_name, normalize_process_name, recognize_agent_name,
-    recognize_agent_process,
+    corroborated_reported_agent_kind, corroborated_reported_agent_kind_with_program, is_shell_name,
+    normalize_process_name, recognize_agent_name, recognize_agent_process,
 };
 use patmat_core::readiness::{
     CodexUpdateSkipPlan, StartupObservation, evaluate_startup_readiness, plan_codex_update_skip,
@@ -365,11 +365,13 @@ impl HostAdapter for HcAdapter {
             .get("foreground")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         let prog_name = term
             .get("program")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty());
         let effective_fg = fg_name.or(prog_name);
         if effective_fg.is_some_and(is_shell_name) {
@@ -1538,17 +1540,20 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
         .get("foreground")
         .and_then(|f| f.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
     let prog_name = term
         .get("program")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let status_obj = term.get("status").and_then(Value::as_object);
     let status_app = status_obj
         .and_then(|s| s.get("app"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let raw_incarnation = extract_hc_incarnation(term);
@@ -1579,25 +1584,31 @@ pub fn normalize_hc_terminal(term: &Value, now_ms: i64) -> Option<HostAgent> {
 
     // Derive `kind` from live process evidence FIRST so stale `status.app` left behind after an old
     // agent exits can NEVER misidentify a newly launched unmanaged process (e.g. `node`/`dsh`) or
-    // different agent in a reused terminal. Supports Kimi aliases and program-corroborated
-    // truncated Kimi process titles (Issue #25).
-    let kind = recognize_agent_process(fg_name, prog_name)
-        .map(str::to_string)
-        .or_else(|| {
-            fg_name.or(prog_name).map(|p| {
-                recognize_agent_name(p)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| normalize_process_name(p))
-            })
+    // different agent in a reused terminal. When `reported == true`, check
+    // `corroborated_reported_agent_kind_with_program` first so status-corroborated truncated Kimi
+    // titles (e.g. `fg="Kimi Cod"`, `program="zsh"`, `status.app="kimi"`) normalize to canonical
+    // `"kimi"` while mismatched/stale `status.app` still falls back to live process evidence.
+    let kind = if reported {
+        corroborated_reported_agent_kind_with_program(fg_name, prog_name, status_app)
+            .or_else(|| recognize_agent_process(fg_name, prog_name).map(str::to_string))
+    } else {
+        recognize_agent_process(fg_name, prog_name).map(str::to_string)
+    }
+    .or_else(|| {
+        fg_name.or(prog_name).map(|p| {
+            recognize_agent_name(p)
+                .map(str::to_string)
+                .unwrap_or_else(|| normalize_process_name(p))
         })
-        .or_else(|| {
-            status_app.map(|app| {
-                recognize_agent_name(app)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| normalize_process_name(app))
-            })
+    })
+    .or_else(|| {
+        status_app.map(|app| {
+            recognize_agent_name(app)
+                .map(str::to_string)
+                .unwrap_or_else(|| normalize_process_name(app))
         })
-        .unwrap_or_else(|| "agent".to_string());
+    })
+    .unwrap_or_else(|| "agent".to_string());
     // Only trust `status.state` when `reported=true` is corroborated with the live process;
     // otherwise stale status from a previously exited agent must report `"unknown"`.
     // Normalize through `normalize_host_agent_status` so `"error"` aligns with `"blocked"` across
@@ -2721,6 +2732,49 @@ printf '{{"ok":true,"result":{{}}}}\n'
         });
         let a_bad = normalize_hc_terminal(&uncorroborated, now).unwrap();
         assert!(!a_bad.listed && !a_bad.identity_verified && !a_bad.delivery_eligible);
+
+        // Reported `hc` Kimi with truncated title (`Kimi Cod` / `kimi-`) and `program.name="zsh"`
+        // corroborated by `status.app="kimi"` MUST normalize `kind` AND `raw["agent"]` to `"kimi"`.
+        for (fg, app) in [("Kimi Cod", "kimi"), ("kimi-", "kimi-code")] {
+            let reported_trunc = json!({
+                "address": "t27",
+                "state": "live",
+                "reported": true,
+                "pid": 8203,
+                "created_ms": 1_700_000_000_000_i64,
+                "foreground": {"name": fg, "pid": 8203},
+                "program": {"name": "zsh"},
+                "status": {"app": app, "state": "idle"},
+                "labels": {"patmat.name": "k-reported-trunc"}
+            });
+            let a_rep = normalize_hc_terminal(&reported_trunc, now).unwrap();
+            assert!(a_rep.listed, "reported trunc fg={fg} app={app}");
+            assert!(a_rep.identity_verified, "reported trunc fg={fg} app={app}");
+            assert!(a_rep.delivery_eligible, "reported trunc fg={fg} app={app}");
+            assert_eq!(a_rep.kind, "kimi", "reported trunc fg={fg} app={app}");
+            assert_eq!(
+                a_rep.raw["agent"], "kimi",
+                "reported trunc fg={fg} app={app}"
+            );
+            assert_eq!(a_rep.status, "idle", "reported trunc fg={fg} app={app}");
+        }
+
+        // Program-corroborated 5-char `kimi-` truncation (unreported) stays listed read-only.
+        let dash_trunc = json!({
+            "address": "t28",
+            "state": "live",
+            "reported": false,
+            "pid": 8204,
+            "created_ms": 1_700_000_000_000_i64,
+            "foreground": {"name": "kimi-", "pid": 8204},
+            "program": {"name": "/Users/demo/.kimi-code/bin/kimi-code"},
+            "status": null,
+            "labels": {"patmat.name": "k-dash-trunc"}
+        });
+        let a_dash = normalize_hc_terminal(&dash_trunc, now).unwrap();
+        assert!(a_dash.listed && a_dash.identity_verified && !a_dash.delivery_eligible);
+        assert_eq!(a_dash.kind, "kimi");
+        assert_eq!(a_dash.raw["agent"], "kimi");
 
         // 2. Spawning `kimi` on `hc` resolves installed binary path (e.g. `~/.kimi-code/bin/kimi`
         //    or alias `kimi-code` on PATH) with ZERO hardcoded `--model` flag, preventing short
