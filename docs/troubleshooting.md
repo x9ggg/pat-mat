@@ -22,8 +22,10 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
   - Add `~/.local/bin` to your shell `PATH` and remove stale duplicate `patmat` shims earlier on `PATH`.
 - **`patmat-rs` binary missing or stale**:
   - Verify build prerequisites (`rustc >= 1.85.0`, `cargo`, `/usr/bin/clang`, `/usr/bin/ar`) or set `PATMAT_BIN` to a prebuilt executable, then re-run `patmat install`.
-- **Skipped user-modified files (skill / pointer / sidebar / cards mod)**:
-  - `patmat install` never overwrites files whose checksum differs from `install-manifest.json`. Inspect the reported path and reconcile manually, or back up and remove the conflicting entry before re-running `patmat install`.
+- **Manifest version drift (`source_conflict` / `manifest_version_mismatch`, non-blocking warning)**:
+  - `install-manifest.json` records a different `patmat_version` than the running `patmat` binary in the same checkout (e.g., after updating the repo without re-running installation). Run `patmat install` to realign installed files and the ownership manifest. `cards_mod` checks actual checkout file content separately from the manifest version.
+- **Skipped user-modified or untracked files (skill / pointer / sidebar / cards mod)**:
+  - `patmat install` and `patmat uninstall` never overwrite or remove files that are untracked in `install-manifest.json` or whose checksum differs from the recorded digest. Inspect the reported path and reconcile manually, or back up and remove the conflicting entry before re-running `patmat install`.
 - **Antigravity sandbox blocks terminal socket**:
   - Configure ordinary in-host MCP (`patmat mcp`) so Antigravity calls `patmat` over stdio MCP instead of waiting on a blocked sandbox socket.
 
@@ -41,8 +43,8 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 ### Layer 3: `daemon`
 
 - **`daemon_unavailable` (exit `4`)**:
-  - Under `--no-start`, a stopped daemon is expected and non-fatal; run `patmat daemon status` or `patmat doctor` (active mode) to start it.
-  - If startup fails, check `~/.local/state/patmat/logs/daemon.log` (redacted 9-field diagnostics) and verify `~/.local/state/patmat/` is owned by your user with mode `0700` and is not a symlink.
+  - Under `--no-start`, a stopped daemon is expected and non-fatal. `patmat daemon status` and `patmat daemon stop` only check passively (never start the daemon or create missing runtime/state directories; they still reject symlinks/non-directories with exit `4` and unsafe permissions with exit `9` / `auth_denied`). Run `patmat doctor` (active mode, without `--no-start`) to start the daemon on demand, then verify with `patmat daemon status --json` (or run `patmat daemon run` in the foreground for debugging).
+  - If startup fails, check `~/.local/state/patmat/logs/daemon.log` (redacted 10-field diagnostics: `timestamp`, `direction`, `method`, `request_id`, `operation_id`, `host`, `stage`, `error_code`, `duration_ms`, `byte_count`) and verify both `~/.local/state/patmat/` and `/private/tmp/patmat-<uid>/` are owned by your user with mode `0700` and are not symlinks (with `/private/tmp/patmat-<uid>/patmatd.sock` at mode `0600`).
 - **`protocol_mismatch` or `daemon_capability_unsupported` (exit `4` / `12`)**:
   - The resident daemon was started from an older build. Run `patmat daemon restart`.
 - **`schema_too_new` / `store_corrupt` (exit `10`)**:
@@ -56,6 +58,9 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 - **`host_unavailable` (exit `4`)**:
   - Ensure `herdr` or the Herdr app (`hc`) is running and reachable on `PATH`.
   - Under `--no-start`, stopped host services are reported passively without launching them.
+- **`hc` `peek` scrollback warnings vs. `truncated`**:
+  - On `hc`, fast-path `peek` reads (`--lines <= 59`, adapter `<= 60`) read the visible screen only (`hc read <addr>`); larger requests (`--lines >= 60`) request scrollback (`hc read <addr> --lines <n>`) and fall back to the visible screen if scrollback times out or fails.
+  - Check `warnings` for scrollback timeout/read-failure fallback, visible-screen line shortage (`returned < requested`), or `[hc] incomplete:`; `truncated=true` is reserved strictly for local line/byte truncation of the returned content.
 
 ### Layer 5: `identity`
 
@@ -87,14 +92,16 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 | :--- | :---: | :--- | :--- |
 | `usage` / `invalid_argument` | `2` | `terminal` | Check syntax with `patmat <subcommand> --help`. Use `--` before values that start with `-` (e.g., `patmat who -- --literal`, `patmat spawn codex -- --model o3`). |
 | `target_not_found` / `ambiguous_target` | `5` | `terminal` / `needs_user` | Run `patmat who` (or `patmat find <query>`) and address the peer by its exact full name or `instance_id`. |
-| `blocked` / `input_not_empty` / `input_state_unknown` | `6` | `needs_user` / `waitable` | The target pane is waiting on a confirmation prompt, has unsent draft text, or its input state could not be verified. Check the target pane before retrying. |
+| `blocked` / `input_not_empty` / `input_state_unknown` / `delivery_failed` | `6` | `needs_user` / `waitable` | The target pane is waiting on a confirmation prompt, has unsent draft text, or its input state could not be verified. On ANSI-stripped hosts (`hc`), plain-text placeholders remain `input_state=unknown` so automatic `spawn --prompt` / `post_start_once` refuses safely (`retry_safe=true`, preserving the created child address and `operation_id`); inspect the pane and send an explicit `patmat ask <child>`. |
 | `delivery_unknown` | `7` | `waitable` | Delivery to the host could not be confirmed. Check `patmat result <ask_id>` and the target pane before deciding whether to resend. |
-| `wait_timeout` | `8` | `waitable` | The peer has not replied yet; the ask remains open. Poll later with `patmat result <ask_id>` or `patmat result --wait <ask_id>`. |
+| `wait_timeout` | `8` | `waitable` | The peer has not replied yet; the ask remains open. Poll later with `patmat result <ask_id>` or `patmat result <ask_id> --wait 60`. |
 | `auth_denied` | `9` | `needs_user` | Local Touch ID / password confirmation was canceled or Desktop provenance verification failed. Retry and approve the system prompt, or check pairing via `patmat manage connections`. |
-| `child_working` | `11` | `waitable` | `patmat dismiss` refuses to close a sub-agent with open work by default. Wait for it to finish, or pass `--force` only when you intentionally want to discard active work. |
+| `store_failure` | `10` | `terminal` | Local SQLite persistence failed (e.g., after a host-acknowledged `spawn --prompt`, reported as `initial_prompt_unknown` with `retry_safe=false`). Do **not** auto-resend; inspect preserved `ask_id`/`child` via `patmat result <ask_id> --wait 60`. |
+| `child_working` | `11` | `waitable` | `patmat dismiss` refuses to close a sub-agent with open work (or a transiently masked `hc` child) by default. Wait for it to finish, or pass `--force` only when intentionally discarding active work (`--force` still refuses with `identity_unverified`, exit `9`, if live incarnation cannot be verified). |
 | `already_answered` | `11` | `terminal` | That `ask_id` already has a recorded reply. Read it with `patmat result <ask_id>`. |
-| `client_unsupported` | `12` | `terminal` | Ordinary `spawn dsh` is disabled in Phase 1 (pane-input delivery to `dsh` is forbidden). Use a supported client or `patmat selftest --client dsh`. |
-| `no_reply` / `empty_reply` | `14` | `waitable` / `terminal` | `patmat result --body-only` found no reply yet (`no_reply`) or an empty reply body (`empty_reply`). Run `patmat result <ask_id>` for full status. |
+| `client_unsupported` | `12` | `terminal` | Ordinary `spawn dsh` remains disabled in Phase 2 (plain pane-input delivery to `dsh` is permanently forbidden). Use a supported client or `patmat selftest --client dsh`. |
+| `no_reply` / `empty_reply` | `14` | `waitable` / `terminal` | `patmat result <ask_id> --body-only` found no reply yet (`no_reply`) or an empty reply body (`empty_reply`). Run `patmat result <ask_id>` for full status. |
+| `interrupted` | `14` | `terminal` | The managed sub-agent turn was interrupted (via `patmat stop`) before replying (`retry_safe=false`). Run `patmat result <ask_id>` or `patmat result --child <name> --turn <N>` for status, or send a new `patmat ask <child>` to start the next turn. |
 
 ---
 
@@ -109,8 +116,8 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 
 ## 4. Uninstall & `--purge-data` Issues
 
-- **`patmat uninstall --purge-data` refuses while the daemon is running (`install_failed`, exit `1`)**:
-  - `--purge-data` checks `daemon.lock` before deleting any files so a live daemon cannot race with personal-data deletion. Run:
+- **`patmat uninstall --purge-data` refuses while the daemon is running or with unsupported env overrides (`install_failed`, exit `1`)**:
+  - `--purge-data` checks `daemon.lock` before deleting any files so a live daemon cannot race with personal-data deletion, and fails closed in production builds if an unsupported `PATMAT_INSTALL_STATE_DIR` override is set. Run:
     ```bash
     patmat daemon stop
     patmat uninstall --purge-data
