@@ -737,10 +737,16 @@ pub fn handle_spawn(
                 if release_slot {
                     let _ = store.release_spawn_reservation_by_id(&reservation_id, fail_now);
                 } else {
+                    // NEVER write the parent's own pane_id into an orphan reservation (prevents
+                    // `who --orphans` / `dismiss --reservation` from pointing at the parent).
+                    let orphan_pane = err
+                        .target
+                        .as_deref()
+                        .filter(|t| !t.is_empty() && *t != caller_pane.as_str());
                     let _ = store.mark_spawn_reservation_state(
                         &reservation_id,
                         SpawnReservationState::Orphan,
-                        err.target.as_deref(),
+                        orphan_pane,
                         fail_now,
                     );
                 }

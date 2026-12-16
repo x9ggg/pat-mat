@@ -1212,6 +1212,12 @@ impl Store {
                     &old_id,
                     now_ms,
                 )?;
+                let _ = reservations::release_reservation_for_child_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &old_id,
+                    now_ms,
+                )?;
                 let id = format_id(IdKind::Instance, new_random());
                 tx.execute(
                     "INSERT INTO instances (instance_id, session_id, pane_id, kind, incarnation_kind, incarnation_value, current_name, first_seen_at, last_seen_at, ended_at)

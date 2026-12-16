@@ -229,6 +229,11 @@ case "${1:-}" in
     case "${2:-}" in
       get)
         pane=$3
+        if [ -f "$state/fail_pane_get_timeout" ]; then
+          rm -f "$state/fail_pane_get_timeout"
+          printf '{"error":{"code":"timeout","message":"herdr timed out after 5s"}}\n' >&2
+          exit 1
+        fi
         printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$pane"
         exit 0
         ;;
@@ -295,6 +300,19 @@ case "${1:-}" in
   agent)
     case "${2:-}" in
       list)
+        if [ -f "$state/fail_agent_list_after_n" ]; then
+          lock_state
+          cnt=$(cat "$state/fail_agent_list_after_n" 2>/dev/null || echo 0)
+          if [ "$cnt" -le 0 ]; then
+            rm -f "$state/fail_agent_list_after_n"
+            unlock_state
+            printf '{"error":{"code":"unavailable","message":"transient roster failure"}}\n' >&2
+            exit 1
+          else
+            printf '%s\n' "$((cnt - 1))" >"$state/fail_agent_list_after_n"
+          fi
+          unlock_state
+        fi
         lock_state
         cat "$state/agents.json"
         unlock_state
@@ -310,6 +328,10 @@ case "${1:-}" in
           exit 1
         fi
         printf '{"result":{"agent":%s}}\n' "$entry"
+        exit 0
+        ;;
+      rename)
+        printf '{"result":{"ok":true}}\n'
         exit 0
         ;;
       start)
@@ -1570,4 +1592,377 @@ fn legacy_daemon_without_spawn_reservations_capability_fails_closed() {
     );
     drop(server);
     let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn verifier_r1_all_six_findings_e2e() {
+    let sb = ConcurrencySandbox::new();
+    let ws_a = sb.root_path.join("r1-a");
+    let ws_b = sb.root_path.join("r1-b");
+    let ws_c = sb.root_path.join("r1-c");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+    fs::create_dir_all(&ws_c).unwrap();
+
+    // Warm up daemon & parent identity.
+    assert!(sb.run_as("w1:p1", &["who"]).status.success());
+
+    // Helper: replace an agent's incarnation in mock `agents.json` on the same pane (simulating
+    // child exit + new agent started on the reused pane BEFORE any `who` runs).
+    let replace_pane_incarnation = |pane: &str, new_name: &str, new_sess: &str| {
+        let path = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let arr = doc["result"]["agents"].as_array_mut().unwrap();
+        for item in arr.iter_mut() {
+            if item["pane_id"] == pane {
+                item["name"] = json!(new_name);
+                item["terminal_id"] = json!(format!("term-{new_sess}"));
+                item["agent_session"]["value"] = json!(new_sess);
+            }
+        }
+        fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+    };
+
+    // -------------------------------------------------------------------------
+    // Finding 1 (P0) Path A: same-pane replacement reconciled by `card` BEFORE `who`
+    // MUST atomically release the replaced child's reservation (zero quota deadlock).
+    // -------------------------------------------------------------------------
+    let s1 = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "c1",
+            "--cwd",
+            ws_a.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert!(
+        s1.status.success(),
+        "spawn c1 failed: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&s1.stdout).unwrap();
+    let pane1 = j1["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(j1["data"]["capacity"]["parent_used"], 1);
+
+    replace_pane_incarnation(&pane1, "fresh-main-1", "sess-rep-1");
+    // Trigger `card` on the replacement pane BEFORE `who`:
+    let card_rep = sb.run_as(&pane1, &["card", "--doing", "new work"]);
+    assert!(
+        card_rep.status.success(),
+        "replacement card failed: {}",
+        String::from_utf8_lossy(&card_rep.stderr)
+    );
+    let who_after_a = sb.run_as("w1:p1", &["who", "--orphans", "--json"]);
+    assert!(who_after_a.status.success());
+    let wa: Value = serde_json::from_slice(&who_after_a.stdout).unwrap();
+    assert_eq!(
+        wa["data"]["capacity"]["parent_used"], 0,
+        "reconcile_instance_full Replaced via `card` must release quota immediately: {wa}"
+    );
+    assert_eq!(wa["data"]["capacity"]["global_used"], 0);
+    assert!(
+        wa["data"]["orphan_reservations"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "expected empty orphan_reservations: {wa}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Finding 1 (P0) Path B: same-pane replacement hit by `dismiss <pane>` BEFORE `who`
+    // MUST return `stale_instance` (exit 9, 0 host closes) AND atomically release quota.
+    // -------------------------------------------------------------------------
+    let s2 = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "c2",
+            "--cwd",
+            ws_b.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert!(s2.status.success());
+    let j2: Value = serde_json::from_slice(&s2.stdout).unwrap();
+    let pane2 = j2["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(j2["data"]["capacity"]["parent_used"], 1);
+
+    replace_pane_incarnation(&pane2, "fresh-main-2", "sess-rep-2");
+    let closes_before_rep_dismiss = sb.count_lines("close.log");
+    let dis_rep = sb.run_as("w1:p1", &["dismiss", &pane2, "--json"]);
+    assert_eq!(dis_rep.status.code(), Some(9));
+    let dis_rep_json: Value = serde_json::from_slice(&dis_rep.stdout).unwrap();
+    assert_eq!(dis_rep_json["error"]["code"], "stale_instance");
+    assert_eq!(
+        sb.count_lines("close.log"),
+        closes_before_rep_dismiss,
+        "stale_instance dismiss must perform ZERO host closes"
+    );
+    let me_after_b = sb.run_as("w1:p1", &["me", "--json"]);
+    assert!(me_after_b.status.success());
+    let mb: Value = serde_json::from_slice(&me_after_b.stdout).unwrap();
+    assert_eq!(
+        mb["data"]["capacity"]["parent_used"], 0,
+        "dismiss stale_instance must release replaced child's reservation: {mb}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Finding 1 (P0) Path C: if `instances.ended_at` is already set while reservation is still
+    // `active` and another pane occupies the slot, `dismiss --reservation --force` MUST NOT
+    // deadlock with `child_working` (exit 11) and must release without closing the host pane.
+    // -------------------------------------------------------------------------
+    let s3 = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "c3",
+            "--cwd",
+            ws_c.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert!(s3.status.success());
+    let j3: Value = serde_json::from_slice(&s3.stdout).unwrap();
+    let res3 = j3["data"]["reservation_id"].as_str().unwrap().to_string();
+    let child3_inst = j3["data"]["child_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        // Simulate instance already ended (e.g. via `get_result` path) before reservation updated.
+        let mut store = patmat_store::Store::open(&sb.state_dir, 9_000_000_000_000).unwrap();
+        let _ = store.end_instance_and_archive_turns(&child3_inst, 9_000_000_000_000);
+    }
+    let closes_before_c3 = sb.count_lines("close.log");
+    let rel3 = sb.run_as(
+        "w1:p1",
+        &["dismiss", "--reservation", &res3, "--force", "--json"],
+    );
+    assert!(
+        rel3.status.success(),
+        "ended child active reservation must not deadlock with ChildWorking: stdout={} stderr={}",
+        String::from_utf8_lossy(&rel3.stdout),
+        String::from_utf8_lossy(&rel3.stderr)
+    );
+    assert_eq!(sb.count_lines("close.log"), closes_before_c3);
+    {
+        // Finding 4: `spawn_relations.ended_at` MUST also be closed!
+        let store = patmat_store::Store::open(&sb.state_dir, 9_000_000_000_001).unwrap();
+        let rel_row = store.get_spawn_relation_any(&child3_inst).unwrap().unwrap();
+        assert!(
+            rel_row.ended_at.is_some(),
+            "manual reservation release must close spawn_relations.ended_at"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding 2 (P0): `herdr pane get <parent>` timeout BEFORE tab create MUST release
+    // reservation cleanly (NOT leave orphan) AND NEVER store parent `w1:p1` in `pane_id`.
+    // -------------------------------------------------------------------------
+    fs::write(sb.mock_state.join("fail_pane_get_timeout"), "1").unwrap();
+    let s_pg = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "pg-timeout",
+            "--cwd",
+            ws_a.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert!(!s_pg.status.success(), "pane get timeout spawn must fail");
+    let who_after_pg = sb.run_as("w1:p1", &["who", "--orphans", "--json"]);
+    assert!(who_after_pg.status.success());
+    let wpg: Value = serde_json::from_slice(&who_after_pg.stdout).unwrap();
+    assert_eq!(
+        wpg["data"]["capacity"]["parent_used"], 0,
+        "pre-creation `herdr pane get` timeout must release reservation immediately: {wpg}"
+    );
+    assert_eq!(wpg["data"]["capacity"]["orphan_count"], 0);
+    assert!(
+        wpg["data"]["orphan_reservations"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "parent pane w1:p1 must NEVER become an orphan reservation: {wpg}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Finding 3 (P0): live `active` child MUST reject `dismiss --reservation --force` EVEN WHEN
+    // `roster_snapshot` transiently fails (`host_pane_still_live == None`), preventing bypass and
+    // `global_legacy` double-count contradictions.
+    // -------------------------------------------------------------------------
+    let s4 = sb.run_as(
+        "w1:p1",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "c4-live",
+            "--cwd",
+            ws_a.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert!(s4.status.success());
+    let j4: Value = serde_json::from_slice(&s4.stdout).unwrap();
+    let res4 = j4["data"]["reservation_id"].as_str().unwrap().to_string();
+    let pane4 = j4["data"]["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(j4["data"]["capacity"]["parent_used"], 1);
+
+    // Cause the 2nd `herdr agent list` (the read-only `roster_snapshot` inside
+    // `handle_release_reservation`, AFTER caller auth's 1st `agent list`) to fail -> `None`!
+    fs::write(sb.mock_state.join("fail_agent_list_after_n"), "1").unwrap();
+    let bypass_attempt = sb.run_as(
+        "w1:p1",
+        &["dismiss", "--reservation", &res4, "--force", "--json"],
+    );
+    assert_eq!(
+        bypass_attempt.status.code(),
+        Some(11),
+        "active live child must reject --force when roster_snapshot fails (None): stdout={} stderr={}",
+        String::from_utf8_lossy(&bypass_attempt.stdout),
+        String::from_utf8_lossy(&bypass_attempt.stderr)
+    );
+    let bypass_json: Value = serde_json::from_slice(&bypass_attempt.stdout).unwrap();
+    assert_eq!(bypass_json["error"]["code"], "child_working");
+    let _ = fs::remove_file(sb.mock_state.join("fail_agent_list_after_n"));
+
+    // Cleanly dismiss `c4-live` via normal `patmat dismiss` (Finding 4 atomic single-tx release).
+    let dis4 = sb.run_as("w1:p1", &["dismiss", &pane4, "--json"]);
+    assert!(dis4.status.success());
+    let me_after_dis4 = sb.run_as("w1:p1", &["me", "--json"]);
+    let md4: Value = serde_json::from_slice(&me_after_dis4.stdout).unwrap();
+    assert_eq!(md4["data"]["capacity"]["parent_used"], 0);
+    assert_eq!(md4["data"]["capacity"]["global_used"], 0);
+
+    // -------------------------------------------------------------------------
+    // Finding 5 (P1): `persist_failed` unbound child terminal MUST NOT bypass ADR 0006
+    // single-layer isolation (cannot `spawn` grandchild or `ask` parent) until manually released.
+    // -------------------------------------------------------------------------
+    // Lock SQLite briefly on a separate writer connection while `spawn` commits -> `persist_failed`
+    // (or seed an active unbound `persist_failed` reservation pointing at a live terminal pane).
+    // Seed a live unbound child terminal `w1:p88` in `agents.json` and a `persist_failed`
+    // reservation for `(sess_id, pane_id='w1:p88', child_instance_id=NULL)` via public Store API:
+    {
+        let path = sb.mock_state.join("agents.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        doc["result"]["agents"].as_array_mut().unwrap().push(json!({
+            "pane_id": "w1:p88",
+            "tab_id": "tab-88",
+            "name": "unbound-child",
+            "agent": "claude",
+            "agent_status": "idle",
+            "cwd": ws_b.to_string_lossy(),
+            "terminal_id": "term-unbound-88",
+            "state_change_seq": 1,
+            "agent_session": {
+                "agent": "claude",
+                "kind": "id",
+                "value": "sess-unbound-88",
+                "source": "herdr:claude"
+            },
+            "tokens": { "name": "unbound-child" }
+        }));
+        fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+    }
+    let pf_res_id = {
+        let mut store = patmat_store::Store::open(&sb.state_dir, 9_100_000_000_000).unwrap();
+        let res3_det = store.get_spawn_reservation(&res3).unwrap().unwrap();
+        let parent_inst = res3_det.record.parent_instance_id;
+        let sess_id = res3_det.record.session_id;
+        let op_pf = patmat_core::ids::format_id(patmat_core::ids::IdKind::Operation, [0x99; 16]);
+        let rid = match store
+            .reserve_spawn_operation_and_slot(
+                &patmat_store::NewSpawnReservationParams {
+                    operation_id: &op_pf,
+                    parent_instance_id: &parent_inst,
+                    session_id: &sess_id,
+                    kind: "claude",
+                    worktree_root: Some(ws_b.to_str().unwrap()),
+                    is_write_task: true,
+                    canonical_args: b"pf-unbound",
+                    now_ms: 9_100_000_000_000,
+                },
+                &patmat_core::ConcurrencyConfig::default(),
+                || [0x98; 16],
+            )
+            .unwrap()
+        {
+            patmat_store::SpawnAdmission::Reserved { reservation, .. } => {
+                reservation.reservation_id
+            }
+            _ => panic!("expected Reserved"),
+        };
+        store
+            .mark_spawn_reservation_state(
+                &rid,
+                patmat_store::SpawnReservationState::PersistFailed,
+                Some("w1:p88"),
+                9_100_000_000_001,
+            )
+            .unwrap();
+        rid
+    };
+
+    // Unbound `persist_failed` child `w1:p88` tries to spawn a grandchild -> MUST fail exit 9!
+    let grandchild = sb.run_as(
+        "w1:p88",
+        &[
+            "spawn",
+            "claude",
+            "--name",
+            "grandchild",
+            "--cwd",
+            ws_c.to_str().unwrap(),
+            "--no-prompt",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        grandchild.status.code(),
+        Some(9),
+        "persist_failed unbound child terminal MUST NOT spawn grandchild: stdout={} stderr={}",
+        String::from_utf8_lossy(&grandchild.stdout),
+        String::from_utf8_lossy(&grandchild.stderr)
+    );
+    let gj: Value = serde_json::from_slice(&grandchild.stdout).unwrap();
+    assert_eq!(gj["error"]["code"], "not_authorized");
+
+    // Unbound `persist_failed` child `w1:p88` tries to release its OWN reservation -> MUST fail exit 9!
+    let self_rel = sb.run_as(
+        "w1:p88",
+        &["dismiss", "--reservation", &pf_res_id, "--force", "--json"],
+    );
+    assert_eq!(self_rel.status.code(), Some(9));
+    let srj: Value = serde_json::from_slice(&self_rel.stdout).unwrap();
+    assert_eq!(srj["error"]["code"], "not_authorized");
+
+    // Parent manually releases `pf_res_id` with `--force` (pane is live -> 0 host closes).
+    let closes_before_pf = sb.count_lines("close.log");
+    let parent_rel = sb.run_as(
+        "w1:p1",
+        &["dismiss", "--reservation", &pf_res_id, "--force", "--json"],
+    );
+    assert!(
+        parent_rel.status.success(),
+        "parent release of persist_failed reservation failed: {}",
+        String::from_utf8_lossy(&parent_rel.stderr)
+    );
+    assert_eq!(sb.count_lines("close.log"), closes_before_pf);
+
+    sb.stop_daemon();
 }

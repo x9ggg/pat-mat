@@ -18,7 +18,7 @@ use patmat_core::error::{ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_core::worktree::{GitPathProbe, WorktreeIdentity, resolve_worktree_identity};
-use patmat_host::HostAgent;
+use patmat_host::{HostAgent, TransientLiveAgent};
 use patmat_proto::{
     OrdinaryParams, ReleaseReservationArgs, ReleaseReservationResult, RpcError,
     SpawnCapacitySummary, SpawnReservationSummary, rpc_code,
@@ -135,12 +135,16 @@ pub fn to_reservation_summary(
     caller_instance_id: Option<&str>,
     caller_session_id: Option<&str>,
     live_agents: Option<&[HostAgent]>,
+    transient_live: Option<&[TransientLiveAgent]>,
 ) -> SpawnReservationSummary {
     let owned_by_caller = caller_instance_id.is_some_and(|cid| cid == rec.parent_instance_id);
     let live_on_host = match (rec.pane_id.as_deref(), caller_session_id, live_agents) {
         (None, _, _) => Some(false),
         (Some(pane), Some(csid), Some(agents)) if csid == rec.session_id => {
-            Some(agents.iter().any(|a| a.pane_id == pane))
+            let in_agents = agents.iter().any(|a| a.pane_id == pane);
+            let in_transient =
+                transient_live.is_some_and(|tl| tl.iter().any(|t| t.pane_id == pane));
+            Some(in_agents || in_transient)
         }
         _ => None,
     };
@@ -171,6 +175,16 @@ pub fn to_reservation_summary(
 /// succeeded then read-back failed, mid-start `HostUnavailable`) returns `false` so the
 /// reservation transitions to `orphan` and remains visible for manual inspection & cleanup.
 pub fn should_release_reservation_on_spawn_error(err: &PatmatError) -> bool {
+    // Strictly read-only queries executed BEFORE any tab/terminal creation (`herdr pane get`,
+    // `hc roster`) can NEVER leave a surviving child terminal on the host — even on timeout!
+    if err.message.starts_with("Failed to look up your pane:")
+        || (err.message.starts_with("herdr pane get ")
+            && err.message.contains("missing workspace_id"))
+        || err.message.starts_with("Failed to read the roster")
+    {
+        return true;
+    }
+
     let msg_lower = err.message.to_ascii_lowercase();
     if msg_lower.contains("timed out") || msg_lower.contains("timeout") {
         return false;
@@ -197,12 +211,10 @@ pub fn should_release_reservation_on_spawn_error(err: &PatmatError) -> bool {
         ErrorCode::Busy => err.retry_safe,
         // Uncertain or unknown launch outcomes MUST keep reservation occupied as `orphan`.
         ErrorCode::OperationUnknown | ErrorCode::DeliveryUnknown | ErrorCode::WaitTimeout => false,
-        // Pre-launch `herdr` pane/tab lookup failures happen strictly before `agent start`.
+        // Pre-launch `herdr` tab create non-timeout failures happen strictly before `agent start`.
         ErrorCode::HostUnavailable | ErrorCode::HostUnsupported => {
-            err.message.starts_with("Failed to look up your pane:")
-                || err.message.starts_with("Failed to create a new tab:")
+            err.message.starts_with("Failed to create a new tab:")
                 || err.message.starts_with("herdr tab create response missing")
-                || err.message.starts_with("Failed to read the roster")
         }
         // Explicit host permission rejection before start.
         ErrorCode::NotAuthorized => err.message.starts_with("Failed to start "),
@@ -490,22 +502,32 @@ pub fn handle_release_reservation(
         Some(_) => None,
     };
 
-    // Active verified live children MUST be closed via `patmat dismiss <name>`, not quota-only release.
-    if rec.state == SpawnReservationState::Active && host_pane_still_live == Some(true) {
+    // Active verified live children (whose original instance has NOT ended) MUST be closed via
+    // `patmat dismiss <name>`, not quota-only release — including when host live status is
+    // unobservable (`None`, e.g., cross-session or transient roster failure), so `--force` can
+    // never bypass live-child protection.
+    if rec.state == SpawnReservationState::Active
+        && !detail.child_ended
+        && host_pane_still_live != Some(false)
+    {
         let target_hint = rec.pane_id.as_deref().unwrap_or(reservation_id);
-        return Err(RpcError::application(
-            &PatmatError::new(
-                ErrorCode::ChildWorking,
-                format!(
-                    "Reservation {reservation_id} tracks live sub-agent on {target_hint}; use `patmat dismiss {target_hint}` instead of releasing only the reservation."
-                ),
+        let msg = if host_pane_still_live == Some(true) {
+            format!(
+                "Reservation {reservation_id} tracks live sub-agent on {target_hint}; use `patmat dismiss {target_hint}` instead of releasing only the reservation."
             )
-            .with_stage("protection")
-            .with_host(host_kind.as_str())
-            .with_target(target_hint)
-            .with_next_step(format!(
-                "Run `patmat dismiss {target_hint}` (or `patmat dismiss --force {target_hint}` if still working)."
-            )),
+        } else {
+            format!(
+                "Reservation {reservation_id} tracks active sub-agent on {target_hint} whose host status could not be confirmed absent; use `patmat dismiss {target_hint}` or confirm it has exited before releasing only the reservation."
+            )
+        };
+        return Err(RpcError::application(
+            &PatmatError::new(ErrorCode::ChildWorking, msg)
+                .with_stage("protection")
+                .with_host(host_kind.as_str())
+                .with_target(target_hint)
+                .with_next_step(format!(
+                    "Run `patmat dismiss {target_hint}` (or `patmat dismiss --force {target_hint}` if still working)."
+                )),
         ));
     }
 
@@ -592,7 +614,7 @@ pub fn handle_release_reservation(
         );
     }
 
-    let mark_child_ended = host_pane_still_live == Some(false);
+    let mark_child_ended = detail.child_ended || host_pane_still_live == Some(false);
     let release_now = now_utc_ms();
 
     // Compute post-release capacity preview and commit atomically.
@@ -758,7 +780,32 @@ mod tests {
         assert!(should_release_reservation_on_spawn_error(
             &PatmatError::new(
                 ErrorCode::HostUnavailable,
+                "Failed to look up your pane: herdr timed out after 5s"
+            )
+            .with_target("w1:p1")
+        ));
+        assert!(should_release_reservation_on_spawn_error(
+            &PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr pane get w1:p1 missing workspace_id"
+            )
+        ));
+        assert!(should_release_reservation_on_spawn_error(
+            &PatmatError::new(
+                ErrorCode::HostUnavailable,
+                "Failed to read the roster: hc timed out after 5s"
+            )
+        ));
+        assert!(should_release_reservation_on_spawn_error(
+            &PatmatError::new(
+                ErrorCode::HostUnavailable,
                 "Failed to create a new tab: boom"
+            )
+        ));
+        assert!(!should_release_reservation_on_spawn_error(
+            &PatmatError::new(
+                ErrorCode::HostUnavailable,
+                "Failed to create a new tab: herdr timed out after 10s"
             )
         ));
         assert!(should_release_reservation_on_spawn_error(
@@ -797,5 +844,52 @@ mod tests {
                 "hc run returned malformed JSON: eof"
             )
         ));
+    }
+
+    #[test]
+    fn to_reservation_summary_treats_transient_live_as_live_on_host() {
+        let rec = SpawnReservationRecord {
+            reservation_id: "res_00000000000000000000000000000001".into(),
+            operation_id: "op_00000000000000000000000000000001".into(),
+            parent_instance_id: "i_parent".into(),
+            session_id: "s_hc".into(),
+            child_instance_id: None,
+            pane_id: Some("t9".into()),
+            kind: "codex".into(),
+            worktree_root: Some("/repo".into()),
+            is_write_task: true,
+            state: SpawnReservationState::Orphan,
+            created_at: 1000,
+            updated_at: 1000,
+            released_at: None,
+        };
+        let transient = vec![TransientLiveAgent {
+            pane_id: "t9".into(),
+            kind: Some("codex".into()),
+            incarnation: None,
+            foreground_pid: Some(4242),
+        }];
+        let summary = to_reservation_summary(
+            &rec,
+            false,
+            Some("i_parent"),
+            Some("s_hc"),
+            Some(&[]),
+            Some(&transient),
+        );
+        assert_eq!(
+            summary.live_on_host,
+            Some(true),
+            "transient_live foreground shell pane must be reported live_on_host=Some(true)"
+        );
+        let summary_absent = to_reservation_summary(
+            &rec,
+            false,
+            Some("i_parent"),
+            Some("s_hc"),
+            Some(&[]),
+            Some(&[]),
+        );
+        assert_eq!(summary_absent.live_on_host, Some(false));
     }
 }

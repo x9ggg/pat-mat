@@ -208,7 +208,7 @@ fn compute_capacity_in_conn(
                AND i.ended_at IS NULL
                AND sr.child_instance_id NOT IN (
                    SELECT child_instance_id FROM spawn_reservations
-                   WHERE released_at IS NULL AND child_instance_id IS NOT NULL
+                   WHERE child_instance_id IS NOT NULL
                )",
             [],
             |r| r.get(0),
@@ -259,7 +259,7 @@ fn compute_capacity_in_conn(
                    AND i.ended_at IS NULL
                    AND sr.child_instance_id NOT IN (
                        SELECT child_instance_id FROM spawn_reservations
-                       WHERE released_at IS NULL AND child_instance_id IS NOT NULL
+                       WHERE child_instance_id IS NOT NULL
                    )",
                 params![pid],
                 |r| r.get(0),
@@ -434,25 +434,12 @@ impl Store {
                     format!("check caller spawn_relations isolation: {e}"),
                 )
             })?;
-        let caller_is_sub_res: Option<i64> = if self.schema_version >= 2 {
-            tx.query_row(
-                "SELECT 1 FROM spawn_reservations
-                 WHERE released_at IS NULL AND child_instance_id = ?1
-                 LIMIT 1",
-                params![p.parent_instance_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("check caller spawn_reservations isolation: {e}"),
-                )
-            })?
-        } else {
-            None
-        };
-        if caller_is_sub_rel.is_some() || caller_is_sub_res.is_some() {
+        let caller_is_sub_res = has_unreleased_subagent_reservation_in_conn(
+            &tx,
+            self.schema_version,
+            p.parent_instance_id,
+        )?;
+        if caller_is_sub_rel.is_some() || caller_is_sub_res {
             return Err(PatmatError::new(
                 ErrorCode::NotAuthorized,
                 "sub-agents cannot spawn further sub-agents (single-layer isolation); ask your parent agent instead.",
@@ -1002,39 +989,75 @@ impl Store {
             })?;
 
         let mut archived_asks = Vec::new();
-        if changed > 0 && mark_child_ended {
-            if let Some(cid) = child_id_opt {
-                tx.execute(
-                    "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
-                    params![now_ms, cid],
-                )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("end absent child instance during reservation release: {e}"),
+        if changed > 0 {
+            if mark_child_ended {
+                if let Some(cid) = child_id_opt {
+                    tx.execute(
+                        "UPDATE spawn_relations
+                         SET ended_at = COALESCE(ended_at, ?1)
+                         WHERE child_instance_id = ?2 AND ended_at IS NULL",
+                        params![now_ms, cid],
                     )
-                })?;
-                archived_asks = turns::close_open_turns_for_child_in_tx(
-                    &tx,
-                    self.schema_version,
-                    &cid,
-                    now_ms,
-                )?;
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!(
+                                "end absent child spawn_relation during reservation release: {e}"
+                            ),
+                        )
+                    })?;
+                    tx.execute(
+                        "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+                        params![now_ms, cid],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("end absent child instance during reservation release: {e}"),
+                        )
+                    })?;
+                    archived_asks = turns::close_open_turns_for_child_in_tx(
+                        &tx,
+                        self.schema_version,
+                        &cid,
+                        now_ms,
+                    )?;
+                }
             }
-        }
-
-        tx.execute(
-            "UPDATE operations
-             SET state = 'completed', outcome_json = ?1, updated_at = ?2
-             WHERE operation_id = ?3",
-            params![outcome_json, now_ms, operation_id],
-        )
-        .map_err(|e| {
-            store_err(
-                ErrorCode::StoreFailure,
-                format!("complete release_reservation operation: {e}"),
+            tx.execute(
+                "UPDATE operations
+                 SET state = 'completed', outcome_json = ?1, updated_at = ?2
+                 WHERE operation_id = ?3",
+                params![outcome_json, now_ms, operation_id],
             )
-        })?;
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("complete release_reservation operation: {e}"),
+                )
+            })?;
+        } else {
+            let err_json = PatmatError::new(
+                ErrorCode::TargetGone,
+                format!("Spawn reservation {reservation_id} is already released."),
+            )
+            .with_stage("state")
+            .with_target(reservation_id)
+            .to_persisted_json()
+            .to_string();
+            tx.execute(
+                "UPDATE operations
+                 SET state = 'failed', outcome_json = ?1, updated_at = ?2
+                 WHERE operation_id = ?3",
+                params![err_json, now_ms, operation_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("fail already-released release_reservation operation: {e}"),
+                )
+            })?;
+        }
 
         tx.commit().map_err(|e| {
             store_err(
@@ -1045,6 +1068,164 @@ impl Store {
 
         Ok((changed > 0, archived_asks))
     }
+
+    /// Check whether `instance_id` is governed by an unreleased `spawn_reservations` row —
+    /// either bound via `child_instance_id = instance_id` OR unbound (`child_instance_id IS NULL`)
+    /// occupying the same `(session_id, pane_id)` as an unverified/`persist_failed`/orphan child
+    /// terminal (excluding rows where `parent_instance_id = instance_id`).
+    ///
+    /// Enforces ADR 0006 single-layer isolation by default even when `persist_failed` or
+    /// `unverified_identity` left a live sub-agent terminal unbound until manual release.
+    pub fn has_unreleased_subagent_reservation_for_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<bool, PatmatError> {
+        has_unreleased_subagent_reservation_in_conn(&self.conn, self.schema_version, instance_id)
+    }
+
+    /// Atomically end an instance, archive any open `managed_turns` as `closed(exited)`, and
+    /// release any unreleased `spawn_reservations` row bound to `instance_id` in one
+    /// `BEGIN IMMEDIATE` transaction (used when `dismiss` confirms same-pane replacement).
+    pub fn end_instance_archive_turns_and_release_reservation(
+        &mut self,
+        instance_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("end_instance_archive_turns_and_release_reservation tx: {e}"),
+                )
+            })?;
+        tx.execute(
+            "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+            params![now_ms, instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end_instance: {e}")))?;
+        let archived =
+            turns::close_open_turns_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
+        let _ = release_reservation_for_child_in_tx(&tx, self.schema_version, instance_id, now_ms)?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("end_instance_archive_turns_and_release_reservation commit: {e}"),
+            )
+        })?;
+        Ok(archived)
+    }
+
+    /// Atomically end a spawn relation + child instance + dismiss operation, archive all open
+    /// `managed_turns` as `closed(exited)`, AND release the child's `spawn_reservations` row in
+    /// one `BEGIN IMMEDIATE` transaction (never splitting across transactions or swallowing errors).
+    pub fn end_spawn_relation_archive_turns_and_release_reservation(
+        &mut self,
+        child_instance_id: &str,
+        dismiss_operation_id: &str,
+        outcome_json: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, PatmatError> {
+        validate_persisted_outcome_json(outcome_json)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("end_spawn_relation_archive_turns_and_release_reservation tx: {e}"),
+                )
+            })?;
+
+        tx.execute(
+            "UPDATE spawn_relations SET ended_at = ?1 WHERE child_instance_id = ?2 AND ended_at IS NULL",
+            params![now_ms, child_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end spawn_relation: {e}")))?;
+
+        tx.execute(
+            "UPDATE instances SET ended_at = COALESCE(ended_at, ?1) WHERE instance_id = ?2",
+            params![now_ms, child_instance_id],
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("end child instance: {e}")))?;
+
+        let archived = turns::close_open_turns_for_child_in_tx(
+            &tx,
+            self.schema_version,
+            child_instance_id,
+            now_ms,
+        )?;
+        let _ = release_reservation_for_child_in_tx(
+            &tx,
+            self.schema_version,
+            child_instance_id,
+            now_ms,
+        )?;
+
+        tx.execute(
+            "UPDATE operations SET state = 'completed', outcome_json = ?1, updated_at = ?2 WHERE operation_id = ?3",
+            params![outcome_json, now_ms, dismiss_operation_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("complete dismiss operation: {e}"),
+            )
+        })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("end_spawn_relation_archive_turns_and_release_reservation commit: {e}"),
+            )
+        })?;
+        Ok(archived)
+    }
+}
+
+/// Shared connection-level check for ADR 0006 single-layer isolation covering both bound
+/// `child_instance_id` reservations and unbound `(session_id, pane_id)` child terminals
+/// (`persist_failed` / `unverified_identity` / `orphan`) until manually released.
+fn has_unreleased_subagent_reservation_in_conn(
+    conn: &Connection,
+    schema_version: i64,
+    instance_id: &str,
+) -> Result<bool, PatmatError> {
+    if schema_version < 2 {
+        return Ok(false);
+    }
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM spawn_reservations r
+             WHERE r.released_at IS NULL
+               AND r.parent_instance_id != ?1
+               AND (
+                   r.child_instance_id = ?1
+                   OR (
+                       r.child_instance_id IS NULL
+                       AND r.pane_id IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM instances i
+                           WHERE i.instance_id = ?1
+                             AND i.session_id = r.session_id
+                             AND i.pane_id = r.pane_id
+                       )
+                   )
+               )
+             LIMIT 1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("check caller spawn_reservations isolation: {e}"),
+            )
+        })?;
+    Ok(found.is_some())
 }
 
 #[cfg(test)]
@@ -1053,6 +1234,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
+    use crate::{InstanceReconcileStatus, OperationReservation};
     use patmat_core::identity::{HostKind, Incarnation};
     use tempfile::TempDir;
 
@@ -1453,5 +1635,268 @@ mod tests {
         let cap = store.get_spawn_capacity(Some(&p1), &limits).unwrap();
         assert_eq!(cap.parent_used, 1);
         assert_eq!(cap.orphan_count, 1);
+    }
+
+    #[test]
+    fn verifier_r1_replacement_cleanup_changed_zero_and_unbound_isolation() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 5_000_000_000i64;
+        let (mut store, sess_id, p1, _p2) = seed_parents(dir.path(), t0);
+        let limits = ConcurrencyConfig::default();
+
+        // 1. Finding 1: `reconcile_instance_full` `Replaced` branch atomically releases the
+        //    replaced child's reservation inside the same transaction (even when triggered before `who`).
+        let op1 = format_id(IdKind::Operation, [0x61; 16]);
+        let res1_id = match store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &op1,
+                    parent_instance_id: &p1,
+                    session_id: &sess_id,
+                    kind: "claude",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    canonical_args: b"r1-f1",
+                    now_ms: t0,
+                },
+                &limits,
+                || [0x71; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            _ => unreachable!(),
+        };
+        let (child1, _) = store
+            .commit_spawn_child(
+                &p1,
+                &sess_id,
+                "w1:p20",
+                "claude",
+                &mk_inc("c1-old"),
+                Some("c1"),
+                &op1,
+                Some("tab20"),
+                t0 + 5,
+                || [0x81; 16],
+                |_| r#"{"ok":true}"#.into(),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_spawn_capacity(Some(&p1), &limits)
+                .unwrap()
+                .parent_used,
+            1
+        );
+        let (_new_inst, status, _) = store
+            .reconcile_instance_full(
+                &sess_id,
+                "w1:p20",
+                "claude",
+                &mk_inc("c1-replacement"),
+                Some("fresh"),
+                t0 + 10,
+                || [0x82; 16],
+            )
+            .unwrap();
+        assert!(matches!(
+            status,
+            InstanceReconcileStatus::Replaced {
+                previous_instance_id
+            } if previous_instance_id == child1.instance_id
+        ));
+        let det1 = store.get_spawn_reservation(&res1_id).unwrap().unwrap();
+        assert_eq!(det1.record.state, SpawnReservationState::Released);
+        assert!(det1.record.released_at.is_some());
+        assert_eq!(
+            store
+                .get_spawn_capacity(Some(&p1), &limits)
+                .unwrap()
+                .parent_used,
+            0
+        );
+
+        // 2. Finding 4: `commit_manual_reservation_release(..., mark_child_ended=true)` closes
+        //    BOTH `instances.ended_at` AND `spawn_relations.ended_at` so `run_cleanup` deletes
+        //    the closed relation after 30 days; and a second concurrent commit (`changed == 0`)
+        //    records `operations.state = 'failed'` (NEVER `'completed'`).
+        let op2 = format_id(IdKind::Operation, [0x62; 16]);
+        let res2_id = match store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &op2,
+                    parent_instance_id: &p1,
+                    session_id: &sess_id,
+                    kind: "codex",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    canonical_args: b"r1-f4",
+                    now_ms: t0 + 20,
+                },
+                &limits,
+                || [0x72; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            _ => unreachable!(),
+        };
+        let (child2, _) = store
+            .commit_spawn_child(
+                &p1,
+                &sess_id,
+                "w1:p21",
+                "codex",
+                &mk_inc("c2-live"),
+                Some("c2"),
+                &op2,
+                Some("tab21"),
+                t0 + 25,
+                || [0x83; 16],
+                |_| r#"{"ok":true}"#.into(),
+            )
+            .unwrap();
+        store
+            .mark_missing_active_reservations_orphan(&sess_id, &["w1:p1", "w1:p2"], t0 + 30)
+            .unwrap();
+
+        let rel_op1 = format_id(IdKind::Operation, [0x63; 16]);
+        store
+            .reserve_operation(&rel_op1, &p1, "release_reservation", b"{}", t0 + 35)
+            .unwrap();
+        let (released1, _) = store
+            .commit_manual_reservation_release(&res2_id, &rel_op1, r#"{"ok":true}"#, true, t0 + 36)
+            .unwrap();
+        assert!(released1);
+        let rel_row = store
+            .get_spawn_relation_any(&child2.instance_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            rel_row.ended_at.is_some(),
+            "manual orphan release with mark_child_ended=true must close spawn_relations.ended_at"
+        );
+        // After 31 days, `run_cleanup` deletes the closed spawn_relation cleanly.
+        let cleanup_report = store.run_cleanup(t0 + 36 + 31 * 86_400_000).unwrap();
+        assert!(
+            cleanup_report.expired_spawn_relations >= 1,
+            "run_cleanup must delete closed spawn_relations row after retention window"
+        );
+
+        // Second concurrent commit on already-released reservation (`changed == 0`):
+        let rel_op2 = format_id(IdKind::Operation, [0x64; 16]);
+        store
+            .reserve_operation(&rel_op2, &p1, "release_reservation", b"{}", t0 + 40)
+            .unwrap();
+        let (released2, _) = store
+            .commit_manual_reservation_release(&res2_id, &rel_op2, r#"{"ok":true}"#, false, t0 + 41)
+            .unwrap();
+        assert!(!released2);
+        let replay = store
+            .check_operation_replay(&rel_op2, &p1, "release_reservation", b"{}")
+            .unwrap()
+            .expect("operation row must exist");
+        match replay {
+            OperationReservation::Replay {
+                state,
+                outcome_json,
+                ..
+            } => {
+                assert_eq!(
+                    state, "failed",
+                    "changed==0 release MUST record operations.state='failed', never 'completed'"
+                );
+                let json_s = outcome_json.expect("failed op must persist TargetGone error JSON");
+                assert!(json_s.contains("target_gone"), "got {json_s}");
+            }
+            OperationReservation::Admitted => panic!("expected Replay"),
+        }
+
+        // 3. Finding 5: unbound `persist_failed` child terminal `(session_id, pane_id)` enforces
+        //    ADR 0006 single-layer isolation until manually released.
+        let op3 = format_id(IdKind::Operation, [0x65; 16]);
+        let res3_id = match store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &op3,
+                    parent_instance_id: &p1,
+                    session_id: &sess_id,
+                    kind: "claude",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    canonical_args: b"r1-f5",
+                    now_ms: t0 + 50,
+                },
+                &limits,
+                || [0x73; 16],
+            )
+            .unwrap()
+        {
+            SpawnAdmission::Reserved { reservation, .. } => reservation.reservation_id,
+            _ => unreachable!(),
+        };
+        store
+            .mark_spawn_reservation_state(
+                &res3_id,
+                SpawnReservationState::PersistFailed,
+                Some("w1:p22"),
+                t0 + 51,
+            )
+            .unwrap();
+        // Unbound terminal `w1:p22` reconciles as an instance and tries to spawn a grandchild:
+        let (unbound_child, _, _) = store
+            .reconcile_instance_full(
+                &sess_id,
+                "w1:p22",
+                "claude",
+                &mk_inc("c3-unbound"),
+                Some("unbound"),
+                t0 + 52,
+                || [0x84; 16],
+            )
+            .unwrap();
+        assert!(
+            store
+                .has_unreleased_subagent_reservation_for_instance(&unbound_child.instance_id)
+                .unwrap(),
+            "unbound persist_failed pane must be isolated as sub-agent"
+        );
+        assert!(
+            !store
+                .has_unreleased_subagent_reservation_for_instance(&p1)
+                .unwrap(),
+            "parent itself must NOT be isolated"
+        );
+        let grandchild_op = format_id(IdKind::Operation, [0x66; 16]);
+        let grandchild_err = store
+            .reserve_spawn_operation_and_slot(
+                &NewSpawnReservationParams {
+                    operation_id: &grandchild_op,
+                    parent_instance_id: &unbound_child.instance_id,
+                    session_id: &sess_id,
+                    kind: "claude",
+                    worktree_root: Some("/repo"),
+                    is_write_task: true,
+                    canonical_args: b"grandchild",
+                    now_ms: t0 + 53,
+                },
+                &limits,
+                || [0x74; 16],
+            )
+            .unwrap_err();
+        assert_eq!(grandchild_err.code, ErrorCode::NotAuthorized);
+
+        // Once manually released, the pane is no longer blocked.
+        assert!(
+            store
+                .release_spawn_reservation_by_id(&res3_id, t0 + 54)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_unreleased_subagent_reservation_for_instance(&unbound_child.instance_id)
+                .unwrap()
+        );
     }
 }

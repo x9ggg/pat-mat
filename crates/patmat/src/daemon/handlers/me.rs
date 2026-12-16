@@ -277,60 +277,65 @@ pub fn handle_me(
         }
     };
 
-    // 3. Cross-check active children & parent against a read-only live roster snapshot (only when
-    //    children or parent exist) verifying exact kind + incarnation so exited or replaced panes
-    //    are never misreported, still with ZERO SQLite or host writes.
-    let (parent_info, children, live_roster_opt) =
-        if parent_info.is_some() || !db_children.is_empty() {
-            let live_roster = adapter
-                .roster(&caller.session, now)
-                .map(|r| dsh::augment_roster(state, &caller.session, r))
-                .unwrap_or_default();
-
-            let refreshed_parent = parent_info.map(|mut p| {
-                if let Some(p_rec) = parent_rec.as_ref() {
-                    if let Some(live_p) = live_roster
-                        .iter()
-                        .find(|a| live_agent_matches_instance(caller.session.host, a, p_rec))
-                    {
-                        let addr = match live_p.name.as_deref().filter(|s| !s.is_empty()) {
-                            Some(n) => format!("{n}@{}", live_p.pane_id),
-                            None => live_p.pane_id.clone(),
-                        };
-                        p.address = Some(addr);
-                    }
-                }
-                p
-            });
-
-            let mut children = Vec::new();
-            for (_rel, child_inst) in db_children {
-                let live = live_roster
-                    .iter()
-                    .find(|a| live_agent_matches_instance(caller.session.host, a, &child_inst));
-                if let Some(live_child) = live {
-                    let full_name = live_child
-                        .name
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or(child_inst.current_name.clone());
-                    let address = match full_name.as_deref() {
-                        Some(n) => format!("{n}@{}", live_child.pane_id),
-                        None => live_child.pane_id.clone(),
-                    };
-                    children.push(MeChildSummary {
-                        instance_id: child_inst.instance_id,
-                        pane_id: live_child.pane_id.clone(),
-                        full_name,
-                        address,
-                        kind: live_child.kind.clone(),
-                        status: live_child.status.clone(),
+    // 3. Cross-check active children, parent, & unreleased orphans against a read-only live roster
+    //    snapshot (including `transient_live`) verifying exact kind + incarnation so exited or
+    //    replaced panes are never misreported, still with ZERO SQLite or host writes.
+    let (parent_info, children, live_roster_opt, transient_live_opt) =
+        if parent_info.is_some() || !db_children.is_empty() || !raw_orphans.is_empty() {
+            match adapter.roster_snapshot(&caller.session, now) {
+                Ok(snap) => {
+                    let live_roster = dsh::augment_roster(state, &caller.session, snap.agents);
+                    let refreshed_parent = parent_info.map(|mut p| {
+                        if let Some(p_rec) = parent_rec.as_ref() {
+                            if let Some(live_p) = live_roster.iter().find(|a| {
+                                live_agent_matches_instance(caller.session.host, a, p_rec)
+                            }) {
+                                let addr = match live_p.name.as_deref().filter(|s| !s.is_empty()) {
+                                    Some(n) => format!("{n}@{}", live_p.pane_id),
+                                    None => live_p.pane_id.clone(),
+                                };
+                                p.address = Some(addr);
+                            }
+                        }
+                        p
                     });
+
+                    let mut children = Vec::new();
+                    for (_rel, child_inst) in db_children {
+                        let live = live_roster.iter().find(|a| {
+                            live_agent_matches_instance(caller.session.host, a, &child_inst)
+                        });
+                        if let Some(live_child) = live {
+                            let full_name = live_child
+                                .name
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .or(child_inst.current_name.clone());
+                            let address = match full_name.as_deref() {
+                                Some(n) => format!("{n}@{}", live_child.pane_id),
+                                None => live_child.pane_id.clone(),
+                            };
+                            children.push(MeChildSummary {
+                                instance_id: child_inst.instance_id,
+                                pane_id: live_child.pane_id.clone(),
+                                full_name,
+                                address,
+                                kind: live_child.kind.clone(),
+                                status: live_child.status.clone(),
+                            });
+                        }
+                    }
+                    (
+                        refreshed_parent,
+                        children,
+                        Some(live_roster),
+                        Some(snap.transient_live),
+                    )
                 }
+                Err(_) => (parent_info, Vec::new(), None, None),
             }
-            (refreshed_parent, children, Some(live_roster))
         } else {
-            (parent_info, Vec::new(), None)
+            (parent_info, Vec::new(), None, None)
         };
 
     let orphan_reservations = raw_orphans
@@ -342,6 +347,7 @@ pub fn handle_me(
                 instance_id.as_deref(),
                 session_id_opt.as_deref(),
                 live_roster_opt.as_deref(),
+                transient_live_opt.as_deref(),
             )
         })
         .collect();

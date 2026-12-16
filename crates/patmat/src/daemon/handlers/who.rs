@@ -324,14 +324,6 @@ pub fn handle_who(
                         random_16,
                     ) {
                         Ok((rec, status, mut rep_archived)) => {
-                            if let InstanceReconcileStatus::Replaced {
-                                ref previous_instance_id,
-                            } = status
-                            {
-                                // Pane holds a confirmed new incarnation -> previous child definitely exited.
-                                let _ = store
-                                    .release_spawn_reservation_for_child(previous_instance_id, now);
-                            }
                             archived_asks.append(&mut rep_archived);
                             inst_by_pane.insert(a.pane_id.clone(), rec);
                             status_by_pane.insert(a.pane_id.clone(), status);
@@ -550,6 +542,7 @@ pub fn handle_who(
                         caller_instance_id.as_deref(),
                         sess_id_opt.as_deref(),
                         Some(&agents),
+                        Some(&snapshot.transient_live),
                     )
                 })
                 .collect();

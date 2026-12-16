@@ -312,7 +312,8 @@ pub fn handle_dismiss(
                     // Never auto-escalate to `end_spawn_relation`, never delete historical
                     // parent-child evidence, and never swallow `end_instance` or ownership query
                     // failures.
-                    let end_res = store.end_instance_and_archive_turns(&inst.instance_id, now);
+                    let end_res = store
+                        .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now);
                     let owned_prior_res = store.has_replaced_child_on_pane(
                         &sess_rec.session_id,
                         &target_agent.pane_id,
@@ -809,13 +810,12 @@ pub fn handle_dismiss(
     //    waiters immediately after releasing SQLite lock.
     let archived_asks = {
         let mut store = state.store();
-        let close_now = now_utc_ms();
-        let archived = store
-            .end_spawn_relation_and_archive_turns(
+        store
+            .end_spawn_relation_archive_turns_and_release_reservation(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,
-                close_now,
+                now_utc_ms(),
             )
             .map_err(|e| {
                 RpcError::application(
@@ -834,9 +834,7 @@ pub fn handle_dismiss(
                         "Inspect the roster before taking further action; do not automatically retry closing.",
                     ),
                 )
-            })?;
-        let _ = store.release_spawn_reservation_for_child(&child_rec.instance_id, close_now);
-        archived
+            })?
     };
     for ask_id in archived_asks {
         state.waiters.notify_ask(&ask_id);
