@@ -5,14 +5,16 @@
 //! symlink & permission analysis, restart impact analysis, and builds an execution plan that
 //! `apply` can execute against the exact captured pre-parse snapshots.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use patmat_core::VERSION;
+use patmat_core::config::{CONFIG_FILE_NAME, validate_config_toml};
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_store::inspect_personal_data_readonly;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,6 +43,8 @@ pub struct InstallEnv {
     pub herdr_config_path: PathBuf,
     pub herdr_app_home: PathBuf,
     pub install_state_dir: PathBuf,
+    pub patmat_config_dir: PathBuf,
+    pub patmat_state_dir: PathBuf,
     pub pinned_ref: Option<String>,
     pub has_herdr: bool,
     pub has_hc: bool,
@@ -101,6 +105,41 @@ impl InstallEnv {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/state/patmat"));
+        #[allow(unused_mut)]
+        let mut patmat_config_dir = home.join(".config/patmat");
+        #[allow(unused_mut)]
+        let mut patmat_state_dir = install_state_dir.clone();
+
+        #[cfg(feature = "test-support")]
+        if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+            if let Ok(raw) = std::env::var("PATMAT_CONFIG_DIR") {
+                if !raw.is_empty() {
+                    let cand = crate::paths::normalize_tmp_path(Path::new(&raw));
+                    if !cand.is_absolute() || crate::paths::is_real_user_patmat_path(&cand) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "PATMAT_TEST_MODE=1 refuses relative or production PATMAT_CONFIG_DIR",
+                        )
+                        .with_stage("install"));
+                    }
+                    patmat_config_dir = cand;
+                }
+            }
+            if let Ok(raw) = std::env::var("PATMAT_STATE_DIR") {
+                if !raw.is_empty() {
+                    let cand = crate::paths::normalize_tmp_path(Path::new(&raw));
+                    if !cand.is_absolute() || crate::paths::is_real_user_patmat_path(&cand) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            "PATMAT_TEST_MODE=1 refuses relative or production PATMAT_STATE_DIR",
+                        )
+                        .with_stage("install"));
+                    }
+                    patmat_state_dir = cand;
+                }
+            }
+        }
+
         let pinned_ref = std::env::var("PATMAT_REF").ok().filter(|s| !s.is_empty());
 
         let has_herdr = find_on_path(&path_env, "herdr").is_some();
@@ -117,6 +156,8 @@ impl InstallEnv {
             herdr_config_path,
             herdr_app_home,
             install_state_dir,
+            patmat_config_dir,
+            patmat_state_dir,
             pinned_ref,
             has_herdr,
             has_hc,
@@ -183,10 +224,28 @@ pub struct IncompleteCheck {
     pub reason: String,
 }
 
+/// One categorized item left untouched on disk by `patmat uninstall` (Issue #33 AC2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftInPlaceEntry {
+    pub category: String,
+    pub label: String,
+    pub path: String,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationPlan {
     pub mode: String,
     pub dry_run: bool,
+    #[serde(default)]
+    pub purge_data: bool,
     pub preview_level: String,
     pub patmat_version: String,
     pub repo_root: String,
@@ -204,6 +263,8 @@ pub struct OperationPlan {
     pub conflicts: Vec<ConflictItem>,
     pub parse_errors: Vec<ParseErrorItem>,
     pub incomplete_checks: Vec<IncompleteCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<LeftInPlaceEntry>,
 }
 
 impl OperationPlan {
@@ -381,8 +442,41 @@ impl OperationPlan {
             }
         }
 
+        if !self.left_in_place.is_empty() {
+            lines.push(String::new());
+            lines.extend(render_left_in_place_lines(
+                &self.left_in_place,
+                self.purge_data,
+            ));
+        }
+
         lines.join("\n")
     }
+}
+
+/// Render the `Left in place:` summary lines shared by `uninstall` and `uninstall --dry-run`.
+pub fn render_left_in_place_lines(entries: &[LeftInPlaceEntry], purge_data: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push("Left in place:".to_string());
+    for entry in entries {
+        lines.push(format!(
+            "  {:<23} : {} — {}",
+            entry.label, entry.path, entry.summary
+        ));
+        if !entry.items.is_empty() {
+            lines.push(format!("    items: {}", entry.items.join(", ")));
+        }
+        if let Some(ref ns) = entry.next_step {
+            lines.push(format!("    next : {ns}"));
+        }
+    }
+    if !purge_data {
+        lines.push(
+            "  note                    : To preview removing patmat personal data, run `patmat uninstall --purge-data --dry-run`."
+                .to_string(),
+        );
+    }
+    lines
 }
 
 /// Concrete executable step bundled alongside [`OperationPlan`] so `apply` executes against the
@@ -448,6 +542,12 @@ pub enum PlannedOp {
     PrintNote {
         cli_header: Option<String>,
         message: String,
+    },
+    PurgePersonalData {
+        config_dir: PathBuf,
+        state_dir: PathBuf,
+        install_state_dir: PathBuf,
+        active_pairings: Vec<String>,
     },
 }
 
@@ -544,6 +644,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
     let mut plan = OperationPlan {
         mode: "install".to_string(),
         dry_run,
+        purge_data: false,
         preview_level: "full".to_string(),
         patmat_version: VERSION.to_string(),
         repo_root: env.repo_root.to_string_lossy().into_owned(),
@@ -558,6 +659,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         conflicts: Vec::new(),
         parse_errors: Vec::new(),
         incomplete_checks: Vec::new(),
+        left_in_place: Vec::new(),
     };
     let mut ops = Vec::new();
 
@@ -1720,7 +1822,19 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
 }
 
 /// Build a complete, strictly zero-write plan for `patmat uninstall [--dry-run]`.
+/// By default, NEVER deletes personal data (`purge_data = false`).
+#[allow(dead_code)]
 pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
+    plan_uninstall_with_options(env, dry_run, false)
+}
+
+/// Build a complete, strictly zero-write plan for
+/// `patmat uninstall [--dry-run] [--purge-data]`.
+pub fn plan_uninstall_with_options(
+    env: &InstallEnv,
+    dry_run: bool,
+    purge_data: bool,
+) -> ExecutionPlan {
     let git = read_git_state_readonly(&env.repo_root);
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
@@ -1728,6 +1842,7 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
     let mut plan = OperationPlan {
         mode: "uninstall".to_string(),
         dry_run,
+        purge_data,
         preview_level: "full".to_string(),
         patmat_version: VERSION.to_string(),
         repo_root: env.repo_root.to_string_lossy().into_owned(),
@@ -1742,6 +1857,7 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         conflicts: Vec::new(),
         parse_errors: Vec::new(),
         incomplete_checks: Vec::new(),
+        left_in_place: Vec::new(),
     };
     let mut ops = Vec::new();
 
@@ -2420,12 +2536,127 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         }
     }
 
-    // 5. Restart impacts
+    // 5. Personal data inventory (`Left in place:` by default; explicit purge with `--purge-data`)
+    let inventory = inspect_personal_data_for_uninstall(env);
+    if purge_data {
+        let cfg_meta = fs::symlink_metadata(&env.patmat_config_dir).ok();
+        let cfg_is_symlink = cfg_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
+        let cfg_exists = cfg_meta.is_some();
+        if cfg_exists {
+            plan.items.push(PlanItem {
+                id: "personal:config".to_string(),
+                kind: "personal_data".to_string(),
+                component: "personal_data".to_string(),
+                action: "purge".to_string(),
+                path: env.patmat_config_dir.to_string_lossy().into_owned(),
+                target: cfg_is_symlink.then(|| {
+                    fs::read_link(&env.patmat_config_dir)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }),
+                preserves_symlink: cfg_is_symlink,
+                permissions: None,
+                backup_planned: false,
+                summary: if cfg_is_symlink {
+                    "unlink symlinked patmat config directory (dotfiles target preserved)"
+                        .to_string()
+                } else {
+                    format!(
+                        "permanently remove personal config & presets ({})",
+                        inventory.config_summary
+                    )
+                },
+            });
+        }
+
+        let state_meta = fs::symlink_metadata(&env.patmat_state_dir).ok();
+        let state_is_symlink = state_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
+        let state_exists = state_meta.is_some();
+        if state_exists {
+            let mut detail_parts = Vec::new();
+            if inventory.long_term_card_count > 0 {
+                detail_parts.push(format!(
+                    "{} long-term card(s)",
+                    inventory.long_term_card_count
+                ));
+            }
+            if !inventory.active_pairings.is_empty() {
+                detail_parts.push(format!(
+                    "{} active management pairing credential(s): {}",
+                    inventory.active_pairings.len(),
+                    inventory.active_pairings.join(", ")
+                ));
+            }
+            detail_parts.push(inventory.state_summary.clone());
+            plan.items.push(PlanItem {
+                id: "personal:state".to_string(),
+                kind: "personal_data".to_string(),
+                component: "personal_data".to_string(),
+                action: "purge".to_string(),
+                path: env.patmat_state_dir.to_string_lossy().into_owned(),
+                target: state_is_symlink.then(|| {
+                    fs::read_link(&env.patmat_state_dir)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }),
+                preserves_symlink: state_is_symlink,
+                permissions: None,
+                backup_planned: false,
+                summary: if state_is_symlink {
+                    "unlink symlinked patmat state directory (symlink target preserved)".to_string()
+                } else {
+                    format!(
+                        "permanently remove patmat state, long-term cards, history, logs, backups & credentials ({})",
+                        detail_parts.join("; ")
+                    )
+                },
+            });
+        }
+
+        if env.install_state_dir != env.patmat_state_dir
+            && fs::symlink_metadata(&env.install_state_dir).is_ok()
+        {
+            plan.items.push(PlanItem {
+                id: "personal:install_state".to_string(),
+                kind: "personal_data".to_string(),
+                component: "personal_data".to_string(),
+                action: "purge".to_string(),
+                path: env.install_state_dir.to_string_lossy().into_owned(),
+                target: None,
+                preserves_symlink: false,
+                permissions: None,
+                backup_planned: false,
+                summary: "remove installer manifest and install backup directory".to_string(),
+            });
+        }
+
+        ops.push(PlannedOp::PurgePersonalData {
+            config_dir: env.patmat_config_dir.clone(),
+            state_dir: env.patmat_state_dir.clone(),
+            install_state_dir: env.install_state_dir.clone(),
+            active_pairings: inventory.active_pairings.clone(),
+        });
+
+        plan.left_in_place = build_purged_left_in_place(env, &inventory.active_pairings);
+    } else {
+        plan.left_in_place = inventory.entries;
+    }
+
+    // 6. Restart impacts
     plan.restarts.push(RestartImpact {
         component: "patmat_daemon".to_string(),
-        required: false,
-        reason: "stop any running patmat daemon if you no longer need background coordination"
-            .to_string(),
+        required: purge_data,
+        reason: if purge_data {
+            "stop any running patmat daemon BEFORE purging state.sqlite3 and management credentials"
+                .to_string()
+        } else {
+            "stop any running patmat daemon if you no longer need background coordination"
+                .to_string()
+        },
         action: "patmat daemon stop".to_string(),
     });
     if sidebar_changed {
@@ -2467,6 +2698,327 @@ pub fn plan_uninstall(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         found_any_cli: true,
         sidebar_changed,
     }
+}
+
+/// Strictly read-only personal data summary collected for `uninstall` / `uninstall --dry-run`.
+pub(crate) struct PersonalDataInventory {
+    pub entries: Vec<LeftInPlaceEntry>,
+    pub config_summary: String,
+    pub state_summary: String,
+    pub long_term_card_count: usize,
+    pub active_pairings: Vec<String>,
+}
+
+/// Inspect `~/.config/patmat`, `long_term_cards`, `~/.local/state/patmat`, and active management
+/// pairings strictly read-only without creating files, `-wal`/`-shm`, or contacting the daemon.
+pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalDataInventory {
+    // 1. Config & presets (`~/.config/patmat/`)
+    let cfg_dir = &env.patmat_config_dir;
+    let cfg_file = cfg_dir.join(CONFIG_FILE_NAME);
+    let mut cfg_items: Vec<String> = Vec::new();
+    let mut cfg_present = false;
+    let mut cfg_note_parts: Vec<String> = Vec::new();
+
+    if let Ok(meta) = fs::symlink_metadata(cfg_dir) {
+        if meta.file_type().is_symlink() {
+            cfg_present = true;
+            cfg_note_parts.push("symlinked directory".to_string());
+        }
+        if let Ok(rd) = fs::read_dir(cfg_dir) {
+            let mut file_names: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect();
+            file_names.sort();
+            if !file_names.is_empty() {
+                cfg_present = true;
+            }
+            for fname in &file_names {
+                if fname == CONFIG_FILE_NAME {
+                    match fs::read_to_string(&cfg_file) {
+                        Ok(raw) => {
+                            let rep = validate_config_toml(&raw);
+                            if let Some(parsed) = rep.config {
+                                let preset_names: Vec<String> =
+                                    parsed.presets.keys().cloned().collect();
+                                if preset_names.is_empty() {
+                                    cfg_note_parts
+                                        .push("config.toml (no custom presets)".to_string());
+                                } else {
+                                    cfg_note_parts.push(format!(
+                                        "config.toml ({} custom preset(s))",
+                                        preset_names.len()
+                                    ));
+                                    for pn in preset_names {
+                                        cfg_items.push(format!("preset:{pn}"));
+                                    }
+                                }
+                            } else {
+                                cfg_note_parts.push(
+                                    "config.toml (has parse/validation errors; preserved untouched)"
+                                        .to_string(),
+                                );
+                                cfg_items.push(CONFIG_FILE_NAME.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            cfg_note_parts.push("config.toml (unreadable; preserved)".to_string());
+                            cfg_items.push(CONFIG_FILE_NAME.to_string());
+                        }
+                    }
+                } else {
+                    cfg_items.push(fname.clone());
+                }
+            }
+            let extra_count = file_names
+                .iter()
+                .filter(|f| f.as_str() != CONFIG_FILE_NAME)
+                .count();
+            if extra_count > 0 {
+                cfg_note_parts.push(format!("{extra_count} additional file(s)"));
+            }
+        }
+    }
+
+    let config_summary = if !cfg_present {
+        "none found".to_string()
+    } else if cfg_note_parts.is_empty() {
+        "directory present".to_string()
+    } else {
+        cfg_note_parts.join("; ")
+    };
+
+    let config_entry = LeftInPlaceEntry {
+        category: "config_presets".to_string(),
+        label: "config & presets".to_string(),
+        path: cfg_dir.to_string_lossy().into_owned(),
+        present: cfg_present,
+        count: (!cfg_items.is_empty()).then_some(cfg_items.len()),
+        summary: config_summary.clone(),
+        items: cfg_items,
+        next_step: None,
+    };
+
+    // 2. Read-only SQLite snapshot (`long_term_cards`, history counts, active pairings)
+    let db_snap = inspect_personal_data_readonly(&env.patmat_state_dir);
+    let db_path = env.patmat_state_dir.join("state.sqlite3");
+
+    let card_items: Vec<String> = db_snap
+        .long_term_cards
+        .iter()
+        .map(|c| match c.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(short) => format!("{} [{}] ({})", c.full_name, short, c.kind),
+            None => format!("{} ({})", c.full_name, c.kind),
+        })
+        .collect();
+    let long_term_card_count = db_snap.long_term_cards.len();
+    let cards_summary = if long_term_card_count > 0 {
+        format!("{long_term_card_count} saved Main Agent long-term card(s) (never auto-expired)")
+    } else if let Some(ref w) = db_snap.warning {
+        format!("not inspected ({w})")
+    } else {
+        "none found".to_string()
+    };
+
+    let cards_entry = LeftInPlaceEntry {
+        category: "long_term_cards".to_string(),
+        label: "long-term cards".to_string(),
+        path: db_path.to_string_lossy().into_owned(),
+        present: long_term_card_count > 0,
+        count: Some(long_term_card_count),
+        summary: cards_summary,
+        items: card_items,
+        next_step: None,
+    };
+
+    // 3. History, logs & backups (`~/.local/state/patmat/`)
+    let mut state_parts: Vec<String> = Vec::new();
+    let mut state_items: Vec<String> = Vec::new();
+    if db_snap.db_exists {
+        state_items.push("state.sqlite3".to_string());
+        if db_snap.db_readable {
+            state_parts.push(format!(
+                "state.sqlite3 ({} ask(s), {} reply(ies), {} notice(s))",
+                db_snap.ask_count, db_snap.reply_count, db_snap.notice_count
+            ));
+        } else if let Some(ref w) = db_snap.warning {
+            state_parts.push(format!("state.sqlite3 ({w})"));
+        } else {
+            state_parts.push("state.sqlite3".to_string());
+        }
+    }
+    let logs_dir = env.patmat_state_dir.join("logs");
+    let log_count = count_dir_entries_ro(&logs_dir);
+    if log_count > 0 {
+        state_items.push("logs/".to_string());
+        state_parts.push(format!("logs/ ({log_count} file(s))"));
+    }
+    let backups_dir = env.patmat_state_dir.join("backups");
+    let backup_count = count_dir_entries_ro(&backups_dir);
+    if backup_count > 0 {
+        state_items.push("backups/".to_string());
+        state_parts.push(format!("backups/ ({backup_count} entry/entries)"));
+    }
+    if env.install_state_dir != env.patmat_state_dir {
+        let inst_backups = env.install_state_dir.join("backups");
+        let inst_bak_count = count_dir_entries_ro(&inst_backups);
+        if inst_bak_count > 0 {
+            state_items.push(inst_backups.to_string_lossy().into_owned());
+            state_parts.push(format!(
+                "install backups at {} ({inst_bak_count} entry/entries)",
+                inst_backups.display()
+            ));
+        }
+    }
+    let state_present = !state_parts.is_empty();
+    let state_summary = if state_present {
+        state_parts.join("; ")
+    } else {
+        "none found".to_string()
+    };
+
+    let history_entry = LeftInPlaceEntry {
+        category: "history_and_logs".to_string(),
+        label: "history, logs & state".to_string(),
+        path: env.patmat_state_dir.to_string_lossy().into_owned(),
+        present: state_present,
+        count: (!state_items.is_empty()).then_some(state_items.len()),
+        summary: state_summary.clone(),
+        items: state_items,
+        next_step: None,
+    };
+
+    // 4. Active management pairings (non-revoked clients + credential files; NEVER reads secrets!)
+    let cred_dir = env.patmat_state_dir.join("credentials");
+    let mut seen_clients: BTreeSet<String> = BTreeSet::new();
+    let mut pairing_items: Vec<String> = Vec::new();
+    let mut active_client_ids: Vec<String> = Vec::new();
+
+    for client in &db_snap.active_management_pairings {
+        seen_clients.insert(client.client_id.clone());
+        active_client_ids.push(client.client_id.clone());
+        pairing_items.push(format!("{} ({})", client.client_id, client.display_name));
+    }
+    // Also surface any `<client_id>.cred` files in `credentials/` if DB was missing or unreadable.
+    if !db_snap.db_readable {
+        if let Ok(rd) = fs::read_dir(&cred_dir) {
+            let mut cred_names: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|n| !n.starts_with('.') && !n.ends_with(".prev"))
+                .collect();
+            cred_names.sort();
+            for name in cred_names {
+                let cid = name
+                    .strip_suffix(".cred")
+                    .or_else(|| name.strip_suffix(".key"))
+                    .unwrap_or(&name)
+                    .to_string();
+                if seen_clients.insert(cid.clone()) {
+                    active_client_ids.push(cid.clone());
+                    pairing_items.push(format!("{cid} (credential file present)"));
+                }
+            }
+        }
+    }
+
+    let pairings_present = !pairing_items.is_empty();
+    let pairings_summary = if pairings_present {
+        format!(
+            "{} active management pairing(s) remain authorized",
+            pairing_items.len()
+        )
+    } else {
+        "no active pairings found".to_string()
+    };
+    let pairings_next = if pairings_present {
+        let example = active_client_ids
+            .first()
+            .map(String::as_str)
+            .unwrap_or("<client-id>");
+        Some(format!(
+            "Run `patmat manage revoke {example}` to revoke authorization (or `patmat uninstall --purge-data` after stopping the daemon)."
+        ))
+    } else {
+        None
+    };
+
+    let pairings_entry = LeftInPlaceEntry {
+        category: "active_management_pairings".to_string(),
+        label: "management pairings".to_string(),
+        path: cred_dir.to_string_lossy().into_owned(),
+        present: pairings_present,
+        count: Some(pairing_items.len()),
+        summary: pairings_summary,
+        items: pairing_items,
+        next_step: pairings_next,
+    };
+
+    // 5. Repository checkout
+    let repo_entry = LeftInPlaceEntry {
+        category: "repository".to_string(),
+        label: "repository checkout".to_string(),
+        path: env.repo_root.to_string_lossy().into_owned(),
+        present: env.repo_root.exists(),
+        count: None,
+        summary: "left intact; remove manually if no longer needed".to_string(),
+        items: Vec::new(),
+        next_step: None,
+    };
+
+    PersonalDataInventory {
+        entries: vec![
+            config_entry,
+            cards_entry,
+            history_entry,
+            pairings_entry,
+            repo_entry,
+        ],
+        config_summary,
+        state_summary,
+        long_term_card_count,
+        active_pairings: active_client_ids,
+    }
+}
+
+pub(crate) fn build_purged_left_in_place(
+    env: &InstallEnv,
+    active_pairings: &[String],
+) -> Vec<LeftInPlaceEntry> {
+    let mut entries = Vec::new();
+    if !active_pairings.is_empty() {
+        entries.push(LeftInPlaceEntry {
+            category: "desktop_app_configs".to_string(),
+            label: "desktop app configs".to_string(),
+            path: "external Desktop MCP configs".to_string(),
+            present: true,
+            count: Some(active_pairings.len()),
+            summary: "pairing credentials will be purged, but external Desktop app MCP entries are not edited by patmat".to_string(),
+            items: active_pairings.to_vec(),
+            next_step: Some(
+                "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+                    .to_string(),
+            ),
+        });
+    }
+    entries.push(LeftInPlaceEntry {
+        category: "repository".to_string(),
+        label: "repository checkout".to_string(),
+        path: env.repo_root.to_string_lossy().into_owned(),
+        present: env.repo_root.exists(),
+        count: None,
+        summary: "left intact; remove manually if no longer needed".to_string(),
+        items: Vec::new(),
+        next_step: None,
+    });
+    entries
+}
+
+fn count_dir_entries_ro(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten().count()
 }
 
 fn plan_symlink_install(
@@ -3056,6 +3608,8 @@ mod tests {
             herdr_config_path: home.join(".config/herdr/config.toml"),
             herdr_app_home: home.join(".config/herdr-app"),
             install_state_dir: home.join(".local/state/patmat"),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: home.join(".local/state/patmat"),
             pinned_ref: Some("v0.2.0".to_string()),
             has_herdr: true,
             has_hc: false,

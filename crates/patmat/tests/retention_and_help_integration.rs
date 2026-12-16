@@ -1,0 +1,1313 @@
+//! End-to-end Rust integration tests for Issue #33 (`[30] 个人数据保留与帮助`).
+//!
+//! Covers:
+//! 1. Configurable `[retention]` in `config.toml` wired into daemon startup cleanup, preserving
+//!    `long_term_cards` and active `management_clients`, with 0 SQLite FK violations and safe
+//!    fallback on invalid `config.toml`.
+//! 2. End-to-end zero-persistence canary verification across SQLite, `-wal`, `-shm`,
+//!    `daemon.log`, `PATMAT_MCP_LOG`, and migration `backups/state-v*.sqlite3`, plus persistence
+//!    allowlist rejection of forbidden screen/answer keys.
+//! 3. Upgrade (`patmat install`) preservation of custom presets, `long_term_cards`, unexpired
+//!    history, and active pairings; default `patmat uninstall` zero personal-data deletion +
+//!    `Left in place:` (text & `--json`) + zero-write `--dry-run`; explicit `--purge-data`
+//!    preview, live-daemon fail-closed guard, symlink safety, and real-HOME isolation under
+//!    `PATMAT_TEST_MODE=1`.
+//! 4. Subcommand `--help` / `-h` across all CLI/manage/daemon subcommands (zero daemon wake, zero
+//!    stdin hang, failure examples, stdin `--body -` heredoc spec), `--` separator boundaries, and
+//!    `patmat doctor --no-start` on-demand `docs/troubleshooting.md` reference.
+
+#![cfg(feature = "test-support")]
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use patmat_core::envelope::SubjectSource;
+use patmat_core::error::{validate_persisted_evidence_json, validate_persisted_outcome_json};
+use patmat_core::evidence::ReplyKind;
+use patmat_core::identity::{HostKind, Incarnation};
+use patmat_store::{
+    AskAdmission, CommitReplyParams, NewAskParams, Store, inspect_personal_data_readonly,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const DAY_MS: i64 = 86_400_000;
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn write_exec(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, String>) {
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = fs::read_link(&path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.insert(rel, format!("symlink:{target}"));
+            } else if ft.is_dir() {
+                out.insert(rel, format!("dir:{:o}", meta.permissions().mode() & 0o777));
+                walk(base, &path, out);
+            } else {
+                let bytes = fs::read(&path).unwrap_or_default();
+                out.insert(
+                    rel,
+                    format!(
+                        "file:{:o}:{}",
+                        meta.permissions().mode() & 0o777,
+                        sha256_bytes(&bytes)
+                    ),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn scan_dir_for_bytes(root: &Path, needle: &[u8], hits: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_dir_for_bytes(&p, needle, hits);
+        } else if let Ok(bytes) = fs::read(&p) {
+            if bytes.windows(needle.len()).any(|w| w == needle) {
+                hits.push(p);
+            }
+        }
+    }
+}
+
+struct RetentionSandbox {
+    _root: TempDir,
+    _sock_dir: TempDir,
+    repo_dir: PathBuf,
+    shim_path: PathBuf,
+    home_dir: PathBuf,
+    bin_dir: PathBuf,
+    mock_state: PathBuf,
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+    socket_path: PathBuf,
+    daemon_child: Option<Child>,
+}
+
+impl RetentionSandbox {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let sock_dir = tempfile::Builder::new()
+            .prefix("pm33-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let repo_dir = root.path().join("repo");
+        let home_dir = root.path().join("home");
+        let bin_dir = root.path().join("bin");
+        let mock_state = root.path().join("mock-state");
+        let config_dir = home_dir.join(".config/patmat");
+        let state_dir = home_dir.join(".local/state/patmat");
+        for d in [
+            &repo_dir,
+            &repo_dir.join("scripts"),
+            &repo_dir.join("mods/patmat"),
+            &repo_dir.join("docs"),
+            &home_dir,
+            &home_dir.join(".config/herdr-app"),
+            &bin_dir,
+            &mock_state,
+            &config_dir,
+            &state_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let shim_path = repo_dir.join("scripts/patmat");
+        fs::write(
+            repo_dir.join("SKILL.md"),
+            "---\nname: pat-mat\ndescription: test skill\n---\n",
+        )
+        .unwrap();
+        write_exec(&shim_path, "#!/usr/bin/env bash\nVERSION=0.1.0\nexit 0\n");
+        fs::write(repo_dir.join("mods/patmat/main.js"), "// patmat mod\n").unwrap();
+        fs::write(
+            repo_dir.join("mods/patmat/mod.json"),
+            "{\"title\":\"pat&mat\",\"overlay\":{\"key\":\"patmat\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("docs/troubleshooting.md"),
+            "# Troubleshooting\n",
+        )
+        .unwrap();
+
+        let socket_path = sock_dir.path().join("d.sock");
+        Self {
+            _root: root,
+            _sock_dir: sock_dir,
+            repo_dir,
+            shim_path,
+            home_dir,
+            bin_dir,
+            mock_state,
+            config_dir,
+            state_dir,
+            socket_path,
+            daemon_child: None,
+        }
+    }
+
+    fn patmat_bin(&self) -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_patmat-rs"))
+    }
+
+    fn path_env(&self) -> String {
+        let mut dirs = vec![
+            self.bin_dir.display().to_string(),
+            self.home_dir.join(".local/bin").display().to_string(),
+        ];
+        if let Some(jq_dir) = Command::new("which")
+            .arg("jq")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                Path::new(s.trim())
+                    .parent()
+                    .map(|p| p.display().to_string())
+            })
+            .filter(|d| !dirs.contains(d))
+        {
+            dirs.push(jq_dir);
+        }
+        for d in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            if !dirs.iter().any(|x| x == d) {
+                dirs.push(d.to_string());
+            }
+        }
+        dirs.join(":")
+    }
+
+    fn install_mock_tools(&self) {
+        let herdr_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf 'herdr %s\n' "$*" >>"$state/host.log"
+case "${1:-}" in
+  --version) printf 'herdr 0.9.5\n' ;;
+  integration)
+    if [ "${2:-}" = status ]; then
+      printf 'claude: current (/mock)\ncodex: current (/mock)\nantigravity-cli: current (/mock)\n'
+    fi
+    exit 0
+    ;;
+  server) exit 0 ;;
+esac
+"#;
+        write_exec(&self.bin_dir.join("herdr"), herdr_script);
+        for cli in ["claude", "codex", "agy"] {
+            write_exec(
+                &self.bin_dir.join(cli),
+                &format!(
+                    "#!/usr/bin/env bash\nif [ \"${{1:-}}\" = --version ]; then echo \"{cli} 1.0.0\"; fi\nexit 0\n"
+                ),
+            );
+        }
+    }
+
+    fn install_mock_hc_immediate_exit(&self, canary: &str) {
+        let hc_script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${{MOCK_STATE:?}}
+case "${{1:-}}" in
+  --version) echo "hc 0.1.23" ;;
+  status)
+    printf '{{"running":true,"socket":"/tmp/mock-hc.sock"}}\n'
+    ;;
+  list)
+    printf '[{{"id":"t1","title":"lead","cwd":"/tmp","status":"idle","pid":12345,"meta":{{"patmat_name":"lead","patmat_role":"coord","patmat_doing":"ready","patmat_kind":"claude"}}}}]\n'
+    ;;
+  get)
+    if [ "${{2:-}}" = "t1" ]; then
+      printf '{{"id":"t1","title":"lead","cwd":"/tmp","status":"idle","pid":12345,"meta":{{"patmat_name":"lead","patmat_role":"coord","patmat_doing":"ready","patmat_kind":"claude"}}}}\n'
+    else
+      printf 'terminal not found\n' >&2
+      exit 1
+    fi
+    ;;
+  spawn)
+    printf 'fatal: secret screen leak {canary}\n' >&2
+    exit 1
+    ;;
+  read)
+    touch "$state/hc_read_called"
+    printf 'dialog prompt secret {canary}\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#
+        );
+        write_exec(&self.bin_dir.join("hc"), &hc_script);
+    }
+
+    fn cmd(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(self.patmat_bin());
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", &self.home_dir)
+            .env("PATH", self.path_env())
+            .env("PATMAT_TEST_MODE", "1")
+            .env("PATMAT_SHIM_PATH", &self.shim_path)
+            .env("PATMAT_CONFIG_DIR", &self.config_dir)
+            .env("PATMAT_STATE_DIR", &self.state_dir)
+            .env("PATMAT_INSTALL_STATE_DIR", &self.state_dir)
+            .env("PATMAT_SOCKET", &self.socket_path)
+            .env("MOCK_STATE", &self.mock_state)
+            .stdin(Stdio::null());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        self.cmd(args, extra_env).output().unwrap()
+    }
+
+    fn start_daemon(&mut self) {
+        let child = self
+            .cmd(&["daemon", "run"], &[])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn patmat-rs daemon run");
+        self.daemon_child = Some(child);
+        for _ in 0..80 {
+            let st = self.run(&["daemon", "status", "--json"], &[]);
+            if st.status.success() {
+                return;
+            }
+            if let Some(child) = self.daemon_child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let out = self
+                        .daemon_child
+                        .take()
+                        .unwrap()
+                        .wait_with_output()
+                        .unwrap();
+                    panic!(
+                        "daemon exited early ({status:?}): stderr={}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("daemon did not become ready in time");
+    }
+
+    fn stop_daemon(&mut self) {
+        let _ = self.run(&["daemon", "stop"], &[]);
+        if let Some(mut child) = self.daemon_child.take() {
+            for _ in 0..60 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for RetentionSandbox {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+#[test]
+fn daemon_startup_cleanup_honors_config_retention_preserves_long_term_cards_and_falls_back_on_invalid_config()
+ {
+    let mut sb = RetentionSandbox::new();
+    let now = now_epoch_ms();
+    let t_notice = now - 3 * DAY_MS;
+    let t_answered = now - 4 * DAY_MS;
+    let t_open = now - 5 * DAY_MS;
+    let t_ended = now - 4 * DAY_MS;
+    let t_ancient = now - 400 * DAY_MS;
+
+    let open_ask_id: String;
+    let answered_ask_id: String;
+    let ended_instance_id: String;
+    {
+        let mut store = Store::open(&sb.state_dir, t_open).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "dev",
+                "/tmp/dev.sock",
+                "gen-33",
+                t_open,
+                || [0x31; 16],
+            )
+            .unwrap();
+        let p_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "p1-33".into(),
+            source: "herdr".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &p_inc,
+                Some("lead"),
+                t_open,
+                || [0x32; 16],
+            )
+            .unwrap();
+        let c_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "c1-33".into(),
+            source: "herdr".into(),
+        };
+        let child = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &c_inc,
+                Some("worker"),
+                t_open,
+                || [0x33; 16],
+            )
+            .unwrap();
+        let e_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "ended-33".into(),
+            source: "herdr".into(),
+        };
+        let ended = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p9",
+                "codex",
+                &e_inc,
+                Some("old"),
+                t_ended,
+                || [0x34; 16],
+            )
+            .unwrap();
+        ended_instance_id = ended.instance_id.clone();
+
+        // Notice 3 days ago -> expires when notice_days = 2.
+        let _ = store
+            .admit_notice(
+                "op_33000000000000000000000000000001",
+                &parent.instance_id,
+                b"notice",
+                &parent.instance_id,
+                &child.instance_id,
+                "lead",
+                t_notice,
+                || Ok([0x41; 16]),
+            )
+            .unwrap();
+
+        // Open ask 5 days ago -> survives when open_ask_days = 10.
+        open_ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_33000000000000000000000000000002",
+                    principal_id: &parent.instance_id,
+                    canonical_args: b"open",
+                    from_type: "agent",
+                    from_id: &parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "worker@w1:p2",
+                    subject: "still open",
+                    subject_source: SubjectSource::Explicit,
+                    body: "keep me",
+                    id_prefix: "lead",
+                    now_ms: t_open,
+                },
+                || Ok([0x42; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted open ask"),
+        };
+
+        // Answered ask 4 days ago -> expires when answered_ask_days = 3.
+        answered_ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_33000000000000000000000000000003",
+                    principal_id: &parent.instance_id,
+                    canonical_args: b"ans",
+                    from_type: "agent",
+                    from_id: &parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "worker@w1:p2",
+                    subject: "already answered",
+                    subject_source: SubjectSource::Explicit,
+                    body: "prune me",
+                    id_prefix: "lead",
+                    now_ms: t_answered,
+                },
+                || Ok([0x43; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted answered ask"),
+        };
+        store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_33000000000000000000000000000004",
+                ask_id: &answered_ask_id,
+                canonical_args: b"reply",
+                caller_inst: &child,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "done",
+                now_ms: t_answered + 1_000,
+            })
+            .unwrap();
+
+        // Mark ended instance as ended 4 days ago (expires when ended_instance_days = 3).
+        store
+            .connection()
+            .execute(
+                &format!(
+                    "UPDATE instances SET ended_at = {t_ended} WHERE instance_id = '{ended_instance_id}'"
+                ),
+                [],
+            )
+            .unwrap();
+
+        // Seed 400-day-old long_term_card & active management pairing (MUST survive).
+        store
+            .connection()
+            .execute(
+                &format!(
+                    "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                     VALUES ('/repo/x', '/repo/x', 'codex', 'eternal-reviewer', 'reviewer', {t_ancient}, {t_ancient})"
+                ),
+                [],
+            )
+            .unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "claude-policy",
+                &[0xee; 32],
+                t_ancient,
+            )
+            .unwrap();
+    }
+
+    // Seed 3 recent migration backups (max_migration_backups = 1 should keep only newest).
+    let backups_dir = sb.state_dir.join("backups");
+    fs::create_dir_all(&backups_dir).unwrap();
+    fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for offset in [3000i64, 2000, 1000] {
+        let ts = now - offset;
+        let p = backups_dir.join(format!("state-v1-{ts}.sqlite3"));
+        fs::write(&p, b"bak").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Write custom [retention] config.
+    let cfg_path = sb.config_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "schema_version = 1\n\n[retention]\nnotice_days = 2\ntombstone_days = 2\nended_instance_days = 3\nanswered_ask_days = 3\nopen_ask_days = 10\nmax_migration_backups = 1\n",
+    )
+    .unwrap();
+
+    // Start daemon -> startup cleanup reads config.toml [retention].
+    sb.start_daemon();
+    sb.stop_daemon();
+
+    let store = Store::open(&sb.state_dir, now).unwrap();
+    assert!(
+        store.get_ask_record(&open_ask_id).unwrap().is_some(),
+        "open ask (5d < 10d) must survive"
+    );
+    assert!(
+        store.get_ask_record(&answered_ask_id).unwrap().is_none(),
+        "answered ask (4d > 3d) must be pruned"
+    );
+    let notice_count: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM notices", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(notice_count, 0, "notice (3d > 2d) must be pruned");
+    let ended_count: i64 = store
+        .connection()
+        .query_row(
+            &format!("SELECT COUNT(*) FROM instances WHERE instance_id = '{ended_instance_id}'"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ended_count, 0, "ended instance (4d > 3d) must be pruned");
+
+    let ltc_name: String = store
+        .connection()
+        .query_row(
+            "SELECT full_name FROM long_term_cards WHERE project_root = '/repo/x'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ltc_name, "eternal-reviewer");
+
+    let active_mgmt: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM management_clients WHERE client_id = 'claude-desktop' AND revoked_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_mgmt, 1);
+
+    let fk_violations: usize = store
+        .connection()
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |_| Ok(()))
+        .unwrap()
+        .count();
+    assert_eq!(fk_violations, 0);
+    drop(store);
+
+    let remaining_backups: Vec<_> = fs::read_dir(&backups_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(remaining_backups.len(), 1);
+
+    // Invalid config.toml MUST NOT block daemon startup or overwrite the user's file; daemon logs
+    // a redacted cleanup_config warning and falls back to default retention.
+    let broken_cfg = "schema_version = 1\n\n[retention]\nnotice_days = 0\n";
+    fs::write(&cfg_path, broken_cfg).unwrap();
+    sb.start_daemon();
+    sb.stop_daemon();
+    assert_eq!(
+        fs::read_to_string(&cfg_path).unwrap(),
+        broken_cfg,
+        "invalid config.toml must remain untouched"
+    );
+    let daemon_log = fs::read_to_string(sb.state_dir.join("logs/daemon.log")).unwrap_or_default();
+    assert!(
+        daemon_log.contains("cleanup_config"),
+        "expected cleanup_config fallback warning in daemon.log, got:\n{daemon_log}"
+    );
+}
+
+#[test]
+fn zero_screen_persistence_canary_never_touches_sqlite_wal_logs_or_backups() {
+    let mut sb = RetentionSandbox::new();
+    let canary = "PM_CANARY_ISSUE33_ZERO_PERSIST_7781";
+    sb.install_mock_hc_immediate_exit(canary);
+    sb.start_daemon();
+
+    let mcp_log = sb.state_dir.join("logs/mcp.log");
+    let hc_env = [
+        ("HERDR_ENV", "0"),
+        ("HC_TERMINAL_ID", "t1"),
+        ("PATMAT_MCP_LOG", mcp_log.to_str().unwrap()),
+    ];
+
+    // 1. Immediate-exit `hc spawn` carrying canary on stderr & `hc read` screen -> fails without
+    //    calling `hc read` and without leaking canary into stdout/stderr.
+    let spawn_out = sb.run(
+        &[
+            "spawn",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--full-name",
+            "gone-33",
+            "--json",
+        ],
+        &hc_env,
+    );
+    assert!(!spawn_out.status.success());
+    assert!(!String::from_utf8_lossy(&spawn_out.stdout).contains(canary));
+    assert!(!String::from_utf8_lossy(&spawn_out.stderr).contains(canary));
+    assert!(
+        !sb.mock_state.join("hc_read_called").exists(),
+        "hc immediate-exit spawn must NEVER invoke `hc read`"
+    );
+
+    // 2. MCP stdio round-trip with PATMAT_MCP_LOG enabled.
+    let mut mcp_child = sb
+        .cmd(&["mcp"], &hc_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0.1"}
+            }
+        });
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "spawn",
+                "arguments": {"kind": "claude", "cwd": "/tmp", "full_name": "gone-mcp-33"}
+            }
+        });
+        writeln!(stdin, "{init}").unwrap();
+        writeln!(stdin, "{call}").unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&mcp_out.stdout).contains(canary));
+    assert!(!String::from_utf8_lossy(&mcp_out.stderr).contains(canary));
+
+    // 3. Create an online SQLite backup while WAL exists so backups/ is covered too.
+    let backup_dir = sb.state_dir.join("backups");
+    fs::create_dir_all(&backup_dir).unwrap();
+    let backup_path = backup_dir.join("state-v2-1700000000000.sqlite3");
+    {
+        let store = Store::open(&sb.state_dir, now_epoch_ms()).unwrap();
+        let backup_sql = format!("VACUUM INTO '{}';", backup_path.display());
+        store.connection().execute_batch(&backup_sql).unwrap();
+    }
+    assert!(backup_path.is_file());
+
+    sb.stop_daemon();
+
+    // 4. Scan EVERY file in state_dir (SQLite DB, -wal, -shm, daemon.log, mcp.log, backups/*)
+    //    and config_dir for the canary byte sequence.
+    let mut hits = Vec::new();
+    scan_dir_for_bytes(&sb.state_dir, canary.as_bytes(), &mut hits);
+    scan_dir_for_bytes(&sb.config_dir, canary.as_bytes(), &mut hits);
+    assert!(
+        hits.is_empty(),
+        "sensitive screen/dialog canary MUST NEVER appear on disk: {hits:?}"
+    );
+
+    // 5. Persistence field allowlists reject screen/raw/redacted/answer keys.
+    for forbidden_key in [
+        "screen_content",
+        "raw_output",
+        "raw_lines",
+        "redacted_lines",
+        "redacted_text",
+        "answer_text",
+        "redacted_screen",
+        "answer_input",
+    ] {
+        let payload = json!({ forbidden_key: canary }).to_string();
+        assert!(
+            validate_persisted_evidence_json(&payload).is_err(),
+            "evidence allowlist must reject {forbidden_key}"
+        );
+        assert!(
+            validate_persisted_outcome_json(&payload).is_err(),
+            "outcome validator must reject {forbidden_key}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_preserves_personal_data_emits_left_in_place_upgrade_preserves_and_purge_data_is_safe()
+{
+    let sb = RetentionSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Initial install.
+    let inst = sb.run(&["install", "--json"], &[]);
+    assert!(
+        inst.status.success(),
+        "install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inst.stdout),
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert!(sb.home_dir.join(".local/bin/patmat").exists());
+
+    // 2. Seed rich personal data: config.toml (custom preset + [retention]), long_term_cards,
+    //    active management pairing + credential, asks/replies/notices, logs, and backup.
+    let custom_cfg = "schema_version = 1\n\n[presets.my_fast]\nkind = \"codex\"\nrole = \"fast reviewer\"\n\n[retention]\nnotice_days = 14\n";
+    fs::write(sb.config_dir.join("config.toml"), custom_cfg).unwrap();
+    let cred_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let cred_hash = patmat_store::sha256_bytes(cred_token.as_bytes());
+    let logs_dir = sb.state_dir.join("logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(logs_dir.join("daemon.log"), "ok\n").unwrap();
+    let backups_dir = sb.state_dir.join("backups");
+    fs::create_dir_all(&backups_dir).unwrap();
+    fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(backups_dir.join("state-v1-1000.sqlite3"), b"bak").unwrap();
+
+    let now = now_epoch_ms();
+    {
+        let mut store = Store::open(&sb.state_dir, now).unwrap();
+        let sess = store
+            .upsert_workspace_session(
+                HostKind::Herdr,
+                "dev",
+                "/tmp/dev.sock",
+                "gen-u",
+                now,
+                || [0x81; 16],
+            )
+            .unwrap();
+        let p_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "u-p1".into(),
+            source: "herdr".into(),
+        };
+        let parent = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p1",
+                "claude",
+                &p_inc,
+                Some("lead"),
+                now,
+                || [0x82; 16],
+            )
+            .unwrap();
+        let c_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "u-p2".into(),
+            source: "herdr".into(),
+        };
+        let child = store
+            .reconcile_instance(
+                &sess.session_id,
+                "w1:p2",
+                "codex",
+                &c_inc,
+                Some("worker"),
+                now,
+                || [0x83; 16],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                &format!(
+                    "INSERT INTO long_term_cards (project_root, worktree_root, kind, full_name, role, created_at, updated_at)
+                     VALUES ('/p1', '/p1', 'codex', 'reviewer', 'code review', {now}, {now}),
+                            ('/p2', '/p2', 'claude', 'builder', 'impl', {now}, {now})"
+                ),
+                [],
+            )
+            .unwrap();
+        store
+            .upsert_management_client(
+                "claude-desktop",
+                "claude-desktop",
+                "Claude Desktop",
+                "claude-policy",
+                &cred_hash,
+                now,
+            )
+            .unwrap();
+        let creds_dir = sb.state_dir.join("credentials");
+        fs::create_dir_all(&creds_dir).unwrap();
+        fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let cred_file = creds_dir.join("claude-desktop.token");
+        fs::write(&cred_file, format!("{cred_token}\n")).unwrap();
+        fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = store
+            .admit_notice(
+                "op_81000000000000000000000000000001",
+                &parent.instance_id,
+                b"n1",
+                &parent.instance_id,
+                &child.instance_id,
+                "lead",
+                now,
+                || Ok([0x84; 16]),
+            )
+            .unwrap();
+        let ask_id = match store
+            .admit_ask(
+                &NewAskParams {
+                    operation_id: "op_81000000000000000000000000000002",
+                    principal_id: &parent.instance_id,
+                    canonical_args: b"a1",
+                    from_type: "agent",
+                    from_id: &parent.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess.session_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &child.instance_id,
+                    to_session_id: &sess.session_id,
+                    to_pane_id: "w1:p2",
+                    to_address: "worker@w1:p2",
+                    subject: "q",
+                    subject_source: SubjectSource::Explicit,
+                    body: "hello",
+                    id_prefix: "lead",
+                    now_ms: now,
+                },
+                || Ok([0x85; 16]),
+            )
+            .unwrap()
+        {
+            AskAdmission::Admitted { ask_id } => ask_id,
+            _ => panic!("expected admitted ask"),
+        };
+        store
+            .commit_reply(&CommitReplyParams {
+                operation_id: "op_81000000000000000000000000000003",
+                ask_id: &ask_id,
+                canonical_args: b"r1",
+                caller_inst: &child,
+                caller_by_address: "worker@w1:p2",
+                explicit_target: None,
+                live_roster: &[],
+                kind: ReplyKind::Answer,
+                body: "world",
+                now_ms: now + 100,
+            })
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = fs::remove_file(sb.state_dir.join("state.sqlite3-wal"));
+    let _ = fs::remove_file(sb.state_dir.join("state.sqlite3-shm"));
+
+    // 3. Upgrade (`patmat install` rerun) preserves custom presets, long_term_cards, unexpired
+    //    history, and active pairings.
+    let upgrade = sb.run(&["install", "--json"], &[]);
+    assert!(upgrade.status.success());
+    assert_eq!(
+        fs::read_to_string(sb.config_dir.join("config.toml")).unwrap(),
+        custom_cfg
+    );
+    let snap_after_upgrade = inspect_personal_data_readonly(&sb.state_dir);
+    assert_eq!(snap_after_upgrade.long_term_cards.len(), 2);
+    assert_eq!(snap_after_upgrade.active_management_pairings.len(), 1);
+    assert_eq!(snap_after_upgrade.ask_count, 1);
+    assert_eq!(snap_after_upgrade.reply_count, 1);
+    assert_eq!(snap_after_upgrade.notice_count, 1);
+
+    // 4. Default `uninstall --dry-run` (text & JSON) is strictly zero-write and lists all
+    //    `Left in place:` items without creating -wal/-shm.
+    let before_dry = snapshot_tree(&sb.home_dir);
+    let dry_txt = sb.run(&["uninstall", "--dry-run"], &[]);
+    assert!(dry_txt.status.success());
+    let dry_stdout = String::from_utf8_lossy(&dry_txt.stdout);
+    assert!(dry_stdout.contains("Left in place:"), "{dry_stdout}");
+    assert!(dry_stdout.contains(".config/patmat"), "{dry_stdout}");
+    assert!(dry_stdout.contains("reviewer"), "{dry_stdout}");
+    assert!(dry_stdout.contains(".local/state/patmat"), "{dry_stdout}");
+    assert!(dry_stdout.contains("claude-desktop"), "{dry_stdout}");
+    assert!(
+        dry_stdout.contains("patmat manage revoke claude-desktop"),
+        "{dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("patmat uninstall --purge-data"),
+        "{dry_stdout}"
+    );
+
+    let dry_json_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+    assert!(dry_json_out.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry_json_out.stdout).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["data"]["purge_data"], false);
+    let categories: Vec<&str> = dry_json["data"]["left_in_place"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["category"].as_str())
+        .collect();
+    for required in [
+        "config_presets",
+        "long_term_cards",
+        "history_and_logs",
+        "active_management_pairings",
+        "repository",
+    ] {
+        assert!(
+            categories.contains(&required),
+            "missing Left in place category '{required}' in {categories:?}"
+        );
+    }
+    assert_eq!(
+        before_dry,
+        snapshot_tree(&sb.home_dir),
+        "uninstall --dry-run MUST be strictly zero-write"
+    );
+
+    // 5. Default `uninstall` removes installer-owned shim, deletes ZERO personal data, and prints
+    //    `Left in place:`.
+    let uninst_out = sb.run(&["uninstall", "--json"], &[]);
+    assert!(uninst_out.status.success());
+    let uninst_json: Value = serde_json::from_slice(&uninst_out.stdout).unwrap();
+    assert_eq!(uninst_json["ok"], true);
+    assert_eq!(uninst_json["data"]["purge_data"], false);
+    assert!(
+        uninst_json["data"]["purged_paths"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !sb.home_dir.join(".local/bin/patmat").exists(),
+        "installer-owned shim must be removed"
+    );
+    assert_eq!(
+        fs::read_to_string(sb.config_dir.join("config.toml")).unwrap(),
+        custom_cfg,
+        "default uninstall must NEVER delete config.toml"
+    );
+    assert!(sb.state_dir.join("state.sqlite3").is_file());
+    assert!(
+        sb.state_dir
+            .join("credentials/claude-desktop.token")
+            .is_file()
+    );
+    assert!(sb.state_dir.join("logs/daemon.log").is_file());
+    assert!(sb.state_dir.join("backups/state-v1-1000.sqlite3").is_file());
+    let snap_after_uninst = inspect_personal_data_readonly(&sb.state_dir);
+    assert_eq!(snap_after_uninst.long_term_cards.len(), 2);
+    assert_eq!(snap_after_uninst.active_management_pairings.len(), 1);
+
+    // 6. `install --purge-data` is rejected with exit 2 (`usage`).
+    let bad_install = sb.run(&["install", "--purge-data", "--json"], &[]);
+    assert_eq!(bad_install.status.code(), Some(2));
+
+    // 7. Re-install, then test `uninstall --purge-data --dry-run` (strictly zero-write).
+    assert!(sb.run(&["install", "--json"], &[]).status.success());
+    let before_purge_dry = snapshot_tree(&sb.home_dir);
+    let purge_dry = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+    assert!(purge_dry.status.success());
+    let purge_dry_json: Value = serde_json::from_slice(&purge_dry.stdout).unwrap();
+    assert_eq!(purge_dry_json["data"]["purge_data"], true);
+    let has_purge_item = purge_dry_json["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["action"] == "purge");
+    assert!(has_purge_item, "expected purge item in preview");
+    assert_eq!(
+        before_purge_dry,
+        snapshot_tree(&sb.home_dir),
+        "uninstall --purge-data --dry-run MUST be strictly zero-write"
+    );
+
+    // 8. Live-daemon fail-closed guard: exclusive flock on daemon.lock blocks `--purge-data`
+    //    BEFORE deleting any installer or personal files.
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(sb.state_dir.join("daemon.lock"))
+        .unwrap();
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "failed to acquire test flock on daemon.lock");
+
+    let blocked_purge = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+    assert!(!blocked_purge.status.success());
+    let blocked_json: Value = serde_json::from_slice(&blocked_purge.stdout).unwrap();
+    assert_eq!(blocked_json["error"]["code"], "install_failed");
+    assert!(
+        blocked_json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("patmat daemon stop"),
+        "expected daemon-stop guidance, got: {blocked_json}"
+    );
+    assert!(
+        sb.home_dir.join(".local/bin/patmat").exists(),
+        "live-daemon block must abort BEFORE removing installer artifacts"
+    );
+    assert!(sb.config_dir.join("config.toml").is_file());
+    assert!(sb.state_dir.join("state.sqlite3").is_file());
+
+    // Release flock and run real `uninstall --purge-data`.
+    drop(lock_file);
+    let purged = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+    assert!(
+        purged.status.success(),
+        "purge-data failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&purged.stdout),
+        String::from_utf8_lossy(&purged.stderr)
+    );
+    let purged_json: Value = serde_json::from_slice(&purged.stdout).unwrap();
+    assert_eq!(purged_json["ok"], true);
+    assert_eq!(purged_json["data"]["purge_data"], true);
+    assert!(
+        !purged_json["data"]["purged_paths"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!sb.home_dir.join(".local/bin/patmat").exists());
+    assert!(!sb.config_dir.exists(), "config dir must be purged");
+    assert!(
+        !sb.state_dir.exists(),
+        "state dir must be purged (including no recreated manifest)"
+    );
+
+    // 9. Symlink safety: if config_dir is a symlink to external dotfiles, `--purge-data` unlinks
+    //    ONLY the symlink and preserves external dotfiles target untouched!
+    let external_dotfiles = sb._root.path().join("external-dotfiles-patmat");
+    fs::create_dir_all(&external_dotfiles).unwrap();
+    fs::write(external_dotfiles.join("config.toml"), custom_cfg).unwrap();
+    symlink(&external_dotfiles, &sb.config_dir).unwrap();
+    let sym_purge = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+    assert!(sym_purge.status.success());
+    assert!(
+        fs::symlink_metadata(&sb.config_dir).is_err(),
+        "symlink itself must be unlinked"
+    );
+    assert_eq!(
+        fs::read_to_string(external_dotfiles.join("config.toml")).unwrap(),
+        custom_cfg,
+        "external dotfiles target MUST NEVER be deleted when following symlinks"
+    );
+
+    // 10. Real-HOME isolation under PATMAT_TEST_MODE=1: pointing PATMAT_CONFIG_DIR at the real
+    //     user's ~/.config/patmat must fail closed without touching anything.
+    let real_home = std::env::var("HOME").unwrap_or_default();
+    if !real_home.is_empty() {
+        let real_cfg = PathBuf::from(&real_home).join(".config/patmat");
+        let guard_out = sb.run(
+            &["uninstall", "--purge-data", "--json"],
+            &[("PATMAT_CONFIG_DIR", real_cfg.to_str().unwrap())],
+        );
+        assert!(
+            !guard_out.status.success(),
+            "PATMAT_TEST_MODE=1 MUST refuse real user ~/.config/patmat"
+        );
+        let guard_json: Value = serde_json::from_slice(&guard_out.stdout).unwrap();
+        assert_eq!(guard_json["error"]["code"], "invalid_argument");
+        assert!(
+            guard_json["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("PATMAT_TEST_MODE=1"),
+            "expected PATMAT_TEST_MODE=1 refusal reason, got: {guard_json}"
+        );
+    }
+}
+
+#[test]
+fn subcommand_help_double_dash_and_doctor_on_demand_troubleshooting_reference() {
+    let sb = RetentionSandbox::new();
+    sb.install_mock_tools();
+
+    // Every subcommand supports --help and -h with exit 0, zero daemon wake, zero stdin hang,
+    // and zero Touch ID prompts.
+    let help_cases: &[(&[&str], &[&str])] = &[
+        (&["--help"], &["usage:", "patmat", "--help"]),
+        (&["-h"], &["usage:", "patmat"]),
+        (&["help"], &["usage:", "patmat"]),
+        (&["me", "--help"], &["patmat me", "--json"]),
+        (&["me", "-h"], &["patmat me"]),
+        (&["who", "--help"], &["patmat who", "--peers", "--"]),
+        (&["find", "--help"], &["patmat find", "--"]),
+        (&["card", "--help"], &["patmat card", "--name", "--forget"]),
+        (
+            &["ask", "--help"],
+            &["patmat ask", "Stdin body", "<<'EOF'", "--wait", "--"],
+        ),
+        (
+            &["reply", "--help"],
+            &["patmat reply", "Stdin body", "<<'EOF'", "--refuse"],
+        ),
+        (
+            &["result", "--help"],
+            &["patmat result", "--body-only", "--wait"],
+        ),
+        (
+            &["tell", "--help"],
+            &["patmat tell", "Stdin body", "<<'EOF'", "--"],
+        ),
+        (
+            &["spawn", "--help"],
+            &["patmat spawn", "--preset", "--", "dsh"],
+        ),
+        (&["dismiss", "--help"], &["patmat dismiss", "--force", "--"]),
+        (&["presets", "--help"], &["patmat presets", "--validate"]),
+        (&["doctor", "--help"], &["patmat doctor", "--no-start"]),
+        (
+            &["selftest", "--help"],
+            &["patmat selftest", "--confirm-paid"],
+        ),
+        (&["install", "--help"], &["patmat install", "--dry-run"]),
+        (
+            &["uninstall", "--help"],
+            &["patmat uninstall", "--purge-data", "Left in place:"],
+        ),
+        (&["mcp", "--help"], &["patmat mcp", "--manage"]),
+        (&["version", "--help"], &["patmat version"]),
+        (&["daemon", "--help"], &["patmat daemon", "status", "stop"]),
+        (&["daemon", "run", "--help"], &["patmat daemon run"]),
+        (&["daemon", "status", "--help"], &["patmat daemon status"]),
+        (&["daemon", "stop", "--help"], &["patmat daemon stop"]),
+        (&["daemon", "restart", "--help"], &["patmat daemon restart"]),
+        (&["manage", "--help"], &["patmat manage", "pair", "revoke"]),
+        (&["manage", "who", "--help"], &["patmat manage who"]),
+        (
+            &["manage", "ask", "--help"],
+            &["patmat manage ask", "stdin", "<<'EOF'"],
+        ),
+        (&["manage", "result", "--help"], &["patmat manage result"]),
+        (
+            &["manage", "pair", "--help"],
+            &["patmat manage pair", "--app"],
+        ),
+        (
+            &["manage", "connections", "--help"],
+            &["patmat manage connections"],
+        ),
+        (&["manage", "revoke", "--help"], &["patmat manage revoke"]),
+    ];
+
+    for (args, expected_snippets) in help_cases {
+        let out = sb.run(args, &[]);
+        assert!(
+            out.status.success(),
+            "help failed for {args:?}: code={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for snippet in *expected_snippets {
+            assert!(
+                stdout.contains(snippet),
+                "help output for {args:?} missing '{snippet}':\n{stdout}"
+            );
+        }
+    }
+
+    assert!(
+        !sb.socket_path.exists(),
+        "running --help/-h across all subcommands MUST NEVER wake the daemon"
+    );
+
+    // `--` separator boundaries:
+    // 1) `who -- --help` treats `--help` as positional (fails outside host with exit 3 instead of
+    //    printing help and exiting 0).
+    let who_dd = sb.run(&["who", "--", "--help"], &[]);
+    assert_eq!(who_dd.status.code(), Some(3));
+
+    // 2) `uninstall -- --purge-data` rejects `--purge-data` as unexpected positional (exit 2).
+    let uninst_dd = sb.run(&["uninstall", "--", "--purge-data"], &[]);
+    assert_eq!(uninst_dd.status.code(), Some(2));
+
+    // 3) `install -- --dry-run` rejects `--dry-run` as unexpected positional (exit 2).
+    let inst_dd = sb.run(&["install", "--", "--dry-run"], &[]);
+    assert_eq!(inst_dd.status.code(), Some(2));
+
+    // `patmat doctor --no-start` emits on-demand `Troubleshooting reference:` pointing to the
+    // existing `docs/troubleshooting.md` when failures/warnings are present.
+    let doc_txt = sb.run(&["doctor", "--no-start"], &[]);
+    let doc_stdout = String::from_utf8_lossy(&doc_txt.stdout);
+    let expected_doc = sb.repo_dir.join("docs/troubleshooting.md");
+    assert!(
+        doc_stdout.contains(&format!(
+            "Troubleshooting reference: {}",
+            expected_doc.display()
+        )),
+        "expected on-demand troubleshooting reference in doctor text:\n{doc_stdout}"
+    );
+
+    let doc_json_out = sb.run(&["doctor", "--no-start", "--json"], &[]);
+    let doc_json: Value = serde_json::from_slice(&doc_json_out.stdout).unwrap();
+    let doc_field = doc_json["data"]["troubleshooting_doc"]
+        .as_str()
+        .expect("doctor JSON must populate data.troubleshooting_doc when warnings/failures exist");
+    assert_eq!(Path::new(doc_field), expected_doc.as_path());
+    assert!(Path::new(doc_field).is_file());
+}

@@ -113,6 +113,11 @@ In Phase 1, `dsh` (`0.2.2-rc.5`) is **not** enabled for ordinary production spaw
 
 For full revision provenance, CI counts, residual risks, and per-issue verification evidence, see the [Phase 1 Acceptance Ledger](docs/verification/issue-20-phase1-acceptance.md).
 
+## Privacy, Retention & Troubleshooting
+
+- [Privacy, Data Retention, and Cost Boundaries](docs/privacy-and-retention.md) — configurable SQLite retention (`[retention]` in `~/.config/patmat/config.toml`), zero screen/answer persistence guarantees vs. external model/terminal logs, non-billable vs. billable commands, `Left in place:` uninstall behavior, and explicit `--purge-data`.
+- [Troubleshooting Reference](docs/troubleshooting.md) — on-demand remediation by `patmat doctor` layer, runtime error codes, `--` separator and stdin body conventions.
+
 ## License
 
 [MIT](LICENSE)
