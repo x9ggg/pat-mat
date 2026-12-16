@@ -1178,6 +1178,9 @@ fn handle_dsh_who_readonly(
         matches: Vec::new(),
         ambiguous: false,
         no_match: None,
+        orphans_only: false,
+        capacity: None,
+        orphan_reservations: Vec::new(),
         warnings: Vec::new(),
     };
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))

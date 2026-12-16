@@ -312,7 +312,8 @@ pub fn handle_dismiss(
                     // Never auto-escalate to `end_spawn_relation`, never delete historical
                     // parent-child evidence, and never swallow `end_instance` or ownership query
                     // failures.
-                    let end_res = store.end_instance_and_archive_turns(&inst.instance_id, now);
+                    let end_res = store
+                        .end_instance_archive_turns_and_release_reservation(&inst.instance_id, now);
                     let owned_prior_res = store.has_replaced_child_on_pane(
                         &sess_rec.session_id,
                         &target_agent.pane_id,
@@ -810,7 +811,7 @@ pub fn handle_dismiss(
     let archived_asks = {
         let mut store = state.store();
         store
-            .end_spawn_relation_and_archive_turns(
+            .end_spawn_relation_archive_turns_and_release_reservation(
                 &child_rec.instance_id,
                 &operation_id,
                 &outcome_json,

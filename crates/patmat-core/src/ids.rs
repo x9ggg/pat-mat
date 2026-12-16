@@ -35,6 +35,8 @@ pub enum IdKind {
     Connection,
     /// `v_` management conversation.
     Conversation,
+    /// `res_` spawn capacity reservation (Phase 2 #31).
+    Reservation,
 }
 
 impl IdKind {
@@ -46,6 +48,7 @@ impl IdKind {
             IdKind::Operation => "op_",
             IdKind::Connection => "c_",
             IdKind::Conversation => "v_",
+            IdKind::Reservation => "res_",
         }
     }
 }

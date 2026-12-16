@@ -49,6 +49,14 @@ impl ReadinessSandbox {
         fs::create_dir_all(&config_dir).unwrap();
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // Pre-#31 readiness tests spawn >4 sub-agents sequentially from one parent without
+        // dismissing earlier ones; raise isolated sandbox limits here (default 4/10 is tested in
+        // `concurrency_worktree_integration`).
+        fs::write(
+            config_dir.join("config.toml"),
+            "[concurrency]\nmax_per_parent = 12\nmax_global = 20\n",
+        )
+        .unwrap();
 
         let socket_path = sock_dir.path().join("d.sock");
         ReadinessSandbox {
@@ -127,7 +135,12 @@ impl ReadinessSandbox {
     }
 
     fn write_config(&self, toml: &str) {
-        fs::write(self.config_dir.join("config.toml"), toml).unwrap();
+        let full = if toml.contains("[concurrency]") {
+            toml.to_string()
+        } else {
+            format!("[concurrency]\nmax_per_parent = 12\nmax_global = 20\n\n{toml}")
+        };
+        fs::write(self.config_dir.join("config.toml"), full).unwrap();
     }
 
     fn stop_daemon(&self) {

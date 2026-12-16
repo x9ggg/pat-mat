@@ -1261,6 +1261,10 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                 update_dialog_skipped: None,
                                 context_injection: None,
                                 after_start: None,
+                                reservation_id: None,
+                                worktree_root: None,
+                                is_write_task: None,
+                                capacity: None,
                                 warnings: Vec::new(),
                             };
                             RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())

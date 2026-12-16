@@ -44,6 +44,7 @@ pub enum Method {
     GetResult,
     Spawn,
     Dismiss,
+    ReleaseReservation,
     Presets,
     Doctor,
     DaemonStatus,
@@ -70,6 +71,7 @@ impl Method {
         Method::GetResult,
         Method::Spawn,
         Method::Dismiss,
+        Method::ReleaseReservation,
         Method::Presets,
         Method::Doctor,
         Method::DaemonStatus,
@@ -96,6 +98,7 @@ impl Method {
             Method::GetResult => "get_result",
             Method::Spawn => "spawn",
             Method::Dismiss => "dismiss",
+            Method::ReleaseReservation => "release_reservation",
             Method::Presets => "presets",
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
@@ -282,6 +285,10 @@ pub mod capability {
     /// tracking, `result --child [--turn N]`, and `--wait` late-reply observation on
     /// `delivery_unknown` (`#27`).
     pub const MANAGED_TURNS_V1: &str = "managed.turns.v1";
+    /// Daemon enforces atomic `spawn_reservations` concurrency quotas (default 4 per parent / 10
+    /// global), normalized worktree write-task overlap warnings, and orphan visibility/manual
+    /// cleanup (`#31`).
+    pub const SPAWN_RESERVATIONS_V1: &str = "spawn.reservations.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -298,6 +305,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_READINESS_V1,
     capability::SPAWN_INITIAL_PROMPT,
     capability::MANAGED_TURNS_V1,
+    capability::SPAWN_RESERVATIONS_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -442,6 +450,12 @@ pub struct MeResult {
     pub card: MeCardInfo,
     /// Exact host-normalized agent object (same shape as an entry in `who --json`).
     pub agent: Value,
+    /// Current pat&mat sub-agent concurrency quota snapshot (strictly read-only, #31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<SpawnCapacitySummary>,
+    /// Unreleased orphan/attention spawn reservations visible for manual inspection (#31).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_reservations: Vec<SpawnReservationSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -525,6 +539,13 @@ impl MeResult {
                 child_list
             ));
         }
+        if self.agent_role == "main" {
+            if let Some(ref cap) = self.capacity {
+                if cap.parent_used > 0 || cap.orphan_count > 0 {
+                    lines.push(cap.summary_line());
+                }
+            }
+        }
         lines.join("\n")
     }
 }
@@ -537,12 +558,22 @@ pub struct WhoArgs {
     pub query: Vec<String>,
     #[serde(default, skip_serializing_if = "is_default_scope")]
     pub scope: RosterScope,
+    /// List unreleased orphan/attention spawn reservations & concurrency capacity (#31;
+    /// requires `spawn.reservations.v1`, omitted on wire when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orphans: bool,
 }
 
 impl WhoArgs {
     /// True when any Phase 2 #21 filter or query is active (requires `WHO_QUERY_V1`).
     pub fn has_filters(&self) -> bool {
         !self.query.is_empty() || self.scope != RosterScope::All
+    }
+
+    /// True when this `who` call requests Phase 2 #31 orphan reservation visibility
+    /// (requires `SPAWN_RESERVATIONS_V1`).
+    pub fn requires_reservations_cap(&self) -> bool {
+        self.orphans
     }
 }
 
@@ -621,6 +652,15 @@ pub struct WhoResult {
     pub ambiguous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_match: Option<WhoNoMatchInfo>,
+    /// True when `who --orphans` was requested (#31).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub orphans_only: bool,
+    /// Current pat&mat sub-agent concurrency quota snapshot (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<SpawnCapacitySummary>,
+    /// Unreleased orphan/attention spawn reservations visible for manual inspection & cleanup (#31).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_reservations: Vec<SpawnReservationSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1108,6 +1148,67 @@ pub struct AfterStartSummary {
     pub error_code: Option<String>,
 }
 
+/// Current pat&mat sub-agent concurrency quota usage & remaining capacity (Phase 2 #31).
+/// Strictly scoped to sub-agents started via pat&mat (never counts native CLI subtasks or Main Agents).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnCapacitySummary {
+    pub parent_used: usize,
+    pub parent_limit: usize,
+    pub parent_remaining: usize,
+    pub global_used: usize,
+    pub global_limit: usize,
+    pub global_remaining: usize,
+    pub orphan_count: usize,
+    /// Always `"patmat_subagents_only"`.
+    pub scope: String,
+}
+
+impl SpawnCapacitySummary {
+    pub const SCOPE_PATMAT_SUBAGENTS_ONLY: &'static str = "patmat_subagents_only";
+
+    /// Compact single-line human-readable capacity summary.
+    pub fn summary_line(&self) -> String {
+        let orphan_part = if self.orphan_count > 0 {
+            format!(", {} orphan(s)", self.orphan_count)
+        } else {
+            String::new()
+        };
+        format!(
+            "Capacity (pat&mat sub-agents only; native CLI subtasks excluded): parent {}/{} ({} remaining), global {}/{} ({} remaining{orphan_part}).",
+            self.parent_used,
+            self.parent_limit,
+            self.parent_remaining,
+            self.global_used,
+            self.global_limit,
+            self.global_remaining,
+        )
+    }
+}
+
+/// Read-only view of one unreleased `spawn_reservations` entry (Phase 2 #31).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnReservationSummary {
+    pub reservation_id: String,
+    pub operation_id: String,
+    pub parent_instance_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
+    pub is_write_task: bool,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub owned_by_caller: bool,
+    pub parent_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_on_host: Option<bool>,
+}
+
 /// Result returned by the `spawn` RPC method.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnResult {
@@ -1170,7 +1271,19 @@ pub struct SpawnResult {
     /// Persisted `after_start` action outcome summary, if configured (#24).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_start: Option<AfterStartSummary>,
-    /// Non-blocking launch warnings (e.g. missing card hint, elevated custom preset, or CLI without native read-only flag).
+    /// Atomic `spawn_reservations` row ID allocated before launch (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+    /// Normalized worktree root path recorded for overlap detection (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
+    /// Whether this spawn was classified as a write-capable task (`false` for read-only presets/flags, #31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_write_task: Option<bool>,
+    /// Post-spawn per-parent & global sub-agent concurrency capacity snapshot (#31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<SpawnCapacitySummary>,
+    /// Non-blocking launch warnings (e.g. missing card hint, elevated custom preset, or worktree overlap).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1230,6 +1343,34 @@ pub struct DismissResult {
     pub tab_id: Option<String>,
     pub closed_tab: bool,
     pub message: String,
+}
+
+/// Arguments for the `release_reservation` RPC method (Phase 2 #31 manual orphan cleanup).
+/// Never kills or closes any host terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseReservationArgs {
+    pub reservation_id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result returned by the `release_reservation` RPC method (Phase 2 #31).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReservationResult {
+    pub operation_id: String,
+    pub reservation_id: String,
+    pub previous_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pane_still_live: Option<bool>,
+    /// Always `false`: manual reservation cleanup NEVER kills or closes unknown host terminals.
+    pub host_terminated: bool,
+    pub capacity: SpawnCapacitySummary,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for IPC `doctor` diagnostics (rulings Q26).
@@ -1744,10 +1885,12 @@ mod tests {
             serde_json::json!({})
         );
         assert!(!WhoArgs::default().has_filters());
+        assert!(!WhoArgs::default().requires_reservations_cap());
         assert!(
             WhoArgs {
                 query: vec!["sql".into()],
                 scope: RosterScope::All,
+                orphans: false,
             }
             .has_filters()
         );
@@ -1755,8 +1898,17 @@ mod tests {
             WhoArgs {
                 query: Vec::new(),
                 scope: RosterScope::Peers,
+                orphans: false,
             }
             .has_filters()
         );
+        assert!(
+            WhoArgs {
+                orphans: true,
+                ..WhoArgs::default()
+            }
+            .requires_reservations_cap()
+        );
+        assert!(DAEMON_CAPABILITIES.contains(&capability::SPAWN_RESERVATIONS_V1));
     }
 }
