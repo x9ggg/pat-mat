@@ -2,10 +2,10 @@
 //! adapters, per-instance operation locks, race-free waiter registry, connection/waiter capacity
 //! tracking, and shutdown flag.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::ManagedTurnState;
@@ -98,7 +98,13 @@ impl WaitSignal {
 
 type WaiterList = Vec<(u64, Arc<WaitSignal>)>;
 
-/// Race-free per-ask waiter registry (rulings Q16, Q18).
+#[derive(Default)]
+struct InitiatorWaitTracker {
+    counts: HashMap<String, usize>,
+    suppression_acked: HashSet<String>,
+}
+
+/// Race-free per-ask waiter registry (rulings Q16, Q18; #43 AC4 initiator suppression handoff).
 ///
 /// Waiters subscribe BEFORE their post-subscribe DB read so a reply committed concurrently with
 /// registration is never missed, and drop automatically unregisters the waiter on completion,
@@ -106,22 +112,77 @@ type WaiterList = Vec<(u64, Arc<WaitSignal>)>;
 #[derive(Default)]
 pub struct WaiterRegistry {
     by_ask: Mutex<HashMap<String, WaiterList>>,
+    initiators: Mutex<InitiatorWaitTracker>,
+    suppression_cv: Condvar,
     next_id: AtomicU64,
 }
 
 impl WaiterRegistry {
     pub fn subscribe(&self, ask_id: &str) -> WaitSubscription<'_> {
+        self.subscribe_with_role(ask_id, false)
+    }
+
+    pub fn subscribe_as_initiator(&self, ask_id: &str) -> WaitSubscription<'_> {
+        self.subscribe_with_role(ask_id, true)
+    }
+
+    fn subscribe_with_role(&self, ask_id: &str, is_initiator: bool) -> WaitSubscription<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let signal = Arc::new(WaitSignal::new());
-        let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(ask_id.to_string())
-            .or_default()
-            .push((id, Arc::clone(&signal)));
+        {
+            let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(ask_id.to_string())
+                .or_default()
+                .push((id, Arc::clone(&signal)));
+        }
+        if is_initiator {
+            let mut init = self.initiators.lock().unwrap_or_else(|e| e.into_inner());
+            *init.counts.entry(ask_id.to_string()).or_insert(0) += 1;
+            init.suppression_acked.remove(ask_id);
+        }
         WaitSubscription {
             registry: self,
             ask_id: ask_id.to_string(),
             id,
             signal,
+            is_initiator,
+        }
+    }
+
+    pub fn has_initiator_waiter(&self, ask_id: &str) -> bool {
+        let init = self.initiators.lock().unwrap_or_else(|e| e.into_inner());
+        init.counts.get(ask_id).copied().unwrap_or(0) > 0
+    }
+
+    /// Signal that the active original-initiator waiter has finished suppressing (or skipping
+    /// suppression of) the pending success notification for `ask_id`.
+    pub fn notify_suppression_done(&self, ask_id: &str) {
+        let mut init = self.initiators.lock().unwrap_or_else(|e| e.into_inner());
+        if init.counts.get(ask_id).copied().unwrap_or(0) > 0 {
+            init.suppression_acked.insert(ask_id.to_string());
+        }
+        self.suppression_cv.notify_all();
+    }
+
+    /// Wait briefly for an active original-initiator waiter on `ask_id` to consume & suppress the
+    /// unstarted (`pending`) success notification before the producer claims it (#43 AC4).
+    pub fn wait_for_initiator_suppression(&self, ask_id: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut init = self.initiators.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let waiting = init.counts.get(ask_id).copied().unwrap_or(0) > 0;
+            if !waiting || init.suppression_acked.contains(ask_id) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let (guard, _) = self
+                .suppression_cv
+                .wait_timeout(init, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            init = guard;
         }
     }
 
@@ -147,6 +208,7 @@ impl WaiterRegistry {
         for sig in targets {
             sig.bump();
         }
+        self.suppression_cv.notify_all();
     }
 
     pub fn waiter_count(&self, ask_id: &str) -> usize {
@@ -154,13 +216,27 @@ impl WaiterRegistry {
         map.get(ask_id).map_or(0, Vec::len)
     }
 
-    fn unregister(&self, ask_id: &str, id: u64) {
-        let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = map.get_mut(ask_id) {
-            list.retain(|(wid, _)| *wid != id);
-            if list.is_empty() {
-                map.remove(ask_id);
+    fn unregister(&self, ask_id: &str, id: u64, is_initiator: bool) {
+        {
+            let mut map = self.by_ask.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = map.get_mut(ask_id) {
+                list.retain(|(wid, _)| *wid != id);
+                if list.is_empty() {
+                    map.remove(ask_id);
+                }
             }
+        }
+        if is_initiator {
+            let mut init = self.initiators.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cnt) = init.counts.get_mut(ask_id) {
+                if *cnt <= 1 {
+                    init.counts.remove(ask_id);
+                    init.suppression_acked.remove(ask_id);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            self.suppression_cv.notify_all();
         }
     }
 }
@@ -171,6 +247,7 @@ pub struct WaitSubscription<'a> {
     ask_id: String,
     id: u64,
     signal: Arc<WaitSignal>,
+    is_initiator: bool,
 }
 
 impl WaitSubscription<'_> {
@@ -185,7 +262,8 @@ impl WaitSubscription<'_> {
 
 impl Drop for WaitSubscription<'_> {
     fn drop(&mut self) {
-        self.registry.unregister(&self.ask_id, self.id);
+        self.registry
+            .unregister(&self.ask_id, self.id, self.is_initiator);
     }
 }
 
@@ -914,6 +992,17 @@ impl DaemonState {
     pub fn enter_ask_wait(&self, ask_id: &str) -> Result<ActiveAskWaiter<'_>, PatmatError> {
         let slot = self.try_acquire_waiter_slot()?;
         let sub = self.waiters.subscribe(ask_id);
+        Ok(ActiveAskWaiter { _slot: slot, sub })
+    }
+
+    /// Acquire a waiter capacity slot as the ORIGINAL initiator so concurrent success
+    /// notification delivery yields briefly for atomic suppression (#43 AC4).
+    pub fn enter_ask_wait_as_initiator(
+        &self,
+        ask_id: &str,
+    ) -> Result<ActiveAskWaiter<'_>, PatmatError> {
+        let slot = self.try_acquire_waiter_slot()?;
+        let sub = self.waiters.subscribe_as_initiator(ask_id);
         Ok(ActiveAskWaiter { _slot: slot, sub })
     }
 

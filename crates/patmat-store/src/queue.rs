@@ -1283,8 +1283,11 @@ impl Store {
             )
         })?;
 
-        // 6. Claim any pending `first_prompt_prefix` for `ask` items atomically.
-        let claimed_first_prompt_prefix = if item.message_kind == QueueMessageKind::Ask {
+        // 6. Claim any pending `first_prompt_prefix` for `ask` / `send_message` items atomically.
+        let claimed_first_prompt_prefix = if matches!(
+            item.message_kind,
+            QueueMessageKind::Ask | QueueMessageKind::SendMessage
+        ) {
             let prefix_payload: Option<String> = tx
                 .query_row(
                     "SELECT payload FROM after_start_states
@@ -2009,6 +2012,30 @@ impl Store {
         &mut self,
         req: &NewAskParams<'_>,
         meta: &QueueEnqueueMeta<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<AskAdmission, PatmatError> {
+        self.admit_management_subagent_queue_item_full(
+            req,
+            "ask",
+            None,
+            meta,
+            None,
+            next_random,
+            render_envelope,
+        )
+    }
+
+    /// Full Phase 3 Transaction A for management `ask_agent` / `send_message` targeting a live
+    /// bound sub-agent (#43 AC1 + F7 desktop re-verification + v4 `task_results_meta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_management_subagent_queue_item_full(
+        &mut self,
+        req: &NewAskParams<'_>,
+        op_method: &str,
+        desktop_check: Option<&crate::DesktopAdmissionCheck<'_>>,
+        meta: &QueueEnqueueMeta<'_>,
+        task_meta: Option<&crate::NewTaskMetaParams<'_>>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
@@ -2062,7 +2089,7 @@ impl Store {
                 )
             })?;
         if let Some((pid, method, sha, st, rid, out)) = existing {
-            if pid == req.principal_id && method == "ask" && sha == digest {
+            if pid == req.principal_id && method == op_method && sha == digest {
                 return Ok(AskAdmission::Replay {
                     state: st,
                     request_id: rid,
@@ -2078,6 +2105,75 @@ impl Store {
             )
             .with_stage("admission")
             .with_operation_id(req.operation_id));
+        }
+
+        // F7: Re-verify desktop pairing generation & active connection inside BEGIN IMMEDIATE.
+        if let Some(chk) = desktop_check {
+            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT credential_hash, paired_at, revoked_at
+                     FROM management_clients WHERE client_id = ?1",
+                    params![chk.client_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify desktop client in admit_management_subagent: {e}"),
+                    )
+                })?;
+            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "desktop client {} is no longer paired; task was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            };
+            if revoked_at.is_some()
+                || paired_at != chk.expected_paired_at
+                || !crate::constant_time_eq(&cred_hash, chk.expected_credential_hash)
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    format!(
+                        "desktop client {} was revoked or re-paired before admission; task was not admitted.",
+                        chk.client_id
+                    ),
+                )
+                .with_stage("auth"));
+            }
+            let conn_row: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT client_id, disconnected_at
+                     FROM management_connections WHERE connection_id = ?1",
+                    params![chk.connection_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("verify management connection in admit_management_subagent: {e}"),
+                    )
+                })?;
+            let Some((conn_client_id, disconnected_at)) = conn_row else {
+                return Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "management connection is no longer valid; task was not admitted.",
+                )
+                .with_stage("auth"));
+            };
+            if conn_client_id != chk.client_id || disconnected_at.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::CredentialRevoked,
+                    "management connection was disconnected or revoked before admission; task was not admitted.",
+                )
+                .with_stage("auth"));
+            }
         }
 
         // Verify recipient instance is live and has an active spawn_relation (real sub-agent).
@@ -2105,11 +2201,11 @@ impl Store {
             .with_stage("admission")
             .with_target(req.to_address));
         }
-        let rel_ended: Option<Option<i64>> = tx
+        let rel_row: Option<(String, Option<i64>)> = tx
             .query_row(
-                "SELECT ended_at FROM spawn_relations WHERE child_instance_id = ?1",
+                "SELECT parent_instance_id, ended_at FROM spawn_relations WHERE child_instance_id = ?1",
                 params![req.to_instance_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|e| {
@@ -2118,7 +2214,7 @@ impl Store {
                     format!("verify subagent spawn_relation: {e}"),
                 )
             })?;
-        if !matches!(rel_ended, Some(None)) {
+        let Some((parent_instance_id, None)) = rel_row else {
             return Err(PatmatError::new(
                 ErrorCode::StaleInstance,
                 format!(
@@ -2128,7 +2224,7 @@ impl Store {
             )
             .with_stage("admission")
             .with_target(req.to_address));
-        }
+        };
 
         let mut allocated: Option<String> = None;
         for _ in 0..3 {
@@ -2170,8 +2266,8 @@ impl Store {
 
         tx.execute(
             "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
-             VALUES (?1, ?2, 'ask', ?3, 'pending', ?4, NULL, ?5, ?5)",
-            params![req.operation_id, req.principal_id, digest, ask_id, req.now_ms],
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, NULL, ?6, ?6)",
+            params![req.operation_id, req.principal_id, op_method, digest, ask_id, req.now_ms],
         )
         .map_err(|e| store_err(ErrorCode::StoreFailure, format!("insert mgmt subagent op: {e}")))?;
 
@@ -2233,6 +2329,23 @@ impl Store {
             &rendered_envelope,
             req.now_ms,
         )?;
+
+        if let Some(tmeta) = task_meta {
+            let mut eff_meta = tmeta.clone();
+            if eff_meta.parent_instance_id.is_none() {
+                eff_meta.parent_instance_id = Some(parent_instance_id.as_str());
+            }
+            if eff_meta.input_marker.is_none() {
+                eff_meta.input_marker = Some(input_marker.as_str());
+            }
+            crate::results::insert_task_results_meta_in_tx(
+                &tx,
+                self.schema_version,
+                &ask_id,
+                &eff_meta,
+                req.now_ms,
+            )?;
+        }
 
         tx.commit().map_err(|e| {
             store_err(

@@ -34,8 +34,18 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Daemon startup environment allowlist (rulings Q4).
+/// Includes `CODEX_HOME` (non-identity Codex CLI configuration/sessions directory) so Codex
+/// transcript discovery works in both custom-home and isolated test environments (#43).
 pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
-    "HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "CODEX_HOME",
 ];
 
 /// Cancellation token allowing a caller (e.g. MCP `notifications/cancelled` or client disconnect)

@@ -34,11 +34,12 @@ use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
 use patmat_core::projection::format_elapsed_compact;
 use patmat_proto::{
     AskAgentParams, AskArgs, AskResult, ClientKind, GetResultArgs, GetResultResult,
-    ListAgentsParams, ListAgentsResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
-    ManageAuthorizeResult, ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult,
-    ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs,
-    ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs, ManageUpgradeParams,
-    ManageUpgradeResult, ManagementAuth, ManagementScope, SessionDiscoveryStatus,
+    ListAgentsParams, ListAgentsResult, ListTasksArgs, ListTasksParams, ListTasksResult,
+    MAX_WAIT_SECONDS, ManageAuthorizeParams, ManageAuthorizeResult, ManageCliOperation,
+    ManageConnectionsParams, ManageConnectionsResult, ManageGetResultParams, ManagePairArgs,
+    ManagePairParams, ManagePairResult, ManageRevokeArgs, ManageRevokeParams, ManageRevokeResult,
+    ManageUpgradeArgs, ManageUpgradeParams, ManageUpgradeResult, ManagementAuth, ManagementScope,
+    SendMessageArgs, SendMessageParams, SessionDiscoveryStatus,
 };
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
@@ -3061,6 +3062,33 @@ pub fn call_desktop_ask_agent(
         .map_err(|err| attach_uncertain_manage_op(err, &op_id))
 }
 
+pub fn call_desktop_send_message(
+    auth: ManagementAuth,
+    args: SendMessageArgs,
+) -> Result<AskResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = SendMessageParams {
+        operation_id: op_id.clone(),
+        auth,
+        args,
+    };
+    client
+        .call_with_timeout("send_message", &params, MANAGE_ASK_IPC_TIMEOUT)
+        .map_err(|err| attach_uncertain_manage_op(err, &op_id))
+}
+
+pub fn call_desktop_list_tasks(
+    auth: ManagementAuth,
+    args: ListTasksArgs,
+) -> Result<ListTasksResult, PatmatError> {
+    let paths = RuntimePaths::resolve()?;
+    let mut client = DaemonClient::connect_or_start(&paths, ClientKind::ManageMcp)?;
+    let params = ListTasksParams { auth, args };
+    client.call_with_timeout("list_tasks", &params, MANAGE_WHO_IPC_TIMEOUT)
+}
+
 pub fn call_desktop_get_result(
     auth: ManagementAuth,
     args: GetResultArgs,
@@ -3087,7 +3115,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|ask|result|pair|upgrade|connections|revoke|session|desktop-plan> ...",
+            "usage: patmat manage <who|ask|send|tasks|result|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -3117,6 +3145,8 @@ pub fn run_manage(args: &[String]) -> i32 {
     match args[0].as_str() {
         "who" => run_manage_who(&args[1..]),
         "ask" => run_manage_ask(&args[1..]),
+        "send" => run_manage_send(&args[1..]),
+        "tasks" => run_manage_tasks(&args[1..]),
         "result" => run_manage_result(&args[1..]),
         "pair" => run_manage_pair(&args[1..]),
         "upgrade" => run_manage_upgrade(&args[1..]),
@@ -3128,7 +3158,7 @@ pub fn run_manage(args: &[String]) -> i32 {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, ask, result, pair, upgrade, connections, revoke, session, desktop-plan)"
+                    "manage: unknown subcommand {other} (expected who, ask, send, tasks, result, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -3142,7 +3172,7 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|ask|result|pair|upgrade|connections|revoke|session|desktop-plan> [options]
+usage: patmat manage <who|ask|send|tasks|result|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
@@ -3152,8 +3182,10 @@ ALWAYS require independent local user authentication.
 
 Subcommands:
   who           List live agents across all workspace sessions (per-session with parent-child, role, task, turn, elapsed)
-  ask           Ask a live agent across sessions (UTF-8 body on stdin)
-  result        Query status/reply of a management ask by `<id>` or `--operation`
+  ask           Ask a live Main Agent or Sub-Agent across sessions (explicit reply, UTF-8 body on stdin)
+  send          Send a management message/task to a live Main Agent or Sub-Agent (Codex auto-result + reply fallback)
+  tasks         List in-flight and historical cross-entry tasks (summary by default; read full body with `result`)
+  result        Query status/reply/auto-result of a task by `<id>` or `--operation`
   pair          Pair a macOS Desktop app for `patmat-manage` MCP access
   upgrade       Explicitly confirm upgrading one paired Desktop client from legacy 3-tool scope to Phase 3 scope
   connections   List paired/revoked Desktop management clients, scope, and active connections
@@ -3185,7 +3217,7 @@ usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | -
   <UTF-8 message body>
 EOF
 
-Send a cross-session management ask to `<target>` (e.g. `herdr/default/db` or `hc/app/api`).
+Send a cross-session management ask to `<target>` (Main Agent or bound Sub-Agent; waits for explicit `patmat reply`).
 Uses an active bound CLI session or requires local user authentication; never borrows a pane's agent identity.
 
 Stdin body specification:
@@ -3203,6 +3235,51 @@ Common failures:
   exit 2 (usage)            Stdin is a TTY, `--yes` passed, or `--body-only` without `--wait`
   exit 5 (ambiguous_target) Disambiguate target using session-qualified address
   exit 9 (auth_denied)      Local user authentication cancelled",
+
+        "send" => "\
+usage: patmat manage send <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] [--help] <<'EOF'
+  <UTF-8 message body>
+EOF
+
+Send a cross-session management message/task to `<target>` (Main Agent or bound Sub-Agent).
+Supports Codex CLI automatic final-output matching while preserving the explicit `patmat reply` path;
+queues safely behind active turns without interrupting busy work.
+
+Stdin body specification:
+  The message body MUST be valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
+
+Options:
+  -s, --subject TEXT    Explicit single-line subject
+  --wait, --timeout S   Wait up to S seconds (0..=3600) for the result
+  --body-only           With `--wait S` (S > 0), print ONLY the result body to stdout
+  --json                Emit structured JSON output (mutually exclusive with --body-only)
+  --                    End option parsing; next argument is `<target>`
+  -h, --help            Show this help message (never reads stdin or triggers auth)
+
+Common failures:
+  exit 2 (usage)            Stdin is a TTY, `--yes` passed, or `--body-only` without `--wait`
+  exit 5 (ambiguous_target) Disambiguate target using session-qualified address
+  exit 9 (auth_denied)      Local user authentication cancelled",
+
+        "tasks" => "\
+usage: patmat manage tasks [--project TEXT] [--agent TEXT] [--status STATUS] [--kind KIND] [--since MS] [--until MS] [--limit N] [--poll] [--json] [--help]
+
+List in-flight and historical tasks across management delegations, parent-child turns, and peer asks.
+Returns concise summaries by default (origin, target, ID, status, timestamps, elapsed); read full
+bodies on demand with `patmat manage result <id>`. Never suppresses any pending notification.
+
+Options:
+  --project TEXT    Filter by project/cwd/session substring
+  --agent TEXT      Filter by agent address, name, pane, or instance ID
+  --status STATUS   Filter by status (`in_flight`, `historical`, `queued`, `active`, `answered`, `clarification`, `refused`, `failed`, `interrupted`, etc.)
+  --kind KIND       Filter by task kind (`management_send`, `management_ask`, `parent_spawn_prompt`, `parent_child_ask`, `peer_ask`)
+  --since MS        Only include tasks created at or after UTC ms timestamp
+  --until MS        Only include tasks created at or before UTC ms timestamp
+  --limit N         Maximum rows to return (default: 50, max: 500)
+  --poll            Passive polling read (does not extend an active CLI management session idle timer)
+  --json            Emit structured JSON output
+  --                End option parsing
+  -h, --help        Show this help message (never triggers auth)",
 
         "result" => "\
 usage: patmat manage result <id> [--wait SECONDS] [--poll] [--body-only | --json] [--help]
@@ -3452,6 +3529,15 @@ fn run_manage_who(args: &[String]) -> i32 {
 }
 
 fn run_manage_ask(args: &[String]) -> i32 {
+    run_manage_dispatch(args, false)
+}
+
+fn run_manage_send(args: &[String]) -> i32 {
+    run_manage_dispatch(args, true)
+}
+
+fn run_manage_dispatch(args: &[String], is_send: bool) -> i32 {
+    let subcmd = if is_send { "send" } else { "ask" };
     let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut body_only = false;
@@ -3470,7 +3556,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
                     continue;
                 }
                 "-h" | "--help" => {
-                    print_manage_help("ask");
+                    print_manage_help(subcmd);
                     return 0;
                 }
                 "--json" => {
@@ -3514,9 +3600,9 @@ fn run_manage_ask(args: &[String]) -> i32 {
                 other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
-                        format!("manage ask: unknown argument {other}"),
+                        format!("manage {subcmd}: unknown argument {other}"),
                     )
-                    .with_next_step("Run `patmat manage ask --help` for usage.");
+                    .with_next_step(format!("Run `patmat manage {subcmd} --help` for usage."));
                     print_manage_err(&err, want_json_hint);
                     return err.exit_code;
                 }
@@ -3526,7 +3612,9 @@ fn run_manage_ask(args: &[String]) -> i32 {
         if target.is_some() {
             let err = PatmatError::new(
                 ErrorCode::Usage,
-                "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
+                format!(
+                    "usage: patmat manage {subcmd} <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ..."
+                ),
             );
             print_manage_err(&err, want_json_hint);
             return err.exit_code;
@@ -3546,7 +3634,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
     if mode.is_body_only() && wait_secs == 0 {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "manage ask: --body-only requires --wait SECONDS (with SECONDS > 0)",
+            format!("manage {subcmd}: --body-only requires --wait SECONDS (with SECONDS > 0)"),
         )
         .with_stage("input");
         print_manage_err(&err, false);
@@ -3556,7 +3644,9 @@ fn run_manage_ask(args: &[String]) -> i32 {
     let Some(to) = target else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ...",
+            format!(
+                "usage: patmat manage {subcmd} <target> [-s SUBJECT] [--wait SECONDS] [--body-only | --json] <<'EOF' ..."
+            ),
         );
         print_manage_err(&err, mode.is_json());
         return err.exit_code;
@@ -3578,8 +3668,6 @@ fn run_manage_ask(args: &[String]) -> i32 {
         return err.exit_code;
     }
 
-    let ask_args = AskArgs { to, subject, body };
-
     let paths = match RuntimePaths::resolve() {
         Ok(p) => p,
         Err(err) => {
@@ -3595,20 +3683,31 @@ fn run_manage_ask(args: &[String]) -> i32 {
         }
     };
 
-    let (ask_auth, grant_id_opt) = match authorize_cli_or_session(
-        &mut client,
+    let cli_op = if is_send {
+        ManageCliOperation::SendMessage {
+            args: SendMessageArgs {
+                to: to.clone(),
+                subject: subject.clone(),
+                body: body.clone(),
+            },
+        }
+    } else {
         ManageCliOperation::Ask {
-            args: ask_args.clone(),
-        },
-        false,
-    ) {
+            args: AskArgs {
+                to: to.clone(),
+                subject: subject.clone(),
+                body: body.clone(),
+            },
+        }
+    };
+    let (dispatch_auth, grant_id_opt) = match authorize_cli_or_session(&mut client, cli_op, false) {
         Ok(r) => r,
         Err(err) => {
             print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
     };
-    let followup_auth = match &ask_auth {
+    let followup_auth = match &dispatch_auth {
         ManagementAuth::CliSession {
             session_id, caller, ..
         } => ManagementAuth::CliSession {
@@ -3622,22 +3721,30 @@ fn run_manage_ask(args: &[String]) -> i32 {
     };
 
     let op_id = format_id(IdKind::Operation, random_16());
-    let params = AskAgentParams {
-        operation_id: op_id.clone(),
-        auth: ask_auth,
-        args: ask_args,
+    let call_res: Result<AskResult, PatmatError> = if is_send {
+        let params = SendMessageParams {
+            operation_id: op_id.clone(),
+            auth: dispatch_auth,
+            args: SendMessageArgs { to, subject, body },
+        };
+        client
+            .call_with_timeout("send_message", &params, MANAGE_ASK_IPC_TIMEOUT)
+            .map_err(|e| attach_uncertain_manage_op(e, &op_id))
+    } else {
+        let params = AskAgentParams {
+            operation_id: op_id.clone(),
+            auth: dispatch_auth,
+            args: AskArgs { to, subject, body },
+        };
+        client
+            .call_with_timeout("ask_agent", &params, MANAGE_ASK_IPC_TIMEOUT)
+            .map_err(|e| attach_uncertain_manage_op(e, &op_id))
     };
-    let ask_res: AskResult = match client
-        .call_with_timeout("ask_agent", &params, MANAGE_ASK_IPC_TIMEOUT)
-        .map_err(|e| attach_uncertain_manage_op(e, &op_id))
-    {
+
+    let ask_res: AskResult = match call_res {
         Ok(r) => r,
         Err(err) => {
             let err = err.normalized();
-            // F9 / Q20 CLI/MCP parity: when an ask was admitted and delivery ended in exit 6
-            // (`blocked` / `delivery_failed`) or exit 7 (`delivery_unknown` / `operation_unknown`),
-            // query the durable `RequestRecord` read-only on the same authorized connection/grant
-            // (never fabricating `"data"` pre-persist and never resending `ask`).
             let durable_record = if mode.is_json() {
                 durable_ask_lookup_args(&err).and_then(|lookup_args| {
                     let get_params = ManageGetResultParams {
@@ -3667,22 +3774,25 @@ fn run_manage_ask(args: &[String]) -> i32 {
         }
     };
 
+    let confirm_line = if is_send {
+        format_manage_send_line(&ask_res)
+    } else {
+        format_manage_ask_line(&ask_res)
+    };
+
     if wait_secs == 0 {
         if mode.is_json() {
             let doc = json!({ "ok": true, "data": ask_res.record, "warnings": [] });
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else {
-            println!("{}", format_manage_ask_line(&ask_res));
+            println!("{confirm_line}");
         }
         return 0;
     }
 
-    // Q16 L1523, Q21 L1941 & Phase 2 #26: Print admitted ask ID before blocking in text mode;
-    // keep stdout clean on `--json` and `--body-only`. Reuse the same operation authorization on
-    // the same IPC connection for this ask's bounded wait (passive when via CLI session).
     let ask_id = ask_res.record.id.clone();
     if mode == ResultOutputMode::Text {
-        println!("{}", format_manage_ask_line(&ask_res));
+        println!("{confirm_line}");
         let _ = std::io::stdout().flush();
     }
     install_manage_wait_sigint();
@@ -3718,9 +3828,201 @@ fn run_manage_ask(args: &[String]) -> i32 {
         }
         CancellableCall::Cancelled => {
             eprintln!(
-                "patmat: interrupted while waiting for {ask_id}; the ask remains open. Run `patmat manage result {ask_id}` later to check."
+                "patmat: interrupted while waiting for {ask_id}; the task remains open. Run `patmat manage result {ask_id}` later to check."
             );
             130
+        }
+    }
+}
+
+fn run_manage_tasks(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut passive = false;
+    let mut filter = ListTasksArgs::default();
+    let mut after_sep = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("tasks");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--poll" => {
+                    passive = true;
+                    i += 1;
+                    continue;
+                }
+                "--project" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--project needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    filter.project = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--agent" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--agent needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    filter.agent = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--status" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--status needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    filter.status = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--kind" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--kind needs a value");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    filter.kind = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--since" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--since needs a UTC ms timestamp");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    match args[i + 1].parse::<i64>() {
+                        Ok(ms) => filter.since_ms = Some(ms),
+                        Err(_) => {
+                            let err = PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("--since expects a UTC ms integer, got: {}", args[i + 1]),
+                            );
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                "--until" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--until needs a UTC ms timestamp");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    match args[i + 1].parse::<i64>() {
+                        Ok(ms) => filter.until_ms = Some(ms),
+                        Err(_) => {
+                            let err = PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("--until expects a UTC ms integer, got: {}", args[i + 1]),
+                            );
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                "--limit" => {
+                    if i + 1 >= args.len() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--limit needs a positive integer");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    match args[i + 1].parse::<usize>() {
+                        Ok(n) if n > 0 => filter.limit = Some(n),
+                        _ => {
+                            let err = PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("--limit expects an integer >= 1, got: {}", args[i + 1]),
+                            );
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("manage tasks: unknown argument {}", args[i]),
+        )
+        .with_next_step("Run `patmat manage tasks --help` for usage.");
+        print_manage_err(&err, want_json_hint);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let (auth, _) = match authorize_cli_or_session(
+        &mut client,
+        ManageCliOperation::ListTasks {
+            args: filter.clone(),
+        },
+        passive,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let params = ListTasksParams { auth, args: filter };
+    match client.call_with_timeout::<_, ListTasksResult>(
+        "list_tasks",
+        &params,
+        MANAGE_WHO_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": res.warnings });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!("{}", format_list_tasks_text(&res));
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
         }
     }
 }
@@ -4851,10 +5153,88 @@ pub fn format_list_agents_text(res: &ListAgentsResult) -> String {
 
 /// Format one-line confirmation for a management `ask_agent` delivery.
 pub fn format_manage_ask_line(res: &AskResult) -> String {
+    if res.record.delivery == "queued" {
+        let reason = res
+            .record
+            .defer_reason
+            .as_deref()
+            .unwrap_or("queued");
+        return format!(
+            "Queued management ask {} → {} (reason={reason}). Retrieve the reply with patmat manage result {} (or MCP get_result).",
+            res.record.id, res.to_brief, res.record.id
+        );
+    }
     format!(
         "Delivered management ask {} → {}. Retrieve the reply with patmat manage result {} (or MCP get_result).",
         res.record.id, res.to_brief, res.record.id
     )
+}
+
+/// Format one-line confirmation for a management `send_message` delivery or enqueue.
+pub fn format_manage_send_line(res: &AskResult) -> String {
+    if res.record.delivery == "queued" {
+        let reason = res
+            .record
+            .defer_reason
+            .as_deref()
+            .unwrap_or("queued");
+        return format!(
+            "Queued management task {} → {} (reason={reason}). Inspect result with patmat manage result {} (or MCP get_result).",
+            res.record.id, res.to_brief, res.record.id
+        );
+    }
+    format!(
+        "Delivered management task {} → {}. Inspect result with patmat manage result {} (or MCP get_result).",
+        res.record.id, res.to_brief, res.record.id
+    )
+}
+
+/// Format summary-only cross-entry task history table for CLI & MCP text output (#43 AC5).
+pub fn format_list_tasks_text(res: &ListTasksResult) -> String {
+    let mut lines = Vec::new();
+    if res.tasks.is_empty() {
+        lines.push("No matching tasks found.".to_string());
+    } else {
+        lines.push(format!(
+            "Tasks ({} shown, {} matched):",
+            res.tasks.len(),
+            res.total_matched
+        ));
+        for t in &res.tasks {
+            let turn_part = t.turn.map(|n| format!(" T{n}")).unwrap_or_default();
+            let elapsed = format_elapsed_compact(t.elapsed_ms);
+            let disc = if t.discrepancy_detected {
+                " [discrepancy]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "- {} [{}]{} {} -> {} | status={} | elapsed={}{} | {}",
+                t.id,
+                t.task_kind,
+                turn_part,
+                t.origin_address,
+                t.target_address,
+                t.status,
+                elapsed,
+                disc,
+                t.subject,
+            ));
+        }
+    }
+    for u in &res.unavailable_sessions {
+        lines.push(format!(
+            "Unavailable session {}/{}: {} ({})",
+            u.host.as_str(),
+            u.session_name.as_deref().unwrap_or("unknown"),
+            u.code,
+            u.message
+        ));
+    }
+    for w in &res.warnings {
+        lines.push(format!("Warning: {w}"));
+    }
+    lines.join("\n")
 }
 
 fn read_manage_stdin_body() -> Result<String, PatmatError> {

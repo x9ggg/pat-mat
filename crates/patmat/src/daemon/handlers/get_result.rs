@@ -10,14 +10,19 @@
 //! or daemon shutdown.
 
 use std::os::unix::io::RawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
 use patmat_core::evidence::{
-    GUIDANCE_FAILED, GUIDANCE_UNKNOWN, ManagedTurnOutcome, ManagedTurnState,
+    GUIDANCE_FAILED, GUIDANCE_UNKNOWN, ManagedTurnOutcome, ManagedTurnState, NotificationState,
+    ReplyKind,
 };
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id, is_legacy_ask_id, validate_opaque_id};
+use patmat_core::results::{
+    AutoResultKind, ResultMode, SuppressionCheck, should_suppress_success_notification,
+};
 use patmat_host::herdr::{HERDR_SPAWN_TERMINAL_KIND, herdr_codex_spawn_terminal_incarnation};
 use patmat_host::{HostAdapter, HostAddress, WorkspaceSession};
 use patmat_proto::{
@@ -27,6 +32,7 @@ use patmat_proto::{
 use patmat_store::{PersistedAskRecord, PersistedReplyRecord};
 use serde_json::Value;
 
+use crate::daemon::auto_result;
 use crate::daemon::dsh;
 use crate::daemon::handlers::reply::persisted_to_request_record;
 use crate::daemon::handlers::who::collect_preserved_live_panes;
@@ -51,7 +57,7 @@ enum ResolvedInitial {
 }
 
 pub fn handle_get_result(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     client_kind: ClientKind,
     peer: PeerCreds,
     peer_fd: RawFd,
@@ -314,11 +320,24 @@ pub fn handle_get_result(
         )?,
     };
 
-    // 3. Enforce Q16 caller visibility/access control (never leak subject/body/reply on failure).
+    // 3. Enforce Q16 + #43 AC1 caller visibility/access control (never leak subject/body/reply on
+    //    failure). Parent agents may also inspect results of management-initiated turns targeting
+    //    their own sub-agent as a read-only bystander (NEVER suppressing initiator notifications!).
     let is_requester =
         initial_ask.from_type == "agent" && initial_ask.from_id == caller_instance_id;
     let is_recipient = initial_ask.to_instance_id == caller_instance_id;
-    if !is_requester && !is_recipient {
+    let is_parent_observer = if !is_requester && !is_recipient {
+        let store = state.store();
+        store
+            .get_subagent_parent_for_ask(&initial_ask.id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(caller_instance_id.as_str())
+    } else {
+        false
+    };
+    if !is_requester && !is_recipient && !is_parent_observer {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::NotAuthorized,
@@ -333,11 +352,20 @@ pub fn handle_get_result(
         ));
     }
 
+    // 3a. On-demand Codex auto-result observation before immediate evaluation (#43 AC2).
+    if should_observe_auto_result(&initial_ask) {
+        if let Ok(Some(updated)) =
+            auto_result::observe_auto_result_for_ask_for_caller(state, &initial_ask.id, is_requester)
+        {
+            initial_ask = updated;
+        }
+    }
+
     // 3b. For open managed turns without a committed reply, probe live child status once so we
     //     promptly detect child exit/replacement (`closed(exited)` -> `no_reply`), `turn_ended`
     //     idle (`awaiting_reply` -> `no_reply`), or host read failure (`read_failed`, exit 6).
     if should_probe_open_managed_turn(&initial_ask) {
-        match observe_open_managed_turn(state, adapter, &initial_ask) {
+        match observe_open_managed_turn_for_caller(state, adapter, &initial_ask, is_requester) {
             Ok(Some(updated)) => initial_ask = updated,
             Ok(None) => {}
             Err(read_err) => {
@@ -351,8 +379,10 @@ pub fn handle_get_result(
         }
     }
 
-    // 4. Evaluate immediate completion.
-    if let Some(ready) = evaluate_immediate(&initial_ask, args.wait_seconds) {
+    // 4. Evaluate immediate completion (and suppress unstarted success notification iff caller
+    //    is the original initiator receiving a positive success result, #43 AC4).
+    if let Some(mut ready) = evaluate_immediate(&initial_ask, args.wait_seconds) {
+        maybe_suppress_for_agent_initiator(state, &initial_ask, is_requester, &mut ready);
         return serialize_result(ready);
     }
 
@@ -360,10 +390,15 @@ pub fn handle_get_result(
     //    late explicit replies after e.g. `agent_prompt_stalled` are observed without resending!).
     //    Release all DB/host locks; acquire a waiter slot leaving RESERVED_CONTROL_SLOTS free (Q1).
     let ask_id = initial_ask.id.clone();
-    let sub = state
-        .enter_ask_wait(&ask_id)
-        .map_err(|e| RpcError::application(&e))?;
+    let sub = if is_requester {
+        state.enter_ask_wait_as_initiator(&ask_id)
+    } else {
+        state.enter_ask_wait(&ask_id)
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let mut last_live_probe = Instant::now();
+    let mut last_auto_probe = Instant::now();
+    let auto_probe_interval = Duration::from_millis(if state.paths.test_mode { 50 } else { 200 });
 
     loop {
         if state.is_stopping() {
@@ -403,18 +438,40 @@ pub fn handle_get_result(
             }
         };
 
-        if let Some(ready) = evaluate_terminal(&latest, true) {
+        if let Some(mut ready) = evaluate_terminal(&latest, true) {
+            maybe_suppress_for_agent_initiator(state, &latest, is_requester, &mut ready);
             return serialize_result(ready);
+        }
+
+        if should_observe_auto_result(&latest) && last_auto_probe.elapsed() >= auto_probe_interval {
+            last_auto_probe = Instant::now();
+            if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask_for_caller(
+                state,
+                &latest.id,
+                is_requester,
+            ) {
+                latest = updated;
+                if let Some(mut ready) = evaluate_terminal(&latest, true) {
+                    maybe_suppress_for_agent_initiator(state, &latest, is_requester, &mut ready);
+                    return serialize_result(ready);
+                }
+            }
         }
 
         if should_probe_open_managed_turn(&latest)
             && last_live_probe.elapsed() >= MANAGED_TURN_LIVE_PROBE_INTERVAL
         {
             last_live_probe = Instant::now();
-            match observe_open_managed_turn(state, adapter, &latest) {
+            match observe_open_managed_turn_for_caller(state, adapter, &latest, is_requester) {
                 Ok(Some(updated)) => {
                     latest = updated;
-                    if let Some(ready) = evaluate_terminal(&latest, true) {
+                    if let Some(mut ready) = evaluate_terminal(&latest, true) {
+                        maybe_suppress_for_agent_initiator(
+                            state,
+                            &latest,
+                            is_requester,
+                            &mut ready,
+                        );
                         return serialize_result(ready);
                     }
                 }
@@ -571,7 +628,7 @@ fn resolve_by_operation(
             }
         }
     }
-    if op.method == "ask" {
+    if op.method == "ask" || op.method == "send_message" {
         if let Some(rid) = op.request_id.as_deref() {
             if store.has_expired_tombstone(rid).unwrap_or(false) {
                 return Err(PatmatError::new(
@@ -746,7 +803,17 @@ fn resolve_by_child_turn(
     }
 }
 
-fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
+pub(crate) fn should_observe_auto_result(ask: &PersistedAskRecord) -> bool {
+    let Some(ref meta) = ask.task_meta else {
+        return false;
+    };
+    meta.result_mode == ResultMode::AutoResult
+        && meta.auto_result_saved_at.is_none()
+        && !matches!(ask.delivery.as_str(), "failed" | "queued" | "sending")
+        && (ask.reply.is_some() || ask.turn_state != Some(ManagedTurnState::Closed))
+}
+
+pub(crate) fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
     ask.turn.is_some()
         && ask.reply.is_none()
         && ask.delivery != "failed"
@@ -757,13 +824,23 @@ fn should_probe_open_managed_turn(ask: &PersistedAskRecord) -> bool {
 /// - If child ended/disappeared/was replaced, archives open turns as `closed(exited)` and wakes
 ///   waiters, returning `Ok(Some(reloaded_ask))`.
 /// - If child finished executing (`execution` in `started|turn_ended`) and host now reports
-///   `idle`/`done` without a reply, transitions the turn to `awaiting_reply` and reloads.
+///   `idle`/`done` without a reply, first tries Codex auto-result matching (when eligible), and
+///   otherwise transitions the turn to `awaiting_reply` so idle is NEVER treated as an answer.
 /// - If live host inspection fails with a non-`TargetNotFound` error, surfaces `Err(ReadFailed)`
 ///   WITHOUT mutating or closing the durable turn.
-fn observe_open_managed_turn(
-    state: &DaemonState,
+pub(crate) fn observe_open_managed_turn(
+    state: &Arc<DaemonState>,
     adapter: &dyn HostAdapter,
     ask: &PersistedAskRecord,
+) -> Result<Option<PersistedAskRecord>, PatmatError> {
+    observe_open_managed_turn_for_caller(state, adapter, ask, false)
+}
+
+pub(crate) fn observe_open_managed_turn_for_caller(
+    state: &Arc<DaemonState>,
+    adapter: &dyn HostAdapter,
+    ask: &PersistedAskRecord,
+    caller_is_original_initiator: bool,
 ) -> Result<Option<PersistedAskRecord>, PatmatError> {
     let (child_inst, child_sess) = {
         let store = state.store();
@@ -940,6 +1017,21 @@ fn observe_open_managed_turn(
                 && (ask.execution == "turn_ended" || ask.execution == "started")
                 && ask.turn_state == Some(ManagedTurnState::Active)
             {
+                // #43 AC2: On an eligible `auto_result` turn, check Codex transcript FIRST when
+                // the child becomes idle/done; if unmatchable, mark `unmatched` and transition to
+                // `awaiting_reply` (NEVER treat idle as an answer or acceptance!).
+                if should_observe_auto_result(ask) {
+                    if let Ok(Some(auto_updated)) = auto_result::observe_auto_result_for_ask_opts(
+                        state,
+                        &ask.id,
+                        true,
+                        caller_is_original_initiator,
+                    ) {
+                        if auto_updated.turn_state != Some(ManagedTurnState::Active) {
+                            return Ok(Some(auto_updated));
+                        }
+                    }
+                }
                 let updated_opt = {
                     let mut store = state.store();
                     if store.mark_turn_awaiting_reply(&ask.id, now_utc_ms())? {
@@ -1010,9 +1102,75 @@ fn observe_open_managed_turn(
     }
 }
 
-/// Evaluate states that complete a wait (final answer/refusal/empty_reply, definite failure,
-/// closed managed turn `interrupted`/`exited`/`abandoned`, or `delivery_unknown` when NOT waiting).
-/// Final answers ALWAYS take precedence over earlier failed/unknown delivery evidence (Q16 L1519).
+fn maybe_suppress_for_agent_initiator(
+    state: &DaemonState,
+    ask: &PersistedAskRecord,
+    is_requester: bool,
+    res: &mut GetResultResult,
+) {
+    if !is_requester {
+        return;
+    }
+    let is_success_result = if res.error.is_some() {
+        false
+    } else if let Some(ref reply) = ask.reply {
+        reply.kind == ReplyKind::Answer && !reply.body.trim().is_empty()
+    } else {
+        ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) == Some(AutoResultKind::FinalAnswer)
+    };
+    let has_pending_correction = ask
+        .task_meta
+        .as_ref()
+        .is_some_and(|m| m.discrepancy_detected && m.discrepancy_notified_at.is_none());
+    let notif_state = match ask.notification_state.as_deref() {
+        Some("pending") => Some(NotificationState::Pending),
+        Some("claimed") => Some(NotificationState::Claimed),
+        Some("delivered") => Some(NotificationState::Delivered),
+        Some("failed") => Some(NotificationState::Failed),
+        Some("unknown") => Some(NotificationState::Unknown),
+        Some("skipped") => Some(NotificationState::Skipped),
+        _ => None,
+    };
+
+    let suppress = should_suppress_success_notification(SuppressionCheck {
+        is_original_initiator: true,
+        is_result_retrieval: true,
+        is_success_result,
+        has_pending_correction,
+        notification_state: notif_state,
+    });
+    if suppress {
+        let suppressed_now = {
+            let mut store = state.store();
+            store
+                .suppress_pending_success_notification(&ask.id, true, now_utc_ms())
+                .unwrap_or(false)
+        };
+        state.waiters.notify_suppression_done(&ask.id);
+        if suppressed_now {
+            let store = state.store();
+            if let Ok(Some(updated)) = store.get_ask_record(&ask.id) {
+                res.record = persisted_to_request_record(&updated);
+            }
+        }
+    } else if res.error.is_some()
+        || ask.reply.is_some()
+        || ask
+            .task_meta
+            .as_ref()
+            .and_then(|m| m.auto_result_saved_at)
+            .is_some()
+    {
+        // Let any waiting producer proceed immediately when the outcome is NOT suppressible
+        // (e.g. refusal, clarification, failure, or discrepancy correction).
+        state.waiters.notify_suppression_done(&ask.id);
+    }
+}
+
+/// Evaluate states that complete a wait (final answer/refusal/empty_reply, matched Codex
+/// auto-result, definite failure, closed managed turn `interrupted`/`exited`/`abandoned`, or
+/// `delivery_unknown` when NOT waiting).
+/// Final explicit replies ALWAYS take precedence over earlier auto-result or delivery evidence.
 fn evaluate_terminal(
     ask: &PersistedAskRecord,
     allow_unknown_wait: bool,
@@ -1030,6 +1188,26 @@ fn evaluate_terminal(
             record: persisted_to_request_record(ask),
             error: None,
         });
+    }
+    if let Some(auto_kind) = ask.task_meta.as_ref().and_then(|m| m.auto_result_kind) {
+        return match auto_kind {
+            AutoResultKind::FinalAnswer | AutoResultKind::Clarification => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: None,
+            }),
+            AutoResultKind::NoOutput => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(auto_no_output_error(ask)),
+            }),
+            AutoResultKind::Interrupted => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(interrupted_turn_error(ask)),
+            }),
+            AutoResultKind::Failed => Some(GetResultResult {
+                record: persisted_to_request_record(ask),
+                error: Some(auto_failed_error(ask)),
+            }),
+        };
     }
     if ask.delivery == "failed" {
         return Some(GetResultResult {
@@ -1059,6 +1237,55 @@ fn evaluate_terminal(
         });
     }
     None
+}
+
+fn auto_no_output_error(ask: &PersistedAskRecord) -> PatmatError {
+    let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    PatmatError::new(
+        ErrorCode::NoReply,
+        format!(
+            "Codex turn for {}{} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
+            ask.id, turn_str, ask.to_address, ask.id
+        ),
+    )
+    .with_stage("result")
+    .with_host(ask.to_host.as_str())
+    .with_target(&ask.to_address)
+    .with_request_id(&ask.id)
+    .with_operation_id(&ask.operation_id)
+    .with_recovery(ErrorRecovery::Waitable)
+    .with_retry_safe(true)
+    .with_next_step(format!(
+        "Inspect {} or wait for an explicit `patmat reply {}`.",
+        ask.to_address, ask.id
+    ))
+    .normalized()
+}
+
+fn auto_failed_error(ask: &PersistedAskRecord) -> PatmatError {
+    let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    let detail = ask
+        .task_meta
+        .as_ref()
+        .and_then(|m| m.auto_result_body.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(": {s}"))
+        .unwrap_or_default();
+    PatmatError::new(
+        ErrorCode::NoReply,
+        format!(
+            "Task turn for {}{} on {} ended in failure without a final answer{detail}.",
+            ask.id, turn_str, ask.to_address
+        ),
+    )
+    .with_stage("result")
+    .with_host(ask.to_host.as_str())
+    .with_target(&ask.to_address)
+    .with_request_id(&ask.id)
+    .with_operation_id(&ask.operation_id)
+    .with_recovery(ErrorRecovery::Terminal)
+    .with_retry_safe(false)
+    .normalized()
 }
 
 /// Evaluate immediate return before entering a wait: terminal states OR `wait_seconds == 0`.

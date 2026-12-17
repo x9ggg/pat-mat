@@ -4,6 +4,10 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/desktop.rs"]
+mod desktop_common;
+
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -684,11 +688,120 @@ fn ac1_centralized_single_layer_isolation_and_historical_reply() {
     let doc: Value = serde_json::from_slice(&peer_tell.stdout).unwrap();
     assert_eq!(doc["error"]["code"], "not_authorized");
 
-    // 2. Management client `ask_agent` CANNOT bypass parent to ask sub-agent (exit 9, 0 deliveries).
-    let mgmt_ask = sb.run_manage(&["manage", "ask", "worker", "--json"], Some("mgmt bypass"));
-    assert_eq!(mgmt_ask.status.code(), Some(9));
-    let doc: Value = serde_json::from_slice(&mgmt_ask.stdout).unwrap();
-    assert_eq!(doc["error"]["code"], "not_authorized");
+    // 2. LegacyBasic desktop management client `ask_agent` CANNOT bypass parent to ask sub-agent
+    //    (`not_authorized`, 0 deliveries; #43 AC1 preserves legacy restriction while Full
+    //    management entries share the sub-agent's turn sequence).
+    {
+        let ds_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+            .unwrap()
+            .expected_identity();
+        let app_dir = sb
+            ._root
+            .path()
+            .join("Applications/DeepSeek Harness.app/Contents/MacOS");
+        fs::create_dir_all(&app_dir).unwrap();
+        let app_contents = sb
+            ._root
+            .path()
+            .join("Applications/DeepSeek Harness.app/Contents");
+        let dr = format!(
+            "identifier \"{}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"{}\"",
+            ds_ident.bundle_id, ds_ident.team_id
+        );
+        fs::write(
+            app_contents.join("patmat-mock-bundle.json"),
+            serde_json::to_string(&json!({
+                "bundle_id": ds_ident.bundle_id,
+                "signing_id": ds_ident.bundle_id,
+                "team_id": ds_ident.team_id,
+                "signing_policy": ds_ident.signing_policy,
+                "designated_requirement": dr,
+                "signature_valid": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app_exe = app_dir.join("DeepSeek Harness");
+        fs::write(&app_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&app_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let app_path =
+            fs::canonicalize(sb._root.path().join("Applications/DeepSeek Harness.app")).unwrap();
+        let valid_chain = desktop_common::mock_direct_launch_chain(
+            &app_path,
+            ds_ident.bundle_id,
+            ds_ident.team_id,
+            &sb.patmat_bin(),
+        );
+        let mut chains = HashMap::new();
+        chains.insert("deepseek-desktop".to_string(), valid_chain);
+        fs::write(
+            sb.state_dir.join("test_origin_policy.json"),
+            serde_json::to_string(&json!({
+                "allow_mock_bundles": true,
+                "chains": chains,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pair_out = sb.run_manage(
+            &[
+                "manage",
+                "pair",
+                "deepseek-desktop",
+                "--app",
+                app_path.to_str().unwrap(),
+                "--scope",
+                "legacy_basic",
+                "--json",
+            ],
+            None,
+        );
+        assert!(
+            pair_out.status.success(),
+            "legacy pair failed: {}",
+            String::from_utf8_lossy(&pair_out.stderr)
+        );
+
+        let mut mcp = sb
+            .cmd(&["mcp", "--manage", "--client", "deepseek-desktop"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = mcp.stdin.take().unwrap();
+        let mut reader = BufReader::new(mcp.stdout.take().unwrap());
+        let init = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name":"test","version":"1"} }
+        });
+        writeln!(stdin, "{init}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "ask_agent",
+                "arguments": { "to": "worker", "body": "legacy mgmt bypass" }
+            }
+        });
+        writeln!(stdin, "{call}").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "not_authorized",
+            "legacy_basic desktop pairing must still be rejected when targeting sub-agents: {resp:?}"
+        );
+        drop(stdin);
+        let _ = mcp.wait();
+    }
 
     // 3. Sub-agent CANNOT `spawn`, `ask`, or `tell` (exit 9, 0 tabs / 0 deliveries).
     let child_spawn = sb.run_as(

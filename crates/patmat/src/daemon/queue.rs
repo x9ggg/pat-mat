@@ -979,6 +979,30 @@ fn dispatch_head_under_lock(
         drop(target_guard.take());
     }
 
+    // #43 AC2: Capture Codex transcript baseline byte offset immediately BEFORE host delivery
+    // (so queued tasks start scanning strictly after any prior turn's transcript lines!).
+    if matches!(
+        claimed_item.message_kind,
+        QueueMessageKind::Ask | QueueMessageKind::SendMessage
+    ) && fresh_target.kind == "codex"
+    {
+        let (sid, path, offset) = crate::daemon::auto_result::capture_codex_baseline(
+            &state.exec_env,
+            &fresh_target.kind,
+            Some(&verified_target.incarnation),
+            Some(&fresh_target.raw),
+        );
+        let mut store = state.store();
+        let _ = store.update_task_transcript_binding(
+            &claimed_item.message_id,
+            sid.as_deref(),
+            Some(&claimed_item.input_marker),
+            path.as_deref(),
+            offset,
+            now_utc_ms(),
+        );
+    }
+
     let delivery_result = dsh::deliver_or_host(state, adapter, &verified_target, &envelope);
     let finish_now = now_utc_ms();
 

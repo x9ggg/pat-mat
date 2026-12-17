@@ -3154,50 +3154,63 @@ pub(crate) fn resolve_body_only_result(
     if let Some(err) = &res.error {
         return Err(err.clone().normalized());
     }
-    let Some(reply) = res.record.reply.as_ref() else {
-        let mut err = PatmatError::new(
-            ErrorCode::NoReply,
-            format!(
-                "Request {} has no reply yet (answer={}).",
-                res.record.id, res.record.answer
-            ),
-        )
-        .with_stage("wait")
-        .with_host(res.record.to.host.as_str())
-        .with_target(&res.record.to.address)
-        .with_request_id(&res.record.id)
-        .with_operation_id(&res.record.operation_id);
-        if res.record.answer == "expired" {
-            err = err
-                .with_recovery(ErrorRecovery::Terminal)
-                .with_retry_safe(false)
-                .with_next_step(
-                    "The request expired before a reply was saved; send a new ask if still needed.",
-                );
+    if let Some(reply) = res.record.reply.as_ref() {
+        if reply.body.trim().is_empty() {
+            return Err(PatmatError::new(
+                ErrorCode::EmptyReply,
+                format!("Request {} received an empty reply body.", res.record.id),
+            )
+            .with_stage("result")
+            .with_host(res.record.to.host.as_str())
+            .with_target(&res.record.to.address)
+            .with_request_id(&res.record.id)
+            .with_operation_id(&res.record.operation_id)
+            .normalized());
         }
-        return Err(err.normalized());
-    };
-    if reply.body.trim().is_empty() {
-        return Err(PatmatError::new(
-            ErrorCode::EmptyReply,
-            format!("Request {} received an empty reply body.", res.record.id),
-        )
-        .with_stage("result")
-        .with_host(res.record.to.host.as_str())
-        .with_target(&res.record.to.address)
-        .with_request_id(&res.record.id)
-        .with_operation_id(&res.record.operation_id)
-        .normalized());
+        let notice = if reply.kind == "refusal" {
+            Some(format!(
+                "patmat: notice: request {} received a refusal reply.",
+                res.record.id
+            ))
+        } else {
+            None
+        };
+        return Ok((reply.body.as_str(), notice));
     }
-    let notice = if reply.kind == "refusal" {
-        Some(format!(
-            "patmat: notice: request {} received a refusal reply.",
-            res.record.id
-        ))
-    } else {
-        None
-    };
-    Ok((reply.body.as_str(), notice))
+    if let Some(auto) = res.record.auto_result.as_ref() {
+        if matches!(auto.kind.as_str(), "final_answer" | "clarification") {
+            if let Some(body) = auto.body.as_deref().filter(|b| !b.trim().is_empty()) {
+                let notice = (auto.kind == "clarification").then(|| {
+                    format!(
+                        "patmat: notice: request {} returned a clarification prompt.",
+                        res.record.id
+                    )
+                });
+                return Ok((body, notice));
+            }
+        }
+    }
+    let mut err = PatmatError::new(
+        ErrorCode::NoReply,
+        format!(
+            "Request {} has no reply yet (answer={}).",
+            res.record.id, res.record.answer
+        ),
+    )
+    .with_stage("wait")
+    .with_host(res.record.to.host.as_str())
+    .with_target(&res.record.to.address)
+    .with_request_id(&res.record.id)
+    .with_operation_id(&res.record.operation_id);
+    if res.record.answer == "expired" {
+        err = err
+            .with_recovery(ErrorRecovery::Terminal)
+            .with_retry_safe(false)
+            .with_next_step(
+                "The request expired before a reply was saved; send a new ask if still needed.",
+            );
+    }
+    Err(err.normalized())
 }
 
 pub(crate) fn emit_cli_get_result(res: &GetResultResult, mode: ResultOutputMode) -> i32 {
@@ -4954,6 +4967,16 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
         };
 
         // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
@@ -5106,6 +5129,16 @@ mod tests {
             defer_reason: None,
             last_attempt_at: None,
             target_paused_reason: None,
+            task_kind: None,
+            result_mode: None,
+            result_source: None,
+            result_availability: None,
+            auto_result: None,
+            discrepancy: None,
+            parent_instance_id: None,
+            elapsed_ms: None,
+            completed_at: None,
+            notification_suppressed: None,
         };
 
         // Pending -> no_reply (exit 14, waitable, retry_safe=true)

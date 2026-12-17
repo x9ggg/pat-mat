@@ -841,6 +841,31 @@ pub fn handle_answer(
         return Err(RpcError::application(&err));
     }
 
+    // #43 AC1: Parent CANNOT answer blocking prompts or otherwise interfere with a management-owned turn.
+    if live_turn_state.is_some_and(ManagedTurnState::is_open) {
+        let is_mgmt_turn = live_ask_id.as_deref().is_some_and(|aid| {
+            let store = state.store();
+            store.is_ask_management_initiated(aid).unwrap_or(false)
+        });
+        if is_mgmt_turn {
+            let reject_now = now_utc_ms();
+            state
+                .prompts
+                .observe_unblocked(&child_inst.instance_id, reject_now);
+            let err = PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "cannot answer blocking prompts during an active management-owned turn; the parent agent may observe status without interfering.",
+            )
+            .with_stage("auth")
+            .with_host(host_kind.as_str())
+            .with_target(&live_child.pane_id)
+            .with_operation_id(&op_id)
+            .with_retry_safe(false);
+            finish_answer_error(state, &op_id, &err, reject_now);
+            return Err(RpcError::application(&err));
+        }
+    }
+
     let child_addr = HostAddress {
         session: caller.session.clone(),
         pane_id: live_child.pane_id.clone(),
