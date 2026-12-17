@@ -824,17 +824,6 @@ fn observe_agy_transcript(
             )
             .unwrap_or_default()
     };
-    if expected_sid.is_none() {
-        augment_peers_from_live_host(
-            state,
-            target_sess,
-            &ask.to_pane_id,
-            "agy",
-            expected_sid,
-            meta.target_cwd.as_deref(),
-            &mut peers,
-        );
-    }
 
     let summaries = read_agy_conversation_summaries_ro(&data_dir.join("conversation_summaries.db"));
 
@@ -913,37 +902,61 @@ fn observe_agy_transcript(
                 &excluded_refs,
                 ask.created_at,
             );
+            if filtered.is_empty() {
+                return UnifiedOutcome::NotFoundYet;
+            }
             if filtered.len() > 1 {
                 return UnifiedOutcome::Unmatched {
                     reason: "same_cwd_multi_instance_ambiguous",
                 };
             }
-            if let Some(cand) = filtered.first() {
-                let path = Path::new(&cand.transcript_path);
-                let Some(bytes) = read_regular_file_bounded(path) else {
-                    return UnifiedOutcome::InProgress;
+            // Only consult the live host roster once an actual candidate transcript exists on disk
+            // (avoids spawning host subprocesses on every idle observer sweep while still detecting
+            // any unpersisted same-directory peer before attributing an unverified transcript!).
+            augment_peers_from_live_host(
+                state,
+                target_sess,
+                &ask.to_pane_id,
+                "agy",
+                expected_sid,
+                meta.target_cwd.as_deref(),
+                &mut peers,
+            );
+            if peers.unverified_ambiguous_count > 0 {
+                return UnifiedOutcome::Unmatched {
+                    reason: "same_cwd_multi_instance_ambiguous",
                 };
-                let sibling_full = if !cand.is_full_transcript {
-                    cand.full_transcript_path
-                        .as_deref()
-                        .and_then(|p| read_regular_file_bounded(Path::new(p)))
-                } else {
-                    None
-                };
-                let outcome = match_agy_turn_from_bytes(
-                    &bytes,
-                    sibling_full.as_deref(),
-                    &cand.conversation_id,
-                    cand.is_full_transcript,
-                    cand.meta.run_status.as_deref(),
-                    cand.meta.not_fully_idle,
-                    input_marker,
-                    baseline_offset,
-                );
-                (outcome, Some(cand.transcript_path.clone()))
-            } else {
-                (AgyMatchOutcome::NotFoundYet, None)
             }
+            let cand = filtered[0];
+            if peers
+                .verified_session_ids
+                .iter()
+                .any(|sid| sid == &cand.conversation_id)
+            {
+                return UnifiedOutcome::NotFoundYet;
+            }
+            let path = Path::new(&cand.transcript_path);
+            let Some(bytes) = read_regular_file_bounded(path) else {
+                return UnifiedOutcome::InProgress;
+            };
+            let sibling_full = if !cand.is_full_transcript {
+                cand.full_transcript_path
+                    .as_deref()
+                    .and_then(|p| read_regular_file_bounded(Path::new(p)))
+            } else {
+                None
+            };
+            let outcome = match_agy_turn_from_bytes(
+                &bytes,
+                sibling_full.as_deref(),
+                &cand.conversation_id,
+                cand.is_full_transcript,
+                cand.meta.run_status.as_deref(),
+                cand.meta.not_fully_idle,
+                input_marker,
+                baseline_offset,
+            );
+            (outcome, Some(cand.transcript_path.clone()))
         };
 
     match match_outcome {
@@ -995,17 +1008,6 @@ fn observe_claude_transcript(
             )
             .unwrap_or_default()
     };
-    if expected_sid.is_none() {
-        augment_peers_from_live_host(
-            state,
-            target_sess,
-            &ask.to_pane_id,
-            "claude",
-            expected_sid,
-            meta.target_cwd.as_deref(),
-            &mut peers,
-        );
-    }
 
     let (match_outcome, matched_path): (ClaudeMatchOutcome, Option<String>) =
         if let Some(sid) = expected_sid {
@@ -1069,21 +1071,43 @@ fn observe_claude_transcript(
                 &excluded_refs,
                 ask.created_at,
             );
+            if filtered.is_empty() {
+                return UnifiedOutcome::NotFoundYet;
+            }
             if filtered.len() > 1 {
                 return UnifiedOutcome::Unmatched {
                     reason: "same_cwd_multi_instance_ambiguous",
                 };
             }
-            if let Some(cand) = filtered.first() {
-                let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
-                    return UnifiedOutcome::InProgress;
+            // Only consult the live host roster once an actual candidate transcript exists on disk.
+            augment_peers_from_live_host(
+                state,
+                target_sess,
+                &ask.to_pane_id,
+                "claude",
+                expected_sid,
+                meta.target_cwd.as_deref(),
+                &mut peers,
+            );
+            if peers.unverified_ambiguous_count > 0 {
+                return UnifiedOutcome::Unmatched {
+                    reason: "same_cwd_multi_instance_ambiguous",
                 };
-                let outcome =
-                    match_claude_turn_from_bytes(&bytes, None, input_marker, baseline_offset);
-                (outcome, Some(cand.path.clone()))
-            } else {
-                (ClaudeMatchOutcome::NotFoundYet, None)
             }
+            let cand = filtered[0];
+            if peers
+                .verified_session_ids
+                .iter()
+                .any(|sid| sid == &cand.meta.session_id)
+            {
+                return UnifiedOutcome::NotFoundYet;
+            }
+            let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
+                return UnifiedOutcome::InProgress;
+            };
+            let outcome =
+                match_claude_turn_from_bytes(&bytes, None, input_marker, baseline_offset);
+            (outcome, Some(cand.path.clone()))
         };
 
     match match_outcome {
