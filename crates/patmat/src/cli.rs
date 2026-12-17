@@ -5314,6 +5314,9 @@ mod tests {
             elapsed_ms: None,
             completed_at: None,
             notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         // Raw IPC error gets full correlation, target, host, delivery, and concrete recovery hint.
@@ -5478,6 +5481,9 @@ mod tests {
             elapsed_ms: None,
             completed_at: None,
             notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         // Pending -> no_reply (exit 14, waitable, retry_safe=true)

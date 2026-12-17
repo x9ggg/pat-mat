@@ -46,13 +46,16 @@ pub use projection::{
     WaitingOn,
 };
 pub use queue::{
+    AutoVerificationInput, AutoVerificationReport, AutoVerificationVerdict,
     BatchSelectionCandidate, CancelRejectionContext, DeliveryDeferReason, InputProtectionDecision,
-    PlannedDeliveryBatch, QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
-    SubagentBusyReason, auth_scope_belongs_to_management_client,
-    classify_deferrable_host_rejection, classify_non_cancellable_state,
-    evaluate_target_input_protection, format_management_client_auth_scope,
-    is_confirmed_target_gone_code, is_ordinary_shared_slot_item, is_peer_batch_merge_eligible,
+    PlannedDeliveryBatch, QueueItemState, QueueMessageKind, QueueOriginClass, ResolutionSource,
+    ResolutionState, ResolveDeliveryAction, SendClaimState, SubagentBusyReason,
+    auth_scope_belongs_to_management_client, classify_deferrable_host_rejection,
+    classify_non_cancellable_state, evaluate_auto_verification, evaluate_target_input_protection,
+    format_management_client_auth_scope, is_confirmed_target_gone_code,
+    is_ordinary_shared_slot_item, is_peer_batch_merge_eligible,
     parse_management_client_auth_scope, plan_compatible_delivery_batch,
+    validate_human_resolve_decision,
 };
 pub use results::{
     AutoAfterExplicitDecision, AutoResultKind, ExplicitAfterAutoDecision, ResultAvailability,
@@ -66,7 +69,10 @@ pub use results::{
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
 };
-pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
+pub use screen::{
+    InputState, ScreenAssessment, ScreenMarkerInspection, ScreenPromptKind,
+    inspect_screen_for_input_marker,
+};
 pub use transport::{HostRelayPolicy, NetworkConfig, RelayConfig, TransportChannel};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.

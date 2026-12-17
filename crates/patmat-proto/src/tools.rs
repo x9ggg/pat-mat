@@ -630,7 +630,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "resolve_delivery",
         operation: ManagementOperation::ResolveDelivery,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
 ];
@@ -942,6 +942,48 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "resolve_delivery",
+            "description": "Resolve a paused delivery_unknown item after automatic verification by original instance, input marker, and turn. Full management only (blocked for ordinary agents, legacy pairings, and private relay). Supports confirm_received (keep tracking original without fabricating host receipt), abandon (continue subsequent queue), or redispatch (only after verifying non-receipt AND explicit user confirmation, creating a linked new ID ahead of dependent subsequent items).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "pattern": "^\\S+$",
+                        "maxLength": 128,
+                        "description": "Original delivery_unknown message/ask id (mutually exclusive with operation_id)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "pattern": "^op_[0-9a-f]{32}$",
+                        "description": "Original operation_id of the delivery_unknown item (mutually exclusive with id)."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["confirm_received", "abandon", "redispatch"],
+                        "description": "Human resolution decision: confirm_received, abandon, or redispatch."
+                    },
+                    "confirm_not_received": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Required true for redispatch: explicitly confirms the original target was verified not to have received the message."
+                    },
+                    "user_confirmed": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Required true for redispatch: explicit user confirmation to generate a linked new ID and re-dispatch."
+                    },
+                    "note": {
+                        "type": "string",
+                        "maxLength": 256,
+                        "description": "Optional single-line audit note recorded separately from host delivery evidence."
+                    }
+                }
+            }
+        }),
     ]
 }
 
@@ -1222,8 +1264,8 @@ mod tests {
         assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
         // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools, while Full
         // exposes ONLY currently implemented tools (`send_message` + `list_tasks` from #43,
-        // `start_agent` + `rename_agent` from #36, and `cancel_task` from #40) and NEVER
-        // advertises unimplemented tools from #37/#38/#42.
+        // `start_agent` + `rename_agent` from #36, `cancel_task` from #40, and `resolve_delivery`
+        // from #42) and NEVER advertises unimplemented tools from #37/#38.
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
             vec!["list_agents", "ask_agent", "get_result"]
@@ -1238,7 +1280,8 @@ mod tests {
                 "start_agent",
                 "rename_agent",
                 "list_tasks",
-                "cancel_task"
+                "cancel_task",
+                "resolve_delivery"
             ]
         );
         let full_schemas = management_mcp_tools_for_scope(ManagementScope::Full);
@@ -1257,7 +1300,8 @@ mod tests {
                 "start_agent",
                 "rename_agent",
                 "list_tasks",
-                "cancel_task"
+                "cancel_task",
+                "resolve_delivery"
             ]
         );
         for t in full_arr {
@@ -1277,6 +1321,23 @@ mod tests {
         assert_eq!(
             rename["inputSchema"]["required"],
             json!(["to", "full_name"])
+        );
+        let resolve = full_arr
+            .iter()
+            .find(|t| t["name"] == "resolve_delivery")
+            .unwrap();
+        assert_eq!(resolve["inputSchema"]["required"], json!(["action"]));
+        assert_eq!(
+            resolve["inputSchema"]["properties"]["action"]["enum"],
+            json!(["confirm_received", "abandon", "redispatch"])
+        );
+        assert_eq!(
+            resolve["inputSchema"]["properties"]["confirm_not_received"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            resolve["inputSchema"]["properties"]["user_confirmed"]["type"],
+            "boolean"
         );
         let cancel = full_arr
             .iter()

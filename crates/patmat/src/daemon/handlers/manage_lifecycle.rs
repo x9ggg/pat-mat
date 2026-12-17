@@ -1724,6 +1724,9 @@ fn dispatch_start_agent_first_prompt(
                 notification_suppressed: None,
                 cancel_reason: None,
                 replaced_by: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             }
         };
 
@@ -1751,6 +1754,49 @@ fn dispatch_start_agent_first_prompt(
                 (
                     "completed",
                     format!("First prompt delivered (id={ask_id})."),
+                )
+            }
+            DispatchOutcome::AutoConfirmed {
+                warnings: auto_warnings,
+                ..
+            } => {
+                if has_preset_first_prompt {
+                    result.after_start = Some(AfterStartSummary {
+                        mode: AfterStartMode::FirstPromptPrefix,
+                        state: AfterStartState::Unknown.as_str().to_string(),
+                        error_code: None,
+                    });
+                }
+                let rec = {
+                    let store = state.store();
+                    store
+                        .get_ask_record(&ask_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| crate::daemon::handlers::reply::persisted_to_request_record(&p))
+                }
+                .unwrap_or_else(|| {
+                    build_record(
+                        DeliveryState::Unknown.as_str(),
+                        ExecutionState::Unknown.as_str(),
+                        Some(QueueItemState::DeliveryUnknown.as_str()),
+                        None,
+                        None,
+                    )
+                });
+                result.stage = StartAgentStage::FirstPromptDelivered;
+                result.failure_stage = None;
+                result.initial_ask_id = Some(ask_id.clone());
+                result.initial_delivery = Some(DeliveryState::Unknown.as_str().to_string());
+                result.initial_queue_state =
+                    Some(QueueItemState::DeliveryUnknown.as_str().to_string());
+                result.initial_ask = Some(rec);
+                result.warnings.extend(auto_warnings);
+                (
+                    "completed",
+                    format!(
+                        "First prompt delivery_unknown auto-confirmed on original target (id={ask_id}); original delivery remains unknown."
+                    ),
                 )
             }
             DispatchOutcome::Queued {
@@ -2262,6 +2308,9 @@ fn dispatch_start_agent_first_prompt(
         notification_suppressed: None,
         cancel_reason: None,
         replaced_by: None,
+        delivery_resolution: None,
+        batch: None,
+        retry_of_id: None,
     };
     let ask_outcome_json = match stage_err.as_ref() {
         Some(err) => Some(err.to_persisted_json().to_string()),

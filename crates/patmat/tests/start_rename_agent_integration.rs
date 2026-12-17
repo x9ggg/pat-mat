@@ -1042,8 +1042,8 @@ text = "Always cite file paths."
     );
     ds_legacy.close();
 
-    // 2. Full desktop MCP exposes exact 8 implemented tools (`start_agent` & `rename_agent` from
-    //    #36 alongside #43 + #40; unimplemented #37/#38/#42 tools remain strictly hidden).
+    // 2. Full desktop MCP exposes exact 9 implemented tools (`start_agent` & `rename_agent` from
+    //    #36 alongside #43 + #40 + #42; unimplemented #37/#38 tools remain strictly hidden).
     let mut claude = sb.spawn_manage_mcp("claude-desktop");
     let _ = claude.initialize();
     let full_names: Vec<String> = claude.tools_list(2)["result"]["tools"]
@@ -1062,16 +1062,16 @@ text = "Always cite file paths."
             "start_agent",
             "rename_agent",
             "list_tasks",
-            "cancel_task"
+            "cancel_task",
+            "resolve_delivery"
         ]
     );
-    // Unimplemented tools from #37/#38/#42 stay strictly `-32602`.
+    // Unimplemented tools from #37/#38 stay strictly `-32602`.
     for unimpl in [
         "peek_agent",
         "interrupt_agent",
         "answer_dialog",
         "close_agent",
-        "resolve_delivery",
     ] {
         assert_eq!(
             claude.call_tool(99, unimpl, json!({}))["error"]["code"],

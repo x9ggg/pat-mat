@@ -18,14 +18,17 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::{AnswerState, DeliveryState, NotificationState, ReplyKind};
 use patmat_core::identity::Incarnation;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
+use patmat_core::queue::AutoVerificationReport;
 use patmat_core::results::{AutoResultKind, SUPPRESSED_BY_INITIATOR_PULL};
 use patmat_host::{Envelope, HostAddress, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{
-    AskFromInfo, AskToInfo, AutoResultInfo, ClientKind, OrdinaryParams, ReplyArgs, ReplyInfo,
-    ReplyResult, RequestRecord, ResultDiscrepancyInfo, ResultRevisionInfo, RpcError, rpc_code,
+    AskFromInfo, AskToInfo, AutoResultInfo, ClientKind, DeliveryBatchInfo, DeliveryResolutionInfo,
+    OrdinaryParams, ReplyArgs, ReplyInfo, ReplyResult, RequestRecord, ResultDiscrepancyInfo,
+    ResultRevisionInfo, RpcError, rpc_code,
 };
 use patmat_store::{
-    CommitReplyParams, InstanceRecord, PersistedAskRecord, ReplyCommitOutcome, ReplyReconcileMode,
+    CommitReplyParams, DeliveryBatchRecord, DeliveryResolutionRecord, InstanceRecord,
+    PersistedAskRecord, ReplyCommitOutcome, ReplyReconcileMode,
 };
 use serde_json::Value;
 
@@ -974,6 +977,40 @@ fn is_notification_suppressed_in_store_conn(store: &patmat_store::Store, ask_id:
         .unwrap_or(false)
 }
 
+pub fn resolution_record_to_info(r: &DeliveryResolutionRecord) -> DeliveryResolutionInfo {
+    let auto_verification = r
+        .auto_check_evidence_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<AutoVerificationReport>(raw).ok());
+    DeliveryResolutionInfo {
+        resolution_state: r.resolution_state,
+        resolution_source: r.resolution_source,
+        host_receipt_recorded: false,
+        original_host_code: r.original_host_code.clone(),
+        auto_verification,
+        auto_checked_at: r.auto_checked_at,
+        human_decision: r.human_decision,
+        decided_by: r.decided_by.clone(),
+        decided_at: r.decided_at,
+        decision_operation_id: r.decision_operation_id.clone(),
+        user_confirmed: r.user_confirmed,
+        not_received_verified: r.not_received_verified,
+        decision_note: r.decision_note.clone(),
+        redispatched_id: r.redispatched_message_id.clone(),
+        redispatched_operation_id: r.redispatched_operation_id.clone(),
+        actual_outcome: r.actual_outcome.clone(),
+    }
+}
+
+pub fn batch_record_to_info(b: &DeliveryBatchRecord) -> DeliveryBatchInfo {
+    DeliveryBatchInfo {
+        batch_id: b.batch_id.clone(),
+        batch_marker: b.batch_marker.clone(),
+        batch_size: b.batch_size,
+        batch_index: b.batch_index,
+    }
+}
+
 pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
     let auto_kind = p.task_meta.as_ref().and_then(|m| m.auto_result_kind);
     let answer = if p.reply.is_some()
@@ -1126,6 +1163,9 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         elapsed_ms,
         completed_at,
         notification_suppressed,
+        delivery_resolution: p.delivery_resolution.as_ref().map(resolution_record_to_info),
+        batch: p.batch.as_ref().map(batch_record_to_info),
+        retry_of_id: p.retry_of_id.clone(),
     }
 }
 
@@ -1146,6 +1186,15 @@ pub fn queue_item_to_request_record(
         patmat_core::queue::QueueItemState::Replaced => Some("replaced".to_string()),
         patmat_core::queue::QueueItemState::Cancelled => Some("cancelled".to_string()),
         patmat_core::queue::QueueItemState::EndedTargetGone => Some("target_gone".to_string()),
+        _ => None,
+    };
+    let batch = match (&item.batch_id, item.batch_size, item.batch_index) {
+        (Some(bid), Some(bs), Some(bi)) if bs >= 2 => Some(DeliveryBatchInfo {
+            batch_id: bid.clone(),
+            batch_marker: item.batch_marker.clone(),
+            batch_size: bs,
+            batch_index: bi,
+        }),
         _ => None,
     };
     RequestRecord {
@@ -1204,5 +1253,8 @@ pub fn queue_item_to_request_record(
         elapsed_ms: None,
         completed_at: None,
         notification_suppressed: None,
+        delivery_resolution: None,
+        batch,
+        retry_of_id: item.retry_of_message_id.clone(),
     }
 }

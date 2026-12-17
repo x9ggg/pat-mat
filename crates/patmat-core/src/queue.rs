@@ -962,6 +962,452 @@ pub fn plan_compatible_delivery_batch(
     }
 }
 
+/// Human resolution action accepted by `resolve_delivery` (Phase 3 Issue #42; ADR 0008).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveDeliveryAction {
+    /// Confirm original target received the message; keep tracking original task & unpause queue.
+    ConfirmReceived,
+    /// Abandon this unknown delivery item and continue delivering subsequent queued items.
+    Abandon,
+    /// After verifying non-receipt AND explicit user confirmation, enqueue a linked NEW message ID
+    /// ahead of dependent subsequent queued items while preserving the original unknown record.
+    Redispatch,
+}
+
+impl ResolveDeliveryAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolveDeliveryAction::ConfirmReceived => "confirm_received",
+            ResolveDeliveryAction::Abandon => "abandon",
+            ResolveDeliveryAction::Redispatch => "redispatch",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "confirm_received" | "confirm-received" => Some(ResolveDeliveryAction::ConfirmReceived),
+            "abandon" => Some(ResolveDeliveryAction::Abandon),
+            "redispatch" | "re-dispatch" => Some(ResolveDeliveryAction::Redispatch),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ResolveDeliveryAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Verdict produced by automatic verification of a `delivery_unknown` item by
+/// `(original_instance, input_marker, turn)` before waiting on human decision (Issue #42; ADR 0008).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoVerificationVerdict {
+    /// Not yet automatically checked.
+    Pending,
+    /// Proven received by the original target instance via reply, Codex transcript, or verified
+    /// `(original_instance, submitted input_marker, turn/seq progress)`.
+    ConfirmedReceived,
+    /// Original target is reachable and live, but receipt could not be proven; wait for human decision.
+    Inconclusive,
+    /// Original target host/session is currently unreachable (transient; NEVER marks exited).
+    TargetUnreachable,
+    /// Original target instance exited or was replaced; never redirect to a same-name replacement.
+    TargetGone,
+}
+
+impl AutoVerificationVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoVerificationVerdict::Pending => "pending",
+            AutoVerificationVerdict::ConfirmedReceived => "confirmed_received",
+            AutoVerificationVerdict::Inconclusive => "inconclusive",
+            AutoVerificationVerdict::TargetUnreachable => "target_unreachable",
+            AutoVerificationVerdict::TargetGone => "target_gone",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(AutoVerificationVerdict::Pending),
+            "confirmed_received" => Some(AutoVerificationVerdict::ConfirmedReceived),
+            "inconclusive" => Some(AutoVerificationVerdict::Inconclusive),
+            "target_unreachable" => Some(AutoVerificationVerdict::TargetUnreachable),
+            "target_gone" => Some(AutoVerificationVerdict::TargetGone),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AutoVerificationVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resolution lifecycle of a `delivery_unknown` item, stored strictly separately from original
+/// delivery evidence (`deliveries.state` stays `'unknown'` and `receipt` stays `false`, ADR 0008).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionState {
+    /// Awaiting automatic confirmation or human management decision; target queue remains paused.
+    Pending,
+    /// Automatically confirmed received by original instance (reply, Codex transcript, or live check).
+    AutoConfirmedReceived,
+    /// Human management confirmed original target received it; tracking original task, never forged as host receipt.
+    HumanConfirmReceived,
+    /// Human management abandoned this item and resumed subsequent queued items.
+    HumanAbandoned,
+    /// Human management verified non-receipt, explicitly confirmed, and enqueued a linked new ID.
+    HumanRedispatched,
+}
+
+impl ResolutionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolutionState::Pending => "pending",
+            ResolutionState::AutoConfirmedReceived => "auto_confirmed_received",
+            ResolutionState::HumanConfirmReceived => "human_confirm_received",
+            ResolutionState::HumanAbandoned => "human_abandoned",
+            ResolutionState::HumanRedispatched => "human_redispatched",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(ResolutionState::Pending),
+            "auto_confirmed_received" => Some(ResolutionState::AutoConfirmedReceived),
+            "human_confirm_received" => Some(ResolutionState::HumanConfirmReceived),
+            "human_abandoned" => Some(ResolutionState::HumanAbandoned),
+            "human_redispatched" => Some(ResolutionState::HumanRedispatched),
+            _ => None,
+        }
+    }
+
+    pub fn is_resolved(self) -> bool {
+        !matches!(self, ResolutionState::Pending)
+    }
+
+    /// True when the original task remains the active tracked work item (confirmed received).
+    pub fn tracks_original(self) -> bool {
+        matches!(
+            self,
+            ResolutionState::AutoConfirmedReceived | ResolutionState::HumanConfirmReceived
+        )
+    }
+}
+
+impl std::fmt::Display for ResolutionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Provenance of how a `delivery_unknown` item was resolved (always distinct from host receipt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionSource {
+    AutoVerified,
+    LateEvidence,
+    HumanManagement,
+}
+
+impl ResolutionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolutionSource::AutoVerified => "auto_verified",
+            ResolutionSource::LateEvidence => "late_evidence",
+            ResolutionSource::HumanManagement => "human_management",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "auto_verified" => Some(ResolutionSource::AutoVerified),
+            "late_evidence" => Some(ResolutionSource::LateEvidence),
+            "human_management" => Some(ResolutionSource::HumanManagement),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ResolutionSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Pure observational inputs for automatic verification of a `delivery_unknown` item (Issue #42).
+/// Contains ONLY scalar/boolean structural facts (zero screen text).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoVerificationInput {
+    pub reply_committed: bool,
+    pub auto_result_committed: bool,
+    pub codex_transcript_matched: bool,
+    pub codex_transcript_in_progress: bool,
+    pub codex_turn_id: Option<String>,
+    pub host_unreachable: bool,
+    pub target_confirmed_gone: bool,
+    pub original_instance_verified: bool,
+    pub marker_on_screen: bool,
+    pub marker_submitted: bool,
+    pub marker_only_in_draft: bool,
+    pub turn_or_seq_advanced: bool,
+    pub observed_status: Option<String>,
+    pub seq_before: Option<i64>,
+    pub seq_after: Option<i64>,
+    pub turn_before: Option<i64>,
+    pub turn_after: Option<i64>,
+}
+
+/// Structured, zero-text automatic verification report stored in `delivery_resolutions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoVerificationReport {
+    pub verdict: AutoVerificationVerdict,
+    pub basis: String,
+    pub original_instance_verified: bool,
+    pub input_marker_matched: bool,
+    pub input_submitted: bool,
+    pub marker_only_in_draft: bool,
+    pub turn_or_seq_advanced: bool,
+    pub codex_session_matched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_turn_id: Option<String>,
+    pub reply_committed: bool,
+    pub auto_result_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_before: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_before: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_after: Option<i64>,
+}
+
+/// Pure deterministic evaluation of automatic `delivery_unknown` verification (Phase 3 #42; ADR 0008).
+///
+/// Requires strong proof tied to the original instance, input marker, and turn/evidence before
+/// returning `ConfirmedReceived`:
+/// 1. Committed explicit `reply` or committed Codex `auto_result` -> `ConfirmedReceived`.
+/// 2. Live Codex rollout transcript match (`Matched` or `InProgress`) for the verified session +
+///    exact `input_marker` + baseline offset -> `ConfirmedReceived`.
+/// 3. Host unreachable -> `TargetUnreachable` (transient; NEVER marks target exited).
+/// 4. Confirmed exited or replaced instance -> `TargetGone` (NEVER redirects to same-name replacement).
+/// 5. Verified original live instance AND exact `input_marker` submitted in conversation history
+///    (NOT merely sitting unsent in the draft box) AND turn/seq progressed -> `ConfirmedReceived`.
+/// 6. Anything weaker (seq/turn advance without marker, marker only in draft, marker without turn
+///    progress, or unverified instance) fails closed as `Inconclusive`.
+pub fn evaluate_auto_verification(input: &AutoVerificationInput) -> AutoVerificationReport {
+    let codex_matched = input.codex_transcript_matched || input.codex_transcript_in_progress;
+    let (verdict, basis) = if input.reply_committed {
+        (AutoVerificationVerdict::ConfirmedReceived, "reply_committed")
+    } else if input.auto_result_committed {
+        (
+            AutoVerificationVerdict::ConfirmedReceived,
+            "auto_result_committed",
+        )
+    } else if input.codex_transcript_matched {
+        (
+            AutoVerificationVerdict::ConfirmedReceived,
+            "codex_transcript_matched",
+        )
+    } else if input.codex_transcript_in_progress {
+        (
+            AutoVerificationVerdict::ConfirmedReceived,
+            "codex_transcript_in_progress",
+        )
+    } else if input.host_unreachable {
+        (
+            AutoVerificationVerdict::TargetUnreachable,
+            "target_unreachable",
+        )
+    } else if input.target_confirmed_gone {
+        (AutoVerificationVerdict::TargetGone, "target_confirmed_gone")
+    } else if input.original_instance_verified
+        && input.marker_submitted
+        && !input.marker_only_in_draft
+        && input.turn_or_seq_advanced
+    {
+        (
+            AutoVerificationVerdict::ConfirmedReceived,
+            "instance_marker_turn_verified",
+        )
+    } else if input.marker_only_in_draft {
+        (AutoVerificationVerdict::Inconclusive, "marker_only_in_draft")
+    } else if !input.original_instance_verified {
+        (
+            AutoVerificationVerdict::Inconclusive,
+            "original_instance_unverified",
+        )
+    } else if input.marker_submitted && !input.turn_or_seq_advanced {
+        (
+            AutoVerificationVerdict::Inconclusive,
+            "marker_without_turn_progress",
+        )
+    } else if !input.marker_submitted && input.turn_or_seq_advanced {
+        (
+            AutoVerificationVerdict::Inconclusive,
+            "turn_advanced_without_marker",
+        )
+    } else {
+        (AutoVerificationVerdict::Inconclusive, "no_receipt_evidence")
+    };
+
+    AutoVerificationReport {
+        verdict,
+        basis: basis.to_string(),
+        original_instance_verified: input.original_instance_verified
+            || input.reply_committed
+            || input.auto_result_committed
+            || codex_matched,
+        input_marker_matched: input.marker_on_screen || codex_matched,
+        input_submitted: input.marker_submitted
+            || codex_matched
+            || input.reply_committed
+            || input.auto_result_committed,
+        marker_only_in_draft: input.marker_only_in_draft,
+        turn_or_seq_advanced: input.turn_or_seq_advanced || codex_matched,
+        codex_session_matched: codex_matched,
+        codex_turn_id: input.codex_turn_id.clone(),
+        reply_committed: input.reply_committed,
+        auto_result_committed: input.auto_result_committed,
+        observed_status: input.observed_status.clone(),
+        seq_before: input.seq_before,
+        seq_after: input.seq_after,
+        turn_before: input.turn_before,
+        turn_after: input.turn_after,
+    }
+}
+
+/// Validate a human `resolve_delivery` request against the latest automatic verification report
+/// (Phase 3 Issue #42; ADR 0008).
+pub fn validate_human_resolve_decision(
+    action: ResolveDeliveryAction,
+    confirm_not_received: bool,
+    user_confirmed: bool,
+    auto_report: &AutoVerificationReport,
+    message_id: &str,
+    target_address: &str,
+    target_host: HostKind,
+) -> Result<(), PatmatError> {
+    if auto_report.verdict == AutoVerificationVerdict::ConfirmedReceived {
+        return match action {
+            ResolveDeliveryAction::ConfirmReceived => Ok(()),
+            ResolveDeliveryAction::Redispatch => Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "Automatic verification already confirmed original target {target_address} received {message_id} ({}); redispatch refused to prevent duplicate delivery.",
+                    auto_report.basis
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(target_host.as_str())
+            .with_target(target_address)
+            .with_request_id(message_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::Terminal)
+            .with_retry_safe(false)
+            .normalized()),
+            ResolveDeliveryAction::Abandon => Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "Automatic verification already confirmed original target {target_address} received {message_id} ({}); cannot abandon a confirmed received delivery.",
+                    auto_report.basis
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(target_host.as_str())
+            .with_target(target_address)
+            .with_request_id(message_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::Terminal)
+            .with_retry_safe(false)
+            .normalized()),
+        };
+    }
+
+    if action == ResolveDeliveryAction::Redispatch {
+        if !confirm_not_received || !user_confirmed {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Redispatching unknown delivery {message_id} requires BOTH verifying the target did not receive it (confirm_not_received=true) AND explicit user confirmation (user_confirmed=true)."
+                ),
+            )
+            .with_stage("input")
+            .with_host(target_host.as_str())
+            .with_target(target_address)
+            .with_request_id(message_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::NeedsUser)
+            .with_retry_safe(false)
+            .with_next_step(format!(
+                "Inspect {target_address} first; only after verifying non-receipt and getting explicit user confirmation pass --confirm-not-received --confirm-redispatch (or choose confirm_received / abandon)."
+            ))
+            .normalized());
+        }
+        if auto_report.verdict == AutoVerificationVerdict::TargetGone {
+            return Err(PatmatError::new(
+                ErrorCode::TargetGone,
+                format!(
+                    "Original target instance for {message_id} ({target_address}) has exited or was replaced; refusing to redispatch to any same-name replacement."
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(target_host.as_str())
+            .with_target(target_address)
+            .with_request_id(message_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::Terminal)
+            .with_retry_safe(false)
+            .with_next_step(format!(
+                "Run `patmat manage resolve-delivery {message_id} --action abandon` to close the unknown delivery, or submit a brand-new task to the new instance."
+            ))
+            .normalized());
+        }
+        if auto_report.verdict == AutoVerificationVerdict::TargetUnreachable {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!(
+                    "Original target {target_address} for {message_id} is currently unreachable; non-receipt cannot be verified while unreachable, so redispatch is refused."
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(target_host.as_str())
+            .with_target(target_address)
+            .with_request_id(message_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::Waitable)
+            .with_retry_safe(false)
+            .with_next_step("Wait for the target host/session to become reachable again, or abandon the unknown delivery.")
+            .normalized());
+        }
+        if auto_report.marker_only_in_draft {
+            return Err(PatmatError::new(
+                ErrorCode::InputNotEmpty,
+                format!(
+                    "Original message marker for {message_id} is still present in {target_address}'s unsent input draft; clear or inspect the target before redispatching to avoid duplicate submission."
+                ),
+            )
+            .with_stage("resolve")
+            .with_host(target_host.as_str())
+            .with_target(target_address)
+            .with_request_id(message_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .with_recovery(ErrorRecovery::NeedsUser)
+            .with_retry_safe(false)
+            .normalized());
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,5 +1891,178 @@ mod tests {
             .unwrap();
         assert_eq!(b_big.member_count, 1);
         assert!(!b_big.merged);
+    }
+
+    #[test]
+    fn auto_verification_requires_original_instance_submitted_marker_and_turn_progress() {
+        // 1. Seq/turn advanced WITHOUT submitted marker -> MUST stay Inconclusive!
+        let only_seq = evaluate_auto_verification(&AutoVerificationInput {
+            original_instance_verified: true,
+            turn_or_seq_advanced: true,
+            seq_before: Some(4),
+            seq_after: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(only_seq.verdict, AutoVerificationVerdict::Inconclusive);
+        assert_eq!(only_seq.basis, "turn_advanced_without_marker");
+
+        // 2. Marker stuck ONLY in unsent draft box (even with seq advance) -> MUST stay Inconclusive!
+        let draft_only = evaluate_auto_verification(&AutoVerificationInput {
+            original_instance_verified: true,
+            marker_on_screen: true,
+            marker_submitted: false,
+            marker_only_in_draft: true,
+            turn_or_seq_advanced: true,
+            ..Default::default()
+        });
+        assert_eq!(draft_only.verdict, AutoVerificationVerdict::Inconclusive);
+        assert_eq!(draft_only.basis, "marker_only_in_draft");
+
+        // 3. Submitted marker WITHOUT turn/seq progression -> Inconclusive!
+        let no_turn = evaluate_auto_verification(&AutoVerificationInput {
+            original_instance_verified: true,
+            marker_on_screen: true,
+            marker_submitted: true,
+            turn_or_seq_advanced: false,
+            ..Default::default()
+        });
+        assert_eq!(no_turn.verdict, AutoVerificationVerdict::Inconclusive);
+        assert_eq!(no_turn.basis, "marker_without_turn_progress");
+
+        // 4. Verified original instance + submitted marker + turn/seq progress -> ConfirmedReceived!
+        let verified = evaluate_auto_verification(&AutoVerificationInput {
+            original_instance_verified: true,
+            marker_on_screen: true,
+            marker_submitted: true,
+            turn_or_seq_advanced: true,
+            seq_before: Some(10),
+            seq_after: Some(11),
+            ..Default::default()
+        });
+        assert_eq!(verified.verdict, AutoVerificationVerdict::ConfirmedReceived);
+        assert_eq!(verified.basis, "instance_marker_turn_verified");
+
+        // 5. Codex transcript match or late reply -> ConfirmedReceived!
+        let codex = evaluate_auto_verification(&AutoVerificationInput {
+            codex_transcript_in_progress: true,
+            codex_turn_id: Some("turn-1".into()),
+            ..Default::default()
+        });
+        assert_eq!(codex.verdict, AutoVerificationVerdict::ConfirmedReceived);
+        assert_eq!(codex.basis, "codex_transcript_in_progress");
+
+        let reply = evaluate_auto_verification(&AutoVerificationInput {
+            reply_committed: true,
+            ..Default::default()
+        });
+        assert_eq!(reply.verdict, AutoVerificationVerdict::ConfirmedReceived);
+        assert_eq!(reply.basis, "reply_committed");
+
+        // 6. Host unreachable -> TargetUnreachable (NEVER TargetGone!).
+        let unreach = evaluate_auto_verification(&AutoVerificationInput {
+            host_unreachable: true,
+            ..Default::default()
+        });
+        assert_eq!(unreach.verdict, AutoVerificationVerdict::TargetUnreachable);
+
+        // 7. Confirmed gone -> TargetGone.
+        let gone = evaluate_auto_verification(&AutoVerificationInput {
+            target_confirmed_gone: true,
+            ..Default::default()
+        });
+        assert_eq!(gone.verdict, AutoVerificationVerdict::TargetGone);
+
+        // 8. Validate human redispatch guardrails:
+        //    - Missing confirm_not_received or user_confirmed -> InvalidArgument.
+        let err_missing = validate_human_resolve_decision(
+            ResolveDeliveryAction::Redispatch,
+            true,
+            false,
+            &only_seq,
+            "web-1",
+            "db@w1:p2",
+            HostKind::Herdr,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.code, ErrorCode::InvalidArgument);
+
+        //    - Already confirmed received -> OperationConflict (never duplicates!).
+        let err_dup = validate_human_resolve_decision(
+            ResolveDeliveryAction::Redispatch,
+            true,
+            true,
+            &verified,
+            "web-1",
+            "db@w1:p2",
+            HostKind::Herdr,
+        )
+        .unwrap_err();
+        assert_eq!(err_dup.code, ErrorCode::OperationConflict);
+
+        //    - TargetGone -> TargetGone (never redirects to same-name replacement!).
+        let err_gone = validate_human_resolve_decision(
+            ResolveDeliveryAction::Redispatch,
+            true,
+            true,
+            &gone,
+            "web-1",
+            "db@w1:p2",
+            HostKind::Herdr,
+        )
+        .unwrap_err();
+        assert_eq!(err_gone.code, ErrorCode::TargetGone);
+
+        //    - TargetUnreachable -> HostUnavailable (cannot verify non-receipt while unreachable!).
+        let err_unreach = validate_human_resolve_decision(
+            ResolveDeliveryAction::Redispatch,
+            true,
+            true,
+            &unreach,
+            "web-1",
+            "db@w1:p2",
+            HostKind::Herdr,
+        )
+        .unwrap_err();
+        assert_eq!(err_unreach.code, ErrorCode::HostUnavailable);
+
+        //    - Draft still on screen -> InputNotEmpty!
+        let err_draft = validate_human_resolve_decision(
+            ResolveDeliveryAction::Redispatch,
+            true,
+            true,
+            &draft_only,
+            "web-1",
+            "db@w1:p2",
+            HostKind::Herdr,
+        )
+        .unwrap_err();
+        assert_eq!(err_draft.code, ErrorCode::InputNotEmpty);
+
+        //    - Abandon allowed even on TargetGone or TargetUnreachable!
+        assert!(
+            validate_human_resolve_decision(
+                ResolveDeliveryAction::Abandon,
+                false,
+                false,
+                &gone,
+                "web-1",
+                "db@w1:p2",
+                HostKind::Herdr,
+            )
+            .is_ok()
+        );
+        //    - Valid redispatch passes!
+        assert!(
+            validate_human_resolve_decision(
+                ResolveDeliveryAction::Redispatch,
+                true,
+                true,
+                &only_seq,
+                "web-1",
+                "db@w1:p2",
+                HostKind::Herdr,
+            )
+            .is_ok()
+        );
     }
 }

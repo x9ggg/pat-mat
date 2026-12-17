@@ -33,7 +33,8 @@ use patmat_core::ids::{
 };
 use patmat_core::projection::WaitingOn;
 use patmat_core::queue::{
-    QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
+    AutoVerificationReport, AutoVerificationVerdict, QueueItemState, QueueMessageKind,
+    QueueOriginClass, ResolutionState, ResolveDeliveryAction, SendClaimState,
     format_management_client_auth_scope,
 };
 use patmat_core::results::{AutoResultKind, ResultAvailability, ResultMode, ResultSource, TaskKind};
@@ -43,21 +44,21 @@ use patmat_host::{
 };
 use patmat_proto::{
     AgentReachability, AskAgentParams, AskFromInfo, AskResult, AskToInfo, CancelTaskResult,
-    CliManagementSessionInfo, ClientKind, GetResultResult, ListAgentsParams, ListAgentsResult,
-    ListTasksParams, ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
-    ManageAuthorizeResult, ManageCancelTaskParams,
-    ManageCliOperation, ManageConnectionInfo, ManageConnectionsParams, ManageConnectionsResult,
-    ManageGetResultParams, ManagePairParams, ManagePairResult, ManageRevokeParams,
-    ManageRevokeResult, ManageUpgradeParams, ManageUpgradeResult, ManagementAgentEntry,
-    ManagementAuth, ManagementOperation, ManagementScope, ManagementSessionEntry, RequestRecord,
-    RpcError, SendMessageParams, SessionDiscoveryStatus, TaskSummary, UnavailableSessionInfo,
-    rpc_code,
+    CliManagementSessionInfo, ClientKind, DeliveryBatchInfo, GetResultResult, ListAgentsParams,
+    ListAgentsResult, ListTasksParams, ListTasksResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
+    ManageAuthorizeResult, ManageCancelTaskParams, ManageCliOperation, ManageConnectionInfo,
+    ManageConnectionsParams, ManageConnectionsResult, ManageGetResultParams, ManagePairParams,
+    ManagePairResult, ManageResolveDeliveryParams, ManageRevokeParams, ManageRevokeResult,
+    ManageUpgradeParams, ManageUpgradeResult, ManagementAgentEntry, ManagementAuth,
+    ManagementOperation, ManagementScope, ManagementSessionEntry, RequestRecord,
+    ResolveDeliveryResult, RpcError, SendMessageParams, SessionDiscoveryStatus, TaskSummary,
+    UnavailableSessionInfo, rpc_code,
 };
 use patmat_store::{
-    AskAdmission, CancelAuthority, CancelSelector, DesktopAdmissionCheck, InstanceRecord,
-    ManagementClientRecord, NewAskParams, NewTaskMetaParams, PersistedAskRecord, QueueEnqueueMeta,
-    SessionRecord, TaskHistoryFilter,
-    constant_time_eq, sha256_bytes, sha256_hex,
+    AskAdmission, CancelAuthority, CancelSelector, DesktopAdmissionCheck, HumanResolveOutcome,
+    InstanceRecord, ManagementClientRecord, NewAskParams, NewTaskMetaParams, PersistedAskRecord,
+    QueueEnqueueMeta, ResolveDeliveryParams, SessionRecord, TaskHistoryFilter, constant_time_eq,
+    sha256_bytes, sha256_hex,
 };
 use serde_json::Value;
 
@@ -903,6 +904,33 @@ fn derive_cli_auth_binding(
                 PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
             })?;
             Ok(("cancel_task", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::ResolveDelivery { args } => {
+            let id = args.id.as_deref().filter(|s| !s.is_empty());
+            let op_id = args.operation_id.as_deref().filter(|s| !s.is_empty());
+            let target_ref = match (id, op_id) {
+                (Some(req_id), None) => sanitize_non_empty(req_id, "id")?,
+                (None, Some(oid)) => sanitize_non_empty(oid, "operation_id")?,
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery authorization accepts either id or operation_id, not both",
+                    )
+                    .with_stage("auth"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery authorization requires either id or operation_id",
+                    )
+                    .with_stage("auth"));
+                }
+            };
+            let summary = format!("{target_ref} ({})", args.action.as_str());
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("resolve_delivery", sha256_hex(&canonical), Some(summary)))
         }
     }
 }
@@ -4024,11 +4052,38 @@ fn handle_management_dispatch(
                 elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
                 completed_at: None,
                 notification_suppressed: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             };
             let res = AskResult {
                 record,
                 to_brief,
                 warnings: Vec::new(),
+                replaced_id: None,
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        DispatchOutcome::AutoConfirmed {
+            warnings: auto_warnings,
+            ..
+        } => {
+            let store = state.store();
+            let persisted = store.get_ask_record(&ask_id).ok().flatten();
+            let record = match persisted {
+                Some(p) => persisted_to_request_record(&p),
+                None => {
+                    return Err(RpcError::new(
+                        rpc_code::INTERNAL_ERROR,
+                        format!("missing persisted ask record for auto-confirmed {ask_id}"),
+                    ));
+                }
+            };
+            let res = AskResult {
+                record,
+                to_brief,
+                warnings: auto_warnings,
                 replaced_id: None,
             };
             serde_json::to_value(res)
@@ -4089,6 +4144,9 @@ fn handle_management_dispatch(
                 elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
                 completed_at: None,
                 notification_suppressed: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             };
             let res = AskResult {
                 record,
@@ -4459,6 +4517,403 @@ pub fn handle_manage_cancel_task(
         reason: cancelled.reason,
     };
     serde_json::to_value(res).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Management `resolve_delivery` (Phase 3 Issue #42: Full scope + explicit management CLI)
+// ---------------------------------------------------------------------------
+
+pub fn handle_resolve_delivery(
+    state: &DaemonState,
+    client_kind: ClientKind,
+    ipc_conn_id: u64,
+    peer: PeerCreds,
+    transport: TransportChannel,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let _mut_guard = state
+        .try_enter_mutation()
+        .map_err(|e| RpcError::application(&e))?;
+
+    if !matches!(client_kind, ClientKind::ManageCli | ClientKind::ManageMcp) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::NotAuthorized,
+                "ordinary agents cannot resolve or unpause delivery_unknown items; use a direct full management entry (patmat manage resolve-delivery or upgraded desktop MCP resolve_delivery).",
+            )
+            .with_stage("auth"),
+        ));
+    }
+
+    let parsed: ManageResolveDeliveryParams = serde_json::from_value(params).map_err(|e| {
+        RpcError::new(
+            rpc_code::INVALID_PARAMS,
+            format!("invalid resolve_delivery parameters: {e}"),
+        )
+    })?;
+    if !is_id(IdKind::Operation, &parsed.operation_id) {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid operation_id: {}", parsed.operation_id),
+            )
+            .with_stage("admission"),
+        ));
+    }
+
+    let lookup_id = parsed.args.id.as_deref().filter(|s| !s.is_empty());
+    let lookup_op = parsed
+        .args
+        .operation_id
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let selector = match (lookup_id, lookup_op) {
+        (Some(id), None) => {
+            validate_opaque_id(id).map_err(|e| RpcError::application(&e))?;
+            CancelSelector::MessageId(id)
+        }
+        (None, Some(op_id)) => {
+            if !is_id(IdKind::Operation, op_id) {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("invalid operation_id: {op_id}"),
+                    )
+                    .with_stage("input"),
+                ));
+            }
+            CancelSelector::OperationId(op_id)
+        }
+        (Some(_), Some(_)) => {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "resolve_delivery accepts either id or operation_id, not both",
+                )
+                .with_stage("input"),
+            ));
+        }
+        (None, None) => {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "resolve_delivery requires either id or operation_id",
+                )
+                .with_stage("input"),
+            ));
+        }
+    };
+
+    let clean_note = match parsed.args.note.as_deref() {
+        Some(raw) => {
+            let cleaned = sanitize_single_line(raw)
+                .map_err(|e| RpcError::application(&e.with_stage("input")))?;
+            if cleaned.len() > 256 {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery note exceeds 256 bytes",
+                    )
+                    .with_stage("input"),
+                ));
+            }
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        None => None,
+    };
+
+    let canonical_args = serde_json::to_vec(&parsed.args)
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))?;
+    let expected_summary = lookup_id
+        .or(lookup_op)
+        .and_then(|s| sanitize_single_line(s).ok())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} ({})", parsed.args.action.as_str()));
+
+    // Centralized authorization: direct IPC only, Full scope only (rejects LegacyBasic),
+    // enforces ambiguous-origin local confirmation for sensitive Phase 3 ops, verifies CLI grant/session.
+    let caller = authorize_management_operation(
+        state,
+        client_kind,
+        ipc_conn_id,
+        peer,
+        transport,
+        &parsed.auth,
+        ManagementAuthRequest {
+            operation: ManagementOperation::ResolveDelivery,
+            canonical_args: &canonical_args,
+            expected_target_summary: expected_summary.as_deref(),
+            wait_ask_id: None,
+            targets_subagent: false,
+        },
+    )
+    .map_err(|e| RpcError::application(&e))?;
+
+    let desktop_check = caller
+        .desktop_client
+        .as_ref()
+        .map(|d| DesktopAdmissionCheck {
+            client_id: &d.client_id,
+            expected_credential_hash: &d.credential_hash,
+            expected_paired_at: d.paired_at,
+            connection_id: &caller.connection_id,
+        });
+
+    // Load candidate queue item (read-only) to acquire its per-target lock and run live
+    // automatic verification BEFORE touching SQLite write transactions.
+    let pre_item = {
+        let store = state.store();
+        match selector {
+            CancelSelector::MessageId(id) => store.get_queue_item(id),
+            CancelSelector::OperationId(op_id) => store.get_queue_item_by_operation_id(op_id),
+        }
+        .map_err(|e| RpcError::application(&e))?
+    };
+
+    let target_lock = pre_item
+        .as_ref()
+        .map(|it| state.instance_locks.lock_for(&it.target_instance_id));
+    #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
+    let mut target_guard = target_lock
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+
+    // Run live automatic verification first (ZERO SQLite lock held across host I/O!).
+    let auto_report = match pre_item.as_ref() {
+        Some(it) if it.state == QueueItemState::DeliveryUnknown => {
+            crate::daemon::queue::verify_unknown_item_live(state, it)
+        }
+        _ => AutoVerificationReport {
+            verdict: AutoVerificationVerdict::Pending,
+            basis: "not_checked".into(),
+            original_instance_verified: false,
+            input_marker_matched: false,
+            input_submitted: false,
+            marker_only_in_draft: false,
+            turn_or_seq_advanced: false,
+            codex_session_matched: false,
+            codex_turn_id: None,
+            reply_committed: false,
+            auto_result_committed: false,
+            observed_status: None,
+            seq_before: None,
+            seq_after: None,
+            turn_before: None,
+            turn_after: None,
+        },
+    };
+
+    // Deterministic test-only pause hook between live automatic verification and SQLite commit
+    // so concurrency & late-evidence race integration tests can release `target_guard` cleanly
+    // and let a concurrent `reply` or second `resolve_delivery` race into SQLite `BEGIN IMMEDIATE`.
+    #[cfg(feature = "test-support")]
+    if state.paths.test_mode {
+        let pause_flag = state.paths.state_dir.join("test_pause_resolve.flag");
+        if pause_flag.exists() {
+            let _ = std::fs::remove_file(&pause_flag);
+            drop(target_guard.take());
+            let _ = std::fs::write(
+                state.paths.state_dir.join("test_paused_resolve.marker"),
+                pre_item
+                    .as_ref()
+                    .map(|it| it.message_id.as_str())
+                    .unwrap_or("unknown"),
+            );
+            let release_flag = state.paths.state_dir.join("test_pause_resolve.release");
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !release_flag.exists() && Instant::now() < wait_deadline && !state.is_stopping() {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            target_guard = target_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    let resolve_now = now_utc_ms();
+    let resolve_params = ResolveDeliveryParams {
+        operation_id: &parsed.operation_id,
+        principal_id: &caller.principal_id,
+        canonical_args: &canonical_args,
+        selector,
+        action: parsed.args.action,
+        confirm_not_received: parsed.args.confirm_not_received,
+        user_confirmed: parsed.args.user_confirmed,
+        note: clean_note.as_deref(),
+        auto_report: &auto_report,
+        desktop_check: desktop_check.as_ref(),
+        now_ms: resolve_now,
+    };
+
+    #[cfg(feature = "test-support")]
+    let inject_fault =
+        crate::daemon::queue::take_test_queue_commit_fault(&state.paths, "resolve_delivery");
+
+    let outcome_res = {
+        let mut store = state.store();
+        #[cfg(feature = "test-support")]
+        let res = if inject_fault {
+            store.resolve_delivery_human_commit_fault(&resolve_params, || Ok(random_16()))
+        } else {
+            store.resolve_delivery_human(&resolve_params, || Ok(random_16()))
+        };
+        #[cfg(not(feature = "test-support"))]
+        let res = store.resolve_delivery_human(&resolve_params, || Ok(random_16()));
+        res
+    };
+    let outcome = match outcome_res {
+        Ok(o) => o,
+        Err(err) => {
+            drop(target_guard);
+            if err.code == ErrorCode::OperationConflict {
+                if let Some(ref it) = pre_item {
+                    // Late evidence / live auto-verification may have reconciled & unpaused the target
+                    // inside `resolve_delivery_human` before refusing `redispatch`/`abandon`.
+                    state.waiters.notify_ask(&it.message_id);
+                    state.queue.nudge_target(&it.target_instance_id);
+                }
+            }
+            return Err(RpcError::application(&err));
+        }
+    };
+
+    drop(target_guard);
+
+    match outcome {
+        HumanResolveOutcome::Replay {
+            state: op_state,
+            request_id,
+            outcome_json,
+        } => {
+            if let Some(raw) = outcome_json.as_deref() {
+                if let Ok(cached) = serde_json::from_str::<ResolveDeliveryResult>(raw) {
+                    return serde_json::to_value(cached)
+                        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
+                }
+            }
+            Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    format!(
+                        "resolve_delivery operation {} ({}) is in state {op_state}",
+                        parsed.operation_id,
+                        request_id.as_deref().unwrap_or("unknown")
+                    ),
+                )
+                .with_stage("state")
+                .with_operation_id(&parsed.operation_id),
+            ))
+        }
+        HumanResolveOutcome::Resolved {
+            item,
+            resolution,
+            target_unpaused,
+            remaining_paused_item_id,
+            redispatched_item,
+            auto_reconciled_late_evidence,
+        } => {
+            state.waiters.notify_ask(&item.message_id);
+            if let Some(ref retry_item) = redispatched_item {
+                state.waiters.notify_ask(&retry_item.message_id);
+            }
+            if target_unpaused || redispatched_item.is_some() {
+                state.queue.nudge_target(&item.target_instance_id);
+            }
+
+            let (delivery_state, execution, acceptance, orig_evidence_val) = {
+                let store = state.store();
+                let (d_state, _d_hc, d_ev) = store
+                    .get_delivery_evidence(&item.message_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        (
+                            DeliveryState::Unknown.as_str().to_string(),
+                            resolution.original_host_code.clone(),
+                            resolution.original_evidence_json.clone(),
+                        )
+                    });
+                let ask_opt = store.get_ask_record(&item.message_id).ok().flatten();
+                let exec = ask_opt
+                    .as_ref()
+                    .map(|a| a.execution.clone())
+                    .unwrap_or_else(|| ExecutionState::Unknown.as_str().to_string());
+                let acc = ask_opt
+                    .as_ref()
+                    .map(|a| a.acceptance.clone())
+                    .unwrap_or_else(|| AcceptanceState::Unverified.as_str().to_string());
+                let ev_val = d_ev
+                    .as_deref()
+                    .or(resolution.original_evidence_json.as_deref())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                (d_state, exec, acc, ev_val)
+            };
+
+            let batch = match (&item.batch_id, item.batch_size, item.batch_index) {
+                (Some(bid), Some(bs), Some(bi)) if bs >= 2 => Some(DeliveryBatchInfo {
+                    batch_id: bid.clone(),
+                    batch_marker: item.batch_marker.clone(),
+                    batch_size: bs,
+                    batch_index: bi,
+                }),
+                _ => None,
+            };
+
+            let mut warnings = Vec::new();
+            if auto_reconciled_late_evidence {
+                warnings.push(
+                    "Automatic verification / late evidence already confirmed receipt on the original target; recorded as auto_confirmed_received without fabricating a host receipt."
+                        .to_string(),
+                );
+            } else if parsed.args.action == ResolveDeliveryAction::ConfirmReceived {
+                warnings.push(
+                    "Human confirmation is recorded separately from host delivery evidence (delivery stays unknown, host_receipt_recorded=false, acceptance stays unverified)."
+                        .to_string(),
+                );
+            }
+
+            let res = ResolveDeliveryResult {
+                id: item.message_id.clone(),
+                operation_id: item.operation_id.clone(),
+                message_kind: item.message_kind.as_str().to_string(),
+                origin_class: item.origin_class.as_str().to_string(),
+                target_host: item.target_host,
+                target_session_id: item.target_session_id.clone(),
+                target_instance_id: item.target_instance_id.clone(),
+                target_address: item.target_address.clone(),
+                delivery: delivery_state,
+                host_receipt_recorded: false,
+                execution,
+                acceptance,
+                queue_state: item.state.as_str().to_string(),
+                original_host_code: resolution.original_host_code.clone(),
+                original_evidence: orig_evidence_val,
+                resolution: crate::daemon::handlers::reply::resolution_record_to_info(&resolution),
+                target_unpaused,
+                remaining_paused_item_id,
+                batch,
+                warnings,
+            };
+
+            if let Ok(res_json) = serde_json::to_string(&res) {
+                let mut store = state.store();
+                let _ = store.finish_operation(
+                    &parsed.operation_id,
+                    "completed",
+                    Some(&item.message_id),
+                    Some(&res_json),
+                    now_utc_ms(),
+                );
+            }
+
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5260,25 +5715,44 @@ fn evaluate_manage_terminal(
             }),
         };
     }
-    if ask.delivery == "unknown" && !(allow_unknown_wait && ask.turn.is_some()) {
-        let err = PatmatError::new(
-            ErrorCode::DeliveryUnknown,
-            format!(
-                "Delivery of ask {} to {} could not be confirmed; no automatic retry was performed.",
-                ask.id, ask.to_address
-            ),
-        )
-        .with_stage("delivery")
-        .with_host(ask.to_host.as_str())
-        .with_target(&ask.to_address)
-        .with_request_id(&ask.id)
-        .with_operation_id(&ask.operation_id)
-        .with_delivery(DeliveryCertainty::Unknown)
-        .with_next_step(GUIDANCE_UNKNOWN);
-        return Some(GetResultResult {
-            record: persisted_to_request_record(ask),
-            error: Some(err),
-        });
+    if ask.delivery == "unknown" {
+        match ask
+            .delivery_resolution
+            .as_ref()
+            .map(|r| r.resolution_state)
+        {
+            Some(
+                ResolutionState::AutoConfirmedReceived | ResolutionState::HumanConfirmReceived,
+            ) => {}
+            Some(ResolutionState::HumanAbandoned | ResolutionState::HumanRedispatched) => {
+                return Some(GetResultResult {
+                    record: persisted_to_request_record(ask),
+                    error: None,
+                });
+            }
+            None | Some(ResolutionState::Pending) => {
+                if !(allow_unknown_wait && ask.turn.is_some()) {
+                    let err = PatmatError::new(
+                        ErrorCode::DeliveryUnknown,
+                        format!(
+                            "Delivery of ask {} to {} could not be confirmed; no automatic retry was performed.",
+                            ask.id, ask.to_address
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(ask.to_host.as_str())
+                    .with_target(&ask.to_address)
+                    .with_request_id(&ask.id)
+                    .with_operation_id(&ask.operation_id)
+                    .with_delivery(DeliveryCertainty::Unknown)
+                    .with_next_step(GUIDANCE_UNKNOWN);
+                    return Some(GetResultResult {
+                        record: persisted_to_request_record(ask),
+                        error: Some(err),
+                    });
+                }
+            }
+        }
     }
     None
 }

@@ -2100,6 +2100,9 @@ fn deliver_initial_prompt_turn1(
             elapsed_ms: Some(now_utc_ms().saturating_sub(admit_now).max(0)),
             completed_at: None,
             notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         let ask_outcome_json = match stage_err.as_ref() {

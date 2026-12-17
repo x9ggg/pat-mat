@@ -105,6 +105,205 @@ impl ScreenAssessment {
     }
 }
 
+/// Strictly zero-text result of checking an in-memory terminal snapshot for a pat&mat
+/// `input_marker` during automatic `delivery_unknown` verification (Phase 3 Issue #42; ADR 0008).
+///
+/// Distinguishes a marker submitted into conversation history ABOVE the input box from a marker
+/// still sitting unsent inside the bottom composer/draft box. Never retains screen strings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenMarkerInspection {
+    /// True if `marker` appeared anywhere in the in-memory terminal snapshot.
+    pub marker_on_screen: bool,
+    /// True ONLY if `marker` appeared in submitted conversation history (strictly above any
+    /// bottom composer/input box, or in active work output).
+    pub marker_submitted: bool,
+    /// True if `marker` appeared ONLY inside the unsent bottom composer/draft box.
+    pub marker_only_in_draft: bool,
+}
+
+/// Inspect an in-memory terminal snapshot for an exact `input_marker` (zero persistence).
+///
+/// Separates submitted conversation history from the bottom composer input box so a message stuck
+/// unsent in the draft box is NEVER falsely classified as submitted/received.
+pub fn inspect_screen_for_input_marker(raw_ansi: &str, marker: &str) -> ScreenMarkerInspection {
+    if marker.is_empty() || raw_ansi.trim().is_empty() {
+        return ScreenMarkerInspection::default();
+    }
+    let report = parse_ansi_lines(raw_ansi);
+    if report.total_chars == 0 {
+        return ScreenMarkerInspection::default();
+    }
+    let mut end = report.lines.len();
+    while end > 0 && report.lines[end - 1].is_blank() {
+        end -= 1;
+    }
+    if end == 0 {
+        return ScreenMarkerInspection::default();
+    }
+    let all_lines = &report.lines[..end];
+
+    // Locate the bottom composer input region (boxed `╭─...╰─` or ruled/bottom prompt) if any.
+    let window_start = end.saturating_sub(32);
+    let window = &all_lines[window_start..end];
+    let composer_start_in_all = locate_bottom_composer_start(window).map(|idx| window_start + idx);
+
+    let (history_lines, draft_lines): (&[ParsedLine], &[ParsedLine]) = match composer_start_in_all {
+        Some(split_idx) => (&all_lines[..split_idx], &all_lines[split_idx..]),
+        None => (all_lines, &[]),
+    };
+
+    let in_history = lines_contain_marker(history_lines, marker);
+    let in_draft = lines_contain_marker(draft_lines, marker);
+
+    // If there was no structured composer box, guard against a bare single-line unsubmitted prompt
+    // at the very bottom (`› [pat&mat ask ...]`) when no active work indicator or subsequent lines
+    // follow it.
+    if composer_start_in_all.is_none() && in_history {
+        let active_work = has_active_work_indicator(window);
+        if !active_work {
+            let mut last_non_status = end;
+            while last_non_status > 0
+                && (all_lines[last_non_status - 1].is_blank()
+                    || is_status_bar_line(&all_lines[last_non_status - 1].plain_trimmed))
+            {
+                last_non_status -= 1;
+            }
+            if last_non_status > 0 {
+                let last_idx = last_non_status - 1;
+                if strip_leading_prompt(&all_lines[last_idx].chars).is_some()
+                    && lines_contain_marker(&all_lines[last_idx..last_non_status], marker)
+                    && !lines_contain_marker(&all_lines[..last_idx], marker)
+                {
+                    return ScreenMarkerInspection {
+                        marker_on_screen: true,
+                        marker_submitted: false,
+                        marker_only_in_draft: true,
+                    };
+                }
+            }
+        }
+    }
+
+    ScreenMarkerInspection {
+        marker_on_screen: in_history || in_draft,
+        marker_submitted: in_history,
+        marker_only_in_draft: !in_history && in_draft,
+    }
+}
+
+fn lines_contain_marker(lines: &[ParsedLine], marker: &str) -> bool {
+    if lines.is_empty() || marker.is_empty() {
+        return false;
+    }
+    if lines.iter().any(|l| l.plain_trimmed.contains(marker)) {
+        return true;
+    }
+    // Catch markers soft-wrapped across consecutive narrow terminal lines (both raw concatenation
+    // and single-space join after stripping box borders).
+    let mut compact = String::new();
+    let mut spaced = String::new();
+    for line in lines {
+        if line.is_blank() {
+            continue;
+        }
+        let interior: String = strip_box_borders(&line.chars)
+            .iter()
+            .map(|sc| sc.ch)
+            .collect();
+        let trimmed = interior.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        compact.push_str(trimmed);
+        if !spaced.is_empty() {
+            spaced.push(' ');
+        }
+        spaced.push_str(trimmed);
+    }
+    compact.contains(marker) || spaced.contains(marker)
+}
+
+/// Locate the starting line index within `window` of the bottom composer input box (if present),
+/// mirroring `assess_boxed_input` and `assess_ruled_prompt_input`.
+fn locate_bottom_composer_start(window: &[ParsedLine]) -> Option<usize> {
+    if window.is_empty() {
+        return None;
+    }
+    // 1. Boxed input (`╭─` ... `╰─`).
+    let mut bottom_box = None;
+    let search_floor = window.len().saturating_sub(8);
+    for idx in (search_floor..window.len()).rev() {
+        let trimmed = &window[idx].plain_trimmed;
+        if is_box_bottom(trimmed) {
+            bottom_box = Some(idx);
+            break;
+        }
+        if !is_status_bar_line(trimmed) {
+            break;
+        }
+    }
+    if let Some(bottom) = bottom_box {
+        let top_floor = bottom.saturating_sub(14);
+        for idx in (top_floor..bottom).rev() {
+            let trimmed = &window[idx].plain_trimmed;
+            if is_box_top(trimmed) {
+                if bottom > idx + 1
+                    && window[(idx + 1)..bottom]
+                        .iter()
+                        .any(|l| strip_leading_prompt(strip_box_borders(&l.chars)).is_some())
+                {
+                    return Some(idx);
+                }
+                break;
+            }
+            if !is_box_side(trimmed) {
+                break;
+            }
+        }
+    }
+
+    // 2. Ruled or bottom-anchored prompt (`────` + `›`/`❯`/`>`/`»`).
+    let mut cursor = window.len();
+    let mut skipped_status = 0usize;
+    while cursor > 0 && skipped_status < 8 {
+        let trimmed = &window[cursor - 1].plain_trimmed;
+        if trimmed.is_empty() || is_status_bar_line(trimmed) {
+            cursor -= 1;
+            skipped_status += 1;
+        } else {
+            break;
+        }
+    }
+    if cursor == 0 {
+        return None;
+    }
+    let has_bottom_rule = is_horizontal_rule(&window[cursor - 1].plain_trimmed);
+    if has_bottom_rule {
+        cursor -= 1;
+    }
+    if cursor == 0 {
+        return None;
+    }
+    let area_end = cursor;
+    let scan_floor = area_end.saturating_sub(10);
+    for idx in (scan_floor..area_end).rev() {
+        let trimmed = &window[idx].plain_trimmed;
+        if is_horizontal_rule(trimmed) {
+            return None;
+        }
+        if strip_leading_prompt(&window[idx].chars).is_some() {
+            let has_top_rule = idx > 0 && is_horizontal_rule(&window[idx - 1].plain_trimmed);
+            let prompt_glyph = trimmed.chars().next().unwrap_or(' ');
+            let strong_tui_glyph = matches!(prompt_glyph, '›' | '❯' | '»');
+            if has_top_rule || has_bottom_rule || strong_tui_glyph || skipped_status > 0 {
+                return Some(if has_top_rule { idx - 1 } else { idx });
+            }
+            return None;
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug)]
 struct StyledChar {
     ch: char,
@@ -1880,5 +2079,71 @@ mod tests {
         let a_part = assess_screen(partial_ambiguous);
         assert_eq!(a_part.input_state, InputState::Unknown);
         assert!(!a_part.safe_to_submit());
+    }
+
+    #[test]
+    fn screen_marker_inspection_distinguishes_submitted_history_from_unsent_draft() {
+        let marker = "[pat&mat ask web-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]";
+
+        // 1. Marker submitted in history above an empty composer -> submitted = true.
+        let submitted_screen = format!(
+            concat!(
+                "• {marker} from web — Check auth\n",
+                "Working on it now.\n",
+                "────────────────────────────────────────\n",
+                "› \x1b[2mAsk Codex to do anything\x1b[0m\n",
+                "────────────────────────────────────────\n",
+                "  ? for shortcuts\n"
+            ),
+            marker = marker
+        );
+        let r_sub = inspect_screen_for_input_marker(&submitted_screen, marker);
+        assert!(r_sub.marker_on_screen);
+        assert!(r_sub.marker_submitted);
+        assert!(!r_sub.marker_only_in_draft);
+
+        // 2. Marker stuck ONLY inside the unsent bottom composer draft -> submitted = false!
+        let draft_only_screen = format!(
+            concat!(
+                "Earlier unrelated output.\n",
+                "────────────────────────────────────────\n",
+                "› {marker} from web — Check auth\n",
+                "  Please inspect auth.rs\n",
+                "────────────────────────────────────────\n",
+                "  ? for shortcuts\n"
+            ),
+            marker = marker
+        );
+        let r_draft = inspect_screen_for_input_marker(&draft_only_screen, marker);
+        assert!(r_draft.marker_on_screen);
+        assert!(!r_draft.marker_submitted);
+        assert!(r_draft.marker_only_in_draft);
+
+        // 3. Marker absent -> all false.
+        let empty_screen = "────────────────────────────────────────\n› \x1b[2mAsk Codex to do anything\x1b[0m\n────────────────────────────────────────\n";
+        let r_none = inspect_screen_for_input_marker(empty_screen, marker);
+        assert!(!r_none.marker_on_screen);
+        assert!(!r_none.marker_submitted);
+        assert!(!r_none.marker_only_in_draft);
+
+        // 4. Marker submitted while agent is actively working without an idle composer box -> submitted = true.
+        let working_screen = format!("{marker} from web — Run checks\nWorking… Esc to interrupt\n");
+        let r_work = inspect_screen_for_input_marker(&working_screen, marker);
+        assert!(r_work.marker_on_screen);
+        assert!(r_work.marker_submitted);
+        assert!(!r_work.marker_only_in_draft);
+
+        // 5. Marker wrapped across narrow lines in history -> still matched as submitted.
+        let wrapped_history = concat!(
+            "• [pat&mat ask web-aaaaaaaaaaaaaaaa\n",
+            "aaaaaaaaaaaaaaaa] from web — Wrapped\n",
+            "╭──────────────────────────────────╮\n",
+            "│ › \x1b[2mAsk anything\x1b[0m                   │\n",
+            "╰──────────────────────────────────╯\n"
+        );
+        let r_wrap = inspect_screen_for_input_marker(wrapped_history, marker);
+        assert!(r_wrap.marker_on_screen);
+        assert!(r_wrap.marker_submitted);
+        assert!(!r_wrap.marker_only_in_draft);
     }
 }

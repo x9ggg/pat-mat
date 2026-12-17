@@ -151,7 +151,7 @@ pub fn handle_tell(
             .map_err(|e| RpcError::application(&e))?
             .is_some()
     };
-    let card_warnings = if !op_already_recorded {
+    let mut card_warnings = if !op_already_recorded {
         let (cfg, warnings) = evaluate_collab_card_policy(
             &state.paths,
             &caller_agent.raw,
@@ -817,6 +817,38 @@ pub fn handle_tell(
                 },
                 warnings: card_warnings,
                 queue_state: Some(QueueItemState::Delivered.as_str().to_string()),
+                defer_reason: None,
+                last_attempt_at: None,
+                target_paused_reason: None,
+                replaced_id,
+            };
+            serde_json::to_value(res)
+                .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
+        }
+        DispatchOutcome::AutoConfirmed {
+            to_brief,
+            warnings: mut auto_warnings,
+            ..
+        } => {
+            card_warnings.append(&mut auto_warnings);
+            let res = TellResult {
+                id: message_id,
+                operation_id: op_id.to_string(),
+                from_instance_id: caller_inst.instance_id,
+                from_address: from_qualified,
+                to_instance_id: target_inst.instance_id,
+                to_pane_id: fresh_target.pane_id,
+                to_address: target_qualified,
+                to_brief,
+                delivery: DeliveryState::Unknown.as_str().to_string(),
+                execution: ExecutionState::Unknown.as_str().to_string(),
+                session: SessionSummary {
+                    host: caller.session.host,
+                    name: Some(caller.session.session_name),
+                    endpoint: Some(caller.session.endpoint),
+                },
+                warnings: card_warnings,
+                queue_state: Some(QueueItemState::DeliveryUnknown.as_str().to_string()),
                 defer_reason: None,
                 last_attempt_at: None,
                 target_paused_reason: None,

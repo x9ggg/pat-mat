@@ -672,6 +672,46 @@ pub fn extract_tell_body_from_envelope(rendered: &str) -> String {
     unescape_body_from_envelope(body_escaped)
 }
 
+/// Rebind a persisted `delivery_queue.rendered_envelope` from `orig_id` to a linked `new_id`
+/// during confirmed human `resolve_delivery(action=redispatch)` (Phase 3 Issue #42; ADR 0008).
+///
+/// Updates ONLY the trusted header marker (line 0) and the trusted `\n\n— pat&mat:` footer so the
+/// untrusted message body is preserved verbatim and never altered.
+pub fn rebind_envelope_for_redispatch(
+    orig_rendered: &str,
+    orig_marker: &str,
+    orig_id: &str,
+    new_id: &str,
+) -> Result<RenderedEnvelope, PatmatError> {
+    validate_opaque_id(orig_id)?;
+    validate_opaque_id(new_id)?;
+    let new_marker = if orig_marker.contains(orig_id) {
+        orig_marker.replacen(orig_id, new_id, 1)
+    } else {
+        format!("[pat&mat ask {new_id}]")
+    };
+    let rest_after_marker = orig_rendered
+        .strip_prefix(orig_marker)
+        .unwrap_or(orig_rendered);
+    let mut rebound = format!("{new_marker}{rest_after_marker}");
+    if let Some(footer_pos) = rebound.rfind("\n\n— pat&mat:") {
+        let (head_and_body, footer) = rebound.split_at(footer_pos);
+        let new_footer = footer.replace(orig_id, new_id);
+        rebound = format!("{head_and_body}{new_footer}");
+    }
+    if rebound.len() > MAX_RENDERED_MESSAGE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("redispatched host message exceeds {MAX_RENDERED_MESSAGE_BYTES} bytes"),
+        )
+        .with_stage("envelope"));
+    }
+    Ok(RenderedEnvelope {
+        marker: new_marker,
+        text: rebound,
+    })
+}
+
 /// Render an ordinary peer `ask` envelope preserving exact baseline ASCII marker bytes and reply
 /// footer syntax (rulings Q19 & board #61).
 ///
