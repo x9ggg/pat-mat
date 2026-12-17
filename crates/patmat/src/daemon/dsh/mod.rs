@@ -66,6 +66,7 @@ pub fn augment_roster(
     session: &WorkspaceSession,
     mut host_agents: Vec<HostAgent>,
 ) -> Vec<HostAgent> {
+    state.dsh.try_reattach_deferred_handles();
     let bound = state.dsh.list_for_session(session);
     for sess in bound {
         match state.dsh.verify_live(state, &sess) {
@@ -147,6 +148,7 @@ pub fn identify_caller_if_dsh(
 
 /// If `target` points to a daemon-held `dsh` binding, live re-verify and return its [`HostAgent`].
 pub fn inspect_if_dsh(state: &DaemonState, target: &HostAddress) -> Option<HostResult<HostAgent>> {
+    state.dsh.try_reattach_deferred_handles();
     let sess = state.dsh.get_session(
         target.session.host,
         &target.session.endpoint,

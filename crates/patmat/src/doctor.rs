@@ -2290,7 +2290,7 @@ fn append_passive_service_checks(
             .with_code("queue_paused_pending_confirm")
             .with_wakes_service(false)
             .with_next_step(
-                "Inspect pending items before explicitly confirming queue resumption; delivery_unknown items are never auto-resent.",
+                "Inspect pending items with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm`; delivery_unknown items still require `patmat manage resolve-delivery`.",
             ),
         );
     }

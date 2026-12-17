@@ -167,6 +167,9 @@ impl DeliveryQueueScheduler {
     /// and run a non-blocking automatic verification pass for any pending `delivery_unknown` items
     /// (e.g. items recovered from a mid-send crash, #42 AC2).
     pub fn resume_unpaused_targets(&self, state: &Arc<DaemonState>) {
+        if state.is_queue_paused_pending_confirm() {
+            return;
+        }
         let targets = {
             let store = state.store();
             store.list_resumable_queued_targets().unwrap_or_default()
@@ -175,6 +178,15 @@ impl DeliveryQueueScheduler {
             self.nudge_target(&target_id);
         }
         verify_pending_unknowns_on_startup(Arc::clone(state));
+    }
+
+    /// Resume ONLY explicitly confirmed eligible unpaused targets after user confirmation of
+    /// `queue-resume-gate.json` (#46 AC3). NEVER auto-verifies or unpauses `delivery_unknown`
+    /// targets — those remain strictly isolated for manual `resolve_delivery`.
+    pub fn resume_eligible_targets_after_confirm(&self, target_ids: &[String]) {
+        for target_id in target_ids {
+            self.nudge_target(target_id);
+        }
     }
 
     /// Wake all sleeping target workers immediately during graceful daemon shutdown.
@@ -186,6 +198,14 @@ impl DeliveryQueueScheduler {
         for sig in signals {
             sig.bump();
         }
+    }
+}
+
+fn is_queue_item_gated_by_resume_gate(state: &DaemonState, item: &DeliveryQueueItem) -> bool {
+    match state.queue_resume_gate_cutoff() {
+        None => false,
+        Some(None) => true,
+        Some(Some(max_seq)) => item.seq <= max_seq,
     }
 }
 
@@ -239,7 +259,7 @@ fn worker_loop(
             match store.get_target_queue_state(&target_instance_id) {
                 Ok(Some(s)) if s.paused_reason.is_some() => false,
                 Ok(_) => match store.peek_head_queued_item(&target_instance_id) {
-                    Ok(Some(_)) => true,
+                    Ok(Some(head)) => !is_queue_item_gated_by_resume_gate(&state, &head),
                     Ok(None) => false,
                     // Transient SQLite busy/error: assume work may exist so queued items never strand.
                     Err(_) => true,
@@ -280,6 +300,22 @@ fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPoll
             Err(_) => return WorkerPollOutcome::Backoff,
         }
     };
+
+    if is_queue_item_gated_by_resume_gate(state, &head) {
+        if head.defer_reason != Some(DeliveryDeferReason::QueueResumeGatePaused) {
+            let mut store = state.store();
+            let _ = store.defer_queue_item(
+                &head.message_id,
+                false,
+                DeliveryDeferReason::QueueResumeGatePaused,
+                Some("queue_resume_gate"),
+                Some(DeliveryDeferReason::QueueResumeGatePaused.human_summary()),
+                false,
+                now_utc_ms(),
+            );
+        }
+        return WorkerPollOutcome::StopWorker;
+    }
 
     match dispatch_batch_under_lock(state, &head, None, None, target_guard, Vec::new()) {
         DispatchOutcome::Delivered { .. }
@@ -385,8 +421,9 @@ pub fn try_dispatch_item_now(
         prefetched_target.kind, prefetched_target.status
     );
 
-    // 1. Check per-target pause state & FIFO head order before attempting inline dispatch.
-    let (item, paused_reason, is_head) = {
+    // 1. Check per-target pause state, pre-reinstall queue pause gate & FIFO head order before
+    //    attempting inline dispatch.
+    let (item, head_item, paused_reason, is_head) = {
         let store = state.store();
         let paused = store
             .get_target_queue_state(target_instance_id)
@@ -396,14 +433,15 @@ pub fn try_dispatch_item_now(
         let pending = store
             .list_pending_queue_items_for_target(target_instance_id)
             .unwrap_or_default();
-        let head_matches = pending
-            .first()
+        let head_item = pending.first().cloned();
+        let head_matches = head_item
+            .as_ref()
             .is_some_and(|first| first.message_id == message_id);
         let ours = pending
             .into_iter()
             .find(|it| it.message_id == message_id)
             .or_else(|| store.get_queue_item(message_id).ok().flatten());
-        (ours, paused, head_matches)
+        (ours, head_item, paused, head_matches)
     };
 
     let Some(item) = item else {
@@ -416,6 +454,27 @@ pub fn try_dispatch_item_now(
             .with_request_id(message_id),
         );
     };
+
+    if is_queue_item_gated_by_resume_gate(state, &item) {
+        let mut store = state.store();
+        let _ = store.defer_queue_item(
+            message_id,
+            false,
+            DeliveryDeferReason::QueueResumeGatePaused,
+            Some("queue_resume_gate"),
+            Some(DeliveryDeferReason::QueueResumeGatePaused.human_summary()),
+            false,
+            now,
+        );
+        drop(store);
+        state.waiters.notify_ask(message_id);
+        return DispatchOutcome::Queued {
+            defer_reason: Some(DeliveryDeferReason::QueueResumeGatePaused),
+            last_attempt_at: Some(now),
+            target_paused_reason: Some("queue_resume_gate".to_string()),
+            to_brief,
+        };
+    }
 
     if let Some(reason) = paused_reason {
         let mut store = state.store();
@@ -439,23 +498,28 @@ pub fn try_dispatch_item_now(
     }
 
     if !is_head {
+        let head_gated = head_item
+            .as_ref()
+            .is_some_and(|h| is_queue_item_gated_by_resume_gate(state, h));
         let mut store = state.store();
         let _ = store.defer_queue_item(
             message_id,
             false,
             DeliveryDeferReason::QueueAhead,
-            None,
+            head_gated.then_some("queue_resume_gate"),
             Some(DeliveryDeferReason::QueueAhead.human_summary()),
             false,
             now,
         );
         drop(store);
         drop(target_guard);
-        state.queue.nudge_target(target_instance_id);
+        if !head_gated {
+            state.queue.nudge_target(target_instance_id);
+        }
         return DispatchOutcome::Queued {
             defer_reason: Some(DeliveryDeferReason::QueueAhead),
             last_attempt_at: Some(now),
-            target_paused_reason: None,
+            target_paused_reason: head_gated.then(|| "queue_resume_gate".to_string()),
             to_brief,
         };
     }
@@ -900,11 +964,13 @@ fn dispatch_batch_under_lock(
 
     // 4. Transaction B: atomically claim exact active compatible batch in SQLite BEFORE host call!
     let claim_now = daemon_now_ms(&state.paths);
+    let gate_cutoff = state.queue_resume_gate_cutoff();
     let claim_res = {
         let mut store = state.store();
-        store.claim_next_delivery_batch(
+        store.claim_next_delivery_batch_with_gate(
             &head.target_instance_id,
             required_head_message_id,
+            gate_cutoff,
             claim_now,
         )
     };
@@ -939,6 +1005,24 @@ fn dispatch_batch_under_lock(
                     defer_reason: Some(DeliveryDeferReason::TargetPaused),
                     last_attempt_at: Some(claim_now),
                     target_paused_reason: tqs.paused_reason,
+                    to_brief,
+                };
+            }
+            Ok(QueueBatchClaimResult::QueueResumeGatePaused) => {
+                let mut store = state.store();
+                let _ = store.defer_queue_item(
+                    &head.message_id,
+                    false,
+                    DeliveryDeferReason::QueueResumeGatePaused,
+                    Some("queue_resume_gate"),
+                    Some(DeliveryDeferReason::QueueResumeGatePaused.human_summary()),
+                    false,
+                    claim_now,
+                );
+                return DispatchOutcome::Queued {
+                    defer_reason: Some(DeliveryDeferReason::QueueResumeGatePaused),
+                    last_attempt_at: Some(claim_now),
+                    target_paused_reason: Some("queue_resume_gate".to_string()),
                     to_brief,
                 };
             }

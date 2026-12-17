@@ -616,6 +616,12 @@ pub struct QueueResumeGateRecord {
     /// queue items; `delivery_unknown` items MUST ALWAYS remain isolated for manual resolution.
     pub unknown_deliveries_remain_isolated: bool,
     pub pending_snapshot: UninstallWorkSummary,
+    /// Monotonic `delivery_queue.seq` upper bound captured when this gate was armed, ensuring all
+    /// old pre-uninstall/reinstall queued items (`seq <= max_paused_queue_seq`) stay paused until
+    /// explicit user confirmation without blocking unrelated brand-new targets. When `None`
+    /// (legacy gate files), ALL `queued` items stay paused fail-closed until confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_paused_queue_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -629,6 +635,16 @@ impl QueueResumeGateRecord {
         source_version: Option<String>,
         pending_snapshot: UninstallWorkSummary,
     ) -> Self {
+        Self::armed_with_cutoff(reason, now_ms, source_version, pending_snapshot, None)
+    }
+
+    pub fn armed_with_cutoff(
+        reason: QueuePauseReason,
+        now_ms: i64,
+        source_version: Option<String>,
+        pending_snapshot: UninstallWorkSummary,
+        max_paused_queue_seq: Option<i64>,
+    ) -> Self {
         Self {
             schema_version: QUEUE_RESUME_GATE_SCHEMA_VERSION,
             paused: true,
@@ -638,8 +654,21 @@ impl QueueResumeGateRecord {
             requires_user_confirmation: true,
             unknown_deliveries_remain_isolated: true,
             pending_snapshot,
+            max_paused_queue_seq,
             confirmed_at_ms: None,
             confirmed_by: None,
+        }
+    }
+
+    /// True if a `delivery_queue` row with `seq` is held back by this pause gate.
+    pub fn is_queue_seq_gated(&self, seq: i64) -> bool {
+        if !self.paused {
+            return false;
+        }
+        match self.max_paused_queue_seq {
+            Some(max_seq) => seq <= max_seq,
+            // Legacy/manual gate without explicit seq cutoff -> fail closed on all queued items.
+            None => true,
         }
     }
 
@@ -887,6 +916,28 @@ mod tests {
             gate.unknown_deliveries_remain_isolated,
             "confirming queue resume MUST NEVER bypass delivery_unknown manual resolution"
         );
+        assert!(!gate.is_queue_seq_gated(1));
+
+        let bounded = QueueResumeGateRecord::armed_with_cutoff(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_010_000,
+            Some("0.1.0".to_string()),
+            UninstallWorkSummary::default(),
+            Some(42),
+        );
+        assert!(bounded.is_queue_seq_gated(1));
+        assert!(bounded.is_queue_seq_gated(42));
+        assert!(!bounded.is_queue_seq_gated(43));
+
+        // Legacy gate without `max_paused_queue_seq` fails closed on every queued seq.
+        let legacy = QueueResumeGateRecord::armed(
+            QueuePauseReason::UninstallPreservedData,
+            1_700_000_010_000,
+            None,
+            UninstallWorkSummary::default(),
+        );
+        assert!(legacy.is_queue_seq_gated(1));
+        assert!(legacy.is_queue_seq_gated(999_999));
     }
 
     #[test]

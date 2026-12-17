@@ -18,7 +18,8 @@ use patmat_core::readiness::{ContextInjectionSummary, StartupIdentityStage};
 use patmat_core::roster::{RosterMatchKind, RosterScope, tilde_path};
 use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_core::service::{
-    DaemonStartMode, DaemonStopReason, LastDaemonError, PassiveHostSummary,
+    DaemonStartMode, DaemonStopReason, LastDaemonError, PassiveHostSummary, QueueResumeGateRecord,
+    UninstallWorkSummary,
 };
 use patmat_core::{ErrorCode, PatmatError};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,9 @@ pub enum Method {
     Doctor,
     DaemonStatus,
     DaemonStop,
+    DaemonWorkInventory,
+    DaemonPrepareUninstall,
+    DaemonResumeQueue,
     ManageAuthorize,
     ManagePair,
     ManageUpgrade,
@@ -106,6 +110,9 @@ impl Method {
         Method::Doctor,
         Method::DaemonStatus,
         Method::DaemonStop,
+        Method::DaemonWorkInventory,
+        Method::DaemonPrepareUninstall,
+        Method::DaemonResumeQueue,
         Method::ManageAuthorize,
         Method::ManagePair,
         Method::ManageUpgrade,
@@ -148,6 +155,9 @@ impl Method {
             Method::Doctor => "doctor",
             Method::DaemonStatus => "daemon_status",
             Method::DaemonStop => "daemon_stop",
+            Method::DaemonWorkInventory => "daemon_work_inventory",
+            Method::DaemonPrepareUninstall => "daemon_prepare_uninstall",
+            Method::DaemonResumeQueue => "daemon_resume_queue",
             Method::ManageAuthorize => "manage_authorize",
             Method::ManagePair => "manage_pair",
             Method::ManageUpgrade => "manage_upgrade",
@@ -420,6 +430,9 @@ pub mod capability {
     /// zero-draft-leak impact snapshot confirmation/re-verification, cascade sub-agent cleanup,
     /// and confirmed parent-exit cleanup (`#38`).
     pub const MANAGEMENT_CLOSE_AGENT_V1: &str = "management.close_agent.v1";
+    /// Daemon supports unified in-flight recovery, live uninstall work inventory & transition
+    /// coordination, and explicit post-reinstall queue resume confirmation (`#46`).
+    pub const INFLIGHT_RECOVERY_UNINSTALL_GUARD_V1: &str = "recovery.uninstall_guard.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -454,6 +467,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::DELIVERY_RECOVERY_V1,
     capability::MANAGEMENT_START_RENAME_V1,
     capability::MANAGEMENT_CLOSE_AGENT_V1,
+    capability::INFLIGHT_RECOVERY_UNINSTALL_GUARD_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1640,6 +1654,73 @@ impl RequestRecord {
 pub struct DaemonStopParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<DaemonStopReason>,
+}
+
+/// Strictly read-only live active-work inventory returned by `daemon_work_inventory` (#46 AC3/AC4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonWorkInventoryResult {
+    pub work: UninstallWorkSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
+}
+
+/// Parameters for `daemon_prepare_uninstall` (#46 AC3/AC4): atomically re-verifies live active
+/// work under the daemon's queue-gate lock before uninstall proceeds, and arms
+/// `queue-resume-gate.json` when proceeding without `--purge-data`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonPrepareUninstallParams {
+    #[serde(default)]
+    pub continue_with_active_work: bool,
+    #[serde(default)]
+    pub purge_data: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonPrepareUninstallResult {
+    pub allowed: bool,
+    pub work: UninstallWorkSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
+}
+
+/// Parameters for `daemon_resume_queue` (#46 AC3/AC4; ADR 0009, Q31).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonResumeQueueParams {
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
+}
+
+/// Outcome of inspecting or explicitly confirming resumption of the pre-reinstall queue pause gate.
+/// Invariant: `unknown_deliveries_remain_isolated` is ALWAYS `true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonResumeQueueResult {
+    pub confirmed: bool,
+    pub already_resumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
+    pub resumed_queued_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_queued_ids: Vec<String>,
+    pub excluded_revoked_count: usize,
+    pub excluded_ended_count: usize,
+    pub isolated_delivery_unknown_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolated_delivery_unknown_ids: Vec<String>,
+    pub unknown_deliveries_remain_isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1302,13 +1302,19 @@ cmd_uninstall() {
   self=$(script_path)
   root=$(dirname "$(dirname "$self")")
 
+  local expect_wait_timeout=0
   for arg in "$@"; do
+    if [ "$expect_wait_timeout" = "1" ]; then
+      expect_wait_timeout=0
+      continue
+    fi
     if [ "$after_sep" = "0" ]; then
       case "$arg" in
         --) after_sep=1; continue ;;
         --dry-run) dry_run=1; continue ;;
         --purge-data) purge_data=1; continue ;;
-        --continue-with-active-work | --check-active-work) continue ;;
+        --continue-with-active-work | --check-active-work | --wait | --wait=*) continue ;;
+        --wait-timeout) expect_wait_timeout=1; continue ;;
         --json) want_json=1; continue ;;
         -h | --help) want_help=1; continue ;;
       esac

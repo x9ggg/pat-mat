@@ -448,7 +448,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     let (binary_path, binary_sha256) = current_binary_identity();
 
     let daemon_id = format_id(IdKind::Daemon, random_16());
-    let queue_resume_paused = queue_resume_gate.is_some();
+    let queue_resume_paused = queue_resume_gate.as_ref().is_some_and(|g| g.paused);
     let state = Arc::new(
         DaemonState::new(
             daemon_id.clone(),
@@ -477,6 +477,7 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     }
     auto_result::start_auto_result_observer(Arc::clone(&state));
     handlers::manage_close::start_parent_exit_monitor(Arc::clone(&state));
+    handlers::manage_close::reconcile_ended_parents_on_startup(Arc::clone(&state));
 
     // 4b. Initialize optional host-permitted private file-relay & loopback-only HTTP entry BEFORE
     //     binding the primary IPC socket so `relay.json`, `loopback.token`, and `loopback.addr`

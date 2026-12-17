@@ -1218,6 +1218,8 @@ pub struct DaemonState {
     pub stopping: AtomicBool,
     stop_reason: Mutex<Option<DaemonStopReason>>,
     last_error: Mutex<Option<LastDaemonError>>,
+    /// Serializes uninstall-preparation and post-reinstall queue-resume transitions (#46 AC3/AC4).
+    pub queue_gate_lock: Mutex<()>,
     queue_resume_gate: Mutex<Option<QueueResumeGateRecord>>,
     reattach_decisions: Mutex<Vec<ReattachDecision>>,
     relay_enabled: AtomicBool,
@@ -1265,6 +1267,7 @@ impl DaemonState {
             stopping: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
             last_error: Mutex::new(None),
+            queue_gate_lock: Mutex::new(()),
             queue_resume_gate: Mutex::new(None),
             reattach_decisions: Mutex::new(Vec::new()),
             relay_enabled: AtomicBool::new(false),
@@ -1351,6 +1354,31 @@ impl DaemonState {
             .is_some_and(|g| g.paused)
     }
 
+    pub fn queue_resume_gate(&self) -> Option<QueueResumeGateRecord> {
+        self.queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns `None` when no pause gate is active, `Some(None)` when paused fail-closed for all
+    /// queued items, or `Some(Some(max_seq))` when paused for all items with `seq <= max_seq`.
+    pub fn queue_resume_gate_cutoff(&self) -> Option<Option<i64>> {
+        self.queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|g| g.paused)
+            .map(|g| g.max_paused_queue_seq)
+    }
+
+    pub fn set_queue_resume_gate(&self, gate: Option<QueueResumeGateRecord>) {
+        *self
+            .queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
     pub fn reattach_decisions(&self) -> Vec<ReattachDecision> {
         self.reattach_decisions
             .lock()
@@ -1363,6 +1391,25 @@ impl DaemonState {
             .reattach_decisions
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = decisions;
+    }
+
+    pub fn upsert_reattach_decision(&self, decision: ReattachDecision) {
+        let mut guard = self
+            .reattach_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let target_hid = match &decision {
+            ReattachDecision::Reattached { handle_id, .. }
+            | ReattachDecision::ContinuityGap { handle_id, .. } => handle_id.as_str(),
+        };
+        if let Some(slot) = guard.iter_mut().find(|existing| match existing {
+            ReattachDecision::Reattached { handle_id, .. }
+            | ReattachDecision::ContinuityGap { handle_id, .. } => handle_id == target_hid,
+        }) {
+            *slot = decision;
+        } else {
+            guard.push(decision);
+        }
     }
 
     pub fn preserved_exec_handle_count(&self) -> usize {

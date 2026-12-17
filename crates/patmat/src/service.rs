@@ -179,6 +179,7 @@ impl QueueResumeGateStore {
     }
 
     /// Arm the pre-reinstall queue pause gate inside `state_dir` without following symlinks.
+    #[cfg(test)]
     pub fn arm(
         state_dir: &Path,
         expected_uid: u32,
@@ -187,13 +188,40 @@ impl QueueResumeGateStore {
         source_version: Option<String>,
         pending_snapshot: UninstallWorkSummary,
     ) -> Result<QueueResumeGateRecord, PatmatError> {
-        let rec = QueueResumeGateRecord::armed(reason, now_ms, source_version, pending_snapshot);
+        Self::arm_with_cutoff(
+            state_dir,
+            expected_uid,
+            reason,
+            now_ms,
+            source_version,
+            pending_snapshot,
+            None,
+        )
+    }
+
+    /// Arm the pre-reinstall queue pause gate with an explicit monotonic `delivery_queue.seq`
+    /// cutoff so all pre-uninstall/reinstall queued items stay paused until explicit confirmation.
+    pub fn arm_with_cutoff(
+        state_dir: &Path,
+        expected_uid: u32,
+        reason: QueuePauseReason,
+        now_ms: i64,
+        source_version: Option<String>,
+        pending_snapshot: UninstallWorkSummary,
+        max_paused_queue_seq: Option<i64>,
+    ) -> Result<QueueResumeGateRecord, PatmatError> {
+        let rec = QueueResumeGateRecord::armed_with_cutoff(
+            reason,
+            now_ms,
+            source_version,
+            pending_snapshot,
+            max_paused_queue_seq,
+        );
         write_private_json_atomic(&Self::path_in(state_dir), expected_uid, &rec)?;
         Ok(rec)
     }
 
     /// Confirm resumption of eligible confirmed-unsent queued items (never skips `delivery_unknown`).
-    #[allow(dead_code)] // Consumed by #46 live queue recovery and unit/integration tests.
     pub fn confirm_resume(
         state_dir: &Path,
         expected_uid: u32,
