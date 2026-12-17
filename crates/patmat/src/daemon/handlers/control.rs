@@ -44,6 +44,7 @@ pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
         last_error: state.last_error(),
         queue_paused_pending_confirm: Some(state.is_queue_paused_pending_confirm()),
         preserved_exec_handles: Some(state.preserved_exec_handle_count()),
+        reattach_decisions: state.reattach_decisions(),
         relay_enabled: Some(relay_enabled),
         relay_allowed_hosts,
         loopback_listen_addr,

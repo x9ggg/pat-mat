@@ -195,8 +195,56 @@ let sessionId = null;
 let mcpClient = null;
 let inflight = false;
 let pendingPermResolve = null;
+let cancelCurrentTurn = null;
 let currentModelValue = JSON.stringify(["deepseek-official", "deepseek-v4-flash"]);
 let heldS3AskId = null;
+
+function sleepCancellable(ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        cancelCurrentTurn = null;
+        resolve(false);
+      }
+    }, ms);
+    cancelCurrentTurn = () => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        cancelCurrentTurn = null;
+        resolve(true);
+      }
+    };
+  });
+}
+
+function waitForFileOrCancel(filePath, maxMs = 30000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const started = Date.now();
+    const finish = (res) => {
+      if (!done) {
+        done = true;
+        clearInterval(iv);
+        cancelCurrentTurn = null;
+        resolve(res);
+      }
+    };
+    const iv = setInterval(() => {
+      if (existsSync(filePath)) {
+        finish("file");
+      } else if (Date.now() - started >= maxMs) {
+        finish("timeout");
+      }
+    }, 25);
+    cancelCurrentTurn = () => finish("cancelled");
+    if (existsSync(filePath)) {
+      finish("file");
+    }
+  });
+}
 
 function sendUpdate(update) {
   send({
@@ -266,6 +314,8 @@ async function handlePrompt(reqId, params) {
     }
 
     if (text.includes("DIRECTIVE:PERMISSION")) {
+      const ansM = text.match(/DIRECTIVE:PERMISSION(?:\s+ANSWER=([^\n]+))?/);
+      const approvedText = ansM && ansM[1] ? ansM[1].trim() : "";
       sendUpdate({
         sessionUpdate: "tool_call",
         toolCallId: "perm-tc-1",
@@ -284,7 +334,7 @@ async function handlePrompt(reqId, params) {
         method: "session/request_permission",
         params: {
           sessionId,
-          toolCall: { toolCallId: "perm-tc-1" },
+          toolCall: { toolCallId: "perm-tc-1", title: "Run shell command: echo hi" },
           options: [
             { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
             { optionId: "reject-once", name: "Reject", kind: "reject_once" },
@@ -293,12 +343,249 @@ async function handlePrompt(reqId, params) {
       });
       const outcome = await outcomePromise;
       logEvent({ event: "permission_outcome", outcome });
+      if (outcome !== "cancelled") {
+        sendUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "perm-tc-1",
+          status: outcome === "reject-once" ? "failed" : "completed",
+          content: [{ type: "content", content: { type: "text", text: `perm:${outcome}` } }],
+        });
+        if (approvedText) {
+          sendUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: outcome === "reject-once" ? `REJECTED:${approvedText}` : approvedText,
+            },
+          });
+        }
+      }
       inflight = false;
       send({
         jsonrpc: "2.0",
         id: reqId,
         result: { stopReason: outcome === "cancelled" ? "cancelled" : "end_turn" },
       });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:WAIT_FILE_PERMISSION")) {
+      const m = text.match(/DIRECTIVE:WAIT_FILE_PERMISSION\s+(\S+)\s+(.+)/);
+      const gatePath = m ? m[1] : "";
+      const approvedText = m ? m[2].trim() : "UNLOCKED_AFTER_REATTACH";
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "waiting for gate before permission request..." },
+      });
+      const waitRes = await waitForFileOrCancel(gatePath, 30000);
+      if (waitRes === "cancelled") {
+        inflight = false;
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });
+        return;
+      }
+      sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: `perm-detached-${reqId}`,
+        title: "bash",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { command: "echo detached-perm" },
+      });
+      const permId = `perm-detached-${reqId}`;
+      const outcomePromise = new Promise((resolve) => {
+        pendingPermResolve = resolve;
+      });
+      send({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: {
+            toolCallId: `perm-detached-${reqId}`,
+            title: "Approve detached command execution",
+          },
+          options: [
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      });
+      const outcome = await outcomePromise;
+      logEvent({ event: "permission_outcome", outcome, detached_gate: gatePath });
+      if (outcome !== "cancelled") {
+        sendUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: `perm-detached-${reqId}`,
+          status: outcome === "reject-once" ? "failed" : "completed",
+          content: [{ type: "content", content: { type: "text", text: `perm:${outcome}` } }],
+        });
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: outcome === "reject-once" ? `REJECTED:${approvedText}` : approvedText,
+          },
+        });
+      }
+      inflight = false;
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        result: { stopReason: outcome === "cancelled" ? "cancelled" : "end_turn" },
+      });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:WAIT_FILE")) {
+      const m = text.match(/DIRECTIVE:WAIT_FILE\s+(\S+)\s+(.+)/);
+      const gatePath = m ? m[1] : "";
+      const finalAnswer = m ? m[2].trim() : "COMPLETED_AFTER_GATE";
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "working across daemon restart..." },
+      });
+      const waitRes = await waitForFileOrCancel(gatePath, 30000);
+      if (waitRes === "cancelled") {
+        inflight = false;
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });
+        return;
+      }
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: finalAnswer },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:ANSWER_AND_LATE_REPLY")) {
+      const m = text.match(/DIRECTIVE:ANSWER_AND_LATE_REPLY\s+(\d+)\s+([^\n]+?)\s+\|\|\|\s+([^\n]+)/);
+      const delayMs = m ? Number(m[1]) : 300;
+      const autoText = m ? m[2].trim() : "Draft auto answer";
+      const lateReplyText = m ? m[3].trim() : "Final explicit reply";
+      const idM = text.match(/\[pat&mat (?:ask|send) ([^\]]+)\]/);
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "drafting auto answer..." },
+      });
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: autoText },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      if (idM && mcpClient) {
+        const askId = idM[1].trim();
+        setTimeout(() => {
+          void mcpClient.callTool("reply", { re: askId, body: lateReplyText }).catch(() => {});
+        }, delayMs);
+      }
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:ANSWER ")) {
+      const m = text.match(/DIRECTIVE:ANSWER\s+([^\n]+)/);
+      const ans = m ? m[1].trim() : "DIRECTIVE_ANSWER_OK";
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "reasoning step (must not leak)" },
+      });
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "interim narration before tool call (must not leak)" },
+      });
+      sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: `tc-work-${reqId}`,
+        title: "inspect",
+        kind: "other",
+        status: "in_progress",
+      });
+      sendUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: `tc-work-${reqId}`,
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "raw tool stdout" } }],
+      });
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: ans },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:NO_OUTPUT")) {
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "completed silently with no assistant text" },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:ERROR")) {
+      const m = text.match(/DIRECTIVE:ERROR\s+([^\n]+)/);
+      const errMsg = m ? m[1].trim() : "simulated model backend failure";
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "encountered backend error" },
+      });
+      inflight = false;
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        error: { code: -32000, message: errMsg },
+      });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:CLARIFY")) {
+      const m = text.match(/DIRECTIVE:CLARIFY\s+([^\n]+)/);
+      const q = m ? m[1].trim() : "Clarification needed: which target environment should I update?";
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: q },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    const steerHeader = text.match(/\[pat&mat steer ([^\]]+)\]/);
+    if (steerHeader) {
+      const askId = steerHeader[1].trim();
+      const bodyM = text.match(/STEER_REPLY:([^\n]+)/);
+      const replyBody = bodyM ? bodyM[1].trim() : `Steered answer for ${askId}`;
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: `Applying steer for ${askId}` },
+      });
+      const { text: out } = await runToolWithUpdates(`tc-steer-${reqId}`, "reply", {
+        re: askId,
+        body: replyBody,
+      });
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `STEERED ${askId}: ${out}\n` },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("DIRECTIVE:AWAIT_STEER")) {
+      // Complete initial turn with no explicit reply & no final text or clarification so parent can steer.
+      sendUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "awaiting steer instructions..." },
+      });
+      inflight = false;
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
       return;
     }
 
@@ -309,9 +596,13 @@ async function handlePrompt(reqId, params) {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "working..." },
       });
-      await sleep(ms);
+      const cancelled = await sleepCancellable(ms);
       inflight = false;
-      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        result: { stopReason: cancelled ? "cancelled" : "end_turn" },
+      });
       return;
     }
 
@@ -625,7 +916,11 @@ rl.on("line", async (line) => {
   if (msg.method === undefined && msg.id !== undefined && pendingPermResolve) {
     const resolve = pendingPermResolve;
     pendingPermResolve = null;
-    const outcome = msg?.result?.outcome?.outcome || msg?.result?.outcome?.optionId || "unknown";
+    const rawOutcome = msg?.result?.outcome;
+    const outcome =
+      rawOutcome?.outcome === "selected" && rawOutcome?.optionId
+        ? rawOutcome.optionId
+        : rawOutcome?.outcome || rawOutcome?.optionId || "unknown";
     resolve(outcome);
     return;
   }
@@ -771,10 +1066,16 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "session/cancel") {
+    logEvent({ event: "session_cancel", sessionId });
     if (pendingPermResolve) {
       const resolve = pendingPermResolve;
       pendingPermResolve = null;
       resolve("cancelled");
+    }
+    if (cancelCurrentTurn) {
+      const cancel = cancelCurrentTurn;
+      cancelCurrentTurn = null;
+      cancel();
     }
     return;
   }

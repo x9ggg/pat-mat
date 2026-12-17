@@ -35,9 +35,15 @@ use patmat_core::codex_transcript::{
     filter_unverified_codex_candidates, match_codex_turn_from_bytes, parse_codex_session_meta,
     select_verified_codex_session,
 };
+use patmat_core::dsh_transcript::{DshMatchOutcome, match_dsh_acp_turn_from_bytes};
 use patmat_core::envelope::{format_sender_desc, render_auto_result_notification_envelope};
 use patmat_core::error::PatmatError;
 use patmat_core::evidence::ManagedTurnState;
+use patmat_core::grok_transcript::{
+    GrokCandidateFile, GrokMatchOutcome, GrokSessionSelection, decode_grok_encoded_cwd,
+    filter_unverified_grok_candidates, match_grok_turn_from_bytes, parse_grok_summary_meta,
+    select_verified_grok_session,
+};
 use patmat_core::identity::Incarnation;
 use patmat_core::results::{
     AutoResultKind, ResultMode, extract_transcript_session_id,
@@ -113,8 +119,22 @@ pub fn claude_projects_dir(exec_env: &HostExecEnv) -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".claude").join("projects"))
 }
 
+/// Resolve the Grok Build (`grok`) sessions directory
+/// (`$GROK_HOME/sessions` or `$HOME/.grok/sessions`).
+pub fn grok_sessions_dir(exec_env: &HostExecEnv) -> Option<PathBuf> {
+    if let Some(grok_home) = std::env::var_os("GROK_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(grok_home).join("sessions"));
+    }
+    if let Some(home) = exec_env.home.as_deref().filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(home).join(".grok").join("sessions"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".grok").join("sessions"))
+}
+
 /// Extract a verified CLI session/conversation ID from either an [`Incarnation`] or raw host JSON
-/// metadata for `codex`, `agy`, or `claude`.
+/// metadata for `codex`, `agy`, `claude`, `grok`, or `dsh`.
 pub fn extract_transcript_session_id_from_target(
     target_kind: &str,
     target_incarnation: Option<&Incarnation>,
@@ -129,6 +149,17 @@ pub fn extract_transcript_session_id_from_target(
         return Some(sid);
     }
     if let Some(raw) = target_raw {
+        if target_kind == "dsh" {
+            if let Some(val) = raw
+                .get("acp_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_plausible_session_id(s))
+            {
+                return Some(val.to_string());
+            }
+            return None;
+        }
         if let Some(val) = raw
             .get("agent_session")
             .and_then(|v| v.get("value"))
@@ -170,8 +201,43 @@ pub fn extract_transcript_session_id_from_target(
 }
 
 /// Capture `(session_id, transcript_path, baseline_offset)` immediately before delivering a task
-/// to an auto-result CLI (`codex`, `agy`, `claude`) so stale output from earlier turns is strictly
-/// excluded (#43/#44 AC2).
+/// to any auto-result CLI (`codex`, `agy`, `claude`, `grok`, `dsh`) so stale output from earlier
+/// turns is strictly excluded (#43/#44/#45 AC1).
+pub fn capture_transcript_baseline_for_instance(
+    state: &DaemonState,
+    target_instance_id: Option<&str>,
+    target_kind: &str,
+    target_incarnation: Option<&Incarnation>,
+    target_raw: Option<&Value>,
+) -> (Option<String>, Option<String>, Option<i64>) {
+    if target_kind == "dsh" {
+        let sid =
+            extract_transcript_session_id_from_target("dsh", target_incarnation, target_raw);
+        if let Some(inst_id) = target_instance_id {
+            if let Some((live_sid, offset)) = state
+                .dsh
+                .current_turn_events_offset_for_instance(inst_id, sid.as_deref())
+            {
+                return (
+                    Some(live_sid),
+                    None,
+                    Some(i64::try_from(offset).unwrap_or(0)),
+                );
+            }
+        }
+        return (sid, None, Some(0));
+    }
+    capture_transcript_baseline(
+        &state.exec_env,
+        target_kind,
+        target_incarnation,
+        target_raw,
+    )
+}
+
+/// Capture `(session_id, transcript_path, baseline_offset)` immediately before delivering a task
+/// to a filesystem-backed auto-result CLI (`codex`, `agy`, `claude`, `grok`) so stale output from
+/// earlier turns is strictly excluded (#43/#44/#45 AC1).
 pub fn capture_transcript_baseline(
     exec_env: &HostExecEnv,
     target_kind: &str,
@@ -234,6 +300,24 @@ pub fn capture_transcript_baseline(
                 _ => (sid, None, Some(0)),
             }
         }
+        "grok" => {
+            let Some(sessions_dir) = grok_sessions_dir(exec_env) else {
+                return (sid, None, Some(0));
+            };
+            if !sessions_dir.is_dir() {
+                return (sid, None, Some(0));
+            }
+            let candidates = scan_grok_session_files(&sessions_dir);
+            match select_verified_grok_session(&candidates, Some(expected_sid.as_str())) {
+                GrokSessionSelection::Matched(cand) => (
+                    sid,
+                    Some(cand.chat_history_path),
+                    Some(i64::try_from(cand.file_len).unwrap_or(0)),
+                ),
+                _ => (sid, None, Some(0)),
+            }
+        }
+        "dsh" => (sid, None, Some(0)),
         _ => (None, None, None),
     }
 }
@@ -418,6 +502,23 @@ pub fn observe_auto_result_for_ask_opts(
             &ask,
             &meta,
             target_sess.as_ref(),
+            expected_sid.as_deref(),
+            &input_marker,
+            baseline_offset,
+        ),
+        "grok" => observe_grok_transcript(
+            state,
+            &ask,
+            &meta,
+            target_sess.as_ref(),
+            expected_sid.as_deref(),
+            &input_marker,
+            baseline_offset,
+        ),
+        "dsh" => observe_dsh_transcript(
+            state,
+            &ask,
+            &meta,
             expected_sid.as_deref(),
             &input_marker,
             baseline_offset,
@@ -1136,6 +1237,272 @@ fn observe_claude_transcript(
     }
 }
 
+fn observe_grok_transcript(
+    state: &DaemonState,
+    ask: &PersistedAskRecord,
+    meta: &patmat_store::TaskResultMetaRecord,
+    target_sess: Option<&patmat_store::SessionRecord>,
+    expected_sid: Option<&str>,
+    input_marker: &str,
+    baseline_offset: u64,
+) -> UnifiedOutcome {
+    let Some(sessions_dir) = grok_sessions_dir(&state.exec_env) else {
+        return UnifiedOutcome::NotFoundYet;
+    };
+    let mut peers = {
+        let store = state.store();
+        store
+            .inspect_other_live_transcript_peers(
+                "grok",
+                &ask.to_instance_id,
+                expected_sid,
+                meta.target_cwd.as_deref(),
+            )
+            .unwrap_or_default()
+    };
+
+    let (match_outcome, matched_path): (GrokMatchOutcome, Option<String>) =
+        if let Some(sid) = expected_sid {
+            if peers.duplicate_session_id_conflict {
+                return UnifiedOutcome::Unmatched {
+                    reason: "duplicate_session_id",
+                };
+            }
+            if !is_plausible_session_id(sid) {
+                return UnifiedOutcome::Unmatched {
+                    reason: "invalid_session_id",
+                };
+            }
+            let bound_file = meta
+                .transcript_path
+                .as_deref()
+                .and_then(|p| read_verified_grok_candidate_file(Path::new(p), sid));
+            let selected = match bound_file {
+                Some(cand) => GrokSessionSelection::Matched(cand),
+                None if sessions_dir.is_dir() => {
+                    let candidates = scan_grok_session_files(&sessions_dir);
+                    select_verified_grok_session(&candidates, Some(sid))
+                }
+                None => GrokSessionSelection::NotFound,
+            };
+            match selected {
+                GrokSessionSelection::Matched(cand) => {
+                    let Some(chat_bytes) =
+                        read_regular_file_bounded(Path::new(&cand.chat_history_path))
+                    else {
+                        return UnifiedOutcome::InProgress;
+                    };
+                    let events_bytes = cand
+                        .events_path
+                        .as_deref()
+                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                    let updates_bytes = cand
+                        .updates_path
+                        .as_deref()
+                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                    let resume_bytes = cand
+                        .resume_status_path
+                        .as_deref()
+                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                    let outcome = match_grok_turn_from_bytes(
+                        &chat_bytes,
+                        events_bytes.as_deref(),
+                        updates_bytes.as_deref(),
+                        resume_bytes.as_deref(),
+                        sid,
+                        input_marker,
+                        baseline_offset,
+                    );
+                    (outcome, Some(cand.chat_history_path))
+                }
+                GrokSessionSelection::NotFound => (GrokMatchOutcome::NotFoundYet, None),
+                GrokSessionSelection::Unmatched { reason } => {
+                    (GrokMatchOutcome::Unmatched { reason }, None)
+                }
+            }
+        } else {
+            // Unverified Grok instance (e.g. `hc` or pre-turn-1 `herdr` without session ID):
+            // NEVER guess when another unverified live Grok instance shares the same/unknown cwd,
+            // or when target cwd is unknown, or when multiple unexcluded sessions exist in the
+            // same working directory!
+            if peers.unverified_ambiguous_count > 0 {
+                return UnifiedOutcome::Unmatched {
+                    reason: "same_cwd_multi_instance_ambiguous",
+                };
+            }
+            if meta.target_cwd.is_none() {
+                return UnifiedOutcome::Unmatched {
+                    reason: "unverified_instance_without_cwd",
+                };
+            }
+            if !sessions_dir.is_dir() {
+                return UnifiedOutcome::NotFoundYet;
+            }
+            let candidates = scan_grok_session_files(&sessions_dir);
+            let excluded_refs: Vec<&str> = peers
+                .verified_session_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let filtered = filter_unverified_grok_candidates(
+                &candidates,
+                meta.target_cwd.as_deref(),
+                &excluded_refs,
+                ask.created_at,
+            );
+            if filtered.is_empty() {
+                return UnifiedOutcome::NotFoundYet;
+            }
+            if filtered.len() > 1 {
+                return UnifiedOutcome::Unmatched {
+                    reason: "same_cwd_multi_instance_ambiguous",
+                };
+            }
+            augment_peers_from_live_host(
+                state,
+                target_sess,
+                &ask.to_pane_id,
+                "grok",
+                expected_sid,
+                meta.target_cwd.as_deref(),
+                &mut peers,
+            );
+            if peers.unverified_ambiguous_count > 0 {
+                return UnifiedOutcome::Unmatched {
+                    reason: "same_cwd_multi_instance_ambiguous",
+                };
+            }
+            let cand = filtered[0];
+            if peers
+                .verified_session_ids
+                .iter()
+                .any(|sid| sid == &cand.session_id)
+            {
+                return UnifiedOutcome::NotFoundYet;
+            }
+            let Some(chat_bytes) = read_regular_file_bounded(Path::new(&cand.chat_history_path))
+            else {
+                return UnifiedOutcome::InProgress;
+            };
+            let events_bytes = cand
+                .events_path
+                .as_deref()
+                .and_then(|p| read_regular_file_bounded(Path::new(p)));
+            let updates_bytes = cand
+                .updates_path
+                .as_deref()
+                .and_then(|p| read_regular_file_bounded(Path::new(p)));
+            let resume_bytes = cand
+                .resume_status_path
+                .as_deref()
+                .and_then(|p| read_regular_file_bounded(Path::new(p)));
+            let outcome = match_grok_turn_from_bytes(
+                &chat_bytes,
+                events_bytes.as_deref(),
+                updates_bytes.as_deref(),
+                resume_bytes.as_deref(),
+                &cand.session_id,
+                input_marker,
+                baseline_offset,
+            );
+            (outcome, Some(cand.chat_history_path.clone()))
+        };
+
+    match match_outcome {
+        GrokMatchOutcome::InProgress { .. } => UnifiedOutcome::InProgress,
+        GrokMatchOutcome::NotFoundYet => UnifiedOutcome::NotFoundYet,
+        GrokMatchOutcome::Unmatched { reason } => UnifiedOutcome::Unmatched { reason },
+        GrokMatchOutcome::Matched {
+            kind,
+            body,
+            evidence,
+        } => UnifiedOutcome::Matched {
+            kind,
+            body,
+            evidence: UnifiedEvidence {
+                session_id: evidence.session_id,
+                turn_id: evidence.turn_id,
+                baseline_offset: evidence.baseline_offset,
+                matched_user_offset: evidence.matched_user_offset,
+                end_offset: evidence.end_offset,
+                duration_ms: evidence.duration_ms,
+                match_kind: evidence.match_kind,
+                source: evidence.source,
+            },
+            matched_path,
+        },
+    }
+}
+
+fn observe_dsh_transcript(
+    state: &DaemonState,
+    ask: &PersistedAskRecord,
+    meta: &patmat_store::TaskResultMetaRecord,
+    expected_sid: Option<&str>,
+    input_marker: &str,
+    baseline_offset: u64,
+) -> UnifiedOutcome {
+    let peers = {
+        let store = state.store();
+        store
+            .inspect_other_live_transcript_peers(
+                "dsh",
+                &ask.to_instance_id,
+                expected_sid,
+                meta.target_cwd.as_deref(),
+            )
+            .unwrap_or_default()
+    };
+    if peers.duplicate_session_id_conflict {
+        return UnifiedOutcome::Unmatched {
+            reason: "duplicate_session_id",
+        };
+    }
+    let exported = match state
+        .dsh
+        .export_turn_events_for_instance(&ask.to_instance_id, expected_sid)
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => return UnifiedOutcome::NotFoundYet,
+        Err(reason) => return UnifiedOutcome::Unmatched { reason },
+    };
+    let (live_sid, bytes, truncated) = exported;
+    if truncated {
+        return UnifiedOutcome::Unmatched {
+            reason: "transcript_truncated_before_baseline",
+        };
+    }
+    let expected = expected_sid.or(if live_sid.is_empty() {
+        None
+    } else {
+        Some(live_sid.as_str())
+    });
+    match match_dsh_acp_turn_from_bytes(&bytes, expected, input_marker, baseline_offset) {
+        DshMatchOutcome::InProgress { .. } => UnifiedOutcome::InProgress,
+        DshMatchOutcome::NotFoundYet => UnifiedOutcome::NotFoundYet,
+        DshMatchOutcome::Unmatched { reason } => UnifiedOutcome::Unmatched { reason },
+        DshMatchOutcome::Matched {
+            kind,
+            body,
+            evidence,
+        } => UnifiedOutcome::Matched {
+            kind,
+            body,
+            evidence: UnifiedEvidence {
+                session_id: evidence.session_id,
+                turn_id: evidence.turn_id,
+                baseline_offset: evidence.baseline_offset,
+                matched_user_offset: evidence.matched_user_offset,
+                end_offset: evidence.end_offset,
+                duration_ms: evidence.duration_ms,
+                match_kind: evidence.match_kind,
+                source: evidence.source,
+            },
+            matched_path: None,
+        },
+    }
+}
+
 fn maybe_mark_unmatched(
     state: &DaemonState,
     ask: &PersistedAskRecord,
@@ -1149,8 +1516,9 @@ fn maybe_mark_unmatched(
     store.get_ask_record(&ask.id)
 }
 
-/// Strictly read-only Codex rollout JSONL probe used by Issue #42 automatic `delivery_unknown`
-/// verification (by verified `codex_session_id`, exact `input_marker`, and pre-send byte offset).
+/// Strictly read-only transcript probe used by Issue #42 automatic `delivery_unknown`
+/// verification (by verified session ID, exact `input_marker`, and pre-send byte offset) for
+/// Codex, Grok Build, and DeepSeek `dsh` ACP.
 ///
 /// Returns `(matched_completed, matched_in_progress, optional_turn_id)`. Never mutates DB or files.
 pub fn probe_codex_transcript_for_unknown_item(
@@ -1159,6 +1527,149 @@ pub fn probe_codex_transcript_for_unknown_item(
     target_inst: Option<&patmat_store::InstanceRecord>,
 ) -> (bool, bool, Option<String>) {
     let target_kind = target_inst.map(|i| i.kind.as_str()).unwrap_or("");
+    if target_kind == "dsh" {
+        let task_meta = {
+            let store = state.store();
+            store
+                .get_ask_record(&item.message_id)
+                .ok()
+                .flatten()
+                .and_then(|a| a.task_meta)
+        };
+        let expected_sid = item
+            .pre_send_codex_session_id
+            .clone()
+            .or_else(|| task_meta.as_ref().and_then(|m| m.codex_session_id.clone()))
+            .or_else(|| {
+                target_inst.and_then(|inst| {
+                    extract_transcript_session_id_from_stored(
+                        "dsh",
+                        &inst.incarnation_kind,
+                        &inst.incarnation_value,
+                    )
+                })
+            });
+        let baseline_offset = item
+            .pre_send_transcript_offset
+            .or_else(|| {
+                task_meta
+                    .as_ref()
+                    .and_then(|m| m.transcript_baseline_offset)
+            })
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        if let Ok(Some((live_sid, bytes, false))) = state
+            .dsh
+            .export_turn_events_for_instance(&item.target_instance_id, expected_sid.as_deref())
+        {
+            let sid = expected_sid.as_deref().or(if live_sid.is_empty() {
+                None
+            } else {
+                Some(live_sid.as_str())
+            });
+            return match match_dsh_acp_turn_from_bytes(
+                &bytes,
+                sid,
+                &item.input_marker,
+                baseline_offset,
+            ) {
+                DshMatchOutcome::Matched { evidence, .. } => (true, false, evidence.turn_id),
+                DshMatchOutcome::InProgress { turn_id, .. } => (false, true, turn_id),
+                DshMatchOutcome::NotFoundYet | DshMatchOutcome::Unmatched { .. } => {
+                    (false, false, None)
+                }
+            };
+        }
+        return (false, false, None);
+    }
+    if target_kind == "grok" {
+        let Some(sessions_dir) = grok_sessions_dir(&state.exec_env) else {
+            return (false, false, None);
+        };
+        let task_meta = {
+            let store = state.store();
+            store
+                .get_ask_record(&item.message_id)
+                .ok()
+                .flatten()
+                .and_then(|a| a.task_meta)
+        };
+        let expected_sid = item
+            .pre_send_codex_session_id
+            .clone()
+            .or_else(|| task_meta.as_ref().and_then(|m| m.codex_session_id.clone()))
+            .or_else(|| {
+                target_inst.and_then(|inst| {
+                    extract_transcript_session_id_from_stored(
+                        "grok",
+                        &inst.incarnation_kind,
+                        &inst.incarnation_value,
+                    )
+                })
+            });
+        let bound_path = item
+            .pre_send_transcript_path
+            .clone()
+            .or_else(|| task_meta.as_ref().and_then(|m| m.transcript_path.clone()));
+        let baseline_offset = item
+            .pre_send_transcript_offset
+            .or_else(|| {
+                task_meta
+                    .as_ref()
+                    .and_then(|m| m.transcript_baseline_offset)
+            })
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        if let Some(ref sid) = expected_sid {
+            let selected = match bound_path
+                .as_deref()
+                .and_then(|p| read_verified_grok_candidate_file(Path::new(p), sid))
+            {
+                Some(cand) => GrokSessionSelection::Matched(cand),
+                None if sessions_dir.is_dir() => {
+                    let candidates = scan_grok_session_files(&sessions_dir);
+                    select_verified_grok_session(&candidates, Some(sid.as_str()))
+                }
+                None => GrokSessionSelection::NotFound,
+            };
+            if let GrokSessionSelection::Matched(cand) = selected {
+                if let Some(chat_bytes) =
+                    read_regular_file_bounded(Path::new(&cand.chat_history_path))
+                {
+                    let events_bytes = cand
+                        .events_path
+                        .as_deref()
+                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                    let updates_bytes = cand
+                        .updates_path
+                        .as_deref()
+                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                    let resume_bytes = cand
+                        .resume_status_path
+                        .as_deref()
+                        .and_then(|p| read_regular_file_bounded(Path::new(p)));
+                    return match match_grok_turn_from_bytes(
+                        &chat_bytes,
+                        events_bytes.as_deref(),
+                        updates_bytes.as_deref(),
+                        resume_bytes.as_deref(),
+                        sid,
+                        &item.input_marker,
+                        baseline_offset,
+                    ) {
+                        GrokMatchOutcome::Matched { evidence, .. } => {
+                            (true, false, evidence.turn_id)
+                        }
+                        GrokMatchOutcome::InProgress { turn_id, .. } => (false, true, turn_id),
+                        GrokMatchOutcome::NotFoundYet | GrokMatchOutcome::Unmatched { .. } => {
+                            (false, false, None)
+                        }
+                    };
+                }
+            }
+        }
+        return (false, false, None);
+    }
     if target_kind != "codex" {
         return (false, false, None);
     }
@@ -1486,6 +1997,153 @@ fn scan_claude_project_files(projects_root: &Path) -> Vec<ClaudeCandidateFile> {
                 file_len: fmeta.len(),
                 modified_ms: file_modified_ms(&fmeta),
             });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Grok Build transcript discovery helpers
+// ---------------------------------------------------------------------------
+
+fn read_grok_candidate_from_session_dir(
+    session_dir: &Path,
+    dir_cwd_hint: Option<&str>,
+) -> Option<GrokCandidateFile> {
+    let dir_meta = fs::symlink_metadata(session_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    if session_dir
+        .components()
+        .any(|c| c.as_os_str() == "subagents")
+    {
+        return None;
+    }
+    let dir_sid = session_dir.file_name()?.to_str()?;
+    if !is_plausible_session_id(dir_sid) {
+        return None;
+    }
+    let chat_path = session_dir.join("chat_history.jsonl");
+    let chat_meta = fs::symlink_metadata(&chat_path).ok()?;
+    if chat_meta.file_type().is_symlink() || !chat_meta.file_type().is_file() {
+        return None;
+    }
+    let summary_path = session_dir.join("summary.json");
+    let summary_bytes = read_regular_file_bounded(&summary_path);
+    let session_meta = parse_grok_summary_meta(summary_bytes.as_deref(), dir_sid, dir_cwd_hint)?;
+    if session_meta.is_subagent_session {
+        return None;
+    }
+    let opt_sibling = |name: &str| -> Option<String> {
+        let p = session_dir.join(name);
+        let m = fs::symlink_metadata(&p).ok()?;
+        if !m.file_type().is_symlink() && m.file_type().is_file() {
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    };
+    let events_path = opt_sibling("events.jsonl");
+    let updates_path = opt_sibling("updates.jsonl");
+    let resume_status_path = opt_sibling("resume_status.json");
+
+    let mut modified_ms = file_modified_ms(&chat_meta);
+    for sib in [events_path.as_deref(), updates_path.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(m) = fs::symlink_metadata(sib) {
+            modified_ms = modified_ms.max(file_modified_ms(&m));
+        }
+    }
+
+    Some(GrokCandidateFile {
+        session_id: session_meta.session_id.clone(),
+        chat_history_path: chat_path.to_string_lossy().into_owned(),
+        events_path,
+        updates_path,
+        resume_status_path,
+        meta: session_meta,
+        file_len: chat_meta.len(),
+        modified_ms,
+    })
+}
+
+fn read_verified_grok_candidate_file(
+    chat_history_path: &Path,
+    expected_sid: &str,
+) -> Option<GrokCandidateFile> {
+    if chat_history_path.file_name().and_then(|n| n.to_str()) != Some("chat_history.jsonl") {
+        return None;
+    }
+    if chat_history_path
+        .components()
+        .any(|c| c.as_os_str() == "subagents")
+    {
+        return None;
+    }
+    let session_dir = chat_history_path.parent()?;
+    let cwd_hint = session_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(decode_grok_encoded_cwd);
+    let cand = read_grok_candidate_from_session_dir(session_dir, cwd_hint.as_deref())?;
+    if cand.session_id == expected_sid {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+fn scan_grok_session_files(sessions_root: &Path) -> Vec<GrokCandidateFile> {
+    let Ok(level1) = fs::read_dir(sessions_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    for entry in level1.flatten() {
+        if visited >= MAX_SCAN_FILES {
+            break;
+        }
+        let l1_path = entry.path();
+        let Ok(l1_meta) = fs::symlink_metadata(&l1_path) else {
+            continue;
+        };
+        if l1_meta.file_type().is_symlink() || !l1_meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(l1_name) = l1_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if l1_name == "subagents" {
+            continue;
+        }
+        // Check if flattened `<sessions>/<session-id>/chat_history.jsonl`
+        if let Some(cand) = read_grok_candidate_from_session_dir(&l1_path, None) {
+            visited += 1;
+            out.push(cand);
+            continue;
+        }
+        // Standard real Grok Build layout: `<sessions>/<url-encoded-cwd>/<session-id>/chat_history.jsonl`.
+        // Strictly never descends into `subagents/`.
+        let cwd_hint = decode_grok_encoded_cwd(l1_name);
+        let Ok(level2) = fs::read_dir(&l1_path) else {
+            continue;
+        };
+        for s_entry in level2.flatten() {
+            if visited >= MAX_SCAN_FILES {
+                break;
+            }
+            let s_path = s_entry.path();
+            if s_path.file_name().and_then(|n| n.to_str()) == Some("subagents") {
+                continue;
+            }
+            visited += 1;
+            if let Some(cand) = read_grok_candidate_from_session_dir(&s_path, cwd_hint.as_deref()) {
+                out.push(cand);
+            }
         }
     }
     out

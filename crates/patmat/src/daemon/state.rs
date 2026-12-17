@@ -1351,12 +1351,18 @@ impl DaemonState {
             .is_some_and(|g| g.paused)
     }
 
-    #[allow(dead_code)] // Consumed by #46 live queue recovery and tests.
     pub fn reattach_decisions(&self) -> Vec<ReattachDecision> {
         self.reattach_decisions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn set_reattach_decisions(&self, decisions: Vec<ReattachDecision>) {
+        *self
+            .reattach_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = decisions;
     }
 
     pub fn preserved_exec_handle_count(&self) -> usize {

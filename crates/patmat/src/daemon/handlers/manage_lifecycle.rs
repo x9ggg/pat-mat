@@ -127,12 +127,12 @@ fn parse_start_host(raw: &str) -> Result<HostKind, PatmatError> {
         "hc" => Ok(HostKind::Hc),
         "dsh" => Err(PatmatError::new(
             ErrorCode::ClientUnsupported,
-            "Launching independent `dsh` agents is not supported in this release (`dsh` execution belongs to #45).",
+            "`dsh` is an agent kind (`--kind dsh`), not a host; choose `--host herdr` or `--host hc`.",
         )
         .with_stage("validation")
         .with_recovery(ErrorRecovery::Terminal)
         .with_retry_safe(false)
-        .with_next_step("Choose `--host herdr` or `--host hc` for independent Main Agent launch.")),
+        .with_next_step("Choose `--host herdr` or `--host hc` with `--kind dsh` for formal DeepSeek ACP launch.")),
         "" => Err(
             PatmatError::new(ErrorCode::InvalidArgument, "start_agent requires host ('herdr' or 'hc')")
                 .with_stage("validation"),
@@ -768,9 +768,10 @@ pub fn handle_start_agent(
     };
 
     // Fail closed BEFORE launching if an explicit `full_name` is already taken by another live
-    // agent in the target session.
+    // agent (host or live `dsh`) in the target session.
     if let Some(ref explicit_name) = explicit_full_name {
-        if let Ok(live_roster) = adapter.roster(&target_session, now) {
+        if let Ok(raw_roster) = adapter.roster(&target_session, now) {
+            let live_roster = dsh::augment_roster(state, &target_session, raw_roster);
             if live_roster
                 .iter()
                 .any(|a| a.listed && a.name.as_deref() == Some(explicit_name.as_str()))
@@ -844,7 +845,17 @@ pub fn handle_start_agent(
         cli_version: None,
     };
 
-    let evidence = match adapter.start_main_agent(&target_session, &spawn_spec) {
+    let evidence = match if canonical_kind == "dsh" {
+        state.dsh.launch_formal_instance(
+            state,
+            &target_session,
+            None,
+            &spawn_spec,
+            patmat_core::reattach::ExecutionOwnerKind::IndependentMainAgent,
+        )
+    } else {
+        adapter.start_main_agent(&target_session, &spawn_spec)
+    } {
         Ok(ev) => ev,
         Err(err) => {
             let err = err
@@ -1066,6 +1077,15 @@ pub fn handle_start_agent(
             .map_err(|e| RpcError::application(&e))?
     };
 
+    if canonical_kind == "dsh" {
+        state.dsh.rebind_instance_id(
+            state,
+            &target_session,
+            &evidence.pane_id,
+            &inst_rec.instance_id,
+        );
+    }
+
     result_template.instance_id = inst_rec.instance_id.clone();
     result_template.message = format_start_agent_message(&result_template, None);
     let mut result = result_template;
@@ -1154,12 +1174,24 @@ pub fn handle_start_agent(
                             .or_else(|| a.raw.get("turn"))
                             .and_then(Value::as_i64)
                     });
-                let (as_state, as_err_code) = match adapter.send_post_start_once(
-                    &target_addr,
-                    &evidence.name,
-                    seq_before,
-                    post_text,
-                ) {
+                let (as_state, as_err_code) = match if canonical_kind == "dsh" {
+                    let verified_ps = VerifiedInstance {
+                        instance_id: inst_rec.instance_id.clone(),
+                        session: target_session.clone(),
+                        pane_id: target_addr.pane_id.clone(),
+                        kind: "dsh".to_string(),
+                        incarnation: active_incarnation.clone(),
+                    };
+                    let ps_env = Envelope {
+                        marker: format!("[pat&mat post_start {}]", inst_rec.instance_id),
+                        text: post_text.to_string(),
+                        seq_before,
+                        target_label: evidence.name.clone(),
+                    };
+                    dsh::deliver_or_host(state, adapter, &verified_ps, &ps_env)
+                } else {
+                    adapter.send_post_start_once(&target_addr, &evidence.name, seq_before, post_text)
+                } {
                     Ok(ev) => match ev.classification.delivery {
                         DeliveryState::Delivered => (AfterStartState::Confirmed, None),
                         DeliveryState::Failed => (
@@ -1425,7 +1457,10 @@ fn dispatch_start_agent_first_prompt(
     let target_guard = inst_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     // Re-inspect live Main Agent immediately before admitting the first prompt.
-    let fresh_agent = match adapter.inspect(&target_host_addr, daemon_now_ms(&state.paths)) {
+    let fresh_agent = match match dsh::inspect_if_dsh(state, &target_host_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&target_host_addr, daemon_now_ms(&state.paths)),
+    } {
         Ok(live) => live,
         Err(e) => {
             drop(target_guard);
@@ -2174,8 +2209,9 @@ fn dispatch_start_agent_first_prompt(
     };
 
     {
-        let (sid, path, offset) = auto_result::capture_transcript_baseline(
-            &state.exec_env,
+        let (sid, path, offset) = auto_result::capture_transcript_baseline_for_instance(
+            state,
+            Some(&verified.instance_id),
             canonical_kind,
             Some(&verified.incarnation),
             Some(&fresh_agent.raw),
@@ -2191,9 +2227,14 @@ fn dispatch_start_agent_first_prompt(
         );
     }
 
-    // Single host delivery attempt (ZERO auto-retry!).
+    // Single host/ACP delivery attempt (ZERO auto-retry; drop `target_guard` before ACP so
+    // nested MCP calls from `dsh` never deadlock!).
+    let mut target_guard_opt = Some(target_guard);
+    if dsh::is_dsh_target(state, &verified) {
+        drop(target_guard_opt.take());
+    }
     let (deliv_state, exec_state, host_code, evidence_json, stage_err) =
-        match adapter.deliver(&verified, &envelope) {
+        match dsh::deliver_or_host(state, adapter, &verified, &envelope) {
             Ok(ev) => {
                 let class = ev.classification;
                 let ev_json = serde_json::to_string(&class.evidence).unwrap_or_else(|_| "{}".into());
@@ -2376,9 +2417,7 @@ fn dispatch_start_agent_first_prompt(
         );
     }
 
-    drop(target_guard);
-
-    // Stage 3b: Q14 `herdr` `codex` first-session incarnation upgrade IN PLACE!
+    drop(target_guard_opt.take());
     if deliv_state != DeliveryState::Failed {
         if let Ok(Some(upgraded)) =
             adapter.await_herdr_codex_first_session(&target_host_addr, &active_incarnation.value)
@@ -2696,11 +2735,15 @@ pub fn handle_rename_agent(
     validate_full_name_for_host(&new_full_name, host_kind)
         .map_err(|e| RpcError::application(&e.with_host(host_kind.as_str())))?;
 
-    if target_disc.host_agent.kind == "dsh" {
+    if target_disc.host_agent.kind == "dsh"
+        && !state
+            .dsh
+            .has_binding_for(&target_disc.session, &target_disc.host_agent.pane_id)
+    {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::ClientUnsupported,
-                "Renaming `dsh` agents is not supported in this release (`dsh` execution belongs to #45).",
+                "Renaming unmanaged `dsh` panes without an active ACP binding is not supported.",
             )
             .with_stage("validation")
             .with_host(host_kind.as_str())
@@ -2823,18 +2866,10 @@ pub fn handle_rename_agent(
         pane_id: target_inst.pane_id.clone(),
     };
     let live_now = daemon_now_ms(&state.paths);
-    if dsh::inspect_if_dsh(state, &target_host_addr).is_some() {
-        return Err(fail_op(
-            PatmatError::new(
-                ErrorCode::ClientUnsupported,
-                "Renaming `dsh` agents is not supported in this release.",
-            )
-            .with_stage("validation")
-            .with_target(&parsed.args.to),
-        ));
-    }
-
-    let fresh_live = match adapter.inspect(&target_host_addr, live_now) {
+    let fresh_live = match match dsh::inspect_if_dsh(state, &target_host_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&target_host_addr, live_now),
+    } {
         Ok(live) => live,
         Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
             return Err(fail_op(
@@ -2890,10 +2925,14 @@ pub fn handle_rename_agent(
         }
     }
 
-    // Reject same-name impostor / collision against any OTHER live agent in the same session!
-    let live_roster = adapter
-        .roster(&target_disc.session, live_now)
-        .map_err(fail_op)?;
+    // Reject same-name impostor / collision against any OTHER live agent (host + `dsh`) in the same session!
+    let live_roster = dsh::augment_roster(
+        state,
+        &target_disc.session,
+        adapter
+            .roster(&target_disc.session, live_now)
+            .map_err(fail_op)?,
+    );
     if live_roster.iter().any(|a| {
         a.listed
             && a.pane_id != fresh_live.pane_id
@@ -2964,9 +3003,11 @@ pub fn handle_rename_agent(
         now_ms: live_now,
     };
 
-    let updated_live = adapter
-        .update_card(&verified_target, &patch)
-        .map_err(fail_op)?;
+    let updated_live = match dsh::update_card_if_dsh(state, &verified_target, &patch) {
+        Some(res) => res,
+        None => adapter.update_card(&verified_target, &patch),
+    }
+    .map_err(fail_op)?;
 
     let post_same_inc = updated_live.incarnation.as_ref().is_some_and(|inc| {
         inc.kind == target_inst.incarnation_kind && inc.value == target_inst.incarnation_value

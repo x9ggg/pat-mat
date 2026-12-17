@@ -1200,8 +1200,9 @@ fn dispatch_batch_under_lock(
         let supports_transcript =
             crate::daemon::auto_result::supports_auto_result_kind(&fresh_target.kind);
         let (sid, path, offset) = if supports_transcript {
-            crate::daemon::auto_result::capture_transcript_baseline(
-                &state.exec_env,
+            crate::daemon::auto_result::capture_transcript_baseline_for_instance(
+                state,
+                Some(&verified_target.instance_id),
                 &fresh_target.kind,
                 Some(&verified_target.incarnation),
                 Some(&fresh_target.raw),

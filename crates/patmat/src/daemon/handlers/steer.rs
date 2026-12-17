@@ -126,7 +126,10 @@ fn verify_absent_child_via_inspect(
         session: session.clone(),
         pane_id: inst.pane_id.clone(),
     };
-    let live = match adapter.inspect(&addr, now) {
+    let live = match match crate::daemon::dsh::inspect_if_dsh(state, &addr) {
+        Some(res) => res,
+        None => adapter.inspect(&addr, now),
+    } {
         Ok(agent) => agent,
         Err(e) if e.code == ErrorCode::TargetNotFound => {
             let end_now = now_utc_ms();
@@ -218,8 +221,8 @@ fn verify_absent_child_via_inspect(
     //    before EVER ending the instance or releasing its reservation.
     if host_kind == HostKind::Hc && !live.listed {
         let snap = adapter.roster_snapshot(session, now_utc_ms())?;
-        if let Some(recovered) = snap
-            .agents
+        let snap_agents = crate::daemon::dsh::augment_roster(state, session, snap.agents);
+        if let Some(recovered) = snap_agents
             .iter()
             .find(|a| live_agent_matches_instance(HostKind::Hc, a, &inst))
             .cloned()
@@ -270,7 +273,7 @@ fn verify_absent_child_via_inspect(
             &store,
             HostKind::Hc,
             sess_id,
-            &snap.agents,
+            &snap_agents,
             &snap.transient_live,
         )?;
         if preserved.iter().any(|p| p == &fresh_inst.pane_id) {
@@ -383,7 +386,7 @@ pub(crate) fn resolve_live_child_for_parent(
     let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let snapshot = adapter.roster_snapshot(session, now)?;
-    let roster = snapshot.agents;
+    let roster = crate::daemon::dsh::augment_roster(state, session, snapshot.agents);
 
     let mut archived_all = Vec::new();
     let mut store = state.store();
@@ -528,13 +531,15 @@ pub(crate) fn resolve_live_child_for_parent(
                     if !missing_children.is_empty() {
                         drop(store);
                         for inst in missing_children {
-                            if let Ok(live) = adapter.inspect(
-                                &HostAddress {
-                                    session: session.clone(),
-                                    pane_id: inst.pane_id.clone(),
-                                },
-                                now,
-                            ) {
+                            let paddr = HostAddress {
+                                session: session.clone(),
+                                pane_id: inst.pane_id.clone(),
+                            };
+                            if let Ok(live) = match crate::daemon::dsh::inspect_if_dsh(state, &paddr)
+                            {
+                                Some(res) => res,
+                                None => adapter.inspect(&paddr, now),
+                            } {
                                 let matches_short =
                                     live.raw.pointer("/tokens/short").and_then(Value::as_str)
                                         == Some(selector);
@@ -943,12 +948,19 @@ pub fn handle_steer(
     let normalized_body =
         normalize_body(&parsed.args.body).map_err(|e| RpcError::application(&e))?;
 
-    // 1. Verify caller identity against live host state (NO SQLite lock held).
+    // 1. Verify caller identity against live host (or daemon-held `dsh`) state (NO SQLite lock held).
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match crate::daemon::dsh::identify_caller_if_dsh(
+        state,
+        &parsed.caller,
+        peer.pid,
+        client_kind,
+    ) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let (Some(caller_pane), Some(mut caller_agent)) =
         (caller.pane_id.clone(), caller.agent.clone())
     else {
@@ -1114,7 +1126,7 @@ pub fn handle_steer(
     // 5. Acquire SINGLE `child_rec.instance_id` lock (unified with `ask`/`reply`/`stop`/`dismiss`).
     //    NEVER hold SQLite lock across host calls.
     let target_lock = state.instance_locks.lock_for(&child_rec.instance_id);
-    let _target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
     let reservation = {
         let mut store = state.store();
@@ -1271,7 +1283,10 @@ pub fn handle_steer(
         session: caller.session.clone(),
         pane_id: target_agent.pane_id.clone(),
     };
-    let live_child = match adapter.inspect(&child_addr, now_utc_ms()) {
+    let live_child = match match crate::daemon::dsh::inspect_if_dsh(state, &child_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&child_addr, now_utc_ms()),
+    } {
         Ok(a) => a,
         Err(e) if e.code == ErrorCode::TargetNotFound => {
             let end_now = now_utc_ms();
@@ -1385,27 +1400,41 @@ pub fn handle_steer(
         target_label: child_display.clone(),
     };
 
-    // 9. Deliver supplementary steer ONCE via host adapter (NO SQLite lock held, zero auto-retry).
-    let steer_ev = adapter
-        .steer(&child_verified, &envelope, &live_child.status)
-        .map_err(|err| {
-            let safe_err = sanitize_host_error_for_steer_persistence(
-                &err,
-                host_kind,
-                "steer",
-                &child_display,
-                &turn_rec.ask_id,
-                &operation_id,
-            );
-            let op_state = if safe_err.code == ErrorCode::DeliveryUnknown
-                || safe_err.code == ErrorCode::OperationUnknown
-            {
-                "unknown"
-            } else {
-                "failed"
-            };
-            finish_steer_op_err(state, &operation_id, op_state, safe_err)
-        })?;
+    // 9. Deliver supplementary steer ONCE via ACP (for `dsh`, dropping `target_guard` first so
+    //    nested MCP `reply` never deadlocks!) or host adapter (NO SQLite lock held, zero auto-retry).
+    let dropped_for_dsh = crate::daemon::dsh::is_dsh_target(state, &child_verified);
+    if dropped_for_dsh {
+        drop(target_guard.take());
+    }
+    let steer_ev = crate::daemon::dsh::steer_or_host(
+        state,
+        adapter,
+        &child_verified,
+        &envelope,
+        &live_child.status,
+    )
+    .map_err(|err| {
+        let safe_err = sanitize_host_error_for_steer_persistence(
+            &err,
+            host_kind,
+            "steer",
+            &child_display,
+            &turn_rec.ask_id,
+            &operation_id,
+        );
+        let op_state = if safe_err.code == ErrorCode::DeliveryUnknown
+            || safe_err.code == ErrorCode::OperationUnknown
+        {
+            "unknown"
+        } else {
+            "failed"
+        };
+        finish_steer_op_err(state, &operation_id, op_state, safe_err)
+    })?;
+    if dropped_for_dsh {
+        target_guard = Some(target_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    let _ = &target_guard;
 
     // 10. Invalidate any RAM-only `prompt_id` on supplementary steer delivery (MF-1), transition
     //     `awaiting_reply -> active` when injected/queued, and immediately synchronize compact

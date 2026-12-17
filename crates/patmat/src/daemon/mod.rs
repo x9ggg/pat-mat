@@ -381,13 +381,13 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
         );
     }
 
-    // 2b. Load persisted pre-reinstall queue pause gate (NEVER auto-cleared on startup/re-login!)
-    //     and reconcile surviving cross-service-switch execution handles (ADR 0009, Q16, Q31).
+    // 2b. Load persisted pre-reinstall queue pause gate (NEVER auto-cleared on startup/re-login!).
+    //     Cross-service-switch execution handle reconciliation runs right after `DaemonState::new`
+    //     so detached `dsh` ACP bridges can reattach with live host/process/session/turn checks
+    //     BEFORE binding the IPC socket or resuming target queues (ADR 0009, #45, #47).
     let queue_resume_gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
         .ok()
         .flatten();
-    let reattach_decisions =
-        ExecutionReattachRegistry::reconcile_on_startup(&paths, generation, started_at_ms);
 
     // 3. Validate runtime directory and remove a stale socket ONLY after holding daemon.lock
     //    and confirming no listener answers (rulings Q7).
@@ -463,10 +463,15 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
             login_session_id.clone(),
             initial_last_error.clone(),
             queue_resume_gate,
-            reattach_decisions,
+            Vec::new(),
         ),
     );
     state.queue.attach(Arc::downgrade(&state));
+    let reattach_decisions =
+        state
+            .dsh
+            .reconcile_and_reattach_on_startup(&state, generation, started_at_ms);
+    state.set_reattach_decisions(reattach_decisions);
     if !queue_resume_paused {
         state.queue.resume_unpaused_targets(&state);
     }
@@ -713,12 +718,15 @@ pub fn run_foreground_with_options(opts: DaemonRunOptions) -> Result<(), PatmatE
     let stop_reason = state.stop_reason().unwrap_or(DaemonStopReason::Signal);
     state.request_stop_with_reason(stop_reason);
     let stopped_at_ms = now_utc_ms();
+    // Detach surviving formal `dsh` ACP execution handles FIRST (persisting latest event_seq,
+    // active_turn, and active_request_id without closing `dsh`), while shutting down ephemeral
+    // selftest probes; THEN mark all surviving descriptors detached on disk (ADR 0009, #45, #47).
+    state.dsh.shutdown_all(&state);
     let preserved_exec_handles = ExecutionReattachRegistry::detach_surviving_on_stop(
         &paths,
         state.generation,
         stopped_at_ms,
     );
-    state.dsh.shutdown_all(&state);
     let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     while state.active_mutations.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(20));
