@@ -351,11 +351,20 @@ pub fn handle_get_result(
         ));
     }
 
+    // Only the actual original initiator agent calling `get_result` via `Cli` / `Mcp` counts as
+    // actively pulling or waiting for its own result (#43 AC4). Read-only diagnostic harnesses
+    // (`ClientKind::Selftest` / `ClientKind::Doctor`) observe without suppressing the real agent's
+    // pending reply notification!
+    let is_active_initiator =
+        is_requester && matches!(client_kind, ClientKind::Cli | ClientKind::Mcp);
+
     // 3a. On-demand Codex auto-result observation before immediate evaluation (#43 AC2).
     if should_observe_auto_result(&initial_ask) {
-        if let Ok(Some(updated)) =
-            auto_result::observe_auto_result_for_ask_for_caller(state, &initial_ask.id, is_requester)
-        {
+        if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask_for_caller(
+            state,
+            &initial_ask.id,
+            is_active_initiator,
+        ) {
             initial_ask = updated;
         }
     }
@@ -364,7 +373,12 @@ pub fn handle_get_result(
     //     promptly detect child exit/replacement (`closed(exited)` -> `no_reply`), `turn_ended`
     //     idle (`awaiting_reply` -> `no_reply`), or host read failure (`read_failed`, exit 6).
     if should_probe_open_managed_turn(&initial_ask) {
-        match observe_open_managed_turn_for_caller(state, adapter, &initial_ask, is_requester) {
+        match observe_open_managed_turn_for_caller(
+            state,
+            adapter,
+            &initial_ask,
+            is_active_initiator,
+        ) {
             Ok(Some(updated)) => initial_ask = updated,
             Ok(None) => {}
             Err(read_err) => {
@@ -381,7 +395,7 @@ pub fn handle_get_result(
     // 4. Evaluate immediate completion (and suppress unstarted success notification iff caller
     //    is the original initiator receiving a positive success result, #43 AC4).
     if let Some(mut ready) = evaluate_immediate(&initial_ask, args.wait_seconds) {
-        maybe_suppress_for_agent_initiator(state, &initial_ask, is_requester, &mut ready);
+        maybe_suppress_for_agent_initiator(state, &initial_ask, is_active_initiator, &mut ready);
         return serialize_result(ready);
     }
 
@@ -389,7 +403,7 @@ pub fn handle_get_result(
     //    late explicit replies after e.g. `agent_prompt_stalled` are observed without resending!).
     //    Release all DB/host locks; acquire a waiter slot leaving RESERVED_CONTROL_SLOTS free (Q1).
     let ask_id = initial_ask.id.clone();
-    let sub = if is_requester {
+    let sub = if is_active_initiator {
         state.enter_ask_wait_as_initiator(&ask_id)
     } else {
         state.enter_ask_wait(&ask_id)
@@ -438,7 +452,7 @@ pub fn handle_get_result(
         };
 
         if let Some(mut ready) = evaluate_terminal(&latest, true) {
-            maybe_suppress_for_agent_initiator(state, &latest, is_requester, &mut ready);
+            maybe_suppress_for_agent_initiator(state, &latest, is_active_initiator, &mut ready);
             return serialize_result(ready);
         }
 
@@ -447,11 +461,16 @@ pub fn handle_get_result(
             if let Ok(Some(updated)) = auto_result::observe_auto_result_for_ask_for_caller(
                 state,
                 &latest.id,
-                is_requester,
+                is_active_initiator,
             ) {
                 latest = updated;
                 if let Some(mut ready) = evaluate_terminal(&latest, true) {
-                    maybe_suppress_for_agent_initiator(state, &latest, is_requester, &mut ready);
+                    maybe_suppress_for_agent_initiator(
+                        state,
+                        &latest,
+                        is_active_initiator,
+                        &mut ready,
+                    );
                     return serialize_result(ready);
                 }
             }
@@ -461,14 +480,19 @@ pub fn handle_get_result(
             && last_live_probe.elapsed() >= MANAGED_TURN_LIVE_PROBE_INTERVAL
         {
             last_live_probe = Instant::now();
-            match observe_open_managed_turn_for_caller(state, adapter, &latest, is_requester) {
+            match observe_open_managed_turn_for_caller(
+                state,
+                adapter,
+                &latest,
+                is_active_initiator,
+            ) {
                 Ok(Some(updated)) => {
                     latest = updated;
                     if let Some(mut ready) = evaluate_terminal(&latest, true) {
                         maybe_suppress_for_agent_initiator(
                             state,
                             &latest,
-                            is_requester,
+                            is_active_initiator,
                             &mut ready,
                         );
                         return serialize_result(ready);
