@@ -9,7 +9,6 @@
 //! `delivery_unknown`, and unregisters waiters cleanly on completion, timeout, client disconnect,
 //! or daemon shutdown.
 
-use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, ErrorRecovery, PatmatError};
@@ -32,7 +31,7 @@ use crate::daemon::dsh;
 use crate::daemon::handlers::reply::{persisted_to_request_record, queue_item_to_request_record};
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
-use crate::sys::{PeerCreds, is_peer_disconnected, now_utc_ms, random_16};
+use crate::sys::{PeerCreds, PeerDisconnectProbe, now_utc_ms, random_16};
 
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
 const MANAGED_TURN_LIVE_PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -56,7 +55,7 @@ pub fn handle_get_result(
     state: &DaemonState,
     client_kind: ClientKind,
     peer: PeerCreds,
-    peer_fd: RawFd,
+    disconnect: &PeerDisconnectProbe,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: OrdinaryParams<GetResultArgs> = serde_json::from_value(params).map_err(|e| {
@@ -342,7 +341,7 @@ pub fn handle_get_result(
                 state,
                 *item,
                 args.wait_seconds,
-                peer_fd,
+                disconnect,
                 deadline,
                 host_kind.as_str(),
             );
@@ -352,7 +351,7 @@ pub fn handle_get_result(
             &spawn_op_id,
             &caller_instance_id,
             host_kind.as_str(),
-            peer_fd,
+            disconnect,
             deadline,
         )?,
     };
@@ -473,7 +472,7 @@ pub fn handle_get_result(
             }
         }
 
-        if is_peer_disconnected(peer_fd) {
+        if disconnect.is_disconnected(&state.paths) {
             // Client disconnected/cancelled: release waiter cleanly WITHOUT cancelling the ask.
             return Err(RpcError::application(
                 &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
@@ -654,7 +653,7 @@ fn wait_for_pending_spawn_op(
     spawn_op_id: &str,
     caller_instance_id: &str,
     host: &str,
-    peer_fd: RawFd,
+    disconnect: &PeerDisconnectProbe,
     deadline: Instant,
 ) -> Result<PersistedAskRecord, RpcError> {
     let sub = state
@@ -682,7 +681,7 @@ fn wait_for_pending_spawn_op(
                 Err(e) => return Err(RpcError::application(&e)),
             }
         }
-        if is_peer_disconnected(peer_fd) {
+        if disconnect.is_disconnected(&state.paths) {
             return Err(RpcError::application(
                 &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
                     .with_stage("wait")
@@ -1467,7 +1466,7 @@ fn handle_queue_tell_result(
     state: &DaemonState,
     initial: DeliveryQueueItem,
     wait_seconds: u64,
-    peer_fd: RawFd,
+    disconnect: &PeerDisconnectProbe,
     deadline: Instant,
     host: &str,
 ) -> Result<Value, RpcError> {
@@ -1507,7 +1506,7 @@ fn handle_queue_tell_result(
                 return serialize_result(build_queue_tell_result(&store, &latest));
             }
         }
-        if is_peer_disconnected(peer_fd) {
+        if disconnect.is_disconnected(&state.paths) {
             return Err(RpcError::application(
                 &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
                     .with_stage("wait")

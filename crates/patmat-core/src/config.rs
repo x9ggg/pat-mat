@@ -13,7 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::error::{ErrorCode, ErrorRecovery, PatmatError};
+use crate::identity::HostKind;
 use crate::spawn::{check_display_name_width, normalize_spawn_kind, sanitize_one_line};
+use crate::transport::{
+    MAX_NETWORK_MAX_BODY_BYTES, MAX_RELAY_MAX_BYTES, MAX_RELAY_TTL_SECS,
+    MIN_NETWORK_MAX_BODY_BYTES, MIN_RELAY_MAX_BYTES, MIN_RELAY_TTL_SECS, NetworkConfig,
+    RelayConfig, validate_configured_loopback_origin, validate_loopback_listen_addr,
+};
 
 /// Current supported `schema_version` in `~/.config/patmat/config.toml`.
 pub const CONFIG_SCHEMA_VERSION: i64 = 1;
@@ -44,6 +50,8 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "card",
     "concurrency",
     "retention",
+    "relay",
+    "network",
 ];
 
 /// Severity of a configuration validation diagnostic.
@@ -575,6 +583,10 @@ pub struct PatmatConfig {
     pub card: CardConfig,
     pub concurrency: ConcurrencyConfig,
     pub retention: RetentionConfig,
+    #[serde(default)]
+    pub relay: RelayConfig,
+    #[serde(default)]
+    pub network: NetworkConfig,
 }
 
 impl Default for PatmatConfig {
@@ -587,6 +599,8 @@ impl Default for PatmatConfig {
             card: CardConfig::default(),
             concurrency: ConcurrencyConfig::default(),
             retention: RetentionConfig::default(),
+            relay: RelayConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }
@@ -765,6 +779,34 @@ pub fn validate_config_toml(src: &str) -> ConfigParseReport {
                             "Define retention windows under [retention], e.g. answered_ask_days = 30.",
                         )
                         .with_field("retention")
+                        .with_location(Some(node.line), Some(node.col)),
+                    );
+                }
+            },
+            "relay" => match &node.value {
+                TomlVal::Table(tbl) => parse_relay_section(tbl, &mut cfg.relay, &mut issues),
+                _ => {
+                    issues.push(
+                        ConfigValidationIssue::error(
+                            ConfigIssueKind::InvalidType,
+                            format!("[relay] must be a table (got {}).", node.value.type_name()),
+                            "Define private file-relay policy under [relay], e.g. enabled = true and allowed_hosts = [\"herdr\"].",
+                        )
+                        .with_field("relay")
+                        .with_location(Some(node.line), Some(node.col)),
+                    );
+                }
+            },
+            "network" => match &node.value {
+                TomlVal::Table(tbl) => parse_network_section(tbl, &mut cfg.network, &mut issues),
+                _ => {
+                    issues.push(
+                        ConfigValidationIssue::error(
+                            ConfigIssueKind::InvalidType,
+                            format!("[network] must be a table (got {}).", node.value.type_name()),
+                            "Define loopback-only network entry settings under [network], e.g. listen = \"127.0.0.1:0\".",
+                        )
+                        .with_field("network")
                         .with_location(Some(node.line), Some(node.col)),
                     );
                 }
@@ -2082,6 +2124,287 @@ fn parse_retention_section(
             other => {
                 out.extra.insert(other.to_string(), node.value.to_json());
             }
+        }
+    }
+}
+
+fn parse_relay_section(
+    tbl: &TomlTable,
+    out: &mut RelayConfig,
+    issues: &mut Vec<ConfigValidationIssue>,
+) {
+    for (k, node) in &tbl.entries {
+        match k.as_str() {
+            "enabled" => match &node.value {
+                TomlVal::Bool(b) => out.enabled = *b,
+                _ => issues.push(
+                    ConfigValidationIssue::error(
+                        ConfigIssueKind::InvalidType,
+                        format!(
+                            "relay.enabled must be a boolean (got {}).",
+                            node.value.type_name()
+                        ),
+                        "Set relay.enabled = true or relay.enabled = false.",
+                    )
+                    .with_field("relay.enabled")
+                    .with_location(Some(node.line), Some(node.col)),
+                ),
+            },
+            "require_host_signal" => match &node.value {
+                TomlVal::Bool(b) => out.require_host_signal = *b,
+                _ => issues.push(
+                    ConfigValidationIssue::error(
+                        ConfigIssueKind::InvalidType,
+                        format!(
+                            "relay.require_host_signal must be a boolean (got {}).",
+                            node.value.type_name()
+                        ),
+                        "Set relay.require_host_signal = true or false.",
+                    )
+                    .with_field("relay.require_host_signal")
+                    .with_location(Some(node.line), Some(node.col)),
+                ),
+            },
+            "allowed_hosts" => match &node.value {
+                TomlVal::Array(items) => {
+                    let mut hosts = Vec::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        match &item.value {
+                            TomlVal::String(s) => match s.as_str() {
+                                "herdr" => {
+                                    if !hosts.contains(&HostKind::Herdr) {
+                                        hosts.push(HostKind::Herdr);
+                                    }
+                                }
+                                "hc" => {
+                                    if !hosts.contains(&HostKind::Hc) {
+                                        hosts.push(HostKind::Hc);
+                                    }
+                                }
+                                other => issues.push(
+                                    ConfigValidationIssue::error(
+                                        ConfigIssueKind::InvalidValue,
+                                        format!(
+                                            "Invalid host '{other}' in relay.allowed_hosts[{idx}]; expected \"herdr\" or \"hc\"."
+                                        ),
+                                        "Set relay.allowed_hosts to a subset of [\"herdr\", \"hc\"].",
+                                    )
+                                    .with_field("relay.allowed_hosts")
+                                    .with_location(Some(item.line), Some(item.col)),
+                                ),
+                            },
+                            _ => issues.push(
+                                ConfigValidationIssue::error(
+                                    ConfigIssueKind::InvalidType,
+                                    format!(
+                                        "relay.allowed_hosts[{idx}] must be a string (got {}).",
+                                        item.value.type_name()
+                                    ),
+                                    "Set relay.allowed_hosts to an array of host names (\"herdr\", \"hc\").",
+                                )
+                                .with_field("relay.allowed_hosts")
+                                .with_location(Some(item.line), Some(item.col)),
+                            ),
+                        }
+                    }
+                    out.allowed_hosts = hosts;
+                }
+                _ => issues.push(
+                    ConfigValidationIssue::error(
+                        ConfigIssueKind::InvalidType,
+                        format!(
+                            "relay.allowed_hosts must be an array of strings (got {}).",
+                            node.value.type_name()
+                        ),
+                        "Set relay.allowed_hosts = [\"herdr\"] or [\"herdr\", \"hc\"].",
+                    )
+                    .with_field("relay.allowed_hosts")
+                    .with_location(Some(node.line), Some(node.col)),
+                ),
+            },
+            "request_ttl_secs" => {
+                if let Some(n) = parse_positive_u64("relay.request_ttl_secs", node, issues) {
+                    if !(MIN_RELAY_TTL_SECS..=MAX_RELAY_TTL_SECS).contains(&n) {
+                        issues.push(
+                            ConfigValidationIssue::error(
+                                ConfigIssueKind::InvalidValue,
+                                format!(
+                                    "relay.request_ttl_secs ({n}) must be between {MIN_RELAY_TTL_SECS} and {MAX_RELAY_TTL_SECS}."
+                                ),
+                                format!(
+                                    "Set relay.request_ttl_secs to an integer between {MIN_RELAY_TTL_SECS} and {MAX_RELAY_TTL_SECS}."
+                                ),
+                            )
+                            .with_field("relay.request_ttl_secs")
+                            .with_location(Some(node.line), Some(node.col)),
+                        );
+                    } else {
+                        out.request_ttl_secs = n;
+                    }
+                }
+            }
+            "max_request_bytes" => {
+                if let Some(n) = parse_positive_usize("relay.max_request_bytes", node, issues) {
+                    if !(MIN_RELAY_MAX_BYTES..=MAX_RELAY_MAX_BYTES).contains(&n) {
+                        issues.push(
+                            ConfigValidationIssue::error(
+                                ConfigIssueKind::InvalidValue,
+                                format!(
+                                    "relay.max_request_bytes ({n}) must be between {MIN_RELAY_MAX_BYTES} and {MAX_RELAY_MAX_BYTES}."
+                                ),
+                                format!(
+                                    "Set relay.max_request_bytes to an integer between {MIN_RELAY_MAX_BYTES} and {MAX_RELAY_MAX_BYTES}."
+                                ),
+                            )
+                            .with_field("relay.max_request_bytes")
+                            .with_location(Some(node.line), Some(node.col)),
+                        );
+                    } else {
+                        out.max_request_bytes = n;
+                    }
+                }
+            }
+            other => issues.push(
+                ConfigValidationIssue::error(
+                    ConfigIssueKind::UnknownField,
+                    format!("Unknown field '{other}' in [relay]."),
+                    "Valid [relay] fields are: enabled, allowed_hosts, require_host_signal, request_ttl_secs, max_request_bytes.",
+                )
+                .with_field(format!("relay.{other}"))
+                .with_location(Some(node.line), Some(node.col)),
+            ),
+        }
+    }
+}
+
+fn parse_network_section(
+    tbl: &TomlTable,
+    out: &mut NetworkConfig,
+    issues: &mut Vec<ConfigValidationIssue>,
+) {
+    for (k, node) in &tbl.entries {
+        match k.as_str() {
+            "enabled" => match &node.value {
+                TomlVal::Bool(b) => out.enabled = *b,
+                _ => issues.push(
+                    ConfigValidationIssue::error(
+                        ConfigIssueKind::InvalidType,
+                        format!(
+                            "network.enabled must be a boolean (got {}).",
+                            node.value.type_name()
+                        ),
+                        "Set network.enabled = true or network.enabled = false.",
+                    )
+                    .with_field("network.enabled")
+                    .with_location(Some(node.line), Some(node.col)),
+                ),
+            },
+            "listen" => match &node.value {
+                TomlVal::String(s) => match validate_loopback_listen_addr(s) {
+                    Ok(_) => out.listen = s.trim().to_string(),
+                    Err(err) => issues.push(
+                        ConfigValidationIssue::error(
+                            ConfigIssueKind::InvalidValue,
+                            err.message,
+                            "Set network.listen to a loopback address such as \"127.0.0.1:0\" or \"[::1]:0\".",
+                        )
+                        .with_field("network.listen")
+                        .with_location(Some(node.line), Some(node.col)),
+                    ),
+                },
+                _ => issues.push(
+                    ConfigValidationIssue::error(
+                        ConfigIssueKind::InvalidType,
+                        format!(
+                            "network.listen must be a string (got {}).",
+                            node.value.type_name()
+                        ),
+                        "Set network.listen = \"127.0.0.1:0\".",
+                    )
+                    .with_field("network.listen")
+                    .with_location(Some(node.line), Some(node.col)),
+                ),
+            },
+            "allowed_origins" => match &node.value {
+                TomlVal::Array(items) => {
+                    let mut origins = Vec::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        match &item.value {
+                            TomlVal::String(s) => match validate_configured_loopback_origin(s) {
+                                Ok(norm) => {
+                                    if !origins.contains(&norm) {
+                                        origins.push(norm);
+                                    }
+                                }
+                                Err(err) => issues.push(
+                                    ConfigValidationIssue::error(
+                                        ConfigIssueKind::InvalidValue,
+                                        format!("network.allowed_origins[{idx}]: {}", err.message),
+                                        "Use only exact loopback origins such as \"http://127.0.0.1:3000\" or \"http://localhost:3000\".",
+                                    )
+                                    .with_field("network.allowed_origins")
+                                    .with_location(Some(item.line), Some(item.col)),
+                                ),
+                            },
+                            _ => issues.push(
+                                ConfigValidationIssue::error(
+                                    ConfigIssueKind::InvalidType,
+                                    format!(
+                                        "network.allowed_origins[{idx}] must be a string (got {}).",
+                                        item.value.type_name()
+                                    ),
+                                    "Set network.allowed_origins to an array of loopback origin strings.",
+                                )
+                                .with_field("network.allowed_origins")
+                                .with_location(Some(item.line), Some(item.col)),
+                            ),
+                        }
+                    }
+                    out.allowed_origins = origins;
+                }
+                _ => issues.push(
+                    ConfigValidationIssue::error(
+                        ConfigIssueKind::InvalidType,
+                        format!(
+                            "network.allowed_origins must be an array of strings (got {}).",
+                            node.value.type_name()
+                        ),
+                        "Set network.allowed_origins = [\"http://127.0.0.1:3000\"].",
+                    )
+                    .with_field("network.allowed_origins")
+                    .with_location(Some(node.line), Some(node.col)),
+                ),
+            },
+            "max_body_bytes" => {
+                if let Some(n) = parse_positive_usize("network.max_body_bytes", node, issues) {
+                    if !(MIN_NETWORK_MAX_BODY_BYTES..=MAX_NETWORK_MAX_BODY_BYTES).contains(&n) {
+                        issues.push(
+                            ConfigValidationIssue::error(
+                                ConfigIssueKind::InvalidValue,
+                                format!(
+                                    "network.max_body_bytes ({n}) must be between {MIN_NETWORK_MAX_BODY_BYTES} and {MAX_NETWORK_MAX_BODY_BYTES}."
+                                ),
+                                format!(
+                                    "Set network.max_body_bytes to an integer between {MIN_NETWORK_MAX_BODY_BYTES} and {MAX_NETWORK_MAX_BODY_BYTES}."
+                                ),
+                            )
+                            .with_field("network.max_body_bytes")
+                            .with_location(Some(node.line), Some(node.col)),
+                        );
+                    } else {
+                        out.max_body_bytes = n;
+                    }
+                }
+            }
+            other => issues.push(
+                ConfigValidationIssue::error(
+                    ConfigIssueKind::UnknownField,
+                    format!("Unknown field '{other}' in [network]."),
+                    "Valid [network] fields are: enabled, listen, allowed_origins, max_body_bytes.",
+                )
+                .with_field(format!("network.{other}"))
+                .with_location(Some(node.line), Some(node.col)),
+            ),
         }
     }
 }
@@ -3464,5 +3787,68 @@ model = 'o3",bad=1'
             err.issues[0].field.as_deref(),
             Some("presets.inject_model.model")
         );
+    }
+
+    #[test]
+    fn parses_valid_relay_and_network_sections_and_rejects_non_loopback() {
+        let valid = r#"
+schema_version = 1
+
+[relay]
+enabled = true
+allowed_hosts = ["herdr", "hc"]
+require_host_signal = true
+request_ttl_secs = 45
+max_request_bytes = 65536
+
+[network]
+enabled = true
+listen = "127.0.0.1:0"
+allowed_origins = ["http://localhost:3000"]
+max_body_bytes = 8192
+"#;
+        let cfg = parse_config_toml(valid).unwrap();
+        assert!(cfg.relay.enabled);
+        assert_eq!(cfg.relay.allowed_hosts, vec![HostKind::Herdr, HostKind::Hc]);
+        assert!(cfg.relay.require_host_signal);
+        assert_eq!(cfg.relay.request_ttl_secs, 45);
+        assert_eq!(cfg.relay.max_request_bytes, 65536);
+        assert!(cfg.network.enabled);
+        assert_eq!(cfg.network.listen, "127.0.0.1:0");
+        assert_eq!(cfg.network.allowed_origins, vec!["http://localhost:3000"]);
+        assert_eq!(cfg.network.max_body_bytes, 8192);
+
+        // Non-loopback listen address rejected fail-closed.
+        let bad_listen = r#"
+[network]
+enabled = true
+listen = "0.0.0.0:8080"
+"#;
+        let err = parse_config_toml(bad_listen).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::InvalidValue);
+        assert_eq!(err.issues[0].field.as_deref(), Some("network.listen"));
+
+        // Non-loopback allowed_origin rejected fail-closed.
+        let bad_origin = r#"
+[network]
+enabled = true
+allowed_origins = ["https://evil.example"]
+"#;
+        let err = parse_config_toml(bad_origin).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::InvalidValue);
+        assert_eq!(
+            err.issues[0].field.as_deref(),
+            Some("network.allowed_origins")
+        );
+
+        // Unknown relay host rejected.
+        let bad_host = r#"
+[relay]
+enabled = true
+allowed_hosts = ["ssh"]
+"#;
+        let err = parse_config_toml(bad_host).unwrap_err();
+        assert_eq!(err.issues[0].kind, ConfigIssueKind::InvalidValue);
+        assert_eq!(err.issues[0].field.as_deref(), Some("relay.allowed_hosts"));
     }
 }

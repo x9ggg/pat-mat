@@ -27,6 +27,7 @@ use patmat_core::readiness::{
 };
 use patmat_core::screen::{ScreenAssessment, ScreenPromptKind};
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
+use patmat_core::transport::HostRelayPolicy;
 use serde_json::{Map, Value, json};
 
 use crate::process::{
@@ -525,6 +526,66 @@ impl HostAdapter for HcAdapter {
             pane_id: Some(term_id.to_string()),
             agent: Some(agent),
         })
+    }
+
+    fn private_relay_policy(&self, claims: &CallerClaims) -> HostRelayPolicy {
+        let Ok(bin) = self.bin() else {
+            return HostRelayPolicy::Unspecified;
+        };
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if let Some(sock) = claims
+            .hc_terminal_socket
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "default")
+        {
+            extra.push(("HC_TERMINAL_SOCKET", sock));
+        }
+        let Ok(out) = run_host_command(
+            bin,
+            &["info", "--json"],
+            &self.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) else {
+            return HostRelayPolicy::Unspecified;
+        };
+        if out.status != Some(0) {
+            return HostRelayPolicy::Unspecified;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+            return HostRelayPolicy::Unspecified;
+        };
+        for candidate in [
+            Some(&val),
+            val.get("result"),
+            val.get("core"),
+            val.get("result").and_then(|r| r.get("core")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(b) = candidate.get("allow_private_relay").and_then(Value::as_bool) {
+                return if b {
+                    HostRelayPolicy::ExplicitlyPermitted
+                } else {
+                    HostRelayPolicy::ExplicitlyForbidden
+                };
+            }
+            if let Some(s) = candidate.get("private_relay").and_then(Value::as_str) {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "allow" | "permit" | "permitted" | "enabled" => {
+                        return HostRelayPolicy::ExplicitlyPermitted;
+                    }
+                    "deny" | "forbid" | "forbidden" | "disabled" => {
+                        return HostRelayPolicy::ExplicitlyForbidden;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        HostRelayPolicy::Unspecified
     }
 
     fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {

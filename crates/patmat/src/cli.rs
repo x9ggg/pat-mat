@@ -230,7 +230,7 @@ pub(crate) fn fetch_me(
 ) -> Result<MeResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::ME_READONLY, "me")?;
     let params = OrdinaryParams {
         operation_id: None,
@@ -296,7 +296,7 @@ pub(crate) fn fetch_who(
 ) -> Result<WhoResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     if args.has_filters() {
         client.require_capability(capability::WHO_QUERY_V1, "who query/scope filters")?;
     }
@@ -631,7 +631,8 @@ pub(crate) fn call_presets(
 ) -> Result<PresetsResult, PatmatError> {
     let caller = collect_caller_claims(thread_override).ok();
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let caller_host = caller.as_ref().and_then(|c| c.host);
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, caller_host)?;
     client.require_capability(capability::PRESETS_V1, "presets")?;
     let params = PresetsParams {
         caller,
@@ -812,7 +813,7 @@ pub(crate) fn call_spawn(
 ) -> Result<SpawnResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     if args.preset.is_some() {
         client.require_capability(capability::PRESETS_V1, "spawn --preset")?;
     }
@@ -854,7 +855,7 @@ pub(crate) fn call_steer(
 ) -> Result<SteerResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::STEER_V1, "steer")?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
@@ -874,7 +875,7 @@ pub(crate) fn call_stop(
 ) -> Result<StopResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::STOP_V1, "stop")?;
     let op_id = format_id(IdKind::Operation, random_16());
     let timeout_secs = args
@@ -899,7 +900,7 @@ pub(crate) fn call_release_reservation(
 ) -> Result<ReleaseReservationResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(
         capability::SPAWN_RESERVATIONS_V1,
         "dismiss --reservation (manual orphan cleanup)",
@@ -939,7 +940,7 @@ pub(crate) fn call_dismiss(
 ) -> Result<DismissResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -1299,13 +1300,14 @@ fn run_spawn(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
-        Ok(c) => c,
-        Err(err) => {
-            print_daemon_err(&err, mode.is_json());
-            return err.exit_code;
-        }
-    };
+    let mut client =
+        match DaemonClient::connect_or_start_ordinary(&paths, ClientKind::Cli, claims.host) {
+            Ok(c) => c,
+            Err(err) => {
+                print_daemon_err(&err, mode.is_json());
+                return err.exit_code;
+            }
+        };
     if spec.preset.is_some() {
         if let Err(err) = client.require_capability(capability::PRESETS_V1, "spawn --preset") {
             print_daemon_err(&err, mode.is_json());
@@ -1999,7 +2001,7 @@ pub(crate) fn call_peek(
     validate_peek_lines(args.lines)?;
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::PEEK_AND_PROGRESS_V1, "peek")?;
     let params = OrdinaryParams {
         operation_id: None,
@@ -2155,7 +2157,7 @@ pub(crate) fn call_answer(
     };
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::MANAGED_ANSWER_V1, "answer")?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
@@ -2382,7 +2384,7 @@ pub(crate) fn call_card(
     }
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     if args.uses_long_term_card() {
         let feature = if args.remember {
             "card --remember"
@@ -2414,7 +2416,9 @@ pub(crate) fn call_ask_rich(
 ) -> Result<AskResult, (PatmatError, Option<PendingSlotInfo>)> {
     let claims = collect_caller_claims(thread_override).map_err(|e| (e, None))?;
     let paths = RuntimePaths::resolve().map_err(|e| (e, None))?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind).map_err(|e| (e, None))?;
+    let mut client =
+        DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+            .map_err(|e| (e, None))?;
     if args.requires_queue_control_cap() {
         client
             .require_capability(capability::QUEUE_CONTROL_V1, "ask --replace")
@@ -2447,7 +2451,7 @@ pub(crate) fn call_cancel_task(
 ) -> Result<CancelTaskResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     client.require_capability(capability::QUEUE_CONTROL_V1, "cancel")?;
     let params = OrdinaryParams {
         operation_id: None,
@@ -2464,7 +2468,7 @@ pub(crate) fn call_reply(
 ) -> Result<ReplyResult, PatmatError> {
     let claims = collect_caller_claims(thread_override)?;
     let paths = RuntimePaths::resolve()?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind)?;
+    let mut client = DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)?;
     let op_id = format_id(IdKind::Operation, random_16());
     let params = OrdinaryParams {
         operation_id: Some(op_id.clone()),
@@ -2491,7 +2495,8 @@ pub(crate) fn call_get_result(
         Ok(p) => p,
         Err(e) => return CancellableCall::Err(e),
     };
-    let mut client = match DaemonClient::connect_or_start(&paths, client_kind) {
+    let mut client = match DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+    {
         Ok(c) => c,
         Err(e) => return CancellableCall::Err(e),
     };
@@ -3560,7 +3565,9 @@ pub(crate) fn call_tell_rich(
 ) -> Result<TellResult, (PatmatError, Option<PendingSlotInfo>)> {
     let claims = collect_caller_claims(thread_override).map_err(|e| (e, None))?;
     let paths = RuntimePaths::resolve().map_err(|e| (e, None))?;
-    let mut client = DaemonClient::connect_or_start(&paths, client_kind).map_err(|e| (e, None))?;
+    let mut client =
+        DaemonClient::connect_or_start_ordinary(&paths, client_kind, claims.host)
+            .map_err(|e| (e, None))?;
     if args.requires_queue_control_cap() {
         client
             .require_capability(capability::QUEUE_CONTROL_V1, "tell --replace")

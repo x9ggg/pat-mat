@@ -23,6 +23,7 @@ pub mod roster;
 pub mod screen;
 pub mod service;
 pub mod spawn;
+pub mod transport;
 pub mod worktree;
 
 pub use answer::{
@@ -41,17 +42,19 @@ pub use projection::{
     WaitingOn,
 };
 pub use queue::{
-    CancelRejectionContext, DeliveryDeferReason, InputProtectionDecision, QueueItemState,
-    QueueMessageKind, QueueOriginClass, SendClaimState, SubagentBusyReason,
-    auth_scope_belongs_to_management_client, classify_deferrable_host_rejection,
-    classify_non_cancellable_state, evaluate_target_input_protection,
-    format_management_client_auth_scope, is_confirmed_target_gone_code,
-    is_ordinary_shared_slot_item, parse_management_client_auth_scope,
+    BatchSelectionCandidate, CancelRejectionContext, DeliveryDeferReason, InputProtectionDecision,
+    PlannedDeliveryBatch, QueueItemState, QueueMessageKind, QueueOriginClass, SendClaimState,
+    SubagentBusyReason, auth_scope_belongs_to_management_client,
+    classify_deferrable_host_rejection, classify_non_cancellable_state,
+    evaluate_target_input_protection, format_management_client_auth_scope,
+    is_confirmed_target_gone_code, is_ordinary_shared_slot_item, is_peer_batch_merge_eligible,
+    parse_management_client_auth_scope, plan_compatible_delivery_batch,
 };
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
 };
 pub use screen::{InputState, ScreenAssessment, ScreenPromptKind};
+pub use transport::{HostRelayPolicy, NetworkConfig, RelayConfig, TransportChannel};
 
 /// Product version shared by the shim, the Rust executable, the daemon and MCP `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

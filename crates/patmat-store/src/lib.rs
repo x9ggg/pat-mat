@@ -17,8 +17,9 @@ pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use queue::{
     CancelAuthority, CancelSelector, CancelledTaskRecord, DeliveryQueueItem, ExistingPendingSlot,
-    PendingSlotPolicy, QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta,
-    QueuedAskAdmission, QueuedNoticeAdmission, RevokeClientOutcome, TargetQueueState,
+    PendingSlotPolicy, QueueBatchClaimResult, QueueClaimResult, QueueCrashRecoveryReport,
+    QueueEnqueueMeta, QueuedAskAdmission, QueuedNoticeAdmission, RevokeClientOutcome,
+    TargetQueueState,
 };
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,

@@ -10,6 +10,9 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/relay_http.rs"]
+mod relay_http;
+
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -69,7 +72,21 @@ impl Sandbox {
     }
 
     fn path_env(&self) -> String {
-        format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin_dir.display())
+        let jq_dir = Command::new("which")
+            .arg("jq")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                Path::new(s.trim())
+                    .parent()
+                    .map(|p| p.display().to_string())
+            })
+            .unwrap_or_else(|| "/opt/homebrew/bin".into());
+        format!(
+            "{}:{jq_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.bin_dir.display()
+        )
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -1280,5 +1297,1302 @@ esac
     assert!(
         released,
         "abrupt waiter disconnect must release daemon active_waiters promptly"
+    );
+}
+
+fn install_issue48_rich_mock_herdr(sb: &Sandbox) {
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+
+case "${1:-}" in
+  --version)
+    printf 'herdr 0.9.5-mock\n'
+    ;;
+  session)
+    if [ "${2:-}" = list ] && [ -f "$state/sessions.json" ]; then
+      cat "$state/sessions.json"
+    fi
+    ;;
+  agent)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      list)
+        cat "$state/agents.json"
+        ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$state/agents.json")
+        if [ -z "$out" ]; then
+          printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
+          exit 1
+        fi
+        printf '%s\n' "$out"
+        ;;
+      prompt)
+        target=$1 text=$2
+        pane=$(jq -r --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0].pane_id // $t' "$state/agents.json")
+        jq -cn --arg pane "$pane" --arg text "$text" '{pane: $pane, text: $text}' >>"$state/deliveries"
+        tmp=$(mktemp)
+        jq --arg p "$pane" '.result.agents |= map(if .pane_id == $p then .state_change_seq = ((.state_change_seq // 0) + 1) | .agent_status = "working" else . end)' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true,"agent_status":"working"}}\n'
+        ;;
+      read)
+        target=$1; shift
+        read_lines=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --lines) read_lines=$2; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ -f "$state/screen_${target}" ]; then
+          if [ -n "$read_lines" ]; then
+            tail -n "$read_lines" "$state/screen_${target}"
+          else
+            cat "$state/screen_${target}"
+          fi
+        else
+          printf '› \n'
+        fi
+        ;;
+      send-keys)
+        target=$1; shift
+        printf '%s %s\n' "$target" "$*" >>"$state/herdr_send_keys.log"
+        if [ -f "$state/screen_after_keys_${target}" ]; then
+          cp "$state/screen_after_keys_${target}" "$state/screen_${target}"
+          rm -f "$state/screen_after_keys_${target}"
+        fi
+        if [ -f "$state/status_after_keys_${target}" ]; then
+          st=$(cat "$state/status_after_keys_${target}")
+          rm -f "$state/status_after_keys_${target}"
+        else
+          st="idle"
+        fi
+        tmp=$(mktemp)
+        jq --arg p "$target" --arg st "$st" \
+          '.result.agents |= map(if .pane_id == $p then .agent_status = $st | .state_change_seq = ((.state_change_seq // 0) + 1) else . end)' \
+          "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      start)
+        name=$1; kind=""; pane=""; shift
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --kind) kind=$2; shift 2 ;;
+            --pane) pane=$2; shift 2 ;;
+            --) shift; break ;;
+            *) shift ;;
+          esac
+        done
+        seq=$(cat "$state/spawn_seq" 2>/dev/null || echo 0)
+        seq=$((seq + 1))
+        printf '%s\n' "$seq" >"$state/spawn_seq"
+        tab_id=$(cat "$state/tab_for_${pane}" 2>/dev/null || echo "tab-${seq}")
+        sess_val="sess-${pane}-${name}-${seq}"
+        tmp=$(mktemp)
+        jq --arg n "$name" --arg k "$kind" --arg p "$pane" --arg tab "$tab_id" --arg sv "$sess_val" \
+          '.result.agents += [{pane_id:$p, name:$n, agent:$k, agent_status:"idle", cwd:"/tmp", tab_id:$tab, terminal_id:("term_" + $p + "_" + $sv), state_change_seq:1, agent_session:{agent:$k, source:("herdr:" + $k), kind:"id", value:$sv}, tokens:{}}]' \
+          "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+  pane)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      get)
+        printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"ws1"}}}\n' "$1"
+        ;;
+      report-metadata)
+        pane=$1; shift
+        tmp=$(mktemp)
+        cp "$state/agents.json" "$tmp"
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --token)
+              kv=$2
+              k=${kv%%=*}
+              v=${kv#*=}
+              tmp2=$(mktemp)
+              jq --arg p "$pane" --arg k "$k" --arg v "$v" \
+                '.result.agents |= map(if .pane_id == $p then .tokens = ((.tokens // {}) + {($k): $v}) else . end)' "$tmp" >"$tmp2"
+              mv "$tmp2" "$tmp"
+              shift 2
+              ;;
+            --clear-token)
+              k=$2
+              tmp2=$(mktemp)
+              jq --arg p "$pane" --arg k "$k" \
+                '.result.agents |= map(if .pane_id == $p then .tokens = ((.tokens // {}) | del(.[$k])) else . end)' "$tmp" >"$tmp2"
+              mv "$tmp2" "$tmp"
+              shift 2
+              ;;
+            --source) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      close)
+        pane=$1
+        tmp=$(mktemp)
+        jq --arg p "$pane" '.result.agents |= map(select(.pane_id != $p))' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+  tab)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      create)
+        seq=$(cat "$state/tab_seq" 2>/dev/null || echo 0)
+        seq=$((seq + 1))
+        printf '%s\n' "$seq" >"$state/tab_seq"
+        tab_id="tab-new-${seq}"
+        pane_id="w1:p$((90 + seq))"
+        printf '%s\n' "$tab_id" >"$state/tab_for_${pane_id}"
+        printf '{"result":{"tab":{"tab_id":"%s"},"root_pane":{"pane_id":"%s"}}}\n' "$tab_id" "$pane_id"
+        ;;
+      get)
+        printf '{"result":{"tab":{"tab_id":"%s","pane_count":1}}}\n' "$1"
+        ;;
+      close)
+        tab=$1
+        tmp=$(mktemp)
+        jq --arg t "$tab" '.result.agents |= map(select(.tab_id != $t))' "$state/agents.json" >"$tmp"
+        mv "$tmp" "$state/agents.json"
+        printf '{"result":{"ok":true}}\n'
+        ;;
+      rename)
+        printf '{"result":{"ok":true}}\n'
+        ;;
+    esac
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), script);
+}
+
+fn seed_issue48_herdr_roster(sb: &Sandbox) {
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[
+          {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","tab_id":"t1","terminal_id":"term_p1","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-web"},"tokens":{"name":"web","short":"前端"}},
+          {"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"idle","cwd":"/tmp/db","tab_id":"t2","terminal_id":"term_p2","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-db"},"tokens":{"name":"db","short":"数据库"}},
+          {"pane_id":"w1:p3","name":"ops","agent":"claude","agent_status":"idle","cwd":"/tmp/ops","tab_id":"t3","terminal_id":"term_p3","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"sess-ops"},"tokens":{"name":"ops","short":"运维"}}
+        ]}}"#,
+    )
+    .unwrap();
+}
+
+fn run_with_optional_stdin(
+    sb: &Sandbox,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_body: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = sb.cmd(args);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    if let Some(body) = stdin_body {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    } else {
+        cmd.output().unwrap()
+    }
+}
+
+fn count_deliveries(sb: &Sandbox) -> usize {
+    fs::read_to_string(sb.mock_state.join("deliveries"))
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_and_mcp() {
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+    );
+
+    let start_out = sb.cmd(&["daemon", "start", "--json"]).output().unwrap();
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let st: Value = serde_json::from_slice(
+        &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    assert_eq!(st["data"]["relay_enabled"], true);
+    assert_eq!(st["data"]["relay_allowed_hosts"], json!(["herdr"]));
+
+    // Verify private directory & descriptor permissions (0700 / 0600).
+    let relay_dir = sb.state_dir.join("relay");
+    let desc_path = relay_dir.join("relay.json");
+    assert_eq!(
+        fs::symlink_metadata(&relay_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&desc_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let p1_direct = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let p1_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let p2_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p2"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+
+    // 1. Direct IPC vs host-permitted Private File-Relay parity (`me`, `who`, `card`, `ask`, `reply`, `result`, `tell`).
+    let me_direct: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["me", "--json"], &p1_direct, None).stdout,
+    )
+    .unwrap();
+    let me_relay: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["me", "--json"], &p1_relay, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(me_direct["ok"], true);
+    assert_eq!(me_relay["ok"], true);
+    assert_eq!(me_direct["data"]["pane_id"], "w1:p1");
+    assert_eq!(me_relay["data"]["pane_id"], me_direct["data"]["pane_id"]);
+    assert_eq!(me_relay["data"]["agent"], me_direct["data"]["agent"]);
+
+    let who_direct: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["who", "--json"], &p1_direct, None).stdout,
+    )
+    .unwrap();
+    let who_relay: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["who", "--json"], &p1_relay, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(who_direct.as_array().unwrap().len(), 3);
+    assert_eq!(
+        who_relay.as_array().unwrap().len(),
+        who_direct.as_array().unwrap().len()
+    );
+    assert_eq!(who_relay, who_direct);
+
+    // Real OS-level `EACCES` (`chmod 0000` on d.sock) without PATMAT_TEST_RESTRICT_DIRECT_IPC
+    // also transparently uses host-permitted private file-relay!
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let who_os_eacces = run_with_optional_stdin(&sb, &["who", "--json"], &p1_direct, None);
+    fs::set_permissions(&sb.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        who_os_eacces.status.success(),
+        "real OS EACCES on socket should use host-permitted relay: stderr={}",
+        String::from_utf8_lossy(&who_os_eacces.stderr)
+    );
+    let who_os_json: Value = serde_json::from_slice(&who_os_eacces.stdout).unwrap();
+    assert_eq!(who_os_json.as_array().unwrap().len(), 3);
+
+    // `card`, `tell`, `ask`, `reply`, `result` over Private File-Relay preserve sender, target, IDs, reply path.
+    let card_out = run_with_optional_stdin(
+        &sb,
+        &["card", "--name", "web", "--doing", "relay-work", "--json"],
+        &p1_relay,
+        None,
+    );
+    assert!(card_out.status.success());
+
+    let tell_out = run_with_optional_stdin(
+        &sb,
+        &["tell", "db", "--json"],
+        &p1_relay,
+        Some("relay-tell-note"),
+    );
+    assert!(
+        tell_out.status.success(),
+        "relay tell failed: {}",
+        String::from_utf8_lossy(&tell_out.stderr)
+    );
+    // Mock `herdr agent prompt` flips `db` to `working`; return `db` to `idle` so subsequent
+    // `ask` calls deliver directly instead of queueing behind a simulated active turn.
+    seed_issue48_herdr_roster(&sb);
+
+    let ask_relay_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "RelayParity", "--json"],
+        &p1_relay,
+        Some("Check schema via relay"),
+    );
+    assert!(
+        ask_relay_out.status.success(),
+        "relay ask failed: {}",
+        String::from_utf8_lossy(&ask_relay_out.stderr)
+    );
+    let ask_relay_json: Value = serde_json::from_slice(&ask_relay_out.stdout).unwrap();
+    let ask_id = ask_relay_json["data"]["id"].as_str().unwrap().to_string();
+    assert!(ask_id.starts_with("web-"), "unexpected ask_id: {ask_id}");
+    assert_eq!(ask_relay_json["data"]["from"]["pane_id"], "w1:p1");
+    assert_eq!(ask_relay_json["data"]["to"]["pane_id"], "w1:p2");
+    assert!(
+        ask_relay_json["data"]["operation_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("op_"))
+    );
+
+    // Reply via relay from `w1:p2` and query via BOTH direct IPC and relay!
+    let rep_relay_out = run_with_optional_stdin(
+        &sb,
+        &["reply", &ask_id, "--json"],
+        &p2_relay,
+        Some("Schema verified over relay"),
+    );
+    assert!(
+        rep_relay_out.status.success(),
+        "relay reply failed: {}",
+        String::from_utf8_lossy(&rep_relay_out.stderr)
+    );
+    seed_issue48_herdr_roster(&sb);
+    let res_direct: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["result", &ask_id, "--json"], &p1_direct, None).stdout,
+    )
+    .unwrap();
+    let res_relay: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["result", &ask_id, "--json"], &p1_relay, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(res_direct["data"]["answer"], "answered");
+    assert_eq!(
+        res_direct["data"]["reply"]["body"],
+        "Schema verified over relay"
+    );
+    assert_eq!(res_relay["data"]["answer"], "answered");
+    assert_eq!(
+        res_relay["data"]["reply"]["body"],
+        res_direct["data"]["reply"]["body"]
+    );
+    assert_eq!(res_relay["data"]["from"]["pane_id"], "w1:p1");
+    assert_eq!(res_relay["data"]["to"]["pane_id"], "w1:p2");
+
+    // 2. Ordinary MCP (`patmat mcp`) uses the exact same relay & shared auth judgment.
+    let mcp_input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"me\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ask\",\"arguments\":{\"to\":\"db\",\"subject\":\"McpRelay\",\"body\":\"Ask via MCP relay\"}}}\n"
+    );
+    let mcp_out = run_with_optional_stdin(&sb, &["mcp"], &p1_relay, Some(mcp_input));
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mcp_lines.len(), 2);
+    assert_eq!(mcp_lines[0]["result"]["isError"], false);
+    assert_eq!(mcp_lines[0]["result"]["structuredContent"]["data"]["pane_id"], "w1:p1");
+    assert_eq!(mcp_lines[1]["result"]["isError"], false);
+    let mcp_ask_id = mcp_lines[1]["result"]["structuredContent"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(mcp_ask_id.starts_with("web-"), "unexpected mcp_ask_id: {mcp_ask_id}");
+
+    // 3. Already-permitted parent/child ops (`spawn`, `peek`, `answer`, `steer`, `stop`, `dismiss`)
+    //    succeed over Private File-Relay, while isolation & parent ownership are enforced identically!
+    let sp_out = run_with_optional_stdin(
+        &sb,
+        &[
+            "spawn",
+            "claude",
+            "--full-name",
+            "worker-r",
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "Initial task over relay",
+            "--json",
+        ],
+        &p1_relay,
+        None,
+    );
+    assert!(
+        sp_out.status.success(),
+        "relay spawn failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sp_out.stdout),
+        String::from_utf8_lossy(&sp_out.stderr)
+    );
+    let sp_json: Value = serde_json::from_slice(&sp_out.stdout).unwrap();
+    let child_pane = sp_json["data"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!child_pane.is_empty());
+
+    // Set child screen to an approval dialog so parent can `peek` + `answer` over relay.
+    fs::write(
+        sb.mock_state.join(format!("screen_{child_pane}")),
+        "Do you want to run `git status`?\n› 1. Allow once\n  2. Deny\n",
+    )
+    .unwrap();
+    let mut agents_doc: Value =
+        serde_json::from_str(&fs::read_to_string(sb.mock_state.join("agents.json")).unwrap())
+            .unwrap();
+    for ag in agents_doc["result"]["agents"].as_array_mut().unwrap() {
+        if ag["pane_id"] == child_pane {
+            ag["agent_status"] = json!("blocked");
+        }
+    }
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        serde_json::to_string(&agents_doc).unwrap(),
+    )
+    .unwrap();
+
+    // Non-parent peer (`w1:p2`) MUST be rejected on child ops over relay (shared auth judgment!).
+    let peer_peek = run_with_optional_stdin(&sb, &["peek", "worker-r", "--json"], &p2_relay, None);
+    assert!(!peer_peek.status.success());
+    let peer_peek_json: Value = serde_json::from_slice(&peer_peek.stdout).unwrap();
+    assert_eq!(peer_peek_json["error"]["code"], "not_parent");
+
+    // Spawned sub-agent MUST be blocked from outbound `ask`/`spawn` over relay too!
+    let child_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", child_pane.as_str()),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let child_ask = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "Forbidden", "--json"],
+        &child_relay,
+        Some("subagent cannot ask peer"),
+    );
+    assert!(!child_ask.status.success());
+    let child_ask_json: Value = serde_json::from_slice(&child_ask.stdout).unwrap();
+    assert_eq!(child_ask_json["error"]["code"], "not_authorized");
+
+    // Parent `peek` -> `answer` -> `stop` -> `steer` -> `dismiss` all succeed over relay!
+    let pk_out = run_with_optional_stdin(&sb, &["peek", "worker-r", "--json"], &p1_relay, None);
+    assert!(
+        pk_out.status.success(),
+        "relay peek failed: {}",
+        String::from_utf8_lossy(&pk_out.stderr)
+    );
+    let pk_json: Value = serde_json::from_slice(&pk_out.stdout).unwrap();
+    let prompt_id = pk_json["data"]["blocking"]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(
+        sb.mock_state.join(format!("screen_after_keys_{child_pane}")),
+        "Working...\n",
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join(format!("status_after_keys_{child_pane}")),
+        "working",
+    )
+    .unwrap();
+    let ans_out = run_with_optional_stdin(
+        &sb,
+        &[
+            "answer",
+            "worker-r",
+            "--prompt-id",
+            &prompt_id,
+            "--choice",
+            "1",
+            "--json",
+        ],
+        &p1_relay,
+        None,
+    );
+    assert!(
+        ans_out.status.success(),
+        "relay answer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ans_out.stdout),
+        String::from_utf8_lossy(&ans_out.stderr)
+    );
+
+    let steer_out = run_with_optional_stdin(
+        &sb,
+        &["steer", "worker-r", "--json"],
+        &p1_relay,
+        Some("Follow-up steer over relay"),
+    );
+    assert!(
+        steer_out.status.success(),
+        "relay steer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&steer_out.stdout),
+        String::from_utf8_lossy(&steer_out.stderr)
+    );
+
+    let stop_out = run_with_optional_stdin(&sb, &["stop", "worker-r", "--json"], &p1_relay, None);
+    assert!(
+        stop_out.status.success(),
+        "relay stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+
+    let dismiss_out =
+        run_with_optional_stdin(&sb, &["dismiss", "worker-r", "--json"], &p1_relay, None);
+    assert!(
+        dismiss_out.status.success(),
+        "relay dismiss failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dismiss_out.stdout),
+        String::from_utf8_lossy(&dismiss_out.stderr)
+    );
+
+    assert!(
+        relay_http::wait_relay_dirs_empty(&sb.state_dir, std::time::Duration::from_secs(2)),
+        "expected clean relay directories, leftover: {:?}",
+        relay_http::relay_residue_files(&sb.state_dir)
+    );
+}
+
+#[test]
+fn issue48_relay_rejects_bad_perms_wrong_target_expired_forged_replayed_oversized() {
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\nmax_request_bytes = 2048\n",
+    );
+    assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+
+    let desc = relay_http::read_relay_descriptor(&sb.state_dir);
+    let now = relay_http::now_utc_ms();
+    let valid_caller = json!({
+        "host": "herdr",
+        "pane_id": "w1:p1",
+        "socket_path": null,
+        "hc_terminal_socket": null,
+        "hc_scope": null,
+        "thread_id": null,
+        "cwd": null,
+        "pid": null
+    });
+    let who_params = json!({
+        "operation_id": null,
+        "caller": valid_caller,
+        "args": { "query": [], "scope": "all", "orphans": false }
+    });
+
+    // 1. Unsafe request file mode `0644` -> rejected with `auth_denied` and deleted.
+    let bad_mode_id = relay_http::new_relay_id();
+    let bad_mode_env = relay_http::build_signed_relay_envelope(
+        &desc,
+        bad_mode_id.clone(),
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    let bad_mode_resp = relay_http::send_raw_relay_bytes(
+        &sb.state_dir,
+        &bad_mode_id,
+        &serde_json::to_vec(&bad_mode_env).unwrap(),
+        0o644,
+        false,
+        std::time::Duration::from_secs(3),
+    )
+    .expect("expected error response for 0644 relay request");
+    assert_eq!(
+        bad_mode_resp.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+
+    // 2. Symlinked `.req.json` -> rejected with `auth_denied`, symlink unlinked, target untouched.
+    let outside_target = sb.home_dir.join("do-not-touch.json");
+    fs::write(&outside_target, b"{\"secret\":true}").unwrap();
+    fs::set_permissions(&outside_target, fs::Permissions::from_mode(0o600)).unwrap();
+    let sym_id = relay_http::new_relay_id();
+    let sym_path = sb
+        .state_dir
+        .join("relay/requests")
+        .join(format!("{sym_id}.req.json"));
+    std::os::unix::fs::symlink(&outside_target, &sym_path).unwrap();
+    let sym_resp_path = sb
+        .state_dir
+        .join("relay/responses")
+        .join(format!("{sym_id}.resp.json"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !sym_resp_path.exists() && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let sym_resp: patmat_core::transport::RelayResponseEnvelope =
+        serde_json::from_str(&fs::read_to_string(&sym_resp_path).unwrap()).unwrap();
+    let _ = fs::remove_file(&sym_resp_path);
+    assert_eq!(sym_resp.response["error"]["data"]["code"], "auth_denied");
+    assert!(outside_target.exists(), "symlink target must remain untouched");
+    assert!(fs::symlink_metadata(&sym_path).is_err(), "symlink must be removed");
+
+    // 3. Unsafe `relay/` dir (`0755`) and `relay.json` (`0644`) refused by client!
+    let p1_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let relay_dir = sb.state_dir.join("relay");
+    fs::set_permissions(&relay_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_dir_out = run_with_optional_stdin(&sb, &["who", "--json"], &p1_relay, None);
+    fs::set_permissions(&relay_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!bad_dir_out.status.success());
+    let bad_dir_json: Value = serde_json::from_slice(&bad_dir_out.stdout).unwrap();
+    assert_eq!(bad_dir_json["error"]["code"], "auth_denied");
+
+    let desc_path = relay_dir.join("relay.json");
+    fs::set_permissions(&desc_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_desc_out = run_with_optional_stdin(&sb, &["who", "--json"], &p1_relay, None);
+    fs::set_permissions(&desc_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!bad_desc_out.status.success());
+    let bad_desc_json: Value = serde_json::from_slice(&bad_desc_out.stdout).unwrap();
+    assert_eq!(bad_desc_json["error"]["code"], "auth_denied");
+
+    // 4. Forged MAC, tampered params, wrong daemon_id -> all `auth_denied` (zero deliveries).
+    let deliveries_before = count_deliveries(&sb);
+    let mut forged = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    forged.auth_mac = "0".repeat(64);
+    let forged_resp =
+        relay_http::send_relay_envelope(&sb.state_dir, &forged, false, std::time::Duration::from_secs(3));
+    assert_eq!(forged_resp.response["error"]["data"]["code"], "auth_denied");
+
+    let mut tampered = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    tampered.params["args"]["peers"] = json!(true);
+    let tampered_resp =
+        relay_http::send_relay_envelope(&sb.state_dir, &tampered, false, std::time::Duration::from_secs(3));
+    assert_eq!(tampered_resp.response["error"]["data"]["code"], "auth_denied");
+
+    let mut wrong_daemon = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    wrong_daemon.daemon_id = "dmn_00000000000000000000000000000000".to_string();
+    let wrong_daemon_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &wrong_daemon,
+        false,
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(
+        wrong_daemon_resp.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+
+    // 5. Expired request -> `request_expired`.
+    let expired = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now - 120_000,
+        now - 60_000,
+        who_params.clone(),
+    );
+    let expired_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &expired,
+        false,
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(
+        expired_resp.response["error"]["data"]["code"],
+        "request_expired"
+    );
+
+    // 6. Wrong target: mismatched envelope pane vs caller claims -> `auth_denied`;
+    //    non-recipient pane replying to an ask -> `not_authorized`.
+    let mismatched = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p2".into()), // envelope says p2 while caller claims p1!
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    let mismatched_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &mismatched,
+        false,
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(
+        mismatched_resp.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+
+    let ask_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "WrongTargetCheck", "--json"],
+        &p1_relay,
+        Some("target db only"),
+    );
+    assert!(ask_out.status.success());
+    let ask_id = serde_json::from_slice::<Value>(&ask_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p3_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p3"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let wrong_replier = run_with_optional_stdin(
+        &sb,
+        &["reply", &ask_id, "--json"],
+        &p3_relay,
+        Some("forged reply from ops"),
+    );
+    assert!(!wrong_replier.status.success());
+    let wrong_rep_json: Value = serde_json::from_slice(&wrong_replier.stdout).unwrap();
+    assert_eq!(wrong_rep_json["error"]["code"], "not_recipient");
+
+    // 7. Replay: first valid signed request succeeds; re-using same nonce OR same relay_id -> `auth_denied`.
+    let first_id = relay_http::new_relay_id();
+    let first_nonce = relay_http::new_nonce();
+    let first_env = relay_http::build_signed_relay_envelope(
+        &desc,
+        first_id.clone(),
+        first_nonce.clone(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    let first_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &first_env,
+        true,
+        std::time::Duration::from_secs(3),
+    );
+    assert!(first_resp.response["error"].is_null(), "first valid relay call failed: {first_resp:?}");
+
+    // Same nonce, new relay_id -> replay rejected!
+    let replay_nonce = relay_http::build_signed_relay_envelope(
+        &desc,
+        relay_http::new_relay_id(),
+        first_nonce,
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params.clone(),
+    );
+    let replay_nonce_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &replay_nonce,
+        true,
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(
+        replay_nonce_resp.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+
+    // Same relay_id, new nonce -> replay rejected!
+    let replay_id = relay_http::build_signed_relay_envelope(
+        &desc,
+        first_id,
+        relay_http::new_nonce(),
+        "cli",
+        "who",
+        patmat_core::identity::HostKind::Herdr,
+        Some("w1:p1".into()),
+        None,
+        now,
+        now + 30_000,
+        who_params,
+    );
+    let replay_id_resp = relay_http::send_relay_envelope(
+        &sb.state_dir,
+        &replay_id,
+        true,
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(
+        replay_id_resp.response["error"]["data"]["code"],
+        "auth_denied"
+    );
+
+    // 8. Oversized request (> 2048 bytes) -> `message_too_large`.
+    let big_id = relay_http::new_relay_id();
+    let big_payload = vec![b'x'; 4096];
+    let big_resp = relay_http::send_raw_relay_bytes(
+        &sb.state_dir,
+        &big_id,
+        &big_payload,
+        0o600,
+        false,
+        std::time::Duration::from_secs(3),
+    )
+    .expect("expected message_too_large response");
+    assert_eq!(
+        big_resp.response["error"]["data"]["code"],
+        "message_too_large"
+    );
+
+    // Only the single legitimate `ask` created a host delivery (zero from rejected calls).
+    assert_eq!(count_deliveries(&sb), deliveries_before + 1);
+}
+
+#[test]
+fn issue48_no_channel_switch_or_auto_resend_on_unknown_write_outcome() {
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+    );
+    assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+
+    // Case A: Direct IPC write succeeds then drops before response -> MUST return `operation_unknown`
+    // (exit 7, retry_safe=false), MUST NOT switch to relay, and MUST NOT resend (<= 1 delivery).
+    fs::write(sb.state_dir.join("test_drop_after_write.flag"), "1").unwrap();
+    let direct_envs = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let direct_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "UnknownDirect", "--json"],
+        &direct_envs,
+        Some("Must not switch channel or resend"),
+    );
+    assert_eq!(
+        direct_out.status.code(),
+        Some(7),
+        "expected exit 7 (operation_unknown): stdout={} stderr={}",
+        String::from_utf8_lossy(&direct_out.stdout),
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    let direct_json: Value = serde_json::from_slice(&direct_out.stdout).unwrap();
+    assert_eq!(direct_json["error"]["code"], "operation_unknown");
+    assert_eq!(direct_json["error"]["retry_safe"], false);
+    assert!(
+        direct_json["error"]["operation_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("op_"))
+    );
+    thread::sleep(std::time::Duration::from_millis(250));
+    let deliveries_after_direct = count_deliveries(&sb);
+    assert!(
+        deliveries_after_direct <= 1,
+        "must NEVER resend on unknown write outcome; deliveries={deliveries_after_direct}"
+    );
+    let daemon_log = fs::read_to_string(sb.state_dir.join("logs/daemon.log")).unwrap_or_default();
+    assert!(
+        !daemon_log.contains("\"stage\":\"relay\""),
+        "Direct IPC unknown outcome MUST NOT switch to private file-relay! log={daemon_log}"
+    );
+
+    // Case B: Private File-Relay publishes request then loses response -> `operation_unknown`
+    // (exit 7, retry_safe=false), ZERO duplicate delivery.
+    fs::write(sb.state_dir.join("test_relay_drop_after_publish.flag"), "1").unwrap();
+    let relay_envs = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let relay_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "UnknownRelay", "--json"],
+        &relay_envs,
+        Some("Must not resend over relay"),
+    );
+    assert_eq!(relay_out.status.code(), Some(7));
+    let relay_json: Value = serde_json::from_slice(&relay_out.stdout).unwrap();
+    assert_eq!(relay_json["error"]["code"], "operation_unknown");
+    assert_eq!(relay_json["error"]["retry_safe"], false);
+    thread::sleep(std::time::Duration::from_millis(300));
+    let deliveries_after_relay = count_deliveries(&sb);
+    assert!(
+        deliveries_after_relay <= deliveries_after_direct + 1,
+        "relay unknown outcome must NEVER auto-resend: before={deliveries_after_direct} after={deliveries_after_relay}"
+    );
+}
+
+#[test]
+fn issue48_host_forbids_relay_fails_explicitly() {
+    // Case A: Default config (relay disabled) -> explicit `not_authorized`, zero relay.json, zero host calls.
+    {
+        let sb = Sandbox::new();
+        install_issue48_rich_mock_herdr(&sb);
+        seed_issue48_herdr_roster(&sb);
+        assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+        assert!(!sb.state_dir.join("relay/relay.json").exists());
+
+        let out = run_with_optional_stdin(
+            &sb,
+            &["who", "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+            ],
+            None,
+        );
+        assert!(!out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "not_authorized");
+        assert!(!sb.mock_state.join("herdr.log").exists());
+    }
+
+    // Case B: Config permits `herdr` only, caller is `hc` -> explicit `not_authorized`, zero `hc` calls.
+    {
+        let sb = Sandbox::new();
+        install_issue48_rich_mock_herdr(&sb);
+        seed_issue48_herdr_roster(&sb);
+        write_exec(
+            &sb.bin_dir.join("hc"),
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >>\"${MOCK_STATE:?}/hc.log\"\nprintf '{\"terminals\":[]}\\n'\n",
+        );
+        relay_http::write_config_toml(
+            &sb.state_dir,
+            "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+        );
+        assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+
+        let out = run_with_optional_stdin(
+            &sb,
+            &["who", "--json"],
+            &[
+                ("HC_TERMINAL_ID", "term-1"),
+                ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+            ],
+            None,
+        );
+        assert!(!out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "not_authorized");
+        assert!(!sb.mock_state.join("hc.log").exists());
+    }
+
+    // Case C: Config permits `herdr`, live host `herdr session list` explicitly sets `"allow_private_relay": false`.
+    {
+        let sb = Sandbox::new();
+        install_issue48_rich_mock_herdr(&sb);
+        seed_issue48_herdr_roster(&sb);
+        fs::write(
+            sb.mock_state.join("sessions.json"),
+            r#"{"sessions":[{"name":"default","running":true,"socket_path":"/tmp/herdr-forbid.sock","allow_private_relay":false}]}"#,
+        )
+        .unwrap();
+        relay_http::write_config_toml(
+            &sb.state_dir,
+            "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+        );
+        assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+
+        let out = run_with_optional_stdin(
+            &sb,
+            &["who", "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("HERDR_SOCKET_PATH", "/tmp/herdr-forbid.sock"),
+                ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+            ],
+            None,
+        );
+        assert!(!out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "not_authorized");
+        let log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+        assert!(
+            !log.contains("agent list"),
+            "host-forbidden relay must reject BEFORE executing host operations: {log}"
+        );
+    }
+}
+
+#[test]
+fn issue48_relay_requester_exit_cancel_and_timeout_cleanup_while_tasks_continue() {
+    let sb = Sandbox::new();
+    install_issue48_rich_mock_herdr(&sb);
+    seed_issue48_herdr_roster(&sb);
+    relay_http::write_config_toml(
+        &sb.state_dir,
+        "[relay]\nenabled = true\nallowed_hosts = [\"herdr\"]\n",
+    );
+    assert!(sb.cmd(&["daemon", "start", "--json"]).output().unwrap().status.success());
+
+    let p1_relay = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("PATMAT_TEST_RESTRICT_DIRECT_IPC", "1"),
+    ];
+    let p2_direct = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+
+    // Submit ask1 via relay so we have a real pending task.
+    let ask1_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "SurviveExit", "--json"],
+        &p1_relay,
+        Some("Keep task alive on requester exit"),
+    );
+    assert!(ask1_out.status.success());
+    let ask1_id = serde_json::from_slice::<Value>(&ask1_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Timeout via relay (`--wait 1`) releases waiter slot & cleans all temporary relay files.
+    let wait_to = run_with_optional_stdin(
+        &sb,
+        &["result", &ask1_id, "--wait", "1", "--json"],
+        &p1_relay,
+        None,
+    );
+    assert_eq!(wait_to.status.code(), Some(8));
+    let st_to: Value = serde_json::from_slice(
+        &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    assert_eq!(st_to["data"]["active_waiters"], 0);
+    assert!(
+        relay_http::wait_relay_dirs_empty(&sb.state_dir, std::time::Duration::from_secs(2)),
+        "timeout left relay residue: {:?}",
+        relay_http::relay_residue_files(&sb.state_dir)
+    );
+
+    // 2. Abrupt requester exit (`SIGKILL`) during relay `--wait 30` releases waiter slot,
+    //    sweeps all temporary relay files, AND leaves already-submitted ask1 alive to receive late reply!
+    let mut waiter_cmd = sb.cmd(&["result", &ask1_id, "--wait", "30", "--json"]);
+    for &(k, v) in &p1_relay {
+        waiter_cmd.env(k, v);
+    }
+    let mut waiter = ChildKillGuard(
+        waiter_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut saw_waiter = false;
+    for _ in 0..60 {
+        let st: Value = serde_json::from_slice(
+            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        if st["data"]["active_waiters"] == 1 {
+            saw_waiter = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(saw_waiter, "daemon should report active_waiters == 1 for relay waiter");
+
+    let _ = waiter.0.kill();
+    let _ = waiter.0.wait();
+
+    let mut released = false;
+    for _ in 0..80 {
+        let st: Value = serde_json::from_slice(
+            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        if st["data"]["active_waiters"] == 0 {
+            released = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(
+        released,
+        "SIGKILL on restricted relay waiter must release active_waiters promptly"
+    );
+    assert!(
+        relay_http::wait_relay_dirs_empty(&sb.state_dir, std::time::Duration::from_secs(3)),
+        "SIGKILL on restricted relay waiter left residue: {:?}",
+        relay_http::relay_residue_files(&sb.state_dir)
+    );
+
+    // Already-submitted ask1 MUST continue and accept a late reply!
+    let late_rep = run_with_optional_stdin(
+        &sb,
+        &["reply", &ask1_id, "--json"],
+        &p2_direct,
+        Some("Late answer after requester SIGKILL"),
+    );
+    assert!(late_rep.status.success());
+    let late_res: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["result", &ask1_id, "--json"], &p1_relay, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(late_res["data"]["answer"], "answered");
+    assert_eq!(
+        late_res["data"]["reply"]["body"],
+        "Late answer after requester SIGKILL"
+    );
+
+    // 3. MCP `notifications/cancelled` over relay releases waiter slot & cleans temporary files,
+    //    while already-submitted ask2 continues!
+    let ask2_out = run_with_optional_stdin(
+        &sb,
+        &["ask", "db", "-s", "SurviveCancel", "--json"],
+        &p1_relay,
+        Some("Keep task alive on MCP cancel"),
+    );
+    assert!(ask2_out.status.success());
+    let ask2_id = serde_json::from_slice::<Value>(&ask2_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut mcp_cmd = sb.cmd(&["mcp"]);
+    for &(k, v) in &p1_relay {
+        mcp_cmd.env(k, v);
+    }
+    let mut mcp_child = ChildKillGuard(
+        mcp_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    {
+        let stdin = mcp_child.0.stdin.as_mut().unwrap();
+        let req_line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{{\"name\":\"get_result\",\"arguments\":{{\"id\":\"{ask2_id}\",\"wait_seconds\":30}}}}}}\n"
+        );
+        stdin.write_all(req_line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+
+        let mut saw_mcp_waiter = false;
+        for _ in 0..60 {
+            let st: Value = serde_json::from_slice(
+                &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+            )
+            .unwrap();
+            if st["data"]["active_waiters"] == 1 {
+                saw_mcp_waiter = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(saw_mcp_waiter, "MCP relay get_result should register active_waiters == 1");
+
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":77}}\n",
+            )
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+
+    let mut mcp_released = false;
+    for _ in 0..80 {
+        let st: Value = serde_json::from_slice(
+            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        if st["data"]["active_waiters"] == 0 {
+            mcp_released = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert!(mcp_released, "MCP cancellation over relay must release waiter promptly");
+    drop(mcp_child.0.stdin.take());
+    let _ = mcp_child.0.wait();
+
+    assert!(
+        relay_http::wait_relay_dirs_empty(&sb.state_dir, std::time::Duration::from_secs(3)),
+        "MCP cancel over relay left residue: {:?}",
+        relay_http::relay_residue_files(&sb.state_dir)
+    );
+
+    let late_rep2 = run_with_optional_stdin(
+        &sb,
+        &["reply", &ask2_id, "--json"],
+        &p2_direct,
+        Some("Late answer after MCP cancel"),
+    );
+    assert!(late_rep2.status.success());
+    let late_res2: Value = serde_json::from_slice(
+        &run_with_optional_stdin(&sb, &["result", &ask2_id, "--json"], &p1_relay, None).stdout,
+    )
+    .unwrap();
+    assert_eq!(late_res2["data"]["answer"], "answered");
+    assert_eq!(
+        late_res2["data"]["reply"]["body"],
+        "Late answer after MCP cancel"
     );
 }
