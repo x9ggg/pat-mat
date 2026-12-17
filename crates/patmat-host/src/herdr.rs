@@ -874,511 +874,15 @@ impl HostAdapter for HerdrAdapter {
     }
 
     fn spawn(&self, parent: &VerifiedInstance, spec: &SpawnSpec) -> HostResult<SpawnEvidence> {
-        let session = &parent.session;
+        self.spawn_internal(&parent.session, Some(parent), spec)
+    }
 
-        // 1. Resolve the verified caller's workspace ID in the same named herdr session.
-        let pane_val = self
-            .call(Some(session), &["pane", "get", &parent.pane_id])
-            .map_err(|e| {
-                PatmatError::new(
-                    e.code,
-                    format!("Failed to look up your pane: {}", e.message),
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-                .with_target(&parent.pane_id)
-            })?;
-        let ws_id = pane_val
-            .get("result")
-            .and_then(|r| r.get("pane"))
-            .and_then(|p| p.get("workspace_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    format!("herdr pane get {} missing workspace_id", parent.pane_id),
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-            })?
-            .to_string();
-
-        // 2. Create a new unfocused tab in the caller's workspace with the requested cwd & label.
-        let tab_label = spec
-            .short
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&spec.base_name);
-        let tab_val = self
-            .call(
-                Some(session),
-                &[
-                    "tab",
-                    "create",
-                    "--workspace",
-                    &ws_id,
-                    "--cwd",
-                    &spec.cwd,
-                    "--label",
-                    tab_label,
-                    "--no-focus",
-                ],
-            )
-            .map_err(|e| {
-                PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
-                    .with_stage("spawn")
-                    .with_host("herdr")
-            })?;
-        let tab_id = tab_val
-            .get("result")
-            .and_then(|r| r.get("tab"))
-            .and_then(|t| t.get("tab_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    "herdr tab create response missing result.tab.tab_id",
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-            })?
-            .to_string();
-        let new_pane = tab_val
-            .get("result")
-            .and_then(|r| r.get("root_pane"))
-            .and_then(|p| p.get("pane_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                PatmatError::new(
-                    ErrorCode::HostUnsupported,
-                    "herdr tab create response missing result.root_pane.pane_id",
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-            })?
-            .to_string();
-
-        // 3. Start the requested CLI with Codex startup flags, hybrid non-intrusive context
-        //    injection args, optional Q14 Stage 3a positional initial prompt, collision fallback,
-        //    and bounded `agent_pane_busy` retry ONLY when provably not started (rulings Q24, #24).
-        const MAX_PANE_BUSY_RETRIES: usize = 3;
-        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
-        let mut launch_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
-        launch_args.extend(spec.context_injection_args.iter().cloned());
-        if let Some(ref prompt) = spec.initial_prompt {
-            if !prompt.is_empty() {
-                launch_args.push(prompt.clone());
-            }
-        }
-        let child_addr = HostAddress {
-            session: session.clone(),
-            pane_id: new_pane.clone(),
-        };
-        let mut started: Option<String> = None;
-        let mut launch_blocked = false;
-        let mut last_err: Option<PatmatError> = None;
-        let mut pane_has_unknown_agent = false;
-
-        for candidate in &candidates {
-            let mut argv: Vec<&str> = vec![
-                "agent",
-                "start",
-                candidate.as_str(),
-                "--kind",
-                &spec.kind,
-                "--pane",
-                &new_pane,
-            ];
-            if !launch_args.is_empty() {
-                argv.push("--");
-                for a in &launch_args {
-                    argv.push(a.as_str());
-                }
-            }
-            let mut busy_retries = 0usize;
-            loop {
-                match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
-                    Ok(_) => {
-                        started = Some(candidate.clone());
-                        launch_blocked = false;
-                        break;
-                    }
-                    Err(boxed) => match *boxed {
-                        (Some(code), _) if code == "agent_not_ready" => {
-                            started = Some(candidate.clone());
-                            launch_blocked = true;
-                            break;
-                        }
-                        (Some(code), err) if code == "agent_name_taken" => {
-                            last_err = Some(err);
-                            break;
-                        }
-                        (Some(code), err) if code == "agent_pane_busy" => {
-                            let (agent_not_found, agent_succeeded) =
-                                match self.inspect(&child_addr, 0) {
-                                    Ok(_) => (false, true),
-                                    Err(e) if e.code == ErrorCode::TargetNotFound => (true, false),
-                                    Err(_) => (false, false),
-                                };
-                            let pane_info =
-                                self.call(Some(session), &["pane", "get", &new_pane]).ok();
-                            let process_info = self
-                                .call(
-                                    Some(session),
-                                    &["pane", "process-info", "--pane", &new_pane],
-                                )
-                                .ok();
-                            match verify_herdr_pane_busy_can_retry(
-                                agent_not_found,
-                                agent_succeeded,
-                                pane_info.as_ref(),
-                                process_info.as_ref(),
-                                &spec.kind,
-                            ) {
-                                PaneBusyDecision::RetryAllowed
-                                    if busy_retries < MAX_PANE_BUSY_RETRIES =>
-                                {
-                                    busy_retries += 1;
-                                    let delay = if self.test_mode {
-                                        Duration::from_millis(20)
-                                    } else {
-                                        Duration::from_millis(400 * (busy_retries as u64))
-                                    };
-                                    thread::sleep(delay);
-                                    continue;
-                                }
-                                PaneBusyDecision::RetryAllowed => {
-                                    last_err = Some(err.with_retry_safe(true));
-                                    break;
-                                }
-                                PaneBusyDecision::AgentAlreadyPresent => {
-                                    pane_has_unknown_agent = true;
-                                    last_err = Some(
-                                        PatmatError::new(
-                                            ErrorCode::OperationUnknown,
-                                            format!(
-                                                "herdr reported agent_pane_busy on new pane {new_pane}, and an agent is already present there; not retrying start."
-                                            ),
-                                        )
-                                        .with_stage("spawn")
-                                        .with_host("herdr")
-                                        .with_target(&new_pane)
-                                        .with_retry_safe(false)
-                                        .with_next_step(format!(
-                                            "Inspect pane {new_pane} before taking further action; do not blindly spawn another."
-                                        )),
-                                    );
-                                    break;
-                                }
-                                PaneBusyDecision::CannotVerify => {
-                                    // Fail closed: we could not prove whether an agent already
-                                    // started on `new_pane`, so neither retry nor blindly close tab.
-                                    pane_has_unknown_agent = true;
-                                    last_err = Some(err.with_retry_safe(false));
-                                    break;
-                                }
-                            }
-                        }
-                        (_, err) => {
-                            last_err = Some(err);
-                            break;
-                        }
-                    },
-                }
-            }
-            if started.is_some() {
-                break;
-            }
-            if last_err
-                .as_ref()
-                .is_some_and(|e| e.code == ErrorCode::OperationConflict)
-                && spec.explicit_name.is_none()
-            {
-                continue;
-            }
-            break;
-        }
-
-        let Some(started_name) = started else {
-            if !pane_has_unknown_agent {
-                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-            }
-            if let Some(err) = last_err {
-                if err.code == ErrorCode::TargetGone {
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Herdr,
-                        &spec.kind,
-                        &new_pane,
-                    ));
-                }
-                if err.code == ErrorCode::OperationUnknown {
-                    return Err(err);
-                }
-                return Err(PatmatError::new(
-                    err.code,
-                    format!("Failed to start {}: {}", spec.kind, err.message),
-                )
-                .with_stage("spawn")
-                .with_host("herdr")
-                .with_recovery(err.recovery)
-                .with_retry_safe(err.retry_safe));
-            }
-            return Err(PatmatError::new(
-                ErrorCode::HostUnavailable,
-                format!("Failed to start {}: unknown error", spec.kind),
-            )
-            .with_stage("spawn")
-            .with_host("herdr"));
-        };
-
-        // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
-        if spec.short.as_deref().unwrap_or("").is_empty() && started_name != spec.base_name {
-            let _ = self.call(Some(session), &["tab", "rename", &tab_id, &started_name]);
-        }
-
-        // 5. Project corroborating metadata onto the new pane (parent token is projection only;
-        //    daemon SQLite `spawn_relations` is authoritative per Q24).
-        let tok_name = format!("name={started_name}");
-        let tok_parent = format!("parent={}", parent.pane_id);
-        let tok_short = spec
-            .short
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("short={s}"));
-        let tok_role = spec
-            .role
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|r| format!("role={r}"));
-        let mut meta_args: Vec<&str> = vec![
-            "pane",
-            "report-metadata",
-            &new_pane,
-            "--source",
-            "patmat",
-            "--token",
-            &tok_name,
-            "--token",
-            &tok_parent,
-        ];
-        if let Some(ref s) = tok_short {
-            meta_args.push("--token");
-            meta_args.push(s);
-        }
-        if let Some(ref r) = tok_role {
-            meta_args.push("--token");
-            meta_args.push(r);
-        }
-        let _ = self.call(Some(session), &meta_args);
-
-        // 6. Inspect the newly spawned child and detect immediate exit (`TargetGone`, zero screen leak).
-        let mut child_agent = match self.inspect(&child_addr, 0) {
-            Ok(agent) => Some(agent),
-            Err(e) if e.code == ErrorCode::TargetNotFound => {
-                let in_roster = self
-                    .roster(session, 0)
-                    .ok()
-                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane));
-                if in_roster.is_none() {
-                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Herdr,
-                        &spec.kind,
-                        &new_pane,
-                    ));
-                }
-                in_roster
-            }
-            Err(_) => self
-                .roster(session, 0)
-                .ok()
-                .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane)),
-        };
-
-        // 7. In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
-        //    ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
-        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
-        let mut update_dialog_skipped = false;
-        if let Some(ref snap) = screen_snap {
-            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
-                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
-            {
-                if self.send_keys(session, &new_pane, &keys).is_ok() {
-                    let settle = if self.test_mode {
-                        Duration::from_millis(20)
-                    } else {
-                        Duration::from_millis(350)
-                    };
-                    thread::sleep(settle);
-                    match self.inspect(&child_addr, 0) {
-                        Ok(refreshed) => {
-                            child_agent = Some(refreshed);
-                        }
-                        Err(e) if e.code == ErrorCode::TargetNotFound => {
-                            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                            return Err(spawn_exited_immediately_error(
-                                HostKind::Herdr,
-                                &spec.kind,
-                                &new_pane,
-                            ));
-                        }
-                        Err(_) => {}
-                    }
-                    match self.read_screen(&child_addr, 40) {
-                        Ok(snap_after) => {
-                            let assess_after = snap_after.assess_for_host();
-                            if assess_after.prompt_kind != ScreenPromptKind::Update {
-                                update_dialog_skipped = true;
-                                if launch_blocked {
-                                    let still_blocked_host =
-                                        child_agent.as_ref().is_some_and(|a| a.status == "blocked");
-                                    if !still_blocked_host
-                                        && assess_after.prompt_kind == ScreenPromptKind::None
-                                    {
-                                        launch_blocked = false;
-                                    }
-                                }
-                            }
-                            screen_snap = Some(snap_after);
-                        }
-                        Err(_) => {
-                            // Post-skip screen read failed: we cannot prove the Update dialog
-                            // cleared, so NEVER report `update_dialog_skipped = true` and NEVER
-                            // clear `launch_blocked`.
-                            screen_snap = None;
-                            launch_blocked = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 8. Q14 Stage 3a first-session initialization poll: if `herdr` `codex` was started with a
-        //    positional `initial_prompt` and currently sits at clean pre-turn-1 (`terminal_id` +
-        //    `agent_session: null`), poll briefly for `herdr:codex` `agent_session` materialization.
-        if spec.kind == "codex"
-            && spec
-                .initial_prompt
-                .as_deref()
-                .is_some_and(|p| !p.is_empty())
-        {
-            if let Some(tid) = child_agent
-                .as_ref()
-                .and_then(herdr_codex_spawn_terminal_incarnation)
-                .map(|inc| inc.value)
-            {
-                if let Ok(Some(upgraded)) = self.await_herdr_codex_first_session(&child_addr, &tid)
-                {
-                    child_agent = Some(upgraded);
-                    screen_snap = self.read_screen(&child_addr, 40).ok();
-                }
-            }
-        }
-
-        // 9. Brief idle confirmation (AC3): require two consecutive stable empty/idle observations
-        //    separated by a brief settle window before classifying as input-safe.
-        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
-        let mut brief_idle_confirmed = false;
-        let initial_host_status = child_agent
-            .as_ref()
-            .map(|a| a.status.as_str())
-            .unwrap_or("unknown");
-        let initial_idle = initial_host_status == "idle" || initial_host_status == "done";
-        if !launch_blocked && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
-        {
-            let seq1 = child_agent
-                .as_ref()
-                .and_then(|a| a.raw.get("state_change_seq").and_then(Value::as_i64));
-            let tid1 = child_agent
-                .as_ref()
-                .and_then(|a| a.raw.get("terminal_id").and_then(Value::as_str))
-                .map(str::to_string);
-            let brief_delay = if self.test_mode {
-                Duration::from_millis(20)
-            } else {
-                Duration::from_millis(250)
-            };
-            thread::sleep(brief_delay);
-
-            match self.inspect(&child_addr, 0) {
-                Ok(agent2) => {
-                    let snap2 = self.read_screen(&child_addr, 40).ok();
-                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
-                    let seq2 = agent2.raw.get("state_change_seq").and_then(Value::as_i64);
-                    let tid2 = agent2
-                        .raw
-                        .get("terminal_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let status2_idle = agent2.status == "idle" || agent2.status == "done";
-                    let stable = status2_idle
-                        && seq2 == seq1
-                        && tid2 == tid1
-                        && assess2.is_some_and(|s| s.safe_to_submit());
-                    child_agent = Some(agent2);
-                    screen_assessment = assess2;
-                    brief_idle_confirmed = stable;
-                }
-                Err(e) if e.code == ErrorCode::TargetNotFound => {
-                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
-                    return Err(spawn_exited_immediately_error(
-                        HostKind::Herdr,
-                        &spec.kind,
-                        &new_pane,
-                    ));
-                }
-                Err(_) => {
-                    brief_idle_confirmed = false;
-                }
-            }
-        }
-
-        let identity_verified = child_agent
-            .as_ref()
-            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
-        let clean_pre_turn1_pending = !identity_verified
-            && spec.kind == "codex"
-            && child_agent
-                .as_ref()
-                .and_then(herdr_codex_spawn_terminal_incarnation)
-                .is_some();
-        let host_status = child_agent
-            .as_ref()
-            .map(|a| a.status.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-
-        let decision = evaluate_startup_readiness(&StartupObservation {
-            identity_verified,
-            clean_pre_turn1_pending,
-            host_reported: true,
-            host_status,
-            host_launch_blocked: launch_blocked,
-            screen: screen_assessment,
-            brief_idle_confirmed,
-            update_dialog_skipped,
-            fresh_hc_placeholder_allowed: false,
-        });
-
-        Ok(SpawnEvidence {
-            pane_id: new_pane,
-            tab_id: Some(tab_id),
-            name: started_name,
-            readiness: HostSpawnReadiness::from(decision.readiness),
-            identity_stage: decision.identity_stage,
-            input_state: decision.input_state,
-            blocking_prompt: decision.blocking_prompt,
-            background_working: decision.background_working,
-            brief_idle_confirmed: decision.brief_idle_confirmed,
-            update_dialog_skipped: decision.update_dialog_skipped,
-            reported: true,
-            safe_for_post_start_once: decision.safe_for_post_start_once,
-            child_agent,
-            native_parent: Some(parent.pane_id.clone()),
-        })
+    fn start_main_agent(
+        &self,
+        session: &WorkspaceSession,
+        spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        self.spawn_internal(session, None, spec)
     }
 
     fn dismiss(&self, child: &VerifiedInstance, spec: &DismissSpec) -> HostResult<CloseEvidence> {
@@ -2089,6 +1593,564 @@ impl HostAdapter for HerdrAdapter {
             }
         }
         Ok(None)
+    }
+}
+
+
+impl HerdrAdapter {
+    fn resolve_main_agent_workspace_id(&self, session: &WorkspaceSession) -> Option<String> {
+        if let Ok(ws_val) = self.call(Some(session), &["workspace", "list"]) {
+            let list = ws_val
+                .get("result")
+                .and_then(|r| r.get("workspaces").or(Some(r)))
+                .or_else(|| ws_val.get("workspaces"))
+                .and_then(Value::as_array);
+            if let Some(arr) = list {
+                let pick = arr
+                    .iter()
+                    .find(|w| w.get("focused").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| arr.first());
+                if let Some(id) = pick
+                    .and_then(|w| w.get("workspace_id").or_else(|| w.get("id")))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        if let Ok(agents) = self.roster(session, 0) {
+            if let Some(first) = agents.first() {
+                if let Ok(pane_val) = self.call(Some(session), &["pane", "get", &first.pane_id]) {
+                    if let Some(ws_id) = pane_val
+                        .get("result")
+                        .and_then(|r| r.get("pane"))
+                        .and_then(|p| p.get("workspace_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(ws_id.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn spawn_internal(
+        &self,
+        session: &WorkspaceSession,
+        parent: Option<&VerifiedInstance>,
+        spec: &SpawnSpec,
+    ) -> HostResult<SpawnEvidence> {
+        // 1. Resolve workspace ID: for sub-agents require the verified parent's workspace;
+        //    for independent Main Agents prefer the focused workspace or omit `--workspace`.
+        let ws_id: Option<String> = if let Some(parent) = parent {
+            let pane_val = self
+                .call(Some(session), &["pane", "get", &parent.pane_id])
+                .map_err(|e| {
+                    PatmatError::new(
+                        e.code,
+                        format!("Failed to look up your pane: {}", e.message),
+                    )
+                    .with_stage("spawn")
+                    .with_host("herdr")
+                    .with_target(&parent.pane_id)
+                })?;
+            let id = pane_val
+                .get("result")
+                .and_then(|r| r.get("pane"))
+                .and_then(|p| p.get("workspace_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    PatmatError::new(
+                        ErrorCode::HostUnsupported,
+                        format!("herdr pane get {} missing workspace_id", parent.pane_id),
+                    )
+                    .with_stage("spawn")
+                    .with_host("herdr")
+                })?
+                .to_string();
+            Some(id)
+        } else {
+            self.resolve_main_agent_workspace_id(session)
+        };
+
+        // 2. Create a new unfocused tab in the target workspace with the requested cwd & label.
+        let tab_label = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&spec.base_name);
+        let mut tab_args: Vec<&str> = vec!["tab", "create"];
+        if let Some(ref ws) = ws_id {
+            tab_args.push("--workspace");
+            tab_args.push(ws.as_str());
+        }
+        tab_args.extend([
+            "--cwd",
+            &spec.cwd,
+            "--label",
+            tab_label,
+            "--no-focus",
+        ]);
+        let tab_val = self.call(Some(session), &tab_args).map_err(|e| {
+            PatmatError::new(e.code, format!("Failed to create a new tab: {}", e.message))
+                .with_stage(if parent.is_some() { "spawn" } else { "start_agent" })
+                .with_host("herdr")
+        })?;
+        let tab_id = tab_val
+            .get("result")
+            .and_then(|r| r.get("tab"))
+            .and_then(|t| t.get("tab_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.tab.tab_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+        let new_pane = tab_val
+            .get("result")
+            .and_then(|r| r.get("root_pane"))
+            .and_then(|p| p.get("pane_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                PatmatError::new(
+                    ErrorCode::HostUnsupported,
+                    "herdr tab create response missing result.root_pane.pane_id",
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+            })?
+            .to_string();
+
+        // 3. Start the requested CLI with Codex startup flags, hybrid non-intrusive context
+        //    injection args, optional Q14 Stage 3a positional initial prompt, collision fallback,
+        //    and bounded `agent_pane_busy` retry ONLY when provably not started (rulings Q24, #24).
+        const MAX_PANE_BUSY_RETRIES: usize = 3;
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let mut launch_args = build_spawn_cli_args(HostKind::Herdr, &spec.kind, &spec.args);
+        launch_args.extend(spec.context_injection_args.iter().cloned());
+        if let Some(ref prompt) = spec.initial_prompt {
+            if !prompt.is_empty() {
+                launch_args.push(prompt.clone());
+            }
+        }
+        let child_addr = HostAddress {
+            session: session.clone(),
+            pane_id: new_pane.clone(),
+        };
+        let mut started: Option<String> = None;
+        let mut launch_blocked = false;
+        let mut last_err: Option<PatmatError> = None;
+        let mut pane_has_unknown_agent = false;
+
+        for candidate in &candidates {
+            let mut argv: Vec<&str> = vec![
+                "agent",
+                "start",
+                candidate.as_str(),
+                "--kind",
+                &spec.kind,
+                "--pane",
+                &new_pane,
+            ];
+            if !launch_args.is_empty() {
+                argv.push("--");
+                for a in &launch_args {
+                    argv.push(a.as_str());
+                }
+            }
+            let mut busy_retries = 0usize;
+            loop {
+                match self.call_with_timeout(Some(session), &argv, SPAWN_TIMEOUT) {
+                    Ok(_) => {
+                        started = Some(candidate.clone());
+                        launch_blocked = false;
+                        break;
+                    }
+                    Err(boxed) => match *boxed {
+                        (Some(code), _) if code == "agent_not_ready" => {
+                            started = Some(candidate.clone());
+                            launch_blocked = true;
+                            break;
+                        }
+                        (Some(code), err) if code == "agent_name_taken" => {
+                            last_err = Some(err);
+                            break;
+                        }
+                        (Some(code), err) if code == "agent_pane_busy" => {
+                            let (agent_not_found, agent_succeeded) =
+                                match self.inspect(&child_addr, 0) {
+                                    Ok(_) => (false, true),
+                                    Err(e) if e.code == ErrorCode::TargetNotFound => (true, false),
+                                    Err(_) => (false, false),
+                                };
+                            let pane_info =
+                                self.call(Some(session), &["pane", "get", &new_pane]).ok();
+                            let process_info = self
+                                .call(
+                                    Some(session),
+                                    &["pane", "process-info", "--pane", &new_pane],
+                                )
+                                .ok();
+                            match verify_herdr_pane_busy_can_retry(
+                                agent_not_found,
+                                agent_succeeded,
+                                pane_info.as_ref(),
+                                process_info.as_ref(),
+                                &spec.kind,
+                            ) {
+                                PaneBusyDecision::RetryAllowed
+                                    if busy_retries < MAX_PANE_BUSY_RETRIES =>
+                                {
+                                    busy_retries += 1;
+                                    let delay = if self.test_mode {
+                                        Duration::from_millis(20)
+                                    } else {
+                                        Duration::from_millis(400 * (busy_retries as u64))
+                                    };
+                                    thread::sleep(delay);
+                                    continue;
+                                }
+                                PaneBusyDecision::RetryAllowed => {
+                                    last_err = Some(err.with_retry_safe(true));
+                                    break;
+                                }
+                                PaneBusyDecision::AgentAlreadyPresent => {
+                                    pane_has_unknown_agent = true;
+                                    last_err = Some(
+                                        PatmatError::new(
+                                            ErrorCode::OperationUnknown,
+                                            format!(
+                                                "herdr reported agent_pane_busy on new pane {new_pane}, and an agent is already present there; not retrying start."
+                                            ),
+                                        )
+                                        .with_stage("spawn")
+                                        .with_host("herdr")
+                                        .with_target(&new_pane)
+                                        .with_retry_safe(false)
+                                        .with_next_step(format!(
+                                            "Inspect pane {new_pane} before taking further action; do not blindly spawn another."
+                                        )),
+                                    );
+                                    break;
+                                }
+                                PaneBusyDecision::CannotVerify => {
+                                    // Fail closed: we could not prove whether an agent already
+                                    // started on `new_pane`, so neither retry nor blindly close tab.
+                                    pane_has_unknown_agent = true;
+                                    last_err = Some(err.with_retry_safe(false));
+                                    break;
+                                }
+                            }
+                        }
+                        (_, err) => {
+                            last_err = Some(err);
+                            break;
+                        }
+                    },
+                }
+            }
+            if started.is_some() {
+                break;
+            }
+            if last_err
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::OperationConflict)
+                && spec.explicit_name.is_none()
+            {
+                continue;
+            }
+            break;
+        }
+
+        let Some(started_name) = started else {
+            if !pane_has_unknown_agent {
+                let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+            }
+            if let Some(err) = last_err {
+                if err.code == ErrorCode::TargetGone {
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                if err.code == ErrorCode::OperationUnknown {
+                    return Err(err);
+                }
+                return Err(PatmatError::new(
+                    err.code,
+                    format!("Failed to start {}: {}", spec.kind, err.message),
+                )
+                .with_stage("spawn")
+                .with_host("herdr")
+                .with_recovery(err.recovery)
+                .with_retry_safe(err.retry_safe));
+            }
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("Failed to start {}: unknown error", spec.kind),
+            )
+            .with_stage("spawn")
+            .with_host("herdr"));
+        };
+
+        // 4. Rename tab if auto-naming picked a suffixed name and no custom --name was supplied.
+        if spec.short.as_deref().unwrap_or("").is_empty() && started_name != spec.base_name {
+            let _ = self.call(Some(session), &["tab", "rename", &tab_id, &started_name]);
+        }
+
+        // 5. Project corroborating metadata onto the new pane (parent token is emitted ONLY for
+        //    sub-agent spawns; independent Main Agents strictly omit `parent=...`).
+        let tok_name = format!("name={started_name}");
+        let tok_parent = parent.map(|p| format!("parent={}", p.pane_id));
+        let tok_short = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("short={s}"));
+        let tok_role = spec
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("role={r}"));
+        let mut meta_args: Vec<&str> = vec![
+            "pane",
+            "report-metadata",
+            &new_pane,
+            "--source",
+            "patmat",
+            "--token",
+            &tok_name,
+        ];
+        if let Some(ref p_tok) = tok_parent {
+            meta_args.push("--token");
+            meta_args.push(p_tok);
+        }
+        if let Some(ref s) = tok_short {
+            meta_args.push("--token");
+            meta_args.push(s);
+        }
+        if let Some(ref r) = tok_role {
+            meta_args.push("--token");
+            meta_args.push(r);
+        }
+        let _ = self.call(Some(session), &meta_args);
+
+        // 6. Inspect the newly spawned child and detect immediate exit (`TargetGone`, zero screen leak).
+        let mut child_agent = match self.inspect(&child_addr, 0) {
+            Ok(agent) => Some(agent),
+            Err(e) if e.code == ErrorCode::TargetNotFound => {
+                let in_roster = self
+                    .roster(session, 0)
+                    .ok()
+                    .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane));
+                if in_roster.is_none() {
+                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                in_roster
+            }
+            Err(_) => self
+                .roster(session, 0)
+                .ok()
+                .and_then(|agents| agents.into_iter().find(|a| a.pane_id == new_pane)),
+        };
+
+        // 7. In-memory screen inspection + verified-version Codex update-dialog safe Skip (at most
+        //    ONCE, NEVER blind Enter, NEVER skipping login/trust/hook/approval/choice prompts).
+        let mut screen_snap = self.read_screen(&child_addr, 40).ok();
+        let mut update_dialog_skipped = false;
+        if let Some(ref snap) = screen_snap {
+            if let CodexUpdateSkipPlan::SkipWithKeys { keys, .. } =
+                plan_codex_update_skip(&spec.kind, spec.cli_version.as_deref(), &snap.raw_ansi)
+            {
+                if self.send_keys(session, &new_pane, &keys).is_ok() {
+                    let settle = if self.test_mode {
+                        Duration::from_millis(20)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    thread::sleep(settle);
+                    match self.inspect(&child_addr, 0) {
+                        Ok(refreshed) => {
+                            child_agent = Some(refreshed);
+                        }
+                        Err(e) if e.code == ErrorCode::TargetNotFound => {
+                            let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                            return Err(spawn_exited_immediately_error(
+                                HostKind::Herdr,
+                                &spec.kind,
+                                &new_pane,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                    match self.read_screen(&child_addr, 40) {
+                        Ok(snap_after) => {
+                            let assess_after = snap_after.assess_for_host();
+                            if assess_after.prompt_kind != ScreenPromptKind::Update {
+                                update_dialog_skipped = true;
+                                if launch_blocked {
+                                    let still_blocked_host =
+                                        child_agent.as_ref().is_some_and(|a| a.status == "blocked");
+                                    if !still_blocked_host
+                                        && assess_after.prompt_kind == ScreenPromptKind::None
+                                    {
+                                        launch_blocked = false;
+                                    }
+                                }
+                            }
+                            screen_snap = Some(snap_after);
+                        }
+                        Err(_) => {
+                            // Post-skip screen read failed: we cannot prove the Update dialog
+                            // cleared, so NEVER report `update_dialog_skipped = true` and NEVER
+                            // clear `launch_blocked`.
+                            screen_snap = None;
+                            launch_blocked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Q14 Stage 3a first-session initialization poll: if `herdr` `codex` was started with a
+        //    positional `initial_prompt` and currently sits at clean pre-turn-1 (`terminal_id` +
+        //    `agent_session: null`), poll briefly for `herdr:codex` `agent_session` materialization.
+        if spec.kind == "codex"
+            && spec
+                .initial_prompt
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+        {
+            if let Some(tid) = child_agent
+                .as_ref()
+                .and_then(herdr_codex_spawn_terminal_incarnation)
+                .map(|inc| inc.value)
+            {
+                if let Ok(Some(upgraded)) = self.await_herdr_codex_first_session(&child_addr, &tid)
+                {
+                    child_agent = Some(upgraded);
+                    screen_snap = self.read_screen(&child_addr, 40).ok();
+                }
+            }
+        }
+
+        // 9. Brief idle confirmation (AC3): require two consecutive stable empty/idle observations
+        //    separated by a brief settle window before classifying as input-safe.
+        let mut screen_assessment = screen_snap.as_ref().map(ScreenSnapshot::assess_for_host);
+        let mut brief_idle_confirmed = false;
+        let initial_host_status = child_agent
+            .as_ref()
+            .map(|a| a.status.as_str())
+            .unwrap_or("unknown");
+        let initial_idle = initial_host_status == "idle" || initial_host_status == "done";
+        if !launch_blocked && initial_idle && screen_assessment.is_some_and(|s| s.safe_to_submit())
+        {
+            let seq1 = child_agent
+                .as_ref()
+                .and_then(|a| a.raw.get("state_change_seq").and_then(Value::as_i64));
+            let tid1 = child_agent
+                .as_ref()
+                .and_then(|a| a.raw.get("terminal_id").and_then(Value::as_str))
+                .map(str::to_string);
+            let brief_delay = if self.test_mode {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(250)
+            };
+            thread::sleep(brief_delay);
+
+            match self.inspect(&child_addr, 0) {
+                Ok(agent2) => {
+                    let snap2 = self.read_screen(&child_addr, 40).ok();
+                    let assess2 = snap2.as_ref().map(ScreenSnapshot::assess_for_host);
+                    let seq2 = agent2.raw.get("state_change_seq").and_then(Value::as_i64);
+                    let tid2 = agent2
+                        .raw
+                        .get("terminal_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let status2_idle = agent2.status == "idle" || agent2.status == "done";
+                    let stable = status2_idle
+                        && seq2 == seq1
+                        && tid2 == tid1
+                        && assess2.is_some_and(|s| s.safe_to_submit());
+                    child_agent = Some(agent2);
+                    screen_assessment = assess2;
+                    brief_idle_confirmed = stable;
+                }
+                Err(e) if e.code == ErrorCode::TargetNotFound => {
+                    let _ = self.call(Some(session), &["tab", "close", &tab_id]);
+                    return Err(spawn_exited_immediately_error(
+                        HostKind::Herdr,
+                        &spec.kind,
+                        &new_pane,
+                    ));
+                }
+                Err(_) => {
+                    brief_idle_confirmed = false;
+                }
+            }
+        }
+
+        let identity_verified = child_agent
+            .as_ref()
+            .is_some_and(|a| a.listed && a.identity_verified && a.incarnation.is_some());
+        let clean_pre_turn1_pending = !identity_verified
+            && spec.kind == "codex"
+            && child_agent
+                .as_ref()
+                .and_then(herdr_codex_spawn_terminal_incarnation)
+                .is_some();
+        let host_status = child_agent
+            .as_ref()
+            .map(|a| a.status.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let decision = evaluate_startup_readiness(&StartupObservation {
+            identity_verified,
+            clean_pre_turn1_pending,
+            host_reported: true,
+            host_status,
+            host_launch_blocked: launch_blocked,
+            screen: screen_assessment,
+            brief_idle_confirmed,
+            update_dialog_skipped,
+            fresh_hc_placeholder_allowed: false,
+        });
+
+        Ok(SpawnEvidence {
+            pane_id: new_pane,
+            tab_id: Some(tab_id),
+            name: started_name,
+            readiness: HostSpawnReadiness::from(decision.readiness),
+            identity_stage: decision.identity_stage,
+            input_state: decision.input_state,
+            blocking_prompt: decision.blocking_prompt,
+            background_working: decision.background_working,
+            brief_idle_confirmed: decision.brief_idle_confirmed,
+            update_dialog_skipped: decision.update_dialog_skipped,
+            reported: true,
+            safe_for_post_start_once: decision.safe_for_post_start_once,
+            child_agent,
+            native_parent: parent.map(|p| p.pane_id.clone()),
+        })
     }
 }
 

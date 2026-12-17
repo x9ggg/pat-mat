@@ -89,12 +89,12 @@ pub const CLI_SESSION_IDLE_TIMEOUT_MS: i64 = 15 * 60 * 1000;
 /// Maximum exited instances included per session in `list_agents.sessions[*].exited_agents`.
 const MAX_EXITED_AGENTS_PER_SESSION: usize = 50;
 
-struct MutationGuard<'a>(&'a DaemonState);
+pub(super) struct MutationGuard<'a>(&'a DaemonState);
 impl<'a> MutationGuard<'a> {
     /// Race-free Dekker/SeqCst admission guard (MF-16, Q7): increment `active_mutations` BEFORE
     /// reading `state.is_stopping()` so shutdown drain (`stopping.store(true, SeqCst)` then
     /// `active_mutations.load(SeqCst)`) can never miss an in-flight mutation.
-    fn enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
+    pub(super) fn enter(state: &'a DaemonState) -> Result<Self, PatmatError> {
         state.active_mutations.fetch_add(1, Ordering::SeqCst);
         if state.is_stopping() {
             state.active_mutations.fetch_sub(1, Ordering::SeqCst);
@@ -516,7 +516,7 @@ impl ManagementRuntime {
         ))
     }
 
-    fn bind_ask_wait_to_grant(&self, grant_id: &str, ask_id: &str) {
+    pub(super) fn bind_ask_wait_to_grant(&self, grant_id: &str, ask_id: &str) {
         let mut map = self.cli_grants.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(grant) = map.get_mut(grant_id) {
             grant.allowed_wait_ask_id = Some(ask_id.to_string());
@@ -578,6 +578,17 @@ pub(crate) struct VerifiedManagementCaller {
     pub ambiguity_reason: Option<String>,
 }
 
+impl VerifiedManagementCaller {
+    pub(super) fn desktop_admission_check(&self) -> Option<DesktopAdmissionCheck<'_>> {
+        self.desktop_client.as_ref().map(|d| DesktopAdmissionCheck {
+            client_id: &d.client_id,
+            expected_credential_hash: &d.credential_hash,
+            expected_paired_at: d.paired_at,
+            connection_id: &self.connection_id,
+        })
+    }
+}
+
 /// Shared management authorization request descriptor passed by every management handler (Issue
 /// #35 AC2; ADR 0005) so all current and future management operations (`#35`–`#43`) share one
 /// authoritative source, session, scope, and ambiguous-provenance confirmation check.
@@ -594,6 +605,8 @@ fn cli_verb_for_operation(op: ManagementOperation) -> &'static str {
         ManagementOperation::ListAgents => "who",
         ManagementOperation::AskAgent => "ask",
         ManagementOperation::SendMessage => "send",
+        ManagementOperation::StartAgent => "start",
+        ManagementOperation::RenameAgent => "rename",
         ManagementOperation::ListTasks => "tasks",
         ManagementOperation::GetResult => "result",
         ManagementOperation::Connections => "connections",
@@ -796,6 +809,20 @@ fn derive_cli_auth_binding(
                 PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
             })?;
             Ok(("send", sha256_hex(&canonical), Some(summary)))
+        }
+        ManageCliOperation::StartAgent { args } => {
+            let summary = super::manage_lifecycle::start_agent_auth_summary(args)?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("start", sha256_hex(&canonical), summary))
+        }
+        ManageCliOperation::RenameAgent { args } => {
+            let summary = super::manage_lifecycle::rename_agent_auth_summary(args)?;
+            let canonical = serde_json::to_vec(args).map_err(|e| {
+                PatmatError::new(ErrorCode::InternalError, e.to_string()).with_stage("auth")
+            })?;
+            Ok(("rename", sha256_hex(&canonical), Some(summary)))
         }
         ManageCliOperation::ListTasks { args } => {
             let canonical = serde_json::to_vec(args).map_err(|e| {
@@ -2192,19 +2219,19 @@ pub fn handle_manage_revoke(
 // Cross-Session Discovery (`list_agents`) & Ask (`ask_agent`), Q23
 // ---------------------------------------------------------------------------
 
-struct DiscoveredAgent {
-    session: WorkspaceSession,
-    session_id: String,
-    host_agent: HostAgent,
-    instance_rec: Option<InstanceRecord>,
-    candidate: ManagementCandidate,
-    entry: ManagementAgentEntry,
+pub(super) struct DiscoveredAgent {
+    pub(super) session: WorkspaceSession,
+    pub(super) session_id: String,
+    pub(super) host_agent: HostAgent,
+    pub(super) instance_rec: Option<InstanceRecord>,
+    pub(super) candidate: ManagementCandidate,
+    pub(super) entry: ManagementAgentEntry,
 }
 
-struct DiscoverySnapshot {
-    agents: Vec<DiscoveredAgent>,
-    unavailable_sessions: Vec<UnavailableSessionInfo>,
-    sessions: Vec<ManagementSessionEntry>,
+pub(super) struct DiscoverySnapshot {
+    pub(super) agents: Vec<DiscoveredAgent>,
+    pub(super) unavailable_sessions: Vec<UnavailableSessionInfo>,
+    pub(super) sessions: Vec<ManagementSessionEntry>,
 }
 
 struct ParentRef {
@@ -2444,7 +2471,7 @@ fn build_stored_session_entry(
     }
 }
 
-fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) -> DiscoverySnapshot {
+pub(super) fn discover_all_workspace_agents(state: &DaemonState, now_ms: i64) -> DiscoverySnapshot {
     let mut discovered_agents = Vec::new();
     let mut unavailable = Vec::new();
     let mut session_entries = Vec::new();
@@ -3127,7 +3154,7 @@ pub fn handle_list_agents(
     serde_json::to_value(result).map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
-fn classify_missing_management_target(
+pub(super) fn classify_missing_management_target(
     query: &ManagementTargetQuery,
     raw: &str,
     sessions: &[ManagementSessionEntry],
@@ -4544,25 +4571,32 @@ pub fn handle_manage_get_result(
     //    exact ID across sessions without rewriting original principal/conversation; `Full` scope
     //    entries can also track tasks cross-entry by `operation_id`, while `LegacyBasic` pairings
     //    remain restricted on `operation_id` to their own `principal_id`).
-    let mut initial_ask = {
-        let store = state.store();
+    enum InitialManageLookup {
+        Ask(PersistedAskRecord),
+        PendingStartOp,
+        DirectResult(GetResultResult),
+    }
+
+    let resolve_initial_manage_ask = |store: &patmat_store::Store| -> Result<InitialManageLookup, RpcError> {
         match (lookup_id, lookup_op) {
             (Some(id), None) => match store
                 .get_ask_record(id)
                 .map_err(|e| RpcError::application(&e))?
             {
-                Some(rec) => rec,
+                Some(rec) => Ok(InitialManageLookup::Ask(rec)),
                 None => {
                     if let Ok(Some(item)) = store.get_queue_item(id) {
                         if item.message_kind == QueueMessageKind::Tell
                             && item.state != QueueItemState::Delivered
                         {
-                            return serialize_manage_result(build_queue_tell_result(&store, &item));
+                            return Ok(InitialManageLookup::DirectResult(build_queue_tell_result(
+                                store, &item,
+                            )));
                         }
                     }
-                    return Err(RpcError::application(&classify_missing_manage_id(
-                        &store, id,
-                    )));
+                    Err(RpcError::application(&classify_missing_manage_id(
+                        store, id,
+                    )))
                 }
             },
             (None, Some(op_id)) => match store
@@ -4586,7 +4620,7 @@ pub fn handle_manage_get_result(
                             }
                         }
                     }
-                    rec
+                    Ok(InitialManageLookup::Ask(rec))
                 }
                 None => {
                     let op_opt = store
@@ -4613,13 +4647,16 @@ pub fn handle_manage_get_result(
                             .with_operation_id(op_id),
                         ));
                     }
-                    if matches!(op.method.as_str(), "ask" | "send_message" | "spawn") {
+                    if matches!(
+                        op.method.as_str(),
+                        "ask" | "send_message" | "spawn" | "start_agent"
+                    ) {
                         if let Some(rid) = op.request_id.as_deref() {
                             if let Some(rec) = store
                                 .get_ask_record(rid)
                                 .map_err(|e| RpcError::application(&e))?
                             {
-                                rec
+                                return Ok(InitialManageLookup::Ask(rec));
                             } else if store.has_expired_tombstone(rid).unwrap_or(false) {
                                 return Err(RpcError::application(
                                     &PatmatError::new(
@@ -4630,51 +4667,158 @@ pub fn handle_manage_get_result(
                                     .with_request_id(rid)
                                     .with_operation_id(op_id),
                                 ));
-                            } else {
-                                return Err(RpcError::application(
-                                    &PatmatError::new(
-                                        ErrorCode::OperationUnknown,
-                                        format!(
-                                            "operation {op_id} has no durable ask record (method={}, state={}).",
-                                            op.method, op.state
-                                        ),
-                                    )
-                                    .with_stage("request")
-                                    .with_operation_id(op_id)
-                                    .with_delivery(DeliveryCertainty::Unknown),
-                                ));
                             }
-                        } else {
-                            return Err(RpcError::application(
-                                &PatmatError::new(
-                                    ErrorCode::OperationUnknown,
-                                    format!(
-                                        "operation {op_id} has no durable ask record (method={}, state={}).",
-                                        op.method, op.state
-                                    ),
-                                )
-                                .with_stage("request")
-                                .with_operation_id(op_id)
-                                .with_delivery(DeliveryCertainty::Unknown),
-                            ));
                         }
-                    } else {
-                        return Err(RpcError::application(
-                            &PatmatError::new(
-                                ErrorCode::OperationUnknown,
-                                format!(
-                                    "operation {op_id} has no durable ask record (method={}, state={}).",
-                                    op.method, op.state
-                                ),
-                            )
-                            .with_stage("request")
-                            .with_operation_id(op_id)
-                            .with_delivery(DeliveryCertainty::Unknown),
-                        ));
+                        if op.method == "start_agent" {
+                            if op.state == "pending" && args.wait_seconds > 0 {
+                                return Ok(InitialManageLookup::PendingStartOp);
+                            }
+                            if op.state == "failed" {
+                                if let Some(raw) = op.outcome_json.as_deref() {
+                                    if let Ok(err) = serde_json::from_str::<PatmatError>(raw) {
+                                        return Err(RpcError::application(&err));
+                                    }
+                                }
+                            }
+                            if op.state == "completed" {
+                                if let Some(raw) = op.outcome_json.as_deref() {
+                                    if let Ok(st) = serde_json::from_str::<patmat_proto::StartAgentResult>(raw) {
+                                        if let Some(err) = st.initial_prompt_error {
+                                            return Err(RpcError::application(&err));
+                                        }
+                                        return Err(RpcError::application(
+                                            &PatmatError::new(
+                                                ErrorCode::UnknownId,
+                                                format!(
+                                                    "start_agent operation {op_id} launched Main Agent {} ({}, {}) without a first prompt.",
+                                                    st.full_name, st.pane_id, st.instance_id
+                                                ),
+                                            )
+                                            .with_stage("request")
+                                            .with_host(st.host.as_str())
+                                            .with_target(&st.address)
+                                            .with_operation_id(op_id)
+                                            .with_next_step(format!(
+                                                "Send a task to {} with `send_message` or `patmat manage send {}`.",
+                                                st.address, st.address
+                                            )),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::OperationUnknown,
+                            format!(
+                                "operation {op_id} has no durable ask record (method={}, state={}).",
+                                op.method, op.state
+                            ),
+                        )
+                        .with_stage("request")
+                        .with_operation_id(op_id)
+                        .with_delivery(DeliveryCertainty::Unknown),
+                    ))
                 }
             },
             _ => unreachable!(),
+        }
+    };
+
+    let wait_deadline = Instant::now() + Duration::from_secs(args.wait_seconds);
+    let initial_lookup = {
+        let store = state.store();
+        resolve_initial_manage_ask(&store)?
+    };
+    let mut initial_ask = match initial_lookup {
+        InitialManageLookup::Ask(rec) => rec,
+        InitialManageLookup::DirectResult(res) => return serialize_manage_result(res),
+        InitialManageLookup::PendingStartOp => {
+            // `start_agent` operation is still `pending` while launching / admitting first prompt:
+            // wait cleanly on `op_id` until it links a `request_id` or concludes.
+            let op_id = lookup_op.expect("pending start_agent requires operation_id");
+            let _op_slot = state
+                .try_acquire_waiter_slot()
+                .map_err(|e| RpcError::application(&e))?;
+            let op_sub = state.waiters.subscribe(op_id);
+            loop {
+                if state.is_stopping() {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::DaemonStopping,
+                            format!("patmat daemon is shutting down while waiting for {op_id}."),
+                        )
+                        .with_stage("daemon")
+                        .with_operation_id(op_id),
+                    ));
+                }
+                if let Some(ref desktop) = caller.desktop_client {
+                    let valid = {
+                        let store = state.store();
+                        let client_ok = match store.get_management_client(&desktop.client_id) {
+                            Ok(Some(rec)) => {
+                                rec.revoked_at.is_none()
+                                    && rec.paired_at == desktop.paired_at
+                                    && constant_time_eq(&desktop.credential_hash, &rec.credential_hash)
+                            }
+                            _ => false,
+                        };
+                        let conn_ok = match store.get_management_connection(&caller.connection_id) {
+                            Ok(Some(c)) => c.client_id == desktop.client_id && c.disconnected_at.is_none(),
+                            _ => false,
+                        };
+                        client_ok && conn_ok
+                    };
+                    if !valid {
+                        return Err(RpcError::application(
+                            &PatmatError::new(
+                                ErrorCode::CredentialRevoked,
+                                "desktop client or connection was revoked while waiting.",
+                            )
+                            .with_stage("auth")
+                            .with_operation_id(op_id),
+                        ));
+                    }
+                }
+                if is_peer_disconnected(peer_fd) {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::IpcError,
+                            "client disconnected while waiting for start_agent operation",
+                        )
+                        .with_stage("ipc")
+                        .with_operation_id(op_id),
+                    ));
+                }
+                let seen_epoch = op_sub.epoch();
+                let next_lookup = {
+                    let store = state.store();
+                    resolve_initial_manage_ask(&store)?
+                };
+                match next_lookup {
+                    InitialManageLookup::Ask(rec) => break rec,
+                    InitialManageLookup::DirectResult(res) => return serialize_manage_result(res),
+                    InitialManageLookup::PendingStartOp => {}
+                }
+                let now_inst = Instant::now();
+                if now_inst >= wait_deadline {
+                    return Err(RpcError::application(
+                        &PatmatError::new(
+                            ErrorCode::OperationUnknown,
+                            format!(
+                                "Timed out after {}s waiting for start_agent operation {op_id} to complete.",
+                                args.wait_seconds
+                            ),
+                        )
+                        .with_stage("request")
+                        .with_operation_id(op_id)
+                        .with_delivery(DeliveryCertainty::Unknown),
+                    ));
+                }
+                let slice = wait_deadline.saturating_duration_since(now_inst).min(WAIT_POLL_SLICE);
+                let _ = op_sub.wait_timeout(seen_epoch, slice);
+            }
         }
     };
 

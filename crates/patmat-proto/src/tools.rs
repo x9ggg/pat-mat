@@ -581,7 +581,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "start_agent",
         operation: ManagementOperation::StartAgent,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -602,7 +602,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "rename_agent",
         operation: ManagementOperation::RenameAgent,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -738,8 +738,10 @@ pub fn management_mcp_tools() -> Value {
 }
 
 /// Phase 3 full-management MCP tool schemas implemented beyond the 3-tool legacy baseline
-/// (`send_message` + `list_tasks` from #43, `cancel_task` from #40).
+/// (`send_message` + `list_tasks` from #43, `start_agent` + `rename_agent` from #36, and
+/// `cancel_task` from #40).
 fn phase3_management_mcp_tools() -> Vec<Value> {
+    let kinds: Vec<Value> = spawn_kind_enum().into_iter().map(Value::from).collect();
     vec![
         json!({
             "name": "send_message",
@@ -767,6 +769,112 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
                         "maximum": 3600,
                         "default": 0,
                         "description": "Optional bounded wait in seconds for the automatic or explicit result (0 = async default, max 3600)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "start_agent",
+            "description": "Launch an independent Main Agent (never a parent's sub-agent) on a chosen host (herdr or hc), workspace session, directory, CLI kind or Main Agent preset, name, and optional first prompt. Returns operation_id, instance identity, and first-prompt progress or failure stage separately; closing the initiating client does not terminate the new Main Agent.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["host"],
+                "properties": {
+                    "host": {
+                        "type": "string",
+                        "enum": ["herdr", "hc"],
+                        "description": "Target workspace host ('herdr' or 'hc'; 'dsh' execution is not supported in this release)."
+                    },
+                    "session": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Target workspace session name or session_id on host (required when multiple running sessions exist on host)."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute existing working directory for the new Main Agent (required unless the selected Main Agent preset sets cwd)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": kinds,
+                        "description": "Coding agent CLI to launch (required unless a Main Agent preset supplies a default kind; overrides preset kind when both are given)."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Main Agent preset name (scope=main: built-in 'main' or [main.presets.<name>] from config.toml; sub-agent presets are rejected)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "Main Agent full name / address name (validated against target host rules; auto-allocated when omitted)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "Optional short display label (<=12 display cols)."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional card role describing what this Main Agent owns."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional extra CLI flags (merged after preset flags and validated against the preset safety baseline)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional self-contained first prompt dispatched with input protection after startup."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject for the first prompt."
+                    },
+                    "no_prompt": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly launch the Main Agent without sending a first prompt."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the first prompt's automatic or explicit result when prompt is provided (0 = async default, max 3600)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "rename_agent",
+            "description": "Safely rename a live Main Agent (sub-agents are rejected). Preserves instance_id, parent-child ownership of active sub-agents, pending delivery queue items, open asks, and reply paths; rejects same-name conflicts and stale instances. Does not modify long-term cards (explicit card --remember is still required).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "full_name"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Target Main Agent selector: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique live name/label."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "pattern": FULL_NAME_PATTERN,
+                        "maxLength": 32,
+                        "description": "New full name for the Main Agent (validated against target host rules; must not collide with another live agent in the same session)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "maxLength": MAX_DISPLAY_COLS,
+                        "description": "Optional new short display label (<=12 display cols). Defaults to display-width-safe truncation of full_name."
                     }
                 }
             }
@@ -1113,8 +1221,9 @@ mod tests {
     fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
         assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
         // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools, while Full
-        // exposes ONLY currently implemented tools (`send_message` + `list_tasks` from #43 and
-        // `cancel_task` from #40) and NEVER advertises unimplemented tools from #36/#37/#38/#42.
+        // exposes ONLY currently implemented tools (`send_message` + `list_tasks` from #43,
+        // `start_agent` + `rename_agent` from #36, and `cancel_task` from #40) and NEVER
+        // advertises unimplemented tools from #37/#38/#42.
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
             vec!["list_agents", "ask_agent", "get_result"]
@@ -1126,6 +1235,8 @@ mod tests {
                 "ask_agent",
                 "get_result",
                 "send_message",
+                "start_agent",
+                "rename_agent",
                 "list_tasks",
                 "cancel_task"
             ]
@@ -1143,6 +1254,8 @@ mod tests {
                 "ask_agent",
                 "get_result",
                 "send_message",
+                "start_agent",
+                "rename_agent",
                 "list_tasks",
                 "cancel_task"
             ]
@@ -1151,6 +1264,20 @@ mod tests {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
+        let start = full_arr.iter().find(|t| t["name"] == "start_agent").unwrap();
+        assert_eq!(start["inputSchema"]["required"], json!(["host"]));
+        assert_eq!(
+            start["inputSchema"]["properties"]["wait_seconds"]["maximum"],
+            3600
+        );
+        let rename = full_arr
+            .iter()
+            .find(|t| t["name"] == "rename_agent")
+            .unwrap();
+        assert_eq!(
+            rename["inputSchema"]["required"],
+            json!(["to", "full_name"])
+        );
         let cancel = full_arr
             .iter()
             .find(|t| t["name"] == "cancel_task")

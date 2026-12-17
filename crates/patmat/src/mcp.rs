@@ -37,8 +37,9 @@ use patmat_proto::{
     AnswerArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs, GetResultArgs,
     ListTasksArgs,
     MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ManagementAuth, PeekArgs, ReleaseReservationArgs,
-    ReplyArgs, RequestRecord, SendMessageArgs, SpawnArgs, SteerArgs, StopArgs, TellArgs, WhoArgs,
-    management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools, rpc_code,
+    RenameAgentArgs, ReplyArgs, RequestRecord, SendMessageArgs, SpawnArgs, StartAgentArgs,
+    SteerArgs, StopArgs, TellArgs, WhoArgs, management_mcp_tools_for_scope,
+    management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
 #[cfg(test)]
 use patmat_proto::management_mcp_tools;
@@ -54,9 +55,11 @@ use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
     DesktopMcpSession, call_desktop_ask_agent, call_desktop_cancel_task, call_desktop_get_result,
-    call_desktop_list_agents, call_desktop_list_tasks, call_desktop_send_message,
-    desktop_mcp_auth_state, format_list_agents_text, format_list_tasks_text,
-    format_manage_ask_line, format_manage_send_line, read_credential_file,
+    call_desktop_list_agents, call_desktop_list_tasks, call_desktop_rename_agent,
+    call_desktop_send_message, call_desktop_start_agent, desktop_mcp_auth_state,
+    format_list_agents_text, format_list_tasks_text, format_manage_ask_line,
+    format_manage_send_line, format_rename_agent_text, format_start_agent_text,
+    read_credential_file,
 };
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
@@ -817,6 +820,11 @@ enum ParsedManagementTool {
         args: SendMessageArgs,
         wait_seconds: u64,
     },
+    StartAgent {
+        args: Box<StartAgentArgs>,
+        wait_seconds: u64,
+    },
+    RenameAgent(RenameAgentArgs),
     ListTasks(ListTasksArgs),
     GetResult(GetResultArgs),
     CancelTask(CancelTaskArgs),
@@ -1015,10 +1023,11 @@ fn prepare_management_tool_call(
         ParsedManagementTool::AskAgent { wait_seconds, .. }
             | ParsedManagementTool::SendMessage { wait_seconds, .. }
             if wait_seconds > 0
-    ) || matches!(
-        parsed,
-        ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
-    );
+    ) || matches!(parsed, ParsedManagementTool::StartAgent { .. })
+        || matches!(
+            parsed,
+            ParsedManagementTool::GetResult(ref a) if a.wait_seconds > 0
+        );
 
     let call = ToolCall::Management(ManagementToolCall {
         name: tool_name,
@@ -2498,6 +2507,222 @@ fn parse_management_tool_arguments(
                 wait_seconds,
             })
         }
+        "start_agent" => {
+            let mut host: Option<String> = None;
+            let mut session: Option<String> = None;
+            let mut cwd: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut preset: Option<String> = None;
+            let mut full_name: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut role: Option<String> = None;
+            let mut extra_args: Vec<String> = Vec::new();
+            let mut prompt: Option<String> = None;
+            let mut subject: Option<String> = None;
+            let mut no_prompt = false;
+            let mut wait_seconds: u64 = 0;
+
+            for (k, v) in map {
+                match k.as_str() {
+                    "host" => match v.as_str() {
+                        Some(s) if !s.trim().is_empty() => host = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "start_agent requires a non-empty string \"host\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "session" | "cwd" | "kind" | "preset" | "full_name" | "name" | "role"
+                    | "prompt" | "subject" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => match k.as_str() {
+                            "session" => session = Some(s),
+                            "cwd" => cwd = Some(s),
+                            "kind" => kind = Some(s),
+                            "preset" => preset = Some(s),
+                            "full_name" => full_name = Some(s),
+                            "name" => name = Some(s),
+                            "role" => role = Some(s),
+                            "prompt" => prompt = Some(s),
+                            "subject" => subject = Some(s),
+                            _ => unreachable!(),
+                        },
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("start_agent: {k} must be a string"),
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "args" => match v {
+                        Value::Null => {}
+                        Value::Array(arr) => {
+                            for item in arr {
+                                let Some(s) = item.as_str() else {
+                                    return Err(PatmatError::new(
+                                        ErrorCode::InvalidArgument,
+                                        "start_agent: every element of \"args\" must be a string",
+                                    )
+                                    .with_stage("mcp"));
+                                };
+                                extra_args.push(s.to_string());
+                            }
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "start_agent: args must be an array of strings",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "no_prompt" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => no_prompt = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "start_agent: no_prompt must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "wait_seconds" => {
+                        wait_seconds = parse_mcp_wait_seconds("start_agent", &v)?;
+                    }
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("start_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(host) = host else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent requires a non-empty string \"host\"",
+                )
+                .with_stage("mcp"));
+            };
+            if no_prompt && prompt.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: cannot combine no_prompt=true with prompt",
+                )
+                .with_stage("mcp"));
+            }
+            if no_prompt && subject.is_some() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: cannot combine no_prompt=true with subject",
+                )
+                .with_stage("mcp"));
+            }
+            if subject.is_some() && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: subject requires a non-empty prompt",
+                )
+                .with_stage("mcp"));
+            }
+            if wait_seconds > 0 && prompt.is_none() {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "start_agent: wait_seconds > 0 requires a non-empty prompt",
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedManagementTool::StartAgent {
+                args: Box::new(StartAgentArgs {
+                    host,
+                    session,
+                    cwd,
+                    kind,
+                    preset,
+                    name,
+                    full_name,
+                    role,
+                    args: extra_args,
+                    prompt,
+                    subject,
+                    no_prompt,
+                }),
+                wait_seconds,
+            })
+        }
+        "rename_agent" => {
+            let mut to: Option<String> = None;
+            let mut full_name: Option<String> = None;
+            let mut name: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.is_empty() => to = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "rename_agent requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "full_name" => match v.as_str() {
+                        Some(s) if !s.is_empty() => full_name = Some(s.to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "rename_agent requires a non-empty string \"full_name\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "name" => match v {
+                        Value::Null => {}
+                        Value::String(s) if s.is_empty() => {}
+                        Value::String(s) => name = Some(s),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "rename_agent: name must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("rename_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "rename_agent requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            let Some(full_name) = full_name else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "rename_agent requires a non-empty string \"full_name\"",
+                )
+                .with_stage("mcp"));
+            };
+            Ok(ParsedManagementTool::RenameAgent(RenameAgentArgs {
+                to,
+                full_name,
+                name,
+            }))
+        }
         "list_tasks" => {
             let mut args = ListTasksArgs::default();
             for (k, v) in map {
@@ -2677,6 +2902,56 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                 wait_seconds,
             };
             run_mcp_manage_get_result(call.auth, get_args, Some(&ask_res.record), cancel)
+        }
+        ParsedManagementTool::StartAgent { args, wait_seconds } => {
+            let start_res = match call_desktop_start_agent(call.auth.clone(), *args) {
+                Ok(r) => r,
+                Err(err) => return ToolOutcome::err(&err),
+            };
+            if let Some(ref stage_err) = start_res.initial_prompt_error {
+                let stage_err = stage_err.clone().normalized();
+                if wait_seconds == 0 || stage_err.code != ErrorCode::DeliveryUnknown {
+                    let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
+                    let text = format!(
+                        "{}\n{}",
+                        format_start_agent_text(&start_res),
+                        stage_err.cli_text()
+                    );
+                    return ToolOutcome::err_with_data(text, data, &stage_err);
+                }
+            }
+            if wait_seconds == 0 {
+                let text = format_start_agent_text(&start_res);
+                let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
+                return ToolOutcome::ok(text, data, start_res.warnings);
+            }
+            let Some(ask_id) = start_res
+                .initial_ask_id
+                .clone()
+                .filter(|s| !s.is_empty())
+            else {
+                let data = serde_json::to_value(&start_res).unwrap_or(Value::Null);
+                let text = format_start_agent_text(&start_res);
+                return ToolOutcome::ok(text, data, start_res.warnings);
+            };
+            let get_args = GetResultArgs {
+                id: Some(ask_id),
+                operation_id: None,
+                child: None,
+                turn: None,
+                wait_seconds,
+            };
+            run_mcp_manage_get_result(call.auth, get_args, start_res.initial_ask.as_ref(), cancel)
+        }
+        ParsedManagementTool::RenameAgent(args) => {
+            match call_desktop_rename_agent(call.auth, args) {
+                Ok(res) => {
+                    let text = format_rename_agent_text(&res);
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, res.warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
         }
         ParsedManagementTool::ListTasks(args) => match call_desktop_list_tasks(call.auth, args) {
             Ok(res) => {
