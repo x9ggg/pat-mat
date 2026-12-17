@@ -632,13 +632,14 @@ pub(crate) fn load_ask_recovery_meta_in_conn(
     if schema_version < 5 {
         return Ok((None, None));
     }
-    let row_opt: Option<(
+    type BatchRetryRow = (
         Option<String>,
         Option<String>,
         Option<i64>,
         Option<i64>,
         Option<String>,
-    )> = conn
+    );
+    let row_opt: Option<BatchRetryRow> = conn
         .query_row(
             "SELECT batch_id, batch_marker, batch_size, batch_index, retry_of_message_id
              FROM delivery_queue WHERE message_id = ?1",
@@ -911,8 +912,8 @@ pub(crate) fn reconcile_late_evidence_in_tx(
                     if let Some(retry_item) =
                         load_queue_item_by_message_id_in_conn(tx, schema_version, retry_id)?
                     {
-                        if retry_item.state == QueueItemState::Queued {
-                            if transition_queued_item_terminal_in_tx(
+                        if retry_item.state == QueueItemState::Queued
+                            && transition_queued_item_terminal_in_tx(
                                 tx,
                                 schema_version,
                                 &retry_item,
@@ -921,9 +922,9 @@ pub(crate) fn reconcile_late_evidence_in_tx(
                                 },
                                 answered_ask_ms,
                                 now_ms,
-                            )? {
-                                out.cancelled_redispatch_id = Some(retry_id.clone());
-                            }
+                            )?
+                        {
+                            out.cancelled_redispatch_id = Some(retry_id.clone());
                         }
                     }
                 }
@@ -5454,11 +5455,14 @@ impl Store {
         let cols = queue_item_select_cols(self.schema_version);
         let sql = format!(
             "SELECT {cols}
-             FROM delivery_queue dq
-             JOIN delivery_resolutions dr ON dr.message_id = dq.message_id
-             WHERE dq.state = 'delivery_unknown'
-               AND dr.resolution_state = 'pending'
-             ORDER BY dq.seq ASC"
+             FROM delivery_queue
+             WHERE state = 'delivery_unknown'
+               AND EXISTS (
+                   SELECT 1 FROM delivery_resolutions dr
+                   WHERE dr.message_id = delivery_queue.message_id
+                     AND dr.resolution_state = 'pending'
+               )
+             ORDER BY seq ASC"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| {
             store_err(

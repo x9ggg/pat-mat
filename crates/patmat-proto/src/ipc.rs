@@ -1555,9 +1555,7 @@ impl RequestRecord {
         if let Some(ref batch) = self.batch {
             lines.push(format!(
                 "batch: {} ({}/{})",
-                batch.batch_id,
-                batch.batch_index.saturating_add(1),
-                batch.batch_size
+                batch.batch_id, batch.batch_index, batch.batch_size
             ));
         }
         if self.auto_result.is_some()
