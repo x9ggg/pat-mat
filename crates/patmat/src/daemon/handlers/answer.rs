@@ -50,9 +50,9 @@ use crate::daemon::handlers::peek::{
 };
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::{
-    ConsumePromptCheck, DaemonState, IssuePromptRequest, effective_prompt_ttl_ms,
+    ConsumePromptCheck, DaemonState, IssuePromptRequest, PromptOwner, effective_prompt_ttl_ms,
 };
-use crate::sys::{PeerCreds, now_utc_ms, random_16};
+use crate::sys::{PeerCreds, daemon_now_ms, now_utc_ms, random_16};
 
 /// Strictly allowlisted, zero-text metadata persisted into `operations.outcome_json` for `answer`.
 /// Deliberately omits choice input, key names, `prompt_id`, option labels, dialog bodies, and
@@ -841,7 +841,8 @@ pub fn handle_answer(
         return Err(RpcError::application(&err));
     }
 
-    // #43 AC1: Parent CANNOT answer blocking prompts or otherwise interfere with a management-owned turn.
+    // #43 AC1 & #37 AC4: Parent CANNOT answer blocking prompts or otherwise interfere with a
+    // management-owned turn (and MUST NOT invalidate management's active `prompt_id`!).
     if live_turn_state.is_some_and(ManagedTurnState::is_open) {
         let is_mgmt_turn = live_ask_id.as_deref().is_some_and(|aid| {
             let store = state.store();
@@ -849,9 +850,6 @@ pub fn handle_answer(
         });
         if is_mgmt_turn {
             let reject_now = now_utc_ms();
-            state
-                .prompts
-                .observe_unblocked(&child_inst.instance_id, reject_now);
             let err = PatmatError::new(
                 ErrorCode::NotAuthorized,
                 "cannot answer blocking prompts during an active management-owned turn; the parent agent may observe status without interfering.",
@@ -959,9 +957,10 @@ pub fn handle_answer(
         return Err(RpcError::application(&err));
     };
 
+    let parent_owner = PromptOwner::ParentInstance(caller_inst.instance_id.clone());
     let read_lines = state
         .prompts
-        .read_lines_hint(prompt_id, &caller_inst.instance_id, &child_inst.instance_id)
+        .read_lines_hint(prompt_id, &parent_owner, &child_inst.instance_id)
         .unwrap_or(PEEK_DEFAULT_LINES.max(32))
         .clamp(32, PEEK_MAX_LINES + 1);
     let snap_before = match adapter.read_screen(&child_addr, read_lines) {
@@ -1022,11 +1021,11 @@ pub fn handle_answer(
 
     // 10. Atomically validate EVERY binding field and consume the one-time `prompt_id` BEFORE
     //     sending any keys to the host!
-    let consume_now = now_utc_ms();
+    let consume_now = daemon_now_ms(&state.paths);
     let consumed = match state.prompts.validate_and_consume(ConsumePromptCheck {
         prompt_id,
-        parent_instance_id: &caller_inst.instance_id,
-        child_instance_id: &child_inst.instance_id,
+        owner: &parent_owner,
+        target_instance_id: &child_inst.instance_id,
         canonical_choice: &canonical_choice,
         live_turn,
         live_turn_state,
@@ -1269,47 +1268,62 @@ pub fn handle_answer(
             latest_turn_state,
             Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
         );
-        let issued_next = match analysis_after {
+        let prompt_now = daemon_now_ms(&state.paths);
+        let (issued_next, reason_after) = match analysis_after {
             DialogAnalysis::ParentAnswerable(parsed_next) if turn_allows_next_prompt => {
                 let fp_next = sha256_hex_bytes(&parsed_next.canonical_material);
                 let ttl_ms = effective_prompt_ttl_ms(&state.paths);
-                Some(state.prompts.issue(
-                    IssuePromptRequest {
-                        parent_instance_id: caller_inst.instance_id.clone(),
-                        child_instance_id: child_inst.instance_id.clone(),
-                        turn: latest_turn,
-                        turn_state: latest_turn_state,
-                        ask_id: latest_ask_id.clone(),
-                        prompt_kind: parsed_next.prompt_kind,
-                        allowed_actions: parsed_next.allowed_actions,
-                        screen_fingerprint: fp_next,
-                        host_seq: extract_host_seq(&agent_after.raw),
-                        read_lines,
-                        force_new_generation: true,
-                    },
-                    readback_now,
-                    ttl_ms,
-                    random_16(),
-                ))
+                let reason = parsed_next.prompt_kind.as_str().to_string();
+                (
+                    Some(state.prompts.issue(
+                        IssuePromptRequest {
+                            owner: parent_owner.clone(),
+                            target_instance_id: child_inst.instance_id.clone(),
+                            turn: latest_turn,
+                            turn_state: latest_turn_state,
+                            ask_id: latest_ask_id.clone(),
+                            prompt_kind: parsed_next.prompt_kind,
+                            allowed_actions: parsed_next.allowed_actions,
+                            screen_fingerprint: fp_next,
+                            host_seq: extract_host_seq(&agent_after.raw),
+                            read_lines,
+                            force_new_generation: true,
+                        },
+                        prompt_now,
+                        ttl_ms,
+                        random_16(),
+                    )),
+                    Some(reason),
+                )
             }
-            DialogAnalysis::ParentAnswerable(_) => {
+            DialogAnalysis::ParentAnswerable(parsed_next) => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.parent_answerable = false;
                 }
                 state
                     .prompts
-                    .observe_unblocked(&child_inst.instance_id, readback_now);
-                None
+                    .observe_unblocked(&child_inst.instance_id, prompt_now);
+                (None, Some(parsed_next.prompt_kind.as_str().to_string()))
             }
-            DialogAnalysis::RequiresHuman { .. } | DialogAnalysis::NotBlocked => {
+            DialogAnalysis::RequiresHuman { reason, .. } => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.requires_human = true;
                     blk.parent_answerable = false;
                 }
                 state
                     .prompts
-                    .observe_unblocked(&child_inst.instance_id, readback_now);
-                None
+                    .observe_unblocked(&child_inst.instance_id, prompt_now);
+                (None, Some(reason.to_string()))
+            }
+            DialogAnalysis::NotBlocked => {
+                if let Some(ref mut blk) = extracted_after.blocking {
+                    blk.requires_human = true;
+                    blk.parent_answerable = false;
+                }
+                state
+                    .prompts
+                    .observe_unblocked(&child_inst.instance_id, prompt_now);
+                (None, Some("host_blocked_without_recognized_dialog".to_string()))
             }
         };
 
@@ -1331,6 +1345,8 @@ pub fn handle_answer(
                 kind: b.kind,
                 requires_human: b.requires_human,
                 parent_answerable: b.parent_answerable,
+                management_answerable: None,
+                reason: reason_after,
                 line_start: b.line_start,
                 line_end: b.line_end,
                 location: b.location,

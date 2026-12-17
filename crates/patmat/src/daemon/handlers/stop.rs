@@ -1660,7 +1660,7 @@ fn poll_until_stopped(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HcTransientCheck {
+pub(crate) enum HcTransientCheck {
     ConfirmedTransient,
     NotTransient,
     Unknown,
@@ -1669,7 +1669,7 @@ enum HcTransientCheck {
 /// Distinguish confirmed `hc` transient foreground command, confirmed absence, and query failure
 /// (SPEC-W3) without ever holding `store()` across `roster_snapshot()` or acquiring
 /// `session_reconcile_lock` while a caller may hold `child_instance_lock`.
-fn check_hc_transient_live(
+pub(crate) fn check_hc_transient_live(
     state: &DaemonState,
     adapter: &dyn patmat_host::HostAdapter,
     child_addr: &HostAddress,

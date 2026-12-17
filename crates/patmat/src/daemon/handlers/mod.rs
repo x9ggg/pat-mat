@@ -13,6 +13,7 @@ pub mod doctor;
 pub mod get_result;
 pub mod isolation;
 pub mod manage;
+pub mod manage_control;
 pub mod me;
 pub mod peek;
 pub mod presets;
@@ -55,6 +56,9 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::AskAgent
             | Method::SendMessage
             | Method::ListTasks
+            | Method::PeekAgent
+            | Method::InterruptAgent
+            | Method::AnswerDialog
             | Method::GetResult
     )
 }
@@ -219,7 +223,7 @@ pub fn dispatch_on_transport(
                 &PatmatError::new(
                     ErrorCode::NotAuthorized,
                     format!(
-                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `get_result`, `manage_*`).",
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `peek_agent`, `interrupt_agent`, `answer_dialog`, `get_result`, `manage_*`).",
                         method.as_str()
                     ),
                 )
@@ -347,6 +351,30 @@ pub fn dispatch_on_transport(
             req.params,
         ),
         Method::ListTasks => manage::handle_list_tasks(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::PeekAgent => manage_control::handle_peek_agent(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::InterruptAgent => manage_control::handle_interrupt_agent(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::AnswerDialog => manage_control::handle_answer_dialog(
             state,
             client_kind,
             ipc_conn_id,

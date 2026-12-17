@@ -1215,7 +1215,10 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
             "list_agents",
             "ask_agent",
             "get_result",
+            "peek_agent",
             "send_message",
+            "interrupt_agent",
+            "answer_dialog",
             "list_tasks"
         ]
     );

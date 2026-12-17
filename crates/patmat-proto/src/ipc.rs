@@ -67,6 +67,9 @@ pub enum Method {
     AskAgent,
     SendMessage,
     ListTasks,
+    PeekAgent,
+    InterruptAgent,
+    AnswerDialog,
     Selftest,
 }
 
@@ -101,6 +104,9 @@ impl Method {
         Method::AskAgent,
         Method::SendMessage,
         Method::ListTasks,
+        Method::PeekAgent,
+        Method::InterruptAgent,
+        Method::AnswerDialog,
         Method::Selftest,
     ];
 
@@ -135,6 +141,9 @@ impl Method {
             Method::AskAgent => "ask_agent",
             Method::SendMessage => "send_message",
             Method::ListTasks => "list_tasks",
+            Method::PeekAgent => "peek_agent",
+            Method::InterruptAgent => "interrupt_agent",
+            Method::AnswerDialog => "answer_dialog",
             Method::Selftest => "selftest",
         }
     }
@@ -353,6 +362,10 @@ pub mod capability {
     /// Daemon supports optional loopback-only local network entry with bearer token, Host/Origin,
     /// and body-size enforcement (`#48`).
     pub const LOOPBACK_HTTP_V1: &str = "transport.loopback_http.v1";
+    /// Daemon supports global management bounded screen peek (`peek_agent`), turn-scoped
+    /// interruption (`interrupt_agent`), and one-shot structured dialog answering (`answer_dialog`)
+    /// sharing per-instance locks, turn control, and zero-persistence invariants (`#37`).
+    pub const MANAGEMENT_OBSERVE_CONTROL_V1: &str = "management.observe_control.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -382,6 +395,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SHARED_TURNS_RESULTS_V1,
     capability::RESTRICTED_RELAY_V1,
     capability::LOOPBACK_HTTP_V1,
+    capability::MANAGEMENT_OBSERVE_CONTROL_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1787,6 +1801,10 @@ pub struct PeekBlockingPrompt {
     pub requires_human: bool,
     pub parent_answerable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_answerable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_start: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_end: Option<usize>,
@@ -2381,6 +2399,9 @@ pub enum ManageCliOperation {
     Ask { args: AskArgs },
     SendMessage { args: SendMessageArgs },
     ListTasks { args: ListTasksArgs },
+    PeekAgent { args: PeekAgentArgs },
+    InterruptAgent { args: InterruptAgentArgs },
+    AnswerDialog { args: AnswerDialogArgs },
     Result { args: GetResultArgs },
     Pair { args: ManagePairArgs },
     Upgrade { args: ManageUpgradeArgs },
@@ -2901,6 +2922,398 @@ pub struct ManageGetResultParams {
     pub args: GetResultArgs,
 }
 
+/// Arguments for management `peek_agent` (Phase 3 #37).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekAgentArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Optional trailing screen line count (default 30, bounded to 1..=200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+}
+
+/// Parameters for management `peek_agent` (Phase 3 #37).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekAgentParams {
+    pub auth: ManagementAuth,
+    pub args: PeekAgentArgs,
+}
+
+/// Ephemeral in-memory response returned by management `peek_agent` (Phase 3 #37).
+/// NEVER persisted to SQLite (`operations`, `card_projections`), WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekAgentResult {
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub session_id: String,
+    pub instance_id: String,
+    /// `"main"` or `"sub_agent"` (derived authoritatively from `spawn_relations`).
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    pub address: String,
+    pub kind: String,
+    pub host_status: String,
+    pub supports_screen_ansi: bool,
+    /// Current turn number: managed turn number for sub-agents, or host monotonic sequence
+    /// (`state_change_seq` / `turn`) for Main Agents when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    /// Origin class of the current open/latest turn (`"management"` or `"agent"`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    pub screen: ScreenAssessment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub summary: String,
+    pub requested_lines: usize,
+    pub returned_lines: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl PeekAgentResult {
+    /// Human-readable bounded preview summary for explicit management CLI and Desktop MCP `peek_agent`.
+    pub fn render_text(&self) -> String {
+        let short_part = match self.short.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!(" \"{s}\""),
+            None => String::new(),
+        };
+        let turn_part = match self.turn {
+            Some(t) => {
+                let st = self
+                    .turn_state
+                    .map(ManagedTurnState::as_str)
+                    .unwrap_or(self.host_status.as_str());
+                match self.elapsed_ms {
+                    Some(ms) => format!("turn {t} ({st}, {})", format_elapsed_compact(ms)),
+                    None => format!("turn {t} ({st})"),
+                }
+            }
+            None => "no active turn".to_string(),
+        };
+        let ansi = if self.supports_screen_ansi {
+            "yes"
+        } else {
+            "no"
+        };
+        let trunc = if self.truncated { " (truncated)" } else { "" };
+        let mut out = vec![
+            format!(
+                "peek_agent: {}{} [{}, {}] ({}, {})  |  {}  |  waiting_on: {}",
+                self.address,
+                short_part,
+                self.agent_role,
+                self.instance_id,
+                self.kind,
+                self.host_status,
+                turn_part,
+                self.waiting_on.as_str()
+            ),
+            format!("summary: {}", self.summary),
+            format!(
+                "screen: input={}  prompt={}  ansi={}  lines={}/{}{}",
+                self.screen.input_state.as_str(),
+                self.screen.prompt_kind.as_str(),
+                ansi,
+                self.returned_lines,
+                self.total_lines,
+                trunc
+            ),
+        ];
+        if let Some(ref reason) = self.block_reason {
+            out.push(format!("block_reason: {reason}"));
+        }
+        if let Some(blk) = &self.blocking {
+            let range = match (blk.line_start, blk.line_end) {
+                (Some(s), Some(e)) if s == e => format!(" (line {s})"),
+                (Some(s), Some(e)) => format!(" (lines {s}-{e})"),
+                _ => String::new(),
+            };
+            let mgmt_ans = blk.management_answerable.unwrap_or(false);
+            out.push(format!(
+                "blocking: {} at {}{}  |  requires_human={}  management_answerable={}  parent_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                range,
+                if blk.requires_human { "yes" } else { "no" },
+                if mgmt_ans { "yes" } else { "no" },
+                if blk.parent_answerable { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                let exp = blk
+                    .expires_at
+                    .map(|ts| format!("  |  expires_at={ts}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "prompt_id: {pid}  |  allowed_actions: [{actions}]{exp}"
+                ));
+            }
+            if let Some(ref hh) = blk.human_handoff {
+                out.push(format!("human_handoff: {}", hh.summary));
+            }
+        }
+        out.push("---".to_string());
+        if self.lines.is_empty() {
+            out.push("(screen empty)".to_string());
+        } else {
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for management `interrupt_agent` (Phase 3 #37).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptAgentArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Optional expected turn number (managed turn for sub-agents; host monotonic sequence/turn
+    /// for Main Agents). Refuses to interrupt if the target moved to another turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    /// Optional expected ask/task ID to guard against interrupting a different or newer turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// Explicitly close a turn stuck in `stopping` or `awaiting_reply` as `abandoned` without
+    /// faking `interrupted` (requires `turn` or `ask_id`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub abandon: bool,
+    /// Optional stop confirmation timeout in seconds (`1..=60`, default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Parameters for management `interrupt_agent` (Phase 3 #37).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptAgentParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: InterruptAgentArgs,
+}
+
+/// Result returned by management `interrupt_agent` (Phase 3 #37; ADR 0005 / ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptAgentResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session_id: String,
+    pub instance_id: String,
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub address: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    pub stop_status: StopStatus,
+    pub session_preserved: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl InterruptAgentResult {
+    pub fn render_text(&self) -> String {
+        let mut out = vec![self.message.clone()];
+        let turn_str = self
+            .turn
+            .map(|t| format!("  turn={t}"))
+            .unwrap_or_default();
+        let ask_str = self
+            .ask_id
+            .as_deref()
+            .map(|a| format!("  ask_id={a}"))
+            .unwrap_or_default();
+        out.push(format!(
+            "target={} [{}]  status={}  session_preserved={}{}{}",
+            self.address,
+            self.instance_id,
+            self.stop_status.as_str(),
+            self.session_preserved,
+            turn_str,
+            ask_str
+        ));
+        for w in &self.warnings {
+            out.push(format!("warning: {w}"));
+        }
+        out.join("\n")
+    }
+}
+
+/// Arguments for management `answer_dialog` (Phase 3 #37).
+/// Strictly accepts ONLY structured `to` + `prompt_id` + `choice` (forbids arbitrary keys/text).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerDialogArgs {
+    /// Target address (`instance:<instance_id>`, `herdr/<session>/<target>`, `hc/app/<target>`,
+    /// or a globally unique name/label when discovery is complete).
+    pub to: String,
+    /// Short-lived one-time prompt credential issued in daemon memory by `peek_agent` or a
+    /// previous `still_blocked` `answer_dialog` response (`prm_<32 hex>`).
+    pub prompt_id: String,
+    /// Structured choice token from the prompt's `allowed_actions` (`1`..=`9`, `yes`, `no`,
+    /// `always`, `cancel`). Arbitrary keys or free-form text are strictly forbidden.
+    pub choice: String,
+}
+
+/// Parameters for management `answer_dialog` (Phase 3 #37).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerDialogParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: AnswerDialogArgs,
+}
+
+/// Ephemeral response returned by management `answer_dialog` (Phase 3 #37).
+/// Screen lines, choice inputs, option labels, and dialog bodies are NEVER persisted to SQLite,
+/// WAL, logs, or backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerDialogResult {
+    pub operation_id: String,
+    pub host: HostKind,
+    pub session: SessionSummary,
+    pub session_id: String,
+    pub instance_id: String,
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    pub address: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    pub prompt_kind: ScreenPromptKind,
+    pub prompt_generation: u64,
+    pub status: AnswerStatus,
+    pub retry_safe: bool,
+    pub host_status: String,
+    pub waiting_on: WaitingOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressProjectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenAssessment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<PeekBlockingPrompt>,
+    pub human_handoff: HumanHandoffPath,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PatmatError>,
+}
+
+impl AnswerDialogResult {
+    pub fn render_text(&self) -> String {
+        let turn_part = match self.turn {
+            Some(t) => format!("  |  turn {t}"),
+            None => String::new(),
+        };
+        let mut out = vec![
+            format!(
+                "answer_dialog: {} [{}, {}] ({}, {})  |  status={}  |  retry_safe={}{}",
+                self.address,
+                self.agent_role,
+                self.instance_id,
+                self.kind,
+                self.host_status,
+                self.status.as_str(),
+                self.retry_safe,
+                turn_part
+            ),
+            format!("summary: {}", self.summary),
+        ];
+        if self.status == AnswerStatus::Unblocked {
+            if let Some(ref ask_id) = self.ask_id {
+                out.push(format!(
+                    "next: resume waiting with `patmat manage result {ask_id} --wait <seconds>`"
+                ));
+            }
+        }
+        if let Some(ref blk) = self.blocking {
+            let mgmt_ans = blk.management_answerable.unwrap_or(false);
+            out.push(format!(
+                "blocking: {} at {}  |  requires_human={}  management_answerable={}",
+                blk.kind.as_str(),
+                blk.location,
+                if blk.requires_human { "yes" } else { "no" },
+                if mgmt_ans { "yes" } else { "no" }
+            ));
+            if let Some(ref pid) = blk.prompt_id {
+                let actions = if blk.allowed_actions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    blk.allowed_actions.join(", ")
+                };
+                out.push(format!("prompt_id: {pid}  |  allowed_actions: [{actions}]"));
+            }
+        }
+        if self.status != AnswerStatus::Unblocked {
+            out.push(format!("human_handoff: {}", self.human_handoff.summary));
+        }
+        if !self.lines.is_empty() {
+            out.push("---".to_string());
+            out.extend(self.lines.iter().cloned());
+        }
+        out.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3262,6 +3675,8 @@ mod tests {
                 kind: ScreenPromptKind::Approval,
                 requires_human: false,
                 parent_answerable: true,
+                management_answerable: None,
+                reason: None,
                 line_start: Some(1),
                 line_end: Some(2),
                 location: "bottom_modal".into(),
@@ -3347,6 +3762,8 @@ mod tests {
                 kind: ScreenPromptKind::Approval,
                 requires_human: false,
                 parent_answerable: true,
+                management_answerable: None,
+                reason: None,
                 line_start: Some(1),
                 line_end: Some(2),
                 location: "bottom_modal".into(),

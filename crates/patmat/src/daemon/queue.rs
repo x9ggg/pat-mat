@@ -572,6 +572,27 @@ fn dispatch_batch_under_lock(
         }
     }
 
+    // 2b. If a Main Agent is currently in `stopping` state (unconfirmed `interrupt_agent`),
+    //     defer queued items cleanly so the next turn cannot start before stop is confirmed (#37).
+    if state.main_turn_stops.is_stopping(&head.target_instance_id) {
+        let mut store = state.store();
+        let _ = store.defer_queue_item(
+            &head.message_id,
+            false,
+            DeliveryDeferReason::TurnActive,
+            Some("turn_stopping"),
+            Some("Target turn is currently stopping; queued task waiting for stop confirmation."),
+            false,
+            now,
+        );
+        return DispatchOutcome::Queued {
+            defer_reason: Some(DeliveryDeferReason::TurnActive),
+            last_attempt_at: Some(now),
+            target_paused_reason: None,
+            to_brief: format!("{} ({}, stopping)", head.target_display, target_inst.kind),
+        };
+    }
+
     let ws = WorkspaceSession {
         host: target_sess.host,
         session_name: target_sess.session_name,

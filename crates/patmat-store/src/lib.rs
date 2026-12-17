@@ -25,8 +25,9 @@ pub use reservations::{
     SpawnReservationRecord, SpawnReservationState,
 };
 pub use results::{
-    AutoResultCommitOutcome, NewTaskMetaParams, OpenAutoResultCandidate, ReplyReconcileMode,
-    ResultRevisionRecord, TaskHistoryFilter, TaskHistoryRow, TaskResultMetaRecord,
+    ActiveInstanceAsk, AutoResultCommitOutcome, NewTaskMetaParams, OpenAutoResultCandidate,
+    ReplyReconcileMode, ResultRevisionRecord, TaskHistoryFilter, TaskHistoryRow,
+    TaskResultMetaRecord,
 };
 pub use turns::{
     ChildTurnCandidate, ManagedTurnFinalizeResult, ManagedTurnRecord, StopPrepareOutcome,

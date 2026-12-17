@@ -136,6 +136,17 @@ pub struct OpenAutoResultCandidate {
     pub instance_ended_at: Option<i64>,
 }
 
+/// Currently active, actually-delivered (not queued/failed/answered/completed) ask targeting
+/// an instance (used for Main Agent `peek_agent`, `answer_dialog`, and `interrupt_agent`, #37).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveInstanceAsk {
+    pub ask_id: String,
+    pub from_type: String,
+    pub subject: String,
+    pub created_at: i64,
+    pub result_mode: ResultMode,
+}
+
 /// Filter criteria for `Store::list_task_history` (`list_tasks`, #43 AC5).
 #[derive(Clone, Debug, Default)]
 pub struct TaskHistoryFilter<'a> {
@@ -1033,10 +1044,9 @@ impl Store {
         Ok(())
     }
 
-    /// Return true iff `ask_id` was initiated by a management caller (`asks.from_type == 'management'`).
-    pub fn is_ask_management_initiated(&self, ask_id: &str) -> Result<bool, PatmatError> {
-        let from_type: Option<String> = self
-            .conn
+    /// Return the origin `from_type` (`"management"` or `"agent"`) for `ask_id`, if found.
+    pub fn get_ask_origin_type(&self, ask_id: &str) -> Result<Option<String>, PatmatError> {
+        self.conn
             .query_row(
                 "SELECT from_type FROM asks WHERE id = ?1",
                 params![ask_id],
@@ -1046,10 +1056,167 @@ impl Store {
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("check ask origin {ask_id}: {e}"),
+                    format!("get ask origin {ask_id}: {e}"),
+                )
+            })
+    }
+
+    /// Return true iff `ask_id` was initiated by a management caller (`asks.from_type == 'management'`).
+    pub fn is_ask_management_initiated(&self, ask_id: &str) -> Result<bool, PatmatError> {
+        Ok(self.get_ask_origin_type(ask_id)?.as_deref() == Some("management"))
+    }
+
+    /// Return the most recent open, actually-delivered (NOT queued, NOT failed, NOT answered,
+    /// NOT auto-completed) ask targeting `instance_id` (used for Main Agent `peek_agent`,
+    /// `answer_dialog`, and `interrupt_agent` turn binding in #37).
+    pub fn get_active_delivered_ask_for_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<ActiveInstanceAsk>, PatmatError> {
+        let sql = if self.schema_version >= 4 {
+            "SELECT a.id, a.from_type, a.subject, a.created_at, COALESCE(m.result_mode, 'explicit_reply')
+             FROM asks a
+             LEFT JOIN deliveries d ON d.message_id = a.id
+             LEFT JOIN replies r ON r.ask_id = a.id
+             LEFT JOIN delivery_queue dq ON dq.message_id = a.id
+             LEFT JOIN task_results_meta m ON m.ask_id = a.id
+             WHERE a.to_instance_id = ?1
+               AND r.ask_id IS NULL
+               AND COALESCE(d.state, '') IN ('delivered', 'unknown')
+               AND COALESCE(dq.state, 'delivered') NOT IN ('queued', 'cancelled', 'replaced', 'revoked', 'failed', 'exited')
+               AND m.completed_at IS NULL
+             ORDER BY a.created_at DESC, a.id DESC
+             LIMIT 1"
+        } else if self.schema_version >= 3 {
+            "SELECT a.id, a.from_type, a.subject, a.created_at, 'explicit_reply'
+             FROM asks a
+             LEFT JOIN deliveries d ON d.message_id = a.id
+             LEFT JOIN replies r ON r.ask_id = a.id
+             LEFT JOIN delivery_queue dq ON dq.message_id = a.id
+             WHERE a.to_instance_id = ?1
+               AND r.ask_id IS NULL
+               AND COALESCE(d.state, '') IN ('delivered', 'unknown')
+               AND COALESCE(dq.state, 'delivered') NOT IN ('queued', 'cancelled', 'replaced', 'revoked', 'failed', 'exited')
+             ORDER BY a.created_at DESC, a.id DESC
+             LIMIT 1"
+        } else {
+            "SELECT a.id, a.from_type, a.subject, a.created_at, 'explicit_reply'
+             FROM asks a
+             LEFT JOIN deliveries d ON d.message_id = a.id
+             LEFT JOIN replies r ON r.ask_id = a.id
+             WHERE a.to_instance_id = ?1
+               AND r.ask_id IS NULL
+               AND COALESCE(d.state, '') IN ('delivered', 'unknown')
+             ORDER BY a.created_at DESC, a.id DESC
+             LIMIT 1"
+        };
+        self.conn
+            .query_row(sql, params![instance_id], |row| {
+                let mode_s: String = row.get(4)?;
+                Ok(ActiveInstanceAsk {
+                    ask_id: row.get(0)?,
+                    from_type: row.get(1)?,
+                    subject: row.get(2)?,
+                    created_at: row.get(3)?,
+                    result_mode: ResultMode::parse(&mode_s).unwrap_or(ResultMode::ExplicitReply),
+                })
+            })
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("get_active_delivered_ask_for_instance {instance_id}: {e}"),
+                )
+            })
+    }
+
+    /// Return true iff `ask_id` is currently waiting in `delivery_queue` (`state = 'queued'`,
+    /// not yet started delivering).
+    pub fn is_ask_queued_unstarted(&self, ask_id: &str) -> Result<bool, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(false);
+        }
+        let queued: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE message_id = ?1 AND state = 'queued')",
+                params![ask_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("is_ask_queued_unstarted {ask_id}: {e}"),
                 )
             })?;
-        Ok(from_type.as_deref() == Some("management"))
+        Ok(queued)
+    }
+
+    /// Atomically mark an active Main Agent task (`task_results_meta`) as `interrupted` (or
+    /// `abandoned`) once `interrupt_agent` confirms stop, without ever overwriting an existing
+    /// reply or prior completion (#37).
+    pub fn mark_main_task_stopped(
+        &mut self,
+        ask_id: &str,
+        interrupted: bool,
+        now_ms: i64,
+    ) -> Result<bool, PatmatError> {
+        if self.schema_version < 4 {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("mark_main_task_stopped tx: {e}"),
+                )
+            })?;
+        let has_reply: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replies WHERE ask_id = ?1)",
+                params![ask_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check reply in mark_main_task_stopped {ask_id}: {e}"),
+                )
+            })?;
+        if has_reply {
+            return Ok(false);
+        }
+        let avail = if interrupted {
+            "interrupted"
+        } else {
+            "abandoned"
+        };
+        let auto_kind = interrupted.then_some("interrupted");
+        let changed = tx
+            .execute(
+                "UPDATE task_results_meta
+                 SET result_availability = ?1,
+                     auto_result_kind = COALESCE(auto_result_kind, ?2),
+                     completed_at = COALESCE(completed_at, ?3),
+                     updated_at = ?3
+                 WHERE ask_id = ?4 AND result_source = 'none' AND completed_at IS NULL",
+                params![avail, auto_kind, now_ms, ask_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("mark_main_task_stopped update {ask_id}: {e}"),
+                )
+            })?;
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("mark_main_task_stopped commit: {e}"),
+            )
+        })?;
+        Ok(changed == 1)
     }
 
     /// Return the spawning parent `instance_id` for `ask_id` if it targets a sub-agent (either via
