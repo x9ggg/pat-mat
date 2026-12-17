@@ -25,7 +25,7 @@ use_herdr() {
   {"pane_id":"w1:p6","name":"rev-b","agent":"grok","agent_status":"idle","cwd":"/tmp/b","tab_id":"t6","state_change_seq":1,"agent_session":{"value":"sess-r-6"},"tokens":{"name":"rev-b","short":"审查"}}
 ]}}
 EOF
-  ASKER=web ASKER_PANE=w1:p1 PEER=db PEER_PANE=w1:p2 PEER_SHORT=数据库
+  ASKER=web ASKER_PANE=w1:p1 PEER=db PEER_PANE=w1:p2 PEER_SHORT=数据库 OTHER_PANE=w1:p5
   SHELL_PANE=w1:p9 # a plain shell: herdr lists no agent there
 }
 
@@ -43,7 +43,7 @@ use_hc() {
   {"address":"t6","name":"t6","state":"live","reported":true,"turn":1,"pid":1006,"created_ms":1700000006000,"cwd":"/tmp/b","foreground":{"name":"grok"},"status":{"app":"grok","state":"idle"},"labels":{"patmat.name":"dup"}}
 ]}}
 EOF
-  ASKER=app ASKER_PANE=t1 PEER=api PEER_PANE=t2 PEER_SHORT=后端
+  ASKER=app ASKER_PANE=t1 PEER=api PEER_PANE=t2 PEER_SHORT=后端 OTHER_PANE=t5
   SHELL_PANE=t3 # an agent left a card here, then the terminal went back to zsh
 }
 
@@ -253,18 +253,27 @@ check_no_misdelivery() {
     assert_eq "$n" "$(deliveries)" "ambiguous wrong reply via $e must deliver nothing"
   done
   # A recipient stopped at a prompt does not get the text typed into that prompt; under Phase 3 #39
-  # AC2, both CLI and MCP defer durably (1st `target_blocked`, 2nd `queue_ahead`) with zero deliveries!
+  # AC2 + #40 AC1, CLI (`$ASKER_PANE`) defers (`target_blocked`), a duplicate from the same sender
+  # returns `pending_slot_occupied` (0 deliveries), and a distinct sender (`$OTHER_PANE`) via MCP
+  # queues behind it (`queue_ahead`, 0 deliveries)!
   printf 'blocked\n' >"$MOCK_STATE/$BLOCK_FILE"
-  local expected_defer="target_blocked"
-  for e in cli mcp; do
-    n=$(deliveries)
-    via "$e" "$ASKER_PANE" ask "$PEER" <<<"should defer while blocked"
-    assert_eq 0 "$RC" "ask via $e to blocked $PEER must queue durably (#39 AC2): $OUT"
-    assert_contains "$OUT" "Queued ask " "ask via $e to blocked $PEER must report queued"
-    assert_contains "$OUT" "$expected_defer" "ask via $e to blocked $PEER must report $expected_defer"
-    assert_eq "$n" "$(deliveries)" "blocked $PEER via $e must receive zero deliveries"
-    expected_defer="queue_ahead"
-  done
+  n=$(deliveries)
+  via cli "$ASKER_PANE" ask "$PEER" <<<"should defer while blocked"
+  assert_eq 0 "$RC" "ask via cli to blocked $PEER must queue durably (#39 AC2): $OUT"
+  assert_contains "$OUT" "Queued ask " "ask via cli to blocked $PEER must report queued"
+  assert_contains "$OUT" "target_blocked" "ask via cli to blocked $PEER must report target_blocked"
+  assert_eq "$n" "$(deliveries)" "blocked $PEER via cli must receive zero deliveries"
+
+  via mcp "$ASKER_PANE" ask "$PEER" <<<"duplicate from same sender"
+  [ "$RC" -ne 0 ] || fail "duplicate ask from same sender while queued must fail (#40 AC1)"
+  assert_contains "$OUT" "pending_slot_occupied" "duplicate ask from same sender must report pending_slot_occupied"
+  assert_eq "$n" "$(deliveries)" "duplicate ask must deliver nothing"
+
+  via mcp "$OTHER_PANE" ask "$PEER" <<<"second peer should defer behind queue"
+  assert_eq 0 "$RC" "ask via mcp from distinct peer to blocked $PEER must queue durably (#39 AC2): $OUT"
+  assert_contains "$OUT" "Queued ask " "ask via mcp to blocked $PEER must report queued"
+  assert_contains "$OUT" "queue_ahead" "ask via mcp to blocked $PEER must report queue_ahead"
+  assert_eq "$n" "$(deliveries)" "blocked $PEER via mcp must receive zero deliveries"
   # Q18: when the original requester is blocked at notification time, reply STILL commits durably
   # (exit 0) with a warning and delivers ZERO prompts into the blocked pane!
   n=$(deliveries)
@@ -285,10 +294,10 @@ test_hc_no_misdelivery() {
   AMBIGUOUS=dup AMBIGUOUS_ERR="multiple agents are named dup" BLOCK_FILE=send_mode
   check_no_misdelivery
   # Both agents named dup are still reachable one by one through fullname@terminal.
-  # Unblock `send_mode` and let the 2 queued `api` asks drain cleanly before checking `dup@t6`.
+  # Unblock `send_mode` and let the 2 queued `api` asks drain cleanly (merged batch -> 2nd t2 delivery) before checking `dup@t6`.
   printf 'started\n' >"$MOCK_STATE/send_mode"
   local i=0
-  while [ "$(grep -c '"pane":"t2"' "$MOCK_STATE/deliveries" 2>/dev/null || true)" -lt 3 ] && [ "$i" -lt 100 ]; do
+  while [ "$(grep -c '"pane":"t2"' "$MOCK_STATE/deliveries" 2>/dev/null || true)" -lt 2 ] && [ "$i" -lt 100 ]; do
     sleep 0.05
     i=$((i + 1))
   done

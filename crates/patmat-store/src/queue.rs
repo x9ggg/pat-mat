@@ -2,23 +2,26 @@
 //! target-exit termination, and sub-agent busy-reason queries (Phase 3 Issue #39; schema v3).
 
 use patmat_core::config::AfterStartMode;
-use patmat_core::envelope::SubjectSource;
+use patmat_core::envelope::{SubjectSource, extract_tell_body_from_envelope};
 use patmat_core::error::{
     DeliveryCertainty, ErrorCode, PatmatError, sanitize_persisted_error_message,
     validate_persisted_evidence_json, validate_persisted_outcome_json,
 };
 use patmat_core::evidence::{ExecutionState, ManagedTurnState};
 use patmat_core::identity::HostKind;
-use patmat_core::ids::format_message_id;
+use patmat_core::ids::{format_message_id, is_legacy_ask_id};
 use patmat_core::queue::{
-    BatchSelectionCandidate, DeliveryDeferReason, QueueItemState, QueueMessageKind,
-    QueueOriginClass, SendClaimState, SubagentBusyReason, plan_compatible_delivery_batch,
+    BatchSelectionCandidate, CancelRejectionContext, DeliveryDeferReason, QueueItemState,
+    QueueMessageKind, QueueOriginClass, SendClaimState, SubagentBusyReason,
+    auth_scope_belongs_to_management_client, classify_non_cancellable_state,
+    is_ordinary_shared_slot_item, parse_management_client_auth_scope,
+    plan_compatible_delivery_batch,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::{
-    AfterStartState, AskAdmission, NewAskParams, Store, retention_days_to_ms, sha256_hex,
-    store_err, turns,
+    AfterStartState, AskAdmission, DesktopAdmissionCheck, NewAskParams, Store,
+    retention_days_to_ms, sha256_hex, store_err, turns, verify_desktop_admission_in_tx,
 };
 
 /// Durable queue metadata supplied alongside Transaction A admission (`ask` / `tell` / management).
@@ -107,8 +110,137 @@ pub enum QueueClaimResult {
     TurnBusy(SubagentBusyReason),
     /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
     TargetEnded { ended_ask_ids: Vec<String> },
+    /// Queued management item's authorization was revoked or superseded before send claim;
+    /// atomically cancelled (`state = 'cancelled'`, `claim_state = 'confirmed_not_sent'`) and
+    /// NEVER dispatched to the host (Issue #40 AC3/AC4).
+    AuthRevoked {
+        message_id: String,
+        client_id: String,
+    },
     /// Item is not in `queued` state (already claimed, delivered, failed, or unknown).
     NotQueued,
+}
+
+/// Policy controlling ordinary sender -> target single-pending-slot deduplication & replacement
+/// (Issue #40 AC1/AC2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingSlotPolicy<'a> {
+    /// Enforce one unstarted `queued` item per ordinary `(from_id, target_instance_id)` across
+    /// `ask` and `tell`. Management and system items never participate.
+    pub enforce_ordinary_slot: bool,
+    /// Explicitly opt in to atomically replacing the sender's unstarted pending item.
+    pub replace: bool,
+    /// Optional specific pending item id that MUST match the replaced item.
+    pub replace_id: Option<&'a str>,
+}
+
+/// Snapshot of the existing unstarted pending item occupying an ordinary sender's slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingPendingSlot {
+    pub message_id: String,
+    pub operation_id: String,
+    pub message_kind: QueueMessageKind,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub subject: Option<String>,
+    pub body: String,
+    pub created_at: i64,
+    pub waited_ms: i64,
+    pub defer_reason: Option<DeliveryDeferReason>,
+}
+
+/// Result of Transaction A for a queued `ask` with ordinary pending-slot enforcement (#40).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuedAskAdmission {
+    /// Newly admitted (and optionally atomically replaced `replaced_id`).
+    Admitted {
+        ask_id: String,
+        replaced_id: Option<String>,
+    },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+    /// Sender already has an unstarted pending `ask` or `tell` to this target; left untouched.
+    PendingSlotOccupied(Box<ExistingPendingSlot>),
+}
+
+/// Result of Transaction A for a queued `tell` notice with ordinary pending-slot enforcement (#40).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuedNoticeAdmission {
+    /// Newly admitted (and optionally atomically replaced `replaced_id`).
+    Admitted {
+        message_id: String,
+        replaced_id: Option<String>,
+    },
+    /// Exact replay of an already admitted `operation_id`.
+    Replay {
+        state: String,
+        request_id: Option<String>,
+        outcome_json: Option<String>,
+    },
+    /// Sender already has an unstarted pending `ask` or `tell` to this target; left untouched.
+    PendingSlotOccupied(Box<ExistingPendingSlot>),
+}
+
+/// Selector identifying which queued task to cancel (#40 AC2/AC3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelSelector<'a> {
+    MessageId(&'a str),
+    OperationId(&'a str),
+}
+
+/// Caller authority verified atomically inside [`Store::cancel_queue_item`] (`BEGIN IMMEDIATE`).
+#[derive(Clone, Copy, Debug)]
+pub enum CancelAuthority<'a> {
+    /// Ordinary agent instance: may ONLY cancel its own unstarted ordinary `ask`/`tell`.
+    OrdinaryAgent { from_instance_id: &'a str },
+    /// Full management caller (desktop Full scope or local management CLI): may cancel ANY
+    /// unstarted queued item. When `desktop_check` is `Some`, re-verifies desktop pairing
+    /// generation & active connection atomically inside the same `BEGIN IMMEDIATE` transaction.
+    ManagementFull {
+        actor_id: &'a str,
+        desktop_check: Option<&'a DesktopAdmissionCheck<'a>>,
+    },
+}
+
+/// Result of an atomic [`Store::cancel_queue_item`] transition (`queued -> cancelled`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelledTaskRecord {
+    pub message_id: String,
+    pub operation_id: String,
+    pub message_kind: QueueMessageKind,
+    pub origin_class: QueueOriginClass,
+    pub from_type: String,
+    pub from_id: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_instance_id: String,
+    pub target_address: String,
+    pub subject: Option<String>,
+    pub cancelled_at: i64,
+    pub cancelled_by: String,
+    pub reason: String,
+}
+
+/// Outcome of coordinated management client revocation including atomic cancellation of that
+/// authorization's unstarted queued items (Issue #40 AC3/AC4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokeClientOutcome {
+    pub revoked_at: i64,
+    pub disconnected_connections: usize,
+    pub credential_removed: bool,
+    pub cancelled_task_ids: Vec<String>,
+    pub affected_target_instance_ids: Vec<String>,
+}
+
+/// Internal result of checking an ordinary sender's shared pending slot inside Transaction A.
+pub(crate) enum OrdinarySlotCheck {
+    Proceed,
+    Occupied(ExistingPendingSlot),
+    Replace(Box<DeliveryQueueItem>),
 }
 
 /// Result of atomically claiming the next compatible FIFO delivery batch (`BEGIN IMMEDIATE`)
@@ -135,6 +267,13 @@ pub enum QueueBatchClaimResult {
     TurnBusy(SubagentBusyReason),
     /// Target instance was already ended (`ended_at IS NOT NULL`); queued items terminated.
     TargetEnded { ended_ask_ids: Vec<String> },
+    /// Head queued management item's authorization was revoked or superseded before send claim;
+    /// atomically cancelled (`state = 'cancelled'`, `claim_state = 'confirmed_not_sent'`) and
+    /// NEVER dispatched to the host (Issue #40 AC3/AC4).
+    AuthRevoked {
+        message_id: String,
+        client_id: String,
+    },
     /// No active `queued` head item is currently claimable for this target.
     NotQueued,
 }
@@ -146,6 +285,9 @@ pub struct QueueCrashRecoveryReport {
     pub paused_unknown: usize,
     pub paused_targets: Vec<String>,
 }
+
+/// Tuple `(state, host_code, evidence_json)` loaded from `deliveries`.
+pub type DeliveryEvidenceRow = (String, Option<String>, Option<String>);
 
 /// Optional queue observability tuple attached to `PersistedAskRecord`:
 /// `(queue_state, defer_reason, last_attempt_at, target_paused_reason)`.
@@ -723,11 +865,861 @@ pub(crate) fn cancel_queued_delivery_for_closed_turn_in_tx(
     Ok(())
 }
 
+/// Extract an allowlisted scalar string field (e.g. `replaced_by` or `cancel_reason`) from
+/// `deliveries.evidence_json` without failing on legacy or missing payloads.
+pub(crate) fn extract_evidence_str(evidence_json: Option<&str>, key: &str) -> Option<String> {
+    let raw = evidence_json?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn load_queue_item_by_message_id_in_conn(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<DeliveryQueueItem>, PatmatError> {
+    let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE message_id = ?1");
+    conn.query_row(&sql, params![message_id], decode_queue_item_row)
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load delivery_queue item {message_id}: {e}"),
+            )
+        })
+}
+
+fn load_queue_item_by_operation_id_in_conn(
+    conn: &Connection,
+    operation_id: &str,
+) -> Result<Option<DeliveryQueueItem>, PatmatError> {
+    let sql = format!("SELECT {SELECT_QUEUE_ITEM_COLS} FROM delivery_queue WHERE operation_id = ?1");
+    conn.query_row(&sql, params![operation_id], decode_queue_item_row)
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load delivery_queue item for op {operation_id}: {e}"),
+            )
+        })
+}
+
+fn load_item_subject_and_body_in_tx(
+    tx: &Connection,
+    item: &DeliveryQueueItem,
+) -> Result<(Option<String>, String), PatmatError> {
+    if matches!(
+        item.message_kind,
+        QueueMessageKind::Ask | QueueMessageKind::SendMessage
+    ) {
+        let ask_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT subject, body FROM asks WHERE id = ?1",
+                params![item.message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load ask body for pending slot {}: {e}", item.message_id),
+                )
+            })?;
+        if let Some((subject, body)) = ask_row {
+            return Ok((Some(subject), body));
+        }
+    }
+    let body = extract_tell_body_from_envelope(&item.rendered_envelope);
+    Ok((item.subject.clone(), body))
+}
+
+/// Check whether a desktop management pairing referenced by `auth_scope` is STILL active in
+/// `management_clients` (`revoked_at IS NULL` and matching `paired_at` generation when encoded).
+///
+/// Intentionally does NOT inspect `management_connections.disconnected_at`: disconnecting a client
+/// never cancels its already-admitted queued items (Issue #40 AC3; Q14).
+///
+/// Returns `Ok(None)` when authorized (or non-desktop `auth_scope`), or `Ok(Some(client_id))`
+/// when the pairing is missing, revoked, or superseded by a newer pairing generation.
+fn check_management_auth_active_in_tx(
+    tx: &Transaction<'_>,
+    auth_scope: &str,
+) -> Result<Option<String>, PatmatError> {
+    let Some((client_id, expected_paired_at)) = parse_management_client_auth_scope(auth_scope)
+    else {
+        return Ok(None);
+    };
+    let row: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT paired_at, revoked_at FROM management_clients WHERE client_id = ?1",
+            params![client_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("check management auth for {client_id}: {e}"),
+            )
+        })?;
+    match row {
+        Some((paired_at, None)) if expected_paired_at.is_none_or(|exp| exp == paired_at) => {
+            Ok(None)
+        }
+        _ => Ok(Some(client_id.to_string())),
+    }
+}
+
+enum QueueCancelMode<'a> {
+    Replaced {
+        new_message_id: &'a str,
+    },
+    CancelledByUser {
+        reason: &'a str,
+        actor_id: &'a str,
+    },
+    CancelledByRevocation {
+        client_id: &'a str,
+    },
+}
+
+/// Atomically transition ONE `state = 'queued'` row to `replaced` or `cancelled`, updating
+/// `delivery_queue`, `deliveries`, `operations`, `asks.expires_at`, and undelivered
+/// `managed_turns` inside the caller's `BEGIN IMMEDIATE` transaction.
+fn transition_queued_item_terminal_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    item: &DeliveryQueueItem,
+    mode: QueueCancelMode<'_>,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<bool, PatmatError> {
+    if schema_version < 3 {
+        return Ok(false);
+    }
+
+    let (
+        new_state,
+        host_code,
+        last_error_message,
+        evidence_json,
+        op_err_code,
+        op_err_msg,
+    ) = match mode {
+        QueueCancelMode::Replaced { new_message_id } => {
+            let safe_new = sanitize_persisted_error_message(new_message_id);
+            let ev = serde_json::json!({
+                "receipt": false,
+                "queue_state": "replaced",
+                "error_code": "replaced",
+                "replaced_by": safe_new,
+            })
+            .to_string();
+            (
+                QueueItemState::Replaced.as_str(),
+                "replaced",
+                format!("replaced before delivery by {new_message_id}"),
+                ev,
+                ErrorCode::Replaced,
+                format!(
+                    "Queued {} {} to {} was replaced before delivery by {}; confirmed not delivered.",
+                    item.message_kind.as_str(),
+                    item.message_id,
+                    item.target_address,
+                    new_message_id,
+                ),
+            )
+        }
+        QueueCancelMode::CancelledByUser { reason, actor_id } => {
+            let safe_reason = sanitize_persisted_error_message(reason);
+            let safe_actor = sanitize_persisted_error_message(actor_id);
+            let ev = serde_json::json!({
+                "receipt": false,
+                "queue_state": "cancelled",
+                "error_code": "cancelled",
+                "cancel_reason": safe_reason,
+                "cancelled_by": safe_actor,
+            })
+            .to_string();
+            (
+                QueueItemState::Cancelled.as_str(),
+                "cancelled",
+                format!("cancelled before delivery ({reason})"),
+                ev,
+                ErrorCode::Cancelled,
+                format!(
+                    "Queued {} {} to {} was cancelled before delivery ({reason}); confirmed not delivered.",
+                    item.message_kind.as_str(),
+                    item.message_id,
+                    item.target_address,
+                ),
+            )
+        }
+        QueueCancelMode::CancelledByRevocation { client_id } => {
+            let safe_cid = sanitize_persisted_error_message(client_id);
+            let ev = serde_json::json!({
+                "receipt": false,
+                "queue_state": "cancelled",
+                "error_code": "credential_revoked",
+                "cancel_reason": "credential_revoked",
+                "revoked_client_id": safe_cid,
+            })
+            .to_string();
+            (
+                QueueItemState::Cancelled.as_str(),
+                "credential_revoked",
+                format!("cancelled before delivery: management authorization for {client_id} was revoked"),
+                ev,
+                ErrorCode::Cancelled,
+                format!(
+                    "Queued {} {} to {} was cancelled before delivery because management authorization for {client_id} was revoked; confirmed not delivered.",
+                    item.message_kind.as_str(),
+                    item.message_id,
+                    item.target_address,
+                ),
+            )
+        }
+    };
+
+    validate_persisted_evidence_json(&evidence_json)?;
+    let clean_msg = sanitize_persisted_error_message(&last_error_message);
+    let clear_body = item.message_kind == QueueMessageKind::Tell;
+
+    let changed = tx
+        .execute(
+            "UPDATE delivery_queue
+             SET state = ?1,
+                 claim_state = 'confirmed_not_sent',
+                 defer_reason = NULL,
+                 last_error_code = ?2,
+                 last_error_message = ?3,
+                 rendered_envelope = CASE WHEN ?4 THEN '' ELSE rendered_envelope END,
+                 updated_at = ?5,
+                 finished_at = ?5
+             WHERE message_id = ?6 AND state = 'queued'",
+            params![
+                new_state,
+                host_code,
+                clean_msg,
+                clear_body,
+                now_ms,
+                item.message_id,
+            ],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("transition queued item {} to {new_state}: {e}", item.message_id),
+            )
+        })?;
+    if changed != 1 {
+        return Ok(false);
+    }
+
+    tx.execute(
+        "UPDATE deliveries
+         SET state = 'failed', host_code = ?1, evidence_json = ?2, finished_at = ?3
+         WHERE message_id = ?4 AND state = 'queued'",
+        params![host_code, evidence_json, now_ms, item.message_id],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("update delivery for {new_state} item {}: {e}", item.message_id),
+        )
+    })?;
+
+    let op_err = PatmatError::new(op_err_code, op_err_msg)
+        .with_stage("delivery")
+        .with_host(item.target_host.as_str())
+        .with_target(&item.target_address)
+        .with_request_id(&item.message_id)
+        .with_operation_id(&item.operation_id)
+        .with_delivery(DeliveryCertainty::Failed)
+        .normalized();
+    let op_err_json = op_err.to_persisted_json().to_string();
+    validate_persisted_outcome_json(&op_err_json)?;
+
+    tx.execute(
+        "UPDATE operations
+         SET state = 'failed', request_id = ?1, outcome_json = ?2, updated_at = ?3
+         WHERE operation_id = ?4 AND state = 'pending'",
+        params![item.message_id, op_err_json, now_ms, item.operation_id],
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("update operation for {new_state} item {}: {e}", item.message_id),
+        )
+    })?;
+
+    if matches!(
+        item.message_kind,
+        QueueMessageKind::Ask | QueueMessageKind::SendMessage
+    ) {
+        let failed_expires_at = now_ms.saturating_add(answered_ask_ms);
+        tx.execute(
+            "UPDATE asks
+             SET expires_at = ?1
+             WHERE id = ?2 AND NOT EXISTS (SELECT 1 FROM replies WHERE ask_id = ?2)",
+            params![failed_expires_at, item.message_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("expire {new_state} ask {}: {e}", item.message_id),
+            )
+        })?;
+        turns::release_failed_undelivered_turn_in_tx(tx, schema_version, &item.message_id)?;
+    }
+
+    Ok(true)
+}
+
+fn load_and_classify_non_cancellable_in_tx(
+    tx: &Connection,
+    schema_version: i64,
+    item: &DeliveryQueueItem,
+    is_management_caller: bool,
+    is_parent_target: bool,
+    is_replace_attempt: bool,
+) -> Result<PatmatError, PatmatError> {
+    let has_reply: bool = if matches!(
+        item.message_kind,
+        QueueMessageKind::Ask | QueueMessageKind::SendMessage
+    ) {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replies WHERE ask_id = ?1)",
+            params![item.message_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("check reply for {}: {e}", item.message_id),
+            )
+        })?
+    } else {
+        false
+    };
+
+    let (_, turn_state, _) =
+        turns::load_managed_turn_summary_in_conn(tx, schema_version, &item.message_id)?;
+
+    let evidence_json: Option<String> = tx
+        .query_row(
+            "SELECT evidence_json FROM deliveries WHERE message_id = ?1",
+            params![item.message_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("load delivery evidence for {}: {e}", item.message_id),
+            )
+        })?
+        .flatten();
+    let replaced_by = extract_evidence_str(evidence_json.as_deref(), "replaced_by");
+    let cancel_reason = extract_evidence_str(evidence_json.as_deref(), "cancel_reason")
+        .or_else(|| item.last_error_code.clone());
+
+    Ok(classify_non_cancellable_state(&CancelRejectionContext {
+        message_id: &item.message_id,
+        operation_id: &item.operation_id,
+        target_host: item.target_host,
+        target_address: &item.target_address,
+        state: item.state,
+        claim_state: item.claim_state,
+        has_reply,
+        turn_state,
+        is_management_caller,
+        is_parent_target,
+        is_replace_attempt,
+        replaced_by: replaced_by.as_deref(),
+        cancel_reason: cancel_reason.as_deref(),
+    }))
+}
+
+/// Inspect and enforce the ordinary sender -> target shared pending slot inside Transaction A
+/// (`BEGIN IMMEDIATE`) across `ask` and `tell` (Issue #40 AC1/AC2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_and_prepare_ordinary_slot_in_tx(
+    tx: &Connection,
+    schema_version: i64,
+    from_instance_id: &str,
+    target_instance_id: &str,
+    target_address: &str,
+    target_host: HostKind,
+    policy: PendingSlotPolicy<'_>,
+    is_parent_target: bool,
+    now_ms: i64,
+) -> Result<OrdinarySlotCheck, PatmatError> {
+    if schema_version < 3 || !policy.enforce_ordinary_slot {
+        return Ok(OrdinarySlotCheck::Proceed);
+    }
+
+    let replace_requested = policy.replace || policy.replace_id.is_some();
+
+    if let Some(explicit_id) = policy.replace_id {
+        if let Some(item) = load_queue_item_by_message_id_in_conn(tx, explicit_id)? {
+            if !is_ordinary_shared_slot_item(&item.from_type, item.origin_class, item.message_kind)
+                || item.from_id != from_instance_id
+            {
+                return Err(PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    format!(
+                        "ordinary agent cannot replace {explicit_id}; you can only replace your own pending message."
+                    ),
+                )
+                .with_stage("auth")
+                .with_host(target_host.as_str())
+                .with_request_id(explicit_id));
+            }
+            if item.target_instance_id != target_instance_id {
+                return Err(PatmatError::new(
+                    ErrorCode::OperationConflict,
+                    format!(
+                        "pending item {explicit_id} targets {} rather than {target_address}; pass the matching target or cancel it first.",
+                        item.target_address
+                    ),
+                )
+                .with_stage("admission")
+                .with_host(target_host.as_str())
+                .with_target(target_address)
+                .with_request_id(explicit_id));
+            }
+            if item.state != QueueItemState::Queued {
+                return Err(load_and_classify_non_cancellable_in_tx(
+                    tx,
+                    schema_version,
+                    &item,
+                    false,
+                    is_parent_target,
+                    true,
+                )?);
+            }
+            return Ok(OrdinarySlotCheck::Replace(Box::new(item)));
+        }
+        return Err(classify_missing_or_legacy_for_cancel_in_tx(
+            tx,
+            schema_version,
+            explicit_id,
+            CancelAuthority::OrdinaryAgent { from_instance_id },
+            true,
+        )?);
+    }
+
+    // Look for an existing unstarted `queued` ordinary item from this sender to this target.
+    let queued_sql = format!(
+        "SELECT {SELECT_QUEUE_ITEM_COLS}
+         FROM delivery_queue
+         WHERE from_type = 'agent'
+           AND from_id = ?1
+           AND target_instance_id = ?2
+           AND origin_class IN ('peer', 'parent')
+           AND message_kind IN ('ask', 'tell')
+           AND state = 'queued'
+         ORDER BY seq ASC
+         LIMIT 1"
+    );
+    let existing_queued: Option<DeliveryQueueItem> = tx
+        .query_row(
+            &queued_sql,
+            params![from_instance_id, target_instance_id],
+            decode_queue_item_row,
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query ordinary pending slot for {from_instance_id} -> {target_instance_id}: {e}"),
+            )
+        })?;
+
+    if let Some(item) = existing_queued {
+        if replace_requested {
+            return Ok(OrdinarySlotCheck::Replace(Box::new(item)));
+        }
+        let (subject, body) = load_item_subject_and_body_in_tx(tx, &item)?;
+        let waited_ms = now_ms.saturating_sub(item.created_at).max(0);
+        return Ok(OrdinarySlotCheck::Occupied(ExistingPendingSlot {
+            message_id: item.message_id,
+            operation_id: item.operation_id,
+            message_kind: item.message_kind,
+            target_instance_id: item.target_instance_id,
+            target_address: item.target_address,
+            subject,
+            body,
+            created_at: item.created_at,
+            waited_ms,
+            defer_reason: item.defer_reason,
+        }));
+    }
+
+    if replace_requested {
+        // Explicit `--replace` when nothing is `queued`: check the most recent ordinary item from
+        // this sender to this target so races against `start-sending` or `cancel` produce the
+        // exact truthful state (`CannotCancel` + interrupt guidance when running) and NEVER admit
+        // a duplicate second message.
+        let recent_sql = format!(
+            "SELECT {SELECT_QUEUE_ITEM_COLS}
+             FROM delivery_queue
+             WHERE from_type = 'agent'
+               AND from_id = ?1
+               AND target_instance_id = ?2
+               AND origin_class IN ('peer', 'parent')
+               AND message_kind IN ('ask', 'tell')
+             ORDER BY seq DESC
+             LIMIT 1"
+        );
+        let recent: Option<DeliveryQueueItem> = tx
+            .query_row(
+                &recent_sql,
+                params![from_instance_id, target_instance_id],
+                decode_queue_item_row,
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query recent ordinary item for replace: {e}"),
+                )
+            })?;
+        if let Some(item) = recent {
+            return Err(load_and_classify_non_cancellable_in_tx(
+                tx,
+                schema_version,
+                &item,
+                false,
+                is_parent_target,
+                true,
+            )?);
+        }
+        return Err(PatmatError::new(
+            ErrorCode::CannotCancel,
+            format!(
+                "No pending queued message to {target_address} to replace; resend without --replace to submit a new message."
+            ),
+        )
+        .with_stage("state")
+        .with_host(target_host.as_str())
+        .with_target(target_address)
+        .with_delivery(DeliveryCertainty::Failed)
+        .with_retry_safe(false)
+        .with_next_step("Resend without --replace to send a new message.")
+        .normalized());
+    }
+
+    Ok(OrdinarySlotCheck::Proceed)
+}
+
+/// Atomically mark an unstarted ordinary pending item as `replaced` by `new_message_id` inside
+/// Transaction A (`BEGIN IMMEDIATE`).
+pub(crate) fn mark_queue_item_replaced_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    old_item: &DeliveryQueueItem,
+    new_message_id: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<(), PatmatError> {
+    let changed = transition_queued_item_terminal_in_tx(
+        tx,
+        schema_version,
+        old_item,
+        QueueCancelMode::Replaced { new_message_id },
+        answered_ask_ms,
+        now_ms,
+    )?;
+    if !changed {
+        return Err(PatmatError::new(
+            ErrorCode::CannotCancel,
+            format!(
+                "Pending item {} is no longer queued and could not be replaced.",
+                old_item.message_id
+            ),
+        )
+        .with_stage("state")
+        .with_host(old_item.target_host.as_str())
+        .with_target(&old_item.target_address)
+        .with_request_id(&old_item.message_id)
+        .with_operation_id(&old_item.operation_id)
+        .with_retry_safe(false)
+        .normalized());
+    }
+    Ok(())
+}
+
+/// Atomically cancel ONLY the unstarted `queued` management items belonging to `client_id` inside
+/// `revoke_management_client_coordinated_inner`'s `BEGIN IMMEDIATE` transaction (Issue #40 AC3/AC4).
+///
+/// NEVER touches `sending`, `delivered`, `delivery_unknown`, or other senders'/clients' items.
+/// Returns `(cancelled_message_ids, deduplicated_affected_target_instance_ids)`.
+pub(crate) fn cancel_queued_items_for_revoked_client_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    client_id: &str,
+    answered_ask_ms: i64,
+    now_ms: i64,
+) -> Result<(Vec<String>, Vec<String>), PatmatError> {
+    if schema_version < 3 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let queued_mgmt_items: Vec<DeliveryQueueItem> = {
+        let sql = format!(
+            "SELECT {SELECT_QUEUE_ITEM_COLS}
+             FROM delivery_queue
+             WHERE state = 'queued' AND origin_class = 'management'
+             ORDER BY seq ASC"
+        );
+        let mut stmt = tx.prepare(&sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare queued management items for revoke {client_id}: {e}"),
+            )
+        })?;
+        let rows = stmt
+            .query_map([], decode_queue_item_row)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query queued management items for revoke {client_id}: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read queued management items for revoke {client_id}: {e}"),
+            )
+        })?
+    };
+
+    let mut cancelled_ids = Vec::new();
+    let mut affected_targets = Vec::new();
+    for item in queued_mgmt_items {
+        if !auth_scope_belongs_to_management_client(&item.auth_scope, client_id) {
+            continue;
+        }
+        if transition_queued_item_terminal_in_tx(
+            tx,
+            schema_version,
+            &item,
+            QueueCancelMode::CancelledByRevocation { client_id },
+            answered_ask_ms,
+            now_ms,
+        )? {
+            cancelled_ids.push(item.message_id);
+            if !affected_targets.contains(&item.target_instance_id) {
+                affected_targets.push(item.target_instance_id);
+            }
+        }
+    }
+    Ok((cancelled_ids, affected_targets))
+}
+
+fn classify_missing_or_legacy_for_cancel_in_tx(
+    tx: &Connection,
+    schema_version: i64,
+    id: &str,
+    authority: CancelAuthority<'_>,
+    is_replace_attempt: bool,
+) -> Result<PatmatError, PatmatError> {
+    let is_mgmt = matches!(authority, CancelAuthority::ManagementFull { .. });
+    // Check `asks` (pre-v3 or already persisted without queue row).
+    type LegacyAskRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    );
+    let ask_row: Option<LegacyAskRow> = tx
+        .query_row(
+            "SELECT a.operation_id, a.from_type, a.from_id, a.to_instance_id, a.to_address,
+                    ws.host, d.state
+             FROM asks a
+             JOIN workspace_sessions ws ON ws.session_id = a.to_session_id
+             LEFT JOIN deliveries d ON d.message_id = a.id
+             WHERE a.id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("lookup ask for cancel classification {id}: {e}"),
+            )
+        })?;
+    if let Some((op_id, from_type, from_id, to_inst, to_addr, host_raw, del_state)) = ask_row {
+        if let CancelAuthority::OrdinaryAgent { from_instance_id } = authority {
+            if from_type != "agent" || from_id != from_instance_id {
+                return Err(PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    format!(
+                        "ordinary agent cannot {} {id}; you can only {} your own pending messages.",
+                        if is_replace_attempt { "replace" } else { "cancel" },
+                        if is_replace_attempt { "replace" } else { "cancel" },
+                    ),
+                )
+                .with_stage("auth")
+                .with_request_id(id));
+            }
+        }
+        let target_host = if host_raw == "hc" {
+            HostKind::Hc
+        } else {
+            HostKind::Herdr
+        };
+        let has_reply: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replies WHERE ask_id = ?1)",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check ask reply {id}: {e}")))?;
+        let (_, turn_state, _) = turns::load_managed_turn_summary_in_conn(tx, schema_version, id)?;
+        let is_parent_target = match authority {
+            CancelAuthority::OrdinaryAgent { from_instance_id } => tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM spawn_relations WHERE child_instance_id = ?1 AND parent_instance_id = ?2 AND ended_at IS NULL)",
+                    params![to_inst, from_instance_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false),
+            CancelAuthority::ManagementFull { .. } => false,
+        };
+        let (q_state, c_state) = match del_state.as_deref() {
+            Some("sending") => (QueueItemState::Sending, SendClaimState::Claimed),
+            Some("delivered") => (QueueItemState::Delivered, SendClaimState::Sent),
+            Some("failed") => (QueueItemState::Failed, SendClaimState::ConfirmedNotSent),
+            _ => (QueueItemState::DeliveryUnknown, SendClaimState::UncertainSent),
+        };
+        return Ok(classify_non_cancellable_state(&CancelRejectionContext {
+            message_id: id,
+            operation_id: &op_id,
+            target_host,
+            target_address: &to_addr,
+            state: q_state,
+            claim_state: c_state,
+            has_reply,
+            turn_state,
+            is_management_caller: is_mgmt,
+            is_parent_target,
+            is_replace_attempt,
+            replaced_by: None,
+            cancel_reason: None,
+        }));
+    }
+
+    // Check `notices`.
+    let notice_row: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT n.operation_id, n.from_instance_id, d.state
+             FROM notices n
+             LEFT JOIN deliveries d ON d.message_id = n.id
+             WHERE n.id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("lookup notice for cancel classification {id}: {e}"),
+            )
+        })?;
+    if let Some((op_id, from_inst, del_state)) = notice_row {
+        if let CancelAuthority::OrdinaryAgent { from_instance_id } = authority {
+            if from_inst != from_instance_id {
+                return Err(PatmatError::new(
+                    ErrorCode::NotAuthorized,
+                    format!(
+                        "ordinary agent cannot {} {id}; you can only {} your own pending messages.",
+                        if is_replace_attempt { "replace" } else { "cancel" },
+                        if is_replace_attempt { "replace" } else { "cancel" },
+                    ),
+                )
+                .with_stage("auth")
+                .with_request_id(id));
+            }
+        }
+        let (q_state, c_state) = match del_state.as_deref() {
+            Some("sending") => (QueueItemState::Sending, SendClaimState::Claimed),
+            Some("delivered") => (QueueItemState::Delivered, SendClaimState::Sent),
+            Some("failed") => (QueueItemState::Failed, SendClaimState::ConfirmedNotSent),
+            _ => (QueueItemState::DeliveryUnknown, SendClaimState::UncertainSent),
+        };
+        return Ok(classify_non_cancellable_state(&CancelRejectionContext {
+            message_id: id,
+            operation_id: &op_id,
+            target_host: HostKind::Herdr,
+            target_address: "target",
+            state: q_state,
+            claim_state: c_state,
+            has_reply: false,
+            turn_state: None,
+            is_management_caller: is_mgmt,
+            is_parent_target: false,
+            is_replace_attempt,
+            replaced_by: None,
+            cancel_reason: None,
+        }));
+    }
+
+    let has_tombstone: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM expired_tombstones WHERE id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(|e| store_err(ErrorCode::StoreFailure, format!("check tombstone {id}: {e}")))?;
+    if has_tombstone {
+        return Ok(PatmatError::new(
+            ErrorCode::RequestExpired,
+            format!("task {id} has expired."),
+        )
+        .with_stage("request")
+        .with_request_id(id));
+    }
+    if is_legacy_ask_id(id) {
+        return Ok(PatmatError::new(
+            ErrorCode::LegacyUnlinked,
+            format!("task {id} has no durable queue record (legacy id)."),
+        )
+        .with_stage("request")
+        .with_request_id(id));
+    }
+    Ok(PatmatError::new(
+        ErrorCode::UnknownId,
+        format!("task {id} has no durable queue or request record."),
+    )
+    .with_stage("request")
+    .with_request_id(id))
+}
+
 /// Crash-safe startup recovery for schema v3 `delivery_queue` rows inside `recover_interrupted_on_startup`:
 /// - `state = 'sending'` (crash AFTER send claim, BEFORE Tx C):
 ///   transitions to `delivery_unknown` (`claim_state = 'uncertain_sent'`), updates `deliveries` &
 ///   `operations` to `'unknown'`, AND pauses ONLY that target in `target_queue_states`.
-/// - `state = 'queued'` (crash BEFORE send claim):
+/// - `state = 'queued'` whose management authorization was revoked/superseded:
+///   cancelled atomically (`credential_revoked`) so revoked items NEVER survive restart.
+/// - remaining `state = 'queued'` (crash BEFORE send claim):
 ///   preserved as `queued` (`claim_state = 'confirmed_not_sent'`,
 ///   `defer_reason = COALESCE(defer_reason, 'recovered_unsent')`), keeping `deliveries = 'queued'`
 ///   and `operations = 'pending'` so definite-not-sent items remain distinguishable from uncertain
@@ -735,6 +1727,7 @@ pub(crate) fn cancel_queued_delivery_for_closed_turn_in_tx(
 pub(crate) fn recover_queue_on_startup_in_tx(
     tx: &Transaction<'_>,
     schema_version: i64,
+    answered_ask_ms: i64,
     now_ms: i64,
 ) -> Result<QueueCrashRecoveryReport, PatmatError> {
     if schema_version < 3 {
@@ -841,6 +1834,51 @@ pub(crate) fn recover_queue_on_startup_in_tx(
         report.paused_unknown += 1;
     }
 
+    // Defense-in-depth (#40 AC3/AC4): cancel any remaining `queued` management item whose
+    // desktop pairing was revoked or superseded before restart (never touching terminal rows).
+    let queued_mgmt_items: Vec<DeliveryQueueItem> = {
+        let sql = format!(
+            "SELECT {SELECT_QUEUE_ITEM_COLS}
+             FROM delivery_queue
+             WHERE state = 'queued' AND origin_class = 'management'
+             ORDER BY seq ASC"
+        );
+        let mut stmt = tx.prepare(&sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare queued management check on startup: {e}"),
+            )
+        })?;
+        let rows = stmt
+            .query_map([], decode_queue_item_row)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query queued management check on startup: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("read queued management check on startup: {e}"),
+            )
+        })?
+    };
+    for item in queued_mgmt_items {
+        if let Some(revoked_client_id) = check_management_auth_active_in_tx(tx, &item.auth_scope)? {
+            transition_queued_item_terminal_in_tx(
+                tx,
+                schema_version,
+                &item,
+                QueueCancelMode::CancelledByRevocation {
+                    client_id: &revoked_client_id,
+                },
+                answered_ask_ms,
+                now_ms,
+            )?;
+        }
+    }
+
     report.recovered_unsent = tx
         .execute(
             "UPDATE delivery_queue
@@ -904,6 +1942,38 @@ fn upsert_target_paused_in_tx(
 }
 
 impl Store {
+    /// Fast read-only preflight before acquiring the per-target delivery mutex for explicit
+    /// `--replace` / `--replace-id`: if the targeted item is already `sending`, `delivery_unknown`,
+    /// `delivered`, or otherwise non-queued, fail immediately with the truthful `CannotCancel`
+    /// error instead of blocking behind an in-flight host delivery call (#40 AC2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_ordinary_replace(
+        &self,
+        from_instance_id: &str,
+        target_instance_id: &str,
+        target_address: &str,
+        target_host: HostKind,
+        policy: PendingSlotPolicy<'_>,
+        is_parent_target: bool,
+        now_ms: i64,
+    ) -> Result<(), PatmatError> {
+        if !(policy.replace || policy.replace_id.is_some()) {
+            return Ok(());
+        }
+        check_and_prepare_ordinary_slot_in_tx(
+            &self.conn,
+            self.schema_version,
+            from_instance_id,
+            target_instance_id,
+            target_address,
+            target_host,
+            policy,
+            is_parent_target,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
     /// Load one durable queue item by `message_id`.
     pub fn get_queue_item(
         &self,
@@ -1117,6 +2187,38 @@ impl Store {
                 )
             })?;
             return Ok(QueueClaimResult::TargetEnded { ended_ask_ids });
+        }
+
+        // 1b. (#40 AC3/AC4) For desktop management items, re-verify inside `BEGIN IMMEDIATE` that
+        //     the exact pairing authorization (`revoked_at IS NULL` + matching `paired_at`) is
+        //     still active BEFORE acquiring send claim. Disconnecting does NOT cancel; only
+        //     revocation or re-pair generation superseding cancels and blocks send claim.
+        if item.origin_class == QueueOriginClass::Management {
+            if let Some(revoked_client_id) =
+                check_management_auth_active_in_tx(&tx, &item.auth_scope)?
+            {
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                transition_queued_item_terminal_in_tx(
+                    &tx,
+                    self.schema_version,
+                    &item,
+                    QueueCancelMode::CancelledByRevocation {
+                        client_id: &revoked_client_id,
+                    },
+                    answered_ms,
+                    now_ms,
+                )?;
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit revoked management cancel in claim: {e}"),
+                    )
+                })?;
+                return Ok(QueueClaimResult::AuthRevoked {
+                    message_id: item.message_id,
+                    client_id: revoked_client_id,
+                });
+            }
         }
 
         // 2. Check per-target pause state (e.g. `delivery_unknown`).
@@ -1501,6 +2603,40 @@ impl Store {
                 }
             }
             return Ok(QueueBatchClaimResult::NotQueued);
+        }
+
+        // 3b. Atomic authorization verification for queued management items (Issue #40 AC3/AC4):
+        // revoked or stale-generation desktop management items NEVER acquire a send claim.
+        // Note: disconnect alone never revokes `management_clients`, so disconnected clients'
+        // already-queued items continue delivering normally.
+        if pending[0].origin_class == QueueOriginClass::Management {
+            if let Some(revoked_client_id) =
+                check_management_auth_active_in_tx(&tx, &pending[0].auth_scope)?
+            {
+                let head = &pending[0];
+                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+                transition_queued_item_terminal_in_tx(
+                    &tx,
+                    self.schema_version,
+                    head,
+                    QueueCancelMode::CancelledByRevocation {
+                        client_id: &revoked_client_id,
+                    },
+                    answered_ms,
+                    now_ms,
+                )?;
+                let head_id = head.message_id.clone();
+                tx.commit().map_err(|e| {
+                    store_err(
+                        ErrorCode::StoreFailure,
+                        format!("commit revoked management cancel in batch claim: {e}"),
+                    )
+                })?;
+                return Ok(QueueBatchClaimResult::AuthRevoked {
+                    message_id: head_id,
+                    client_id: revoked_client_id,
+                });
+            }
         }
 
         if let Some(req_id) = required_head_message_id {
@@ -2973,6 +4109,290 @@ impl Store {
 
         Ok(AskAdmission::Admitted { ask_id })
     }
+
+    /// Load one durable queue item by its `operation_id`.
+    pub fn get_queue_item_by_operation_id(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<DeliveryQueueItem>, PatmatError> {
+        if self.schema_version < 3 {
+            return Ok(None);
+        }
+        load_queue_item_by_operation_id_in_conn(&self.conn, operation_id)
+    }
+
+    /// Load `(state, host_code, evidence_json)` from `deliveries` for `message_id`.
+    pub fn get_delivery_evidence(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<DeliveryEvidenceRow>, PatmatError> {
+        self.conn
+            .query_row(
+                "SELECT state, host_code, evidence_json FROM deliveries WHERE message_id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("load delivery evidence for {message_id}: {e}"),
+                )
+            })
+    }
+
+    /// Atomically cancel an unstarted (`state = 'queued'`) item inside `BEGIN IMMEDIATE`
+    /// (Issue #40 AC2/AC3):
+    /// - Re-verifies desktop management pairing & active connection when `desktop_check` is set.
+    /// - Ordinary callers may ONLY cancel their own ordinary `ask`/`tell` items (checked BEFORE
+    ///   revealing item state).
+    /// - Full management callers may cancel any unstarted queued item.
+    /// - If the item has already entered `sending`, `delivery_unknown`, `delivered`, or any
+    ///   terminal state, NEVER reports cancelled and returns canonical `ErrorCode::CannotCancel`
+    ///   (guiding to interrupt when running).
+    pub fn cancel_queue_item(
+        &mut self,
+        selector: CancelSelector<'_>,
+        authority: CancelAuthority<'_>,
+        now_ms: i64,
+    ) -> Result<CancelledTaskRecord, PatmatError> {
+        self.cancel_queue_item_inner(
+            selector,
+            authority,
+            now_ms,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during `cancel_queue_item` so AC4 rollback guarantees are verified against genuine rollback.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn cancel_queue_item_with_commit_fault(
+        &mut self,
+        selector: CancelSelector<'_>,
+        authority: CancelAuthority<'_>,
+        now_ms: i64,
+    ) -> Result<CancelledTaskRecord, PatmatError> {
+        self.cancel_queue_item_inner(selector, authority, now_ms, true)
+    }
+
+    fn cancel_queue_item_inner(
+        &mut self,
+        selector: CancelSelector<'_>,
+        authority: CancelAuthority<'_>,
+        now_ms: i64,
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<CancelledTaskRecord, PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err(ErrorCode::StoreFailure, format!("cancel_queue_item tx: {e}")))?;
+
+        // 1. Re-verify desktop management pairing & connection atomically inside `BEGIN IMMEDIATE`.
+        if let CancelAuthority::ManagementFull {
+            desktop_check: Some(chk),
+            ..
+        } = authority
+        {
+            verify_desktop_admission_in_tx(&tx, chk, "cancel_task")?;
+        }
+
+        // 2. Locate the target item in `delivery_queue` (or classify legacy/missing rows cleanly).
+        let item_opt = if self.schema_version >= 3 {
+            match selector {
+                CancelSelector::MessageId(id) => load_queue_item_by_message_id_in_conn(&tx, id)?,
+                CancelSelector::OperationId(op_id) => {
+                    load_queue_item_by_operation_id_in_conn(&tx, op_id)?
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(item) = item_opt else {
+            return Err(match selector {
+                CancelSelector::MessageId(id) => classify_missing_or_legacy_for_cancel_in_tx(
+                    &tx,
+                    self.schema_version,
+                    id,
+                    authority,
+                    false,
+                )?,
+                CancelSelector::OperationId(op_id) => {
+                    let op_row: Option<(String, String, String, Option<String>)> = tx
+                        .query_row(
+                            "SELECT principal_id, method, state, request_id
+                             FROM operations WHERE operation_id = ?1",
+                            params![op_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            store_err(
+                                ErrorCode::StoreFailure,
+                                format!("lookup operation for cancel {op_id}: {e}"),
+                            )
+                        })?;
+                    match op_row {
+                        Some((principal_id, method, op_state, req_id)) => {
+                            if let CancelAuthority::OrdinaryAgent { from_instance_id } = authority {
+                                if principal_id != from_instance_id {
+                                    return Err(PatmatError::new(
+                                        ErrorCode::NotAuthorized,
+                                        format!(
+                                            "ordinary agent cannot cancel operation {op_id}; you can only cancel your own pending messages."
+                                        ),
+                                    )
+                                    .with_stage("auth")
+                                    .with_operation_id(op_id));
+                                }
+                            }
+                            if let Some(rid) = req_id {
+                                classify_missing_or_legacy_for_cancel_in_tx(
+                                    &tx,
+                                    self.schema_version,
+                                    &rid,
+                                    authority,
+                                    false,
+                                )?
+                            } else {
+                                PatmatError::new(
+                                    ErrorCode::CannotCancel,
+                                    format!(
+                                        "Operation {op_id} ({method}, state={op_state}) has no cancellable queued task."
+                                    ),
+                                )
+                                .with_stage("state")
+                                .with_operation_id(op_id)
+                                .with_retry_safe(false)
+                                .normalized()
+                            }
+                        }
+                        None => PatmatError::new(
+                            ErrorCode::UnknownId,
+                            format!("operation {op_id} has no durable queue or operation record."),
+                        )
+                        .with_stage("request")
+                        .with_operation_id(op_id),
+                    }
+                }
+            });
+        };
+
+        // 3. Enforce caller authorization BEFORE revealing item state.
+        let (is_management_caller, is_parent_target, cancel_reason, actor_id) = match authority {
+            CancelAuthority::OrdinaryAgent { from_instance_id } => {
+                if !is_ordinary_shared_slot_item(
+                    &item.from_type,
+                    item.origin_class,
+                    item.message_kind,
+                ) || item.from_id != from_instance_id
+                {
+                    return Err(PatmatError::new(
+                        ErrorCode::NotAuthorized,
+                        format!(
+                            "ordinary agent cannot cancel {}; you can only cancel your own pending messages.",
+                            item.message_id
+                        ),
+                    )
+                    .with_stage("auth")
+                    .with_host(item.target_host.as_str())
+                    .with_request_id(&item.message_id));
+                }
+                let parent_target: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM spawn_relations WHERE child_instance_id = ?1 AND parent_instance_id = ?2 AND ended_at IS NULL)",
+                        params![item.target_instance_id, from_instance_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                (false, parent_target, "cancelled_by_sender", from_instance_id)
+            }
+            CancelAuthority::ManagementFull { actor_id, .. } => {
+                (true, false, "cancelled_by_management", actor_id)
+            }
+        };
+
+        // 4. Refuse non-queued items truthfully (NEVER report cancelled once sending/unknown/running).
+        if item.state != QueueItemState::Queued {
+            return Err(load_and_classify_non_cancellable_in_tx(
+                &tx,
+                self.schema_version,
+                &item,
+                is_management_caller,
+                is_parent_target,
+                false,
+            )?);
+        }
+
+        // 5. Atomically transition `queued -> cancelled`.
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let changed = transition_queued_item_terminal_in_tx(
+            &tx,
+            self.schema_version,
+            &item,
+            QueueCancelMode::CancelledByUser {
+                reason: cancel_reason,
+                actor_id,
+            },
+            answered_ms,
+            now_ms,
+        )?;
+        if !changed {
+            return Err(load_and_classify_non_cancellable_in_tx(
+                &tx,
+                self.schema_version,
+                &item,
+                is_management_caller,
+                is_parent_target,
+                false,
+            )?);
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_cancel_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject cancel commit fault: {e}"),
+                )
+            })?;
+        }
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit cancel_queue_item: {e}"),
+            )
+        })?;
+
+        Ok(CancelledTaskRecord {
+            message_id: item.message_id,
+            operation_id: item.operation_id,
+            message_kind: item.message_kind,
+            origin_class: item.origin_class,
+            from_type: item.from_type,
+            from_id: item.from_id,
+            target_host: item.target_host,
+            target_session_id: item.target_session_id,
+            target_instance_id: item.target_instance_id,
+            target_address: item.target_address,
+            subject: item.subject,
+            cancelled_at: now_ms,
+            cancelled_by: actor_id.to_string(),
+            reason: cancel_reason.to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3426,6 +4846,16 @@ mod tests {
     fn subagent_management_queue_serializes_turns_and_blocks_parent_with_verifiable_busy_reason() {
         let mut fx = setup_queue_fixture();
         let child = fx.child.clone();
+        fx.store
+            .upsert_management_client(
+                "desktop",
+                "claude_desktop",
+                "Desktop",
+                "strong",
+                &[0x11u8; 32],
+                fx.t0,
+            )
+            .unwrap();
 
         // Enqueue TWO management messages to the sub-agent (queued one-by-one, never merged).
         let enqueue_mgmt = |store: &mut Store, op: &str, body: &str, byte: u8, ts: i64| -> String {
@@ -3633,6 +5063,777 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(fk_violations, 0);
+    }
+
+    #[test]
+    fn issue40_shared_ordinary_slot_dedup_replace_and_isolation_across_ask_tell_and_mgmt() {
+        let mut fx = setup_queue_fixture();
+        let sender_id = fx.sender.instance_id.clone();
+        let other_sender = fx.target_b.clone();
+        let target_a = fx.target_a.clone();
+        let sess_id = fx.sess.session_id.clone();
+
+        let mk_ask_meta = |from_id: &str, origin: QueueOriginClass, scope: &str| QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Ask,
+            origin_class: origin,
+            from_type: if origin == QueueOriginClass::Management {
+                "management"
+            } else {
+                "agent"
+            },
+            from_id: Box::leak(from_id.to_string().into_boxed_str()),
+            auth_scope: Box::leak(scope.to_string().into_boxed_str()),
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: Box::leak(sess_id.clone().into_boxed_str()),
+            target_instance_id: Box::leak(target_a.instance_id.clone().into_boxed_str()),
+            target_pane_id: Box::leak(target_a.pane_id.clone().into_boxed_str()),
+            target_address: "db@w1:p2",
+            target_display: "db",
+            subject: Some("slot-test"),
+        };
+
+        let slot_default = PendingSlotPolicy {
+            enforce_ordinary_slot: true,
+            replace: false,
+            replace_id: None,
+        };
+
+        // 1. Admit initial ordinary ask `a1` at t0+10.
+        let m1_meta = mk_ask_meta(
+            &sender_id,
+            QueueOriginClass::Peer,
+            &format!("agent_instance:{sender_id}"),
+        );
+        let a1 = match fx
+            .store
+            .admit_ask_with_slot(
+                &NewAskParams {
+                    operation_id: "op_40000000000000000000000000000001",
+                    principal_id: &sender_id,
+                    canonical_args: b"v1",
+                    from_type: "agent",
+                    from_id: &sender_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target_a.instance_id,
+                    to_session_id: &sess_id,
+                    to_pane_id: &target_a.pane_id,
+                    to_address: "db@w1:p2",
+                    subject: "first",
+                    subject_source: SubjectSource::Explicit,
+                    body: "original ask body",
+                    id_prefix: "lead",
+                    now_ms: fx.t0 + 10,
+                },
+                &m1_meta,
+                slot_default,
+                || Ok([0x41; 16]),
+                |id| Ok((format!("[pat&mat ask {id}]"), format!("[pat&mat ask {id}]\noriginal ask body"))),
+            )
+            .unwrap()
+        {
+            QueuedAskAdmission::Admitted { ask_id, replaced_id } => {
+                assert!(replaced_id.is_none());
+                ask_id
+            }
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+
+        // 2. Duplicate ask from same sender at t0+3500 returns PendingSlotOccupied with existing id, body & waited_ms without mutating `a1`.
+        match fx
+            .store
+            .admit_ask_with_slot(
+                &NewAskParams {
+                    operation_id: "op_40000000000000000000000000000002",
+                    principal_id: &sender_id,
+                    canonical_args: b"v2-dup",
+                    from_type: "agent",
+                    from_id: &sender_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target_a.instance_id,
+                    to_session_id: &sess_id,
+                    to_pane_id: &target_a.pane_id,
+                    to_address: "db@w1:p2",
+                    subject: "dup",
+                    subject_source: SubjectSource::Explicit,
+                    body: "should not overwrite",
+                    id_prefix: "lead",
+                    now_ms: fx.t0 + 3510,
+                },
+                &m1_meta,
+                slot_default,
+                || Ok([0x42; 16]),
+                |id| Ok((id.to_string(), "should not overwrite".to_string())),
+            )
+            .unwrap()
+        {
+            QueuedAskAdmission::PendingSlotOccupied(existing) => {
+                assert_eq!(existing.message_id, a1);
+                assert_eq!(existing.message_kind, QueueMessageKind::Ask);
+                assert_eq!(existing.body, "original ask body");
+                assert_eq!(existing.waited_ms, 3500);
+            }
+            other => panic!("expected PendingSlotOccupied, got {other:?}"),
+        }
+
+        // 3. Duplicate `tell` from the SAME sender to the SAME target shares the same pending slot!
+        let tell_meta = QueueEnqueueMeta {
+            message_kind: QueueMessageKind::Tell,
+            origin_class: QueueOriginClass::Peer,
+            from_type: "agent",
+            from_id: &sender_id,
+            auth_scope: &format!("agent_instance:{sender_id}"),
+            auth_connection_id: None,
+            auth_conversation_id: None,
+            target_host: HostKind::Herdr,
+            target_session_id: &sess_id,
+            target_instance_id: &target_a.instance_id,
+            target_pane_id: &target_a.pane_id,
+            target_address: "db@w1:p2",
+            target_display: "db",
+            subject: None,
+        };
+        match fx
+            .store
+            .admit_notice_with_slot(
+                "op_40000000000000000000000000000003",
+                &sender_id,
+                b"tell-dup",
+                &sender_id,
+                &target_a.instance_id,
+                "lead",
+                fx.t0 + 4010,
+                &tell_meta,
+                slot_default,
+                || Ok([0x43; 16]),
+                |id| Ok((id.to_string(), "tell dup".to_string())),
+            )
+            .unwrap()
+        {
+            QueuedNoticeAdmission::PendingSlotOccupied(existing) => {
+                assert_eq!(existing.message_id, a1);
+                assert_eq!(existing.body, "original ask body");
+                assert_eq!(existing.waited_ms, 4000);
+            }
+            other => panic!("expected PendingSlotOccupied on tell, got {other:?}"),
+        }
+
+        // 4. Explicit replace (`ask -> tell`) atomically replaces `a1` with `t2`, recording `replaced_by`.
+        let t2 = match fx
+            .store
+            .admit_notice_with_slot(
+                "op_40000000000000000000000000000004",
+                &sender_id,
+                b"tell-replace",
+                &sender_id,
+                &target_a.instance_id,
+                "lead",
+                fx.t0 + 5010,
+                &tell_meta,
+                PendingSlotPolicy {
+                    enforce_ordinary_slot: true,
+                    replace: true,
+                    replace_id: Some(&a1),
+                },
+                || Ok([0x44; 16]),
+                |id| {
+                    let env = patmat_core::envelope::render_tell_envelope(
+                        id,
+                        "lead@w1:p1",
+                        "db@w1:p2",
+                        "replaced with tell body",
+                    )
+                    .unwrap();
+                    Ok((env.marker, env.text))
+                },
+            )
+            .unwrap()
+        {
+            QueuedNoticeAdmission::Admitted {
+                message_id,
+                replaced_id,
+            } => {
+                assert_eq!(replaced_id.as_deref(), Some(a1.as_str()));
+                message_id
+            }
+            other => panic!("expected Admitted replace ask->tell, got {other:?}"),
+        };
+        let a1_rec = fx.store.get_ask_record(&a1).unwrap().unwrap();
+        assert_eq!(a1_rec.queue_state.as_deref(), Some("replaced"));
+        assert_eq!(a1_rec.replaced_by.as_deref(), Some(t2.as_str()));
+        assert_eq!(a1_rec.delivery, "failed");
+
+        // 5. Duplicate `ask` now sees the pending `tell` body (`t2`) extracted cleanly!
+        match fx
+            .store
+            .admit_ask_with_slot(
+                &NewAskParams {
+                    operation_id: "op_40000000000000000000000000000005",
+                    principal_id: &sender_id,
+                    canonical_args: b"ask-dup-over-tell",
+                    from_type: "agent",
+                    from_id: &sender_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "lead@w1:p1",
+                    from_session_id: Some(&sess_id),
+                    from_pane_id: Some("w1:p1"),
+                    to_instance_id: &target_a.instance_id,
+                    to_session_id: &sess_id,
+                    to_pane_id: &target_a.pane_id,
+                    to_address: "db@w1:p2",
+                    subject: "dup",
+                    subject_source: SubjectSource::Explicit,
+                    body: "blocked by tell",
+                    id_prefix: "lead",
+                    now_ms: fx.t0 + 6010,
+                },
+                &m1_meta,
+                slot_default,
+                || Ok([0x45; 16]),
+                |id| Ok((id.to_string(), "blocked".to_string())),
+            )
+            .unwrap()
+        {
+            QueuedAskAdmission::PendingSlotOccupied(existing) => {
+                assert_eq!(existing.message_id, t2);
+                assert_eq!(existing.message_kind, QueueMessageKind::Tell);
+                assert_eq!(existing.body, "replaced with tell body");
+                assert_eq!(existing.waited_ms, 1000);
+            }
+            other => panic!("expected PendingSlotOccupied showing tell body, got {other:?}"),
+        }
+
+        // 6. Different sender AND multiple management commands do NOT collide or overwrite.
+        let other_meta = mk_ask_meta(
+            &other_sender.instance_id,
+            QueueOriginClass::Peer,
+            &format!("agent_instance:{}", other_sender.instance_id),
+        );
+        let a_other = fx
+            .store
+            .admit_ask_with_slot(
+                &NewAskParams {
+                    operation_id: "op_40000000000000000000000000000006",
+                    principal_id: &other_sender.instance_id,
+                    canonical_args: b"other-sender",
+                    from_type: "agent",
+                    from_id: &other_sender.instance_id,
+                    from_connection_id: None,
+                    from_conversation_id: None,
+                    from_address: "api@w1:p3",
+                    from_session_id: Some(&sess_id),
+                    from_pane_id: Some("w1:p3"),
+                    to_instance_id: &target_a.instance_id,
+                    to_session_id: &sess_id,
+                    to_pane_id: &target_a.pane_id,
+                    to_address: "db@w1:p2",
+                    subject: "other",
+                    subject_source: SubjectSource::Explicit,
+                    body: "from other sender",
+                    id_prefix: "api",
+                    now_ms: fx.t0 + 6100,
+                },
+                &other_meta,
+                slot_default,
+                || Ok([0x46; 16]),
+                |id| Ok((id.to_string(), "other".to_string())),
+            )
+            .unwrap();
+        assert!(matches!(a_other, QueuedAskAdmission::Admitted { replaced_id: None, .. }));
+
+        let mgmt_meta = mk_ask_meta(
+            "claude-desktop",
+            QueueOriginClass::Management,
+            "management_client:claude-desktop:1000",
+        );
+        for idx in 1u8..=2 {
+            let mgmt_adm = fx
+                .store
+                .admit_ask_with_slot(
+                    &NewAskParams {
+                        operation_id: &format!("op_4000000000000000000000000000001{idx}"),
+                        principal_id: "claude-desktop",
+                        canonical_args: &[idx],
+                        from_type: "management",
+                        from_id: "claude-desktop",
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: "desktop",
+                        from_session_id: None,
+                        from_pane_id: None,
+                        to_instance_id: &target_a.instance_id,
+                        to_session_id: &sess_id,
+                        to_pane_id: &target_a.pane_id,
+                        to_address: "db@w1:p2",
+                        subject: "mgmt",
+                        subject_source: SubjectSource::Explicit,
+                        body: "mgmt command",
+                        id_prefix: "mgr",
+                        now_ms: fx.t0 + 6200 + i64::from(idx),
+                    },
+                    &mgmt_meta,
+                    slot_default,
+                    || Ok([0x50 + idx; 16]),
+                    |id| Ok((id.to_string(), "mgmt".to_string())),
+                )
+                .unwrap();
+            assert!(matches!(
+                mgmt_adm,
+                QueuedAskAdmission::Admitted { replaced_id: None, .. }
+            ));
+        }
+
+        // Pending list for target_a must now hold [t2, a_other, mgmt1, mgmt2] = 4 items!
+        let pending = fx
+            .store
+            .list_pending_queue_items_for_target(&target_a.instance_id)
+            .unwrap();
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[0].message_id, t2);
+    }
+
+    #[test]
+    fn issue40_cancel_auth_non_cancellable_states_and_commit_fault_rollback() {
+        let mut fx = setup_queue_fixture();
+        let sender_id = fx.sender.instance_id.clone();
+        let other_id = fx.target_b.instance_id.clone();
+        let target_a = fx.target_a.clone();
+        let t0 = fx.t0;
+
+        let a1 = enqueue_peer_ask(
+            &mut fx,
+            "op_40000000000000000000000000000101",
+            &target_a,
+            "task 1",
+            0x61,
+            t0 + 10,
+        );
+
+        // 1. Another ordinary sender cannot cancel `a1` (`NotAuthorized`).
+        let unauth = fx
+            .store
+            .cancel_queue_item(
+                CancelSelector::MessageId(&a1),
+                CancelAuthority::OrdinaryAgent {
+                    from_instance_id: &other_id,
+                },
+                fx.t0 + 20,
+            )
+            .unwrap_err();
+        assert_eq!(unauth.code, ErrorCode::NotAuthorized);
+
+        // 2. Commit fault on cancel rolls back completely — `a1` stays `queued`!
+        let fault = fx
+            .store
+            .cancel_queue_item_with_commit_fault(
+                CancelSelector::MessageId(&a1),
+                CancelAuthority::OrdinaryAgent {
+                    from_instance_id: &sender_id,
+                },
+                fx.t0 + 25,
+            )
+            .unwrap_err();
+        assert_eq!(fault.code, ErrorCode::StoreFailure);
+        assert_eq!(
+            fx.store.get_queue_item(&a1).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+
+        // 3. Real cancel by sender succeeds; second cancel fails with `CannotCancel`.
+        let cancelled = fx
+            .store
+            .cancel_queue_item(
+                CancelSelector::MessageId(&a1),
+                CancelAuthority::OrdinaryAgent {
+                    from_instance_id: &sender_id,
+                },
+                fx.t0 + 30,
+            )
+            .unwrap();
+        assert_eq!(cancelled.message_id, a1);
+        assert_eq!(cancelled.reason, "cancelled_by_sender");
+        let a1_rec = fx.store.get_ask_record(&a1).unwrap().unwrap();
+        assert_eq!(a1_rec.queue_state.as_deref(), Some("cancelled"));
+        assert_eq!(a1_rec.cancel_reason.as_deref(), Some("cancelled_by_sender"));
+
+        let second = fx
+            .store
+            .cancel_queue_item(
+                CancelSelector::MessageId(&a1),
+                CancelAuthority::ManagementFull {
+                    actor_id: "manage_cli",
+                    desktop_check: None,
+                },
+                fx.t0 + 35,
+            )
+            .unwrap_err();
+        assert_eq!(second.code, ErrorCode::CannotCancel);
+
+        // 4. Once claimed (`sending`) or `delivered` (running), NEVER report cancelled; guide to interrupt!
+        let a2 = enqueue_peer_ask(
+            &mut fx,
+            "op_40000000000000000000000000000102",
+            &target_a,
+            "task 2",
+            0x62,
+            t0 + 40,
+        );
+        let claimed = match fx.store.claim_queue_item_sending(&a2, fx.t0 + 45).unwrap() {
+            QueueClaimResult::Claimed { item, .. } => *item,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        let err_sending = fx
+            .store
+            .cancel_queue_item(
+                CancelSelector::MessageId(&a2),
+                CancelAuthority::ManagementFull {
+                    actor_id: "manage_cli",
+                    desktop_check: None,
+                },
+                fx.t0 + 50,
+            )
+            .unwrap_err();
+        assert_eq!(err_sending.code, ErrorCode::CannotCancel);
+        assert!(err_sending.message.contains("already started"));
+        assert_eq!(err_sending.delivery, Some(DeliveryCertainty::Sending));
+
+        fx.store
+            .finish_queue_item_delivered(
+                &claimed,
+                ExecutionState::Started,
+                None,
+                r#"{"receipt":true}"#,
+                None,
+                false,
+                fx.t0 + 55,
+            )
+            .unwrap();
+        let err_running = fx
+            .store
+            .cancel_queue_item(
+                CancelSelector::MessageId(&a2),
+                CancelAuthority::ManagementFull {
+                    actor_id: "manage_cli",
+                    desktop_check: None,
+                },
+                fx.t0 + 60,
+            )
+            .unwrap_err();
+        assert_eq!(err_running.code, ErrorCode::CannotCancel);
+        assert!(
+            err_running
+                .next_step
+                .as_deref()
+                .unwrap_or("")
+                .contains("interrupt_agent")
+        );
+    }
+
+    #[test]
+    fn issue40_revoke_cancels_only_auth_queued_items_disconnect_keeps_and_repair_never_resurrects() {
+        let mut fx = setup_queue_fixture();
+        let target_a = fx.target_a.clone();
+        let sess_id = fx.sess.session_id.clone();
+
+        // Pair client A (paired_at = t0 + 100) and client B (paired_at = t0 + 100).
+        let cred_a = [0xAAu8; 32];
+        let cred_b = [0xBBu8; 32];
+        fx.store
+            .upsert_management_client(
+                "client-a",
+                "claude_desktop",
+                "Claude Desktop A",
+                "strong",
+                &cred_a,
+                fx.t0 + 100,
+            )
+            .unwrap();
+        fx.store
+            .upsert_management_client(
+                "client-b",
+                "codex_desktop",
+                "Codex Desktop B",
+                "strong",
+                &cred_b,
+                fx.t0 + 100,
+            )
+            .unwrap();
+        let conn_a = "conn_40000000000000000000000000000001";
+        fx.store
+            .open_management_connection(conn_a, "client-a", None, &cred_a, fx.t0 + 100, fx.t0 + 105)
+            .unwrap();
+
+        let enqueue_mgmt = |store: &mut Store,
+                            op_id: &str,
+                            cid: &str,
+                            scope: &str,
+                            rand: u8,
+                            now_ms: i64|
+         -> String {
+            let meta = QueueEnqueueMeta {
+                message_kind: QueueMessageKind::Ask,
+                origin_class: QueueOriginClass::Management,
+                from_type: "management",
+                from_id: cid,
+                auth_scope: scope,
+                auth_connection_id: None,
+                auth_conversation_id: None,
+                target_host: HostKind::Herdr,
+                target_session_id: &sess_id,
+                target_instance_id: &target_a.instance_id,
+                target_pane_id: &target_a.pane_id,
+                target_address: "db@w1:p2",
+                target_display: "db",
+                subject: Some("mgmt"),
+            };
+            match store
+                .admit_ask_with_queue(
+                    &NewAskParams {
+                        operation_id: op_id,
+                        principal_id: cid,
+                        canonical_args: op_id.as_bytes(),
+                        from_type: "management",
+                        from_id: cid,
+                        from_connection_id: None,
+                        from_conversation_id: None,
+                        from_address: cid,
+                        from_session_id: None,
+                        from_pane_id: None,
+                        to_instance_id: &target_a.instance_id,
+                        to_session_id: &sess_id,
+                        to_pane_id: &target_a.pane_id,
+                        to_address: "db@w1:p2",
+                        subject: "mgmt",
+                        subject_source: SubjectSource::Explicit,
+                        body: "do work",
+                        id_prefix: "mgr",
+                        now_ms,
+                    },
+                    &meta,
+                    || Ok([rand; 16]),
+                    |id| Ok((id.to_string(), "do work".to_string())),
+                )
+                .unwrap()
+            {
+                AskAdmission::Admitted { ask_id } => ask_id,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+
+        let scope_a = patmat_core::queue::format_management_client_auth_scope("client-a", fx.t0 + 100);
+        let scope_b = patmat_core::queue::format_management_client_auth_scope("client-b", fx.t0 + 100);
+
+        let a_inflight = enqueue_mgmt(
+            &mut fx.store,
+            "op_40000000000000000000000000000201",
+            "client-a",
+            &scope_a,
+            0x71,
+            fx.t0 + 110,
+        );
+        let a_queued = enqueue_mgmt(
+            &mut fx.store,
+            "op_40000000000000000000000000000202",
+            "client-a",
+            &scope_a,
+            0x72,
+            fx.t0 + 111,
+        );
+        let b_queued = enqueue_mgmt(
+            &mut fx.store,
+            "op_40000000000000000000000000000203",
+            "client-b",
+            &scope_b,
+            0x73,
+            fx.t0 + 112,
+        );
+        let cli_queued = enqueue_mgmt(
+            &mut fx.store,
+            "op_40000000000000000000000000000204",
+            "manage_cli",
+            "management_cli",
+            0x74,
+            fx.t0 + 113,
+        );
+
+        // 1. Disconnect `client-a` -> MUST NOT cancel its queued items; `a_inflight` still claims!
+        fx.store
+            .close_management_connection(conn_a, fx.t0 + 115)
+            .unwrap();
+        let claimed = match fx
+            .store
+            .claim_queue_item_sending(&a_inflight, fx.t0 + 120)
+            .unwrap()
+        {
+            QueueClaimResult::Claimed { item, .. } => *item,
+            other => panic!("disconnect must not block claim, got {other:?}"),
+        };
+
+        // 2. Commit fault during revoke rolls back BOTH revocation AND queued item cancellation!
+        let rev_fault = fx
+            .store
+            .revoke_management_client_with_queue_coordinated_with_commit_fault(
+                "client-a",
+                fx.t0 + 125,
+                || Ok(true),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(rev_fault.code, ErrorCode::StoreFailure);
+        assert!(
+            fx.store
+                .get_management_client("client-a")
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_none()
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&a_queued).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+
+        // 3. Real revoke of `client-a`: cancels ONLY `a_queued`; `a_inflight` stays `sending`;
+        //    `b_queued` and `cli_queued` stay `queued`.
+        let out = fx
+            .store
+            .revoke_management_client_with_queue_coordinated(
+                "client-a",
+                fx.t0 + 130,
+                || Ok(true),
+                || {},
+            )
+            .unwrap();
+        assert_eq!(out.cancelled_task_ids, vec![a_queued.clone()]);
+        assert_eq!(
+            fx.store.get_queue_item(&a_inflight).unwrap().unwrap().state,
+            QueueItemState::Sending
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&a_queued).unwrap().unwrap().state,
+            QueueItemState::Cancelled
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&b_queued).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&cli_queued).unwrap().unwrap().state,
+            QueueItemState::Queued
+        );
+
+        // In-flight `a_inflight` finishes delivered cleanly.
+        fx.store
+            .finish_queue_item_delivered(
+                &claimed,
+                ExecutionState::Started,
+                None,
+                r#"{"receipt":true}"#,
+                None,
+                false,
+                fx.t0 + 135,
+            )
+            .unwrap();
+
+        // 4. Re-pair `client-a` with a new `paired_at` -> NEVER resurrects `a_queued`!
+        let cred_a2 = [0xA2u8; 32];
+        fx.store
+            .upsert_management_client(
+                "client-a",
+                "claude_desktop",
+                "Claude Desktop A",
+                "strong",
+                &cred_a2,
+                fx.t0 + 200,
+            )
+            .unwrap();
+        assert_eq!(
+            fx.store.get_queue_item(&a_queued).unwrap().unwrap().state,
+            QueueItemState::Cancelled
+        );
+
+        // 5. Any leftover `queued` row carrying the OLD `paired_at` generation is rejected at claim
+        //    time (`AuthRevoked`) and NEVER acquires send claim!
+        let stale_gen = enqueue_mgmt(
+            &mut fx.store,
+            "op_40000000000000000000000000000205",
+            "client-a",
+            &scope_a, // old paired_at = t0 + 100 != t0 + 200
+            0x75,
+            fx.t0 + 205,
+        );
+        let claim_stale = fx
+            .store
+            .claim_queue_item_sending(&stale_gen, fx.t0 + 210)
+            .unwrap();
+        assert_eq!(
+            claim_stale,
+            QueueClaimResult::AuthRevoked {
+                message_id: stale_gen.clone(),
+                client_id: "client-a".into(),
+            }
+        );
+        assert_eq!(
+            fx.store.get_queue_item(&stale_gen).unwrap().unwrap().state,
+            QueueItemState::Cancelled
+        );
+
+        // 6. Batch claim path (`claim_next_delivery_batch`) ALSO rejects and atomically cancels
+        //    stale-generation / revoked management head items without acquiring send claim!
+        let stale_gen_batch = enqueue_mgmt(
+            &mut fx.store,
+            "op_40000000000000000000000000000206",
+            "client-a",
+            &scope_a, // old paired_at = t0 + 100 != t0 + 200
+            0x76,
+            fx.t0 + 215,
+        );
+        // Cancel `b_queued` and `cli_queued` ahead so `stale_gen_batch` is the queue head.
+        let _ = fx.store.cancel_queue_item(
+            CancelSelector::MessageId(&b_queued),
+            CancelAuthority::ManagementFull {
+                actor_id: "mgr:cli:test",
+                desktop_check: None,
+            },
+            fx.t0 + 216,
+        );
+        let _ = fx.store.cancel_queue_item(
+            CancelSelector::MessageId(&cli_queued),
+            CancelAuthority::ManagementFull {
+                actor_id: "mgr:cli:test",
+                desktop_check: None,
+            },
+            fx.t0 + 217,
+        );
+        let batch_claim_stale = fx
+            .store
+            .claim_next_delivery_batch(&target_a.instance_id, None, fx.t0 + 220)
+            .unwrap();
+        assert_eq!(
+            batch_claim_stale,
+            QueueBatchClaimResult::AuthRevoked {
+                message_id: stale_gen_batch.clone(),
+                client_id: "client-a".into(),
+            }
+        );
+        assert_eq!(
+            fx.store
+                .get_queue_item(&stale_gen_batch)
+                .unwrap()
+                .unwrap()
+                .state,
+            QueueItemState::Cancelled
+        );
     }
 
     #[test]

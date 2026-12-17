@@ -1377,10 +1377,12 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     sb.install_mock_herdr();
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
     let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
+    let other_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p3")];
 
-    // (a) Phase 3 #39 AC2: `blocked` target status durably enqueues and defers (`delivery="queued"`,
-    //     `defer_reason="target_blocked"`) with 0 host prompt calls on BOTH CLI and formal MCP, then
-    //     automatically delivers once `db` unblocks to `idle`.
+    // (a) Phase 3 #39 AC2 + #40 AC1 + #41 AC1: `blocked` target status durably enqueues and defers
+    //     (`delivery="queued"`, `defer_reason="target_blocked"`) with 0 host prompt calls on BOTH
+    //     CLI (`web`) and formal MCP (`other`, distinct ordinary sender per #40 single-pending-slot),
+    //     then automatically delivers merged once `db` unblocks to `idle`.
     fs::write(
         sb.mock_state.join("agents.json"),
         json!({
@@ -1397,6 +1399,12 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
                         "agent_status": "blocked", "cwd": "/tmp/db", "state_change_seq": 5,
                         "agent_session": {"value": "sess-db-1"},
                         "tokens": {"name": "db"}
+                    },
+                    {
+                        "pane_id": "w1:p3", "name": "other", "agent": "grok",
+                        "agent_status": "idle", "cwd": "/tmp/other", "state_change_seq": 2,
+                        "agent_session": {"value": "sess-other-1"},
+                        "tokens": {"name": "other"}
                     }
                 ]
             }
@@ -1415,7 +1423,7 @@ fn f9_cli_and_formal_mcp_ask_failure_parity_and_late_reply_recovery() {
     let cli_pre: Value = serde_json::from_slice(&cli_pre_out.stdout).unwrap();
     let mcp_pre = run_formal_mcp_call(
         &sb,
-        &web_env,
+        &other_env,
         "ask",
         json!({"to": "db", "subject": "Pre blocked", "body": "pre blocked body"}),
     );

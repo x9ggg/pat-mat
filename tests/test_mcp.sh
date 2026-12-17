@@ -69,10 +69,13 @@ test_mcp_tools_list_env_gating() {
   assert_eq "not_in_host" "$(jq -r '.result.structuredContent.error.code' <<<"$out")"
   assert_eq "3" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$out")"
 
-  # Inside herdr with HERDR_PANE_ID: 15 tools (Phase 1 9 tools + #21 me + #23 list_presets + #28 peek + #29 steer/stop + #30 answer)
+  # Inside herdr with HERDR_PANE_ID: 16 tools (Phase 2 15 tools + #40 cancel_task)
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     | PATH="$(mock_path)" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 HC_TERMINAL_ID="" "$PATMAT" mcp)
-  assert_eq 15 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq 16 "$(jq '.result.tools | length' <<<"$out")"
+  assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="cancel_task") | .inputSchema.properties.id.type' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="ask") | .inputSchema.properties.replace.type' <<<"$out")"
+  assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="tell") | .inputSchema.properties.replace.type' <<<"$out")"
   assert_eq "object" "$(jq -r '.result.tools[] | select(.name=="me") | .inputSchema.type' <<<"$out")"
   assert_eq "boolean" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.json.type' <<<"$out")"
   assert_eq "string" "$(jq -r '.result.tools[] | select(.name=="who") | .inputSchema.properties.query.type' <<<"$out")"

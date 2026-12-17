@@ -447,6 +447,7 @@ fn reply_before_wait_after_timeout_reconnect_notification_failure_and_refusal() 
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
+    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
     let db_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p2")];
 
@@ -1145,7 +1146,7 @@ fn rust_mcp_stdio_nonblocking_wait_cancel_disconnect_and_redacted_log() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let list_resp = read_json(&mut mcp_out);
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 16);
 
     // 2. Non-blocking wait: start `get_result{id: id_a, wait_seconds: 20}` (id=10), then
     //    IMMEDIATELY send `ping` (id=11) and `who` (id=12). Both MUST answer BEFORE id=10!
@@ -1364,6 +1365,7 @@ fn mf08_result_by_operation_returns_request_expired_during_7_day_tombstone_windo
     let sb = Sandbox::new();
     sb.install_mock_herdr();
     seed_three_herdr_agents(&sb);
+    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
     let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
 
     let ask_out = sb.run_with_stdin(
@@ -1839,6 +1841,7 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
         vec![
             "answer",
             "ask",
+            "cancel_task",
             "card",
             "dismiss",
             "doctor",
@@ -2120,4 +2123,217 @@ fn f13_formal_mcp_nine_tools_codex_thread_switch_ask_cancel_and_legacy_subcomman
 
     drop(mcp_in);
     assert!(mcp.wait().unwrap().success());
+}
+
+/// Issue #40 AC1 + AC2 (`wait_result_integration`):
+/// - Inline `patmat ask --wait 10` on a queued ask wakes IMMEDIATELY (never stalling to timeout)
+///   when replaced via `--replace` (exit 14, `replaced`, `replaced_by == new_id`) or cancelled via
+///   `patmat cancel` (exit 14, `cancelled`), releasing daemon waiters (`active_waiters == 0`).
+/// - Ordinary MCP `get_result(wait_seconds=10)` and CLI `patmat result <tell_id> --wait 10` on
+///   queued `ask` / `tell` items wake immediately on cancel/replace with clear terminal state.
+#[test]
+fn issue40_wait_wakes_immediately_on_cancel_replace_and_tell_wait() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    seed_three_herdr_agents(&sb);
+    assert!(sb.run_no_stdin(&["daemon", "start", "--json"], &[]).status.success());
+
+    let web_env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w1:p1")];
+    let draft_screen = "› unsent user draft line\n";
+    let idle_screen = "\x1b[1m›\x1b[0m \x1b[2mAsk to do anything\x1b[0m\n  ? for shortcuts\n";
+    fs::write(sb.mock_state.join("screen_w1:p2"), draft_screen).unwrap();
+
+    // 1. `patmat ask db --wait 10 --json` queues behind `db`'s draft and enters wait;
+    //    concurrent `patmat ask db --replace --json` wakes the original waiter immediately!
+    let ask_wait_t = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut child = Command::new(bin)
+                .args(["ask", "db", "-s", "WaitReplace", "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"ORIGINAL_AWAITED_ASK")
+                .unwrap();
+            drop(child.stdin.take());
+            (child.wait_with_output().unwrap(), t0.elapsed())
+        })
+    };
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(6)),
+        "ask --wait on queued item must register daemon waiter"
+    );
+
+    let rep = sb.run_with_stdin(
+        &["ask", "db", "-s", "Replacement", "--replace", "--json"],
+        &web_env,
+        "REPLACEMENT_ASK_BODY",
+    );
+    assert_eq!(rep.status.code(), Some(0));
+    let rep_j: Value = serde_json::from_slice(&rep.stdout).unwrap();
+    let new_id = rep_j["data"]["id"].as_str().unwrap().to_string();
+    let old_id = rep_j["data"]["replaced_id"].as_str().unwrap().to_string();
+
+    let (ask_wait_out, elapsed_rep) = ask_wait_t.join().unwrap();
+    assert!(
+        elapsed_rep < Duration::from_secs(5),
+        "ask --wait must wake promptly on replace, took {elapsed_rep:?}"
+    );
+    assert_eq!(ask_wait_out.status.code(), Some(14));
+    let aw_j: Value = serde_json::from_slice(&ask_wait_out.stdout).unwrap();
+    assert_eq!(aw_j["error"]["code"], "replaced");
+    assert_eq!(aw_j["data"]["id"], old_id);
+    assert_eq!(aw_j["data"]["queue_state"], "replaced");
+    assert_eq!(aw_j["data"]["replaced_by"], new_id);
+    assert!(
+        sb.wait_for_waiters(0, Duration::from_secs(4)),
+        "waiter count must return to 0 after replace wakeup"
+    );
+
+    // 2. Ordinary MCP `get_result(wait_seconds=10)` on `new_id` wakes immediately when cancelled
+    //    via `patmat cancel <new_id>`!
+    let mut mcp = sb
+        .cmd(&["mcp"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap());
+    let send_line = |w: &mut std::process::ChildStdin, v: Value| {
+        writeln!(w, "{v}").unwrap();
+        w.flush().unwrap();
+    };
+    let read_json = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    );
+    let _ = read_json(&mut mcp_out);
+
+    let t_cancel_start = Instant::now();
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_result","arguments":{"id":new_id,"wait_seconds":10}}}),
+    );
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(6)),
+        "MCP get_result(wait_seconds=10) must register waiter"
+    );
+    let can_out = sb.run_no_stdin(&["cancel", &new_id, "--json"], &web_env);
+    assert_eq!(can_out.status.code(), Some(0));
+
+    let mcp_cancel_res = read_json(&mut mcp_out);
+    assert!(
+        t_cancel_start.elapsed() < Duration::from_secs(5),
+        "MCP waiter must wake promptly on cancel"
+    );
+    assert_eq!(mcp_cancel_res["result"]["isError"], true);
+    assert_eq!(
+        mcp_cancel_res["result"]["structuredContent"]["error"]["code"],
+        "cancelled"
+    );
+    assert_eq!(
+        mcp_cancel_res["result"]["structuredContent"]["data"]["queue_state"],
+        "cancelled"
+    );
+
+    // 3. Queued `tell` awaited via `patmat result <tell_id> --wait 10` wakes immediately on
+    //    MCP `cancel_task`!
+    let tell_out = sb.run_with_stdin(&["tell", "db", "--json"], &web_env, "QUEUED_TELL_WAIT");
+    assert_eq!(tell_out.status.code(), Some(0));
+    let tell_id = serde_json::from_slice::<Value>(&tell_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tell_wait_t = {
+        let bin = sb.patmat_bin();
+        let path_env = sb.path_env();
+        let home = sb.home_dir.clone();
+        let mock_state = sb.mock_state.clone();
+        let state_dir = sb.state_dir.clone();
+        let sock_path = sb.socket_path.clone();
+        let tid = tell_id.clone();
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = Command::new(bin)
+                .args(["result", &tid, "--wait", "10", "--json"])
+                .env_clear()
+                .env("PATH", path_env)
+                .env("HOME", home)
+                .env("MOCK_STATE", mock_state)
+                .env("PATMAT_TEST_MODE", "1")
+                .env("PATMAT_STATE_DIR", state_dir)
+                .env("PATMAT_SOCKET", sock_path)
+                .env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (out, t0.elapsed())
+        })
+    };
+    assert!(
+        sb.wait_for_waiters(1, Duration::from_secs(6)),
+        "result --wait on queued tell must register waiter"
+    );
+
+    send_line(
+        &mut mcp_in,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cancel_task","arguments":{"id":tell_id}}}),
+    );
+    let mcp_ct = read_json(&mut mcp_out);
+    assert_eq!(mcp_ct["result"]["isError"], false, "ordinary MCP cancel_task failed: {mcp_ct}");
+    assert_eq!(
+        mcp_ct["result"]["structuredContent"]["data"]["queue_state"],
+        "cancelled"
+    );
+
+    let (tw_out, tw_elapsed) = tell_wait_t.join().unwrap();
+    assert!(
+        tw_elapsed < Duration::from_secs(5),
+        "tell waiter must wake promptly on cancel, took {tw_elapsed:?}"
+    );
+    assert_eq!(tw_out.status.code(), Some(14));
+    let tw_j: Value = serde_json::from_slice(&tw_out.stdout).unwrap();
+    assert_eq!(tw_j["error"]["code"], "cancelled");
+    assert_eq!(tw_j["data"]["queue_state"], "cancelled");
+
+    drop(mcp_in);
+    assert!(mcp.wait().unwrap().success());
+    assert!(sb.wait_for_waiters(0, Duration::from_secs(4)));
+
+    // Clear draft and verify ZERO cancelled/replaced messages ever reached host!
+    fs::write(sb.mock_state.join("screen_w1:p2"), idle_screen).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(sb.deliveries().len(), 0);
 }

@@ -54,9 +54,9 @@ skill 文档和 `patmat` 输出都是英文。agent 会用你的语言转述，�
 
 ### 普通宿主内 MCP（`patmat mcp`）
 
-`patmat mcp` 启动原生 Rust stdio MCP 服务，在 `herdr` 或 Herdr app（`hc`）内提供 **15 个普通工具**：
+`patmat mcp` 启动原生 Rust stdio MCP 服务，在 `herdr` 或 Herdr app（`hc`）内提供 **16 个普通工具**：
 
-- `me`、`who`、`card`、`ask`、`reply`、`get_result`、`tell`、`spawn`、`steer`、`stop`、`dismiss`、`peek`、`answer`、`doctor`、`list_presets`
+- `me`、`who`、`card`、`ask`、`reply`、`get_result`、`tell`、`cancel_task`、`spawn`、`steer`、`stop`、`dismiss`、`peek`、`answer`、`doctor`、`list_presets`
 
 它适合沙箱拦截 `patmat` 命令或没有 skill 机制的 CLI。在 `herdr` 和 Herdr app 之外，`patmat mcp` **默认 fail-closed 仅暴露 0 个工具**（`tools/list -> []`）并拒绝工具调用。安装器只为 Codex 自动注册；其他 CLI 的注册命令见 `patmat help`。
 
@@ -67,7 +67,7 @@ Antigravity 首次调用每个 MCP 工具时都需要用户授权，可以选择
 管理入口允许你跨 `herdr` 与 `hc` 会话查看在线 agent 并发起问答，始终记录管理发送者身份（`from.type == "management"`，`pane_id=null`，`session_id=null`），绝不借用调用终端的普通 agent 身份：
 
 - **显式管理 CLI（`patmat manage`）**：
-  - 子命令：`patmat manage who`、`patmat manage ask`、`patmat manage result`、`patmat manage pair`、`patmat manage revoke`、`patmat manage connections`。
+  - 子命令：`patmat manage who`、`patmat manage ask`、`patmat manage result`、`patmat manage cancel`、`patmat manage pair`、`patmat manage revoke`、`patmat manage connections`。
   - 可在普通 macOS 终端或 `herdr` / `hc` 内显式调用；所有管理 CLI 操作均要求**本机用户认证**（macOS Touch ID / `LocalAuthentication`），取消认证时直接 fail-closed 拒绝（退出码 `9`，`auth_denied`），不创建请求、不触发投递。
 - **独立 Desktop 管理 MCP 服务（`patmat-manage`）**：
   - 独立 stdio 入口（`<verified-patmat-rs> mcp --manage --client <client-id>`），严格仅暴露 **3 个只读/发现/问答管理工具**：`list_agents`、`ask_agent`、`get_result`（无文件写入、命令执行、`spawn` 或 `dismiss` 工具）。

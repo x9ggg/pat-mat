@@ -19,6 +19,7 @@ use patmat_core::evidence::{
 };
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, is_id, is_legacy_ask_id, validate_opaque_id};
+use patmat_core::queue::{QueueItemState, QueueMessageKind};
 use patmat_core::results::{
     AutoResultKind, ResultMode, SuppressionCheck, should_suppress_success_notification,
 };
@@ -28,12 +29,12 @@ use patmat_proto::{
     ClientKind, GetResultArgs, GetResultResult, MAX_WAIT_SECONDS, OrdinaryParams, RpcError,
     SpawnResult, rpc_code,
 };
-use patmat_store::{PersistedAskRecord, PersistedReplyRecord};
+use patmat_store::{DeliveryQueueItem, PersistedAskRecord, PersistedReplyRecord};
 use serde_json::Value;
 
 use crate::daemon::auto_result;
 use crate::daemon::dsh;
-use crate::daemon::handlers::reply::persisted_to_request_record;
+use crate::daemon::handlers::reply::{persisted_to_request_record, queue_item_to_request_record};
 use crate::daemon::handlers::who::collect_preserved_live_panes;
 use crate::daemon::state::DaemonState;
 use crate::sys::{PeerCreds, PeerDisconnectProbe, now_utc_ms, random_16};
@@ -52,6 +53,7 @@ enum LookupMode<'a> {
 
 enum ResolvedInitial {
     Ask(Box<PersistedAskRecord>),
+    QueueTell(Box<DeliveryQueueItem>),
     PendingSpawnOp(String),
 }
 
@@ -271,13 +273,27 @@ pub fn handle_get_result(
                 .map_err(|e| RpcError::application(&e))?
             {
                 Some(rec) => ResolvedInitial::Ask(Box::new(rec)),
-                None => {
-                    return Err(RpcError::application(&classify_missing_id(
-                        &store,
-                        id,
-                        host_kind.as_str(),
-                    )));
-                }
+                None => match store
+                    .get_queue_item(id)
+                    .map_err(|e| RpcError::application(&e))?
+                {
+                    // #40 AC2: queued/sending/replaced/cancelled/failed/ended tell IDs resolve
+                    // clearly with their exact outcome; delivered one-way tells keep returning
+                    // `UnknownId` so Phase 1 contract ("tell creates no queryable ask") holds.
+                    Some(item)
+                        if item.message_kind == QueueMessageKind::Tell
+                            && item.state != QueueItemState::Delivered =>
+                    {
+                        ResolvedInitial::QueueTell(Box::new(item))
+                    }
+                    _ => {
+                        return Err(RpcError::application(&classify_missing_id(
+                            &store,
+                            id,
+                            host_kind.as_str(),
+                        )));
+                    }
+                },
             },
             LookupMode::OperationId(op_id) => resolve_by_operation(
                 &store,
@@ -307,8 +323,35 @@ pub fn handle_get_result(
 
     // 2b. If querying an in-flight `spawn` operation (`state == 'pending'`) with `--wait > 0`,
     //     wait until the spawn finishes or creates Turn 1 before switching to the ask wait loop.
+    //     If querying a queued/replaced/cancelled `tell` notice (#40 AC2), authorize and resolve it.
     let mut initial_ask = match resolved_initial {
         ResolvedInitial::Ask(rec) => *rec,
+        ResolvedInitial::QueueTell(item) => {
+            let is_requester = item.from_type == "agent" && item.from_id == caller_instance_id;
+            let is_recipient = item.target_instance_id == caller_instance_id;
+            if !is_requester && !is_recipient {
+                return Err(RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::NotAuthorized,
+                        format!(
+                            "caller is not authorized to query notice {}.",
+                            item.message_id
+                        ),
+                    )
+                    .with_stage("auth")
+                    .with_host(host_kind.as_str())
+                    .with_request_id(&item.message_id),
+                ));
+            }
+            return handle_queue_tell_result(
+                state,
+                *item,
+                args.wait_seconds,
+                disconnect,
+                deadline,
+                host_kind.as_str(),
+            );
+        }
         ResolvedInitial::PendingSpawnOp(spawn_op_id) => wait_for_pending_spawn_op(
             state,
             &spawn_op_id,
@@ -651,6 +694,13 @@ fn resolve_by_operation(
             }
         }
     }
+    if op.method == "tell" {
+        if let Some(item) = store.get_queue_item_by_operation_id(op_id)? {
+            if item.state != QueueItemState::Delivered {
+                return Ok(ResolvedInitial::QueueTell(Box::new(item)));
+            }
+        }
+    }
     if op.method == "ask" || op.method == "send_message" {
         if let Some(rid) = op.request_id.as_deref() {
             if store.has_expired_tombstone(rid).unwrap_or(false) {
@@ -708,6 +758,7 @@ fn wait_for_pending_spawn_op(
             match resolve_by_operation(&store, spawn_op_id, caller_instance_id, host, 1) {
                 Ok(ResolvedInitial::Ask(rec)) => return Ok(*rec),
                 Ok(ResolvedInitial::PendingSpawnOp(_)) => {}
+                Ok(ResolvedInitial::QueueTell(_)) => {}
                 Err(e) => return Err(RpcError::application(&e)),
             }
         }
@@ -1426,6 +1477,58 @@ fn no_reply_error(ask: &PersistedAskRecord, closed: bool) -> PatmatError {
 }
 
 fn failed_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
+    if ask.queue_state.as_deref() == Some("replaced") {
+        let by_suffix = ask
+            .replaced_by
+            .as_deref()
+            .map(|new_id| format!(" by {new_id}"))
+            .unwrap_or_default();
+        let next_step = match ask.replaced_by.as_deref() {
+            Some(new_id) => format!("Track the replacement task with `patmat result {new_id}`."),
+            None => "Track the replacement message id returned by --replace.".to_string(),
+        };
+        return PatmatError::new(
+            ErrorCode::Replaced,
+            format!(
+                "Ask {} to {} was replaced before delivery{by_suffix}; confirmed not delivered.",
+                ask.id, ask.to_address
+            ),
+        )
+        .with_stage("delivery")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_delivery(DeliveryCertainty::Failed)
+        .with_next_step(next_step)
+        .normalized();
+    }
+    if ask.queue_state.as_deref() == Some("cancelled") {
+        let reason_str = ask
+            .cancel_reason
+            .as_deref()
+            .or(ask.delivery_host_code.as_deref())
+            .unwrap_or("cancelled");
+        let detail = if reason_str == "credential_revoked" {
+            format!(
+                "Ask {} to {} was cancelled before delivery because management authorization was revoked; confirmed not delivered.",
+                ask.id, ask.to_address
+            )
+        } else {
+            format!(
+                "Ask {} to {} was cancelled before delivery ({reason_str}); confirmed not delivered.",
+                ask.id, ask.to_address
+            )
+        };
+        return PatmatError::new(ErrorCode::Cancelled, detail)
+            .with_stage("delivery")
+            .with_host(ask.to_host.as_str())
+            .with_target(&ask.to_address)
+            .with_request_id(&ask.id)
+            .with_operation_id(&ask.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized();
+    }
     let ended_queued_target_gone = ask.queue_state.as_deref() == Some("ended_target_gone")
         && matches!(
             ask.delivery_host_code.as_deref(),
@@ -1471,6 +1574,225 @@ fn failed_delivery_error(ask: &PersistedAskRecord) -> PatmatError {
             "{GUIDANCE_FAILED} Run `patmat who` to inspect {} before submitting a new ask.",
             ask.to_address
         ))
+}
+
+fn extract_json_str(raw: Option<&str>, key: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw?).ok()?;
+    val.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Build a truthful [`GetResultResult`] for a queued, replaced, cancelled, target-gone, or
+/// uncertain `tell` notice from `delivery_queue` so original IDs always resolve clearly (#40 AC2).
+pub(crate) fn build_queue_tell_result(
+    store: &patmat_store::Store,
+    item: &DeliveryQueueItem,
+) -> GetResultResult {
+    let (from_address, from_pane_id, from_session_id) =
+        match store.get_instance(&item.from_id).ok().flatten() {
+            Some(inst) => {
+                let addr = match inst.current_name.as_deref().filter(|s| !s.is_empty()) {
+                    Some(n) => format!("{n}@{}", inst.pane_id),
+                    None => inst.pane_id.clone(),
+                };
+                (addr, Some(inst.pane_id), Some(inst.session_id))
+            }
+            None => (item.from_id.clone(), None, None),
+        };
+    let (delivery_state, host_code, evidence_json) = store
+        .get_delivery_evidence(&item.message_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (item.state.as_str().to_string(), item.last_error_code.clone(), None));
+    let replaced_by = extract_json_str(evidence_json.as_deref(), "replaced_by");
+    let cancel_reason = extract_json_str(evidence_json.as_deref(), "cancel_reason")
+        .or_else(|| host_code.clone());
+    let paused_reason = store
+        .get_target_queue_state(&item.target_instance_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.paused_reason);
+    let record = queue_item_to_request_record(
+        item,
+        from_address,
+        from_pane_id,
+        from_session_id,
+        delivery_state,
+        paused_reason,
+        replaced_by.clone(),
+        cancel_reason.clone(),
+    );
+    let error = match item.state {
+        QueueItemState::Replaced => {
+            let by_suffix = replaced_by
+                .as_deref()
+                .map(|id| format!(" by {id}"))
+                .unwrap_or_default();
+            Some(
+                PatmatError::new(
+                    ErrorCode::Replaced,
+                    format!(
+                        "Notice {} to {} was replaced before delivery{by_suffix}; confirmed not delivered.",
+                        item.message_id, item.target_address
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(item.target_host.as_str())
+                .with_target(&item.target_address)
+                .with_request_id(&item.message_id)
+                .with_operation_id(&item.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            )
+        }
+        QueueItemState::Cancelled => {
+            let reason = cancel_reason.as_deref().unwrap_or("cancelled");
+            Some(
+                PatmatError::new(
+                    ErrorCode::Cancelled,
+                    format!(
+                        "Notice {} to {} was cancelled before delivery ({reason}); confirmed not delivered.",
+                        item.message_id, item.target_address
+                    ),
+                )
+                .with_stage("delivery")
+                .with_host(item.target_host.as_str())
+                .with_target(&item.target_address)
+                .with_request_id(&item.message_id)
+                .with_operation_id(&item.operation_id)
+                .with_delivery(DeliveryCertainty::Failed)
+                .normalized(),
+            )
+        }
+        QueueItemState::EndedTargetGone => Some(
+            PatmatError::new(
+                ErrorCode::TargetGone,
+                format!(
+                    "Target {} exited or was replaced before delivery of notice {}; confirmed not delivered.",
+                    item.target_address, item.message_id
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(&item.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized(),
+        ),
+        QueueItemState::DeliveryUnknown => Some(
+            PatmatError::new(
+                ErrorCode::DeliveryUnknown,
+                format!(
+                    "Delivery of notice {} to {} could not be confirmed; no automatic retry was performed.",
+                    item.message_id, item.target_address
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(&item.operation_id)
+            .with_delivery(DeliveryCertainty::Unknown)
+            .normalized(),
+        ),
+        QueueItemState::Failed => Some(
+            PatmatError::new(
+                ErrorCode::DeliveryFailed,
+                format!(
+                    "Delivery of notice {} to {} failed; confirmed not delivered.",
+                    item.message_id, item.target_address
+                ),
+            )
+            .with_stage("delivery")
+            .with_host(item.target_host.as_str())
+            .with_target(&item.target_address)
+            .with_request_id(&item.message_id)
+            .with_operation_id(&item.operation_id)
+            .with_delivery(DeliveryCertainty::Failed)
+            .normalized(),
+        ),
+        QueueItemState::Queued | QueueItemState::Sending | QueueItemState::Delivered => None,
+    };
+    GetResultResult { record, error }
+}
+
+fn handle_queue_tell_result(
+    state: &DaemonState,
+    initial: DeliveryQueueItem,
+    wait_seconds: u64,
+    disconnect: &PeerDisconnectProbe,
+    deadline: Instant,
+    host: &str,
+) -> Result<Value, RpcError> {
+    if wait_seconds == 0 || !matches!(initial.state, QueueItemState::Queued | QueueItemState::Sending)
+    {
+        let store = state.store();
+        return serialize_result(build_queue_tell_result(&store, &initial));
+    }
+    let msg_id = initial.message_id.clone();
+    let sub = state
+        .enter_ask_wait(&msg_id)
+        .map_err(|e| RpcError::application(&e))?;
+    loop {
+        if state.is_stopping() {
+            return Err(RpcError::application(
+                &PatmatError::new(
+                    ErrorCode::DaemonStopping,
+                    format!("patmat daemon is shutting down while waiting for notice {msg_id}."),
+                )
+                .with_stage("daemon")
+                .with_host(host)
+                .with_request_id(&msg_id),
+            ));
+        }
+        let seen_epoch = sub.epoch();
+        {
+            let store = state.store();
+            let Some(latest) = store
+                .get_queue_item(&msg_id)
+                .map_err(|e| RpcError::application(&e))?
+            else {
+                return Err(RpcError::application(&classify_missing_id(
+                    &store, &msg_id, host,
+                )));
+            };
+            if !matches!(latest.state, QueueItemState::Queued | QueueItemState::Sending) {
+                return serialize_result(build_queue_tell_result(&store, &latest));
+            }
+        }
+        if disconnect.is_disconnected(&state.paths) {
+            return Err(RpcError::application(
+                &PatmatError::new(ErrorCode::IpcError, "client disconnected while waiting")
+                    .with_stage("wait")
+                    .with_request_id(&msg_id),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let store = state.store();
+            let latest = store
+                .get_queue_item(&msg_id)
+                .map_err(|e| RpcError::application(&e))?
+                .unwrap_or(initial);
+            let mut out = build_queue_tell_result(&store, &latest);
+            out.record.timed_out = true;
+            out.error = Some(
+                PatmatError::new(
+                    ErrorCode::WaitTimeout,
+                    format!("Timed out waiting for queued notice {msg_id}."),
+                )
+                .with_stage("wait")
+                .with_host(host)
+                .with_request_id(&msg_id)
+                .normalized(),
+            );
+            return serialize_result(out);
+        }
+        let _ = sub.wait_timeout(seen_epoch, remaining.min(WAIT_POLL_SLICE));
+    }
 }
 
 fn unknown_delivery_error(ask: &PersistedAskRecord) -> PatmatError {

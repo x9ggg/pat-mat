@@ -1099,6 +1099,8 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         defer_reason: p.defer_reason.clone(),
         last_attempt_at: p.last_attempt_at,
         target_paused_reason: p.target_paused_reason.clone(),
+        replaced_by: p.replaced_by.clone(),
+        cancel_reason: p.cancel_reason.clone(),
         task_kind: p
             .task_meta
             .as_ref()
@@ -1124,5 +1126,83 @@ pub fn persisted_to_request_record(p: &PersistedAskRecord) -> RequestRecord {
         elapsed_ms,
         completed_at,
         notification_suppressed,
+    }
+}
+
+/// Synthesize a [`RequestRecord`] from a durable `delivery_queue` row (e.g. a queued, replaced,
+/// cancelled, or target-gone `tell` notice) so original IDs resolve clearly in `get_result` (#40 AC2).
+#[allow(clippy::too_many_arguments)]
+pub fn queue_item_to_request_record(
+    item: &patmat_store::DeliveryQueueItem,
+    from_address: String,
+    from_pane_id: Option<String>,
+    from_session_id: Option<String>,
+    delivery: String,
+    target_paused_reason: Option<String>,
+    replaced_by: Option<String>,
+    cancel_reason: Option<String>,
+) -> RequestRecord {
+    let result_status = match item.state {
+        patmat_core::queue::QueueItemState::Replaced => Some("replaced".to_string()),
+        patmat_core::queue::QueueItemState::Cancelled => Some("cancelled".to_string()),
+        patmat_core::queue::QueueItemState::EndedTargetGone => Some("target_gone".to_string()),
+        _ => None,
+    };
+    RequestRecord {
+        id: item.message_id.clone(),
+        operation_id: item.operation_id.clone(),
+        from: AskFromInfo {
+            from_type: item.from_type.clone(),
+            id: item.from_id.clone(),
+            connection_id: item.auth_connection_id.clone(),
+            conversation_id: item.auth_conversation_id.clone(),
+            address: from_address,
+            pane_id: from_pane_id,
+            session_id: from_session_id,
+        },
+        to: AskToInfo {
+            instance_id: item.target_instance_id.clone(),
+            host: item.target_host,
+            session_id: item.target_session_id.clone(),
+            pane_id: item.target_pane_id.clone(),
+            address: item.target_address.clone(),
+        },
+        subject: item
+            .subject
+            .clone()
+            .unwrap_or_else(|| format!("({})", item.message_kind.as_str())),
+        subject_source: patmat_core::envelope::SubjectSource::Summary,
+        created_at: item.created_at,
+        delivery,
+        execution: patmat_core::evidence::ExecutionState::Unknown
+            .as_str()
+            .to_string(),
+        answer: AnswerState::Pending.as_str().to_string(),
+        acceptance: patmat_core::evidence::AcceptanceState::Unverified
+            .as_str()
+            .to_string(),
+        reply: None,
+        notification: None,
+        timed_out: false,
+        turn: None,
+        turn_state: None,
+        terminal_outcome: None,
+        result_status,
+        queue_state: Some(item.state.as_str().to_string()),
+        defer_reason: item.defer_reason.map(|r| r.as_str().to_string()),
+        last_attempt_at: item.last_attempt_at,
+        target_paused_reason,
+        replaced_by,
+        cancel_reason,
+        task_kind: None,
+        result_mode: None,
+        result_source: None,
+        result_availability: None,
+        auto_result: None,
+        discrepancy: None,
+        parent_instance_id: None,
+        elapsed_ms: None,
+        completed_at: None,
+        notification_suppressed: None,
     }
 }
