@@ -19,7 +19,8 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           roster: list or search online agents by name, session, cwd, role, and doing (--orphans lists unreleased spawn reservations & capacity)
   patmat find [QUERY...] [--peers|--mine] [--json]
                                           alias for patmat who to find agents by responsibility, directory, or task
-  patmat daemon <run|status|stop|restart> manage the resident per-user patmat daemon
+  patmat daemon <start|stop|restart|status|run>
+                                          manage the resident per-user patmat daemon
   patmat card [--name NAME] [--full-name N] [--role TEXT] [--doing TEXT] [--remember|--forget]
                                           post or update your own card (--doing "" clears it; Main Agents may --remember/--forget a long-term card).
                                           NAME is for the user and leads the sidebar row; full name N is the address between agents
@@ -44,7 +45,7 @@ patmat: messenger between coding agents on herdr and in the Herdr app
                                           answer a parent-answerable blocking dialog on a sub-agent using a one-time prompt_id from peek (never persisted; login/trust/hook stay human-handled)
   patmat presets [--scope main|sub|all] [--validate] [--json]
                                           list and validate Main Agent and sub-agent launch presets (~/.config/patmat/config.toml)
-  patmat manage <who|ask|result|pair|connections|revoke>
+  patmat manage <who|ask|result|pair|upgrade|connections|revoke|session|desktop-plan>
                                           explicit cross-session management CLI (works in plain terminals and inside Herdr)
   patmat install [--dry-run] [--json]     install into every supported CLI on this machine (Claude Code, Codex, Grok, Antigravity); safe to rerun
   patmat uninstall [--dry-run] [--purge-data] [--json]
@@ -88,9 +89,10 @@ script_path() {
   printf '%s/%s' "$(cd "$(dirname "$src")" && pwd -P)" "$(basename "$src")"
 }
 
-# Resolve the checkout-local Rust binary deterministically (rulings Q2):
+# Resolve the checkout-local Rust binary deterministically (rulings Q2, Issue #47):
 #   1. PATMAT_BIN, if explicitly set (must be an absolute executable path; invalid fails immediately)
-#   2. <resolved-repository-root>/target/release/patmat-rs
+#   2. <resolved-install-root>/bin/patmat-rs (prebuilt release bundle)
+#   3. <resolved-repository-root>/target/release/patmat-rs (source build)
 # Never searches PATH, another checkout, or a debug target implicitly.
 resolve_rust_bin() {
   local self root
@@ -108,6 +110,11 @@ resolve_rust_bin() {
     printf 'patmat: binary_missing: %s is missing or not executable.\nRun "%s/scripts/patmat" install.\n' "$PATMAT_BIN" "$root" >&2
     exit 4
   fi
+  local bundle_bin="$root/bin/patmat-rs"
+  if [ -f "$bundle_bin" ] && [ -x "$bundle_bin" ]; then
+    printf '%s' "$bundle_bin"
+    return 0
+  fi
   local bin="$root/target/release/patmat-rs"
   if [ -f "$bin" ] && [ -x "$bin" ]; then
     printf '%s' "$bin"
@@ -117,7 +124,7 @@ resolve_rust_bin() {
   exit 4
 }
 
-# Non-fatal probe for an already-built Rust binary (used by --dry-run to avoid cargo build).
+# Non-fatal probe for an already-built/prebuilt Rust binary (used by --dry-run to avoid cargo build).
 # Returns: 0 = found (prints path), 1 = not built yet, 2 = invalid explicit PATMAT_BIN.
 probe_existing_rust_bin() {
   local root=$1
@@ -131,6 +138,11 @@ probe_existing_rust_bin() {
         ;;
     esac
     return 2
+  fi
+  local bundle_bin="$root/bin/patmat-rs"
+  if [ -f "$bundle_bin" ] && [ -x "$bundle_bin" ]; then
+    printf '%s' "$bundle_bin"
+    return 0
   fi
   local bin="$root/target/release/patmat-rs"
   if [ -f "$bin" ] && [ -x "$bin" ]; then
@@ -1155,16 +1167,23 @@ EOF
 }
 
 cmd_install() {
-  local self root arg dry_run=0 want_json=0 want_help=0 after_sep=0
+  local self root arg dry_run=0 want_json=0 want_help=0 verify_bundle=0 after_sep=0 expect_val=0
   self=$(script_path)
   root=$(dirname "$(dirname "$self")")
 
   for arg in "$@"; do
+    if [ "$expect_val" = "1" ]; then
+      expect_val=0
+      continue
+    fi
     if [ "$after_sep" = "0" ]; then
       case "$arg" in
         --) after_sep=1; continue ;;
         --dry-run) dry_run=1; continue ;;
         --json) want_json=1; continue ;;
+        --no-login-autostart | --pause-old-queue) continue ;;
+        --desktop | --target | --expected-version | --archive | --checksums) expect_val=1; continue ;;
+        --verify-bundle) verify_bundle=1; expect_val=1; continue ;;
         -h | --help) want_help=1; continue ;;
       esac
     fi
@@ -1175,24 +1194,42 @@ cmd_install() {
     return 2
   done
 
+  if [ "$expect_val" = "1" ]; then
+    if [ "$want_json" = "1" ]; then
+      printf '{"ok":false,"error":{"code":"usage","exit_code":2,"stage":"input","message":"install: missing option value"}}\n'
+    fi
+    printf 'patmat: usage: install: missing option value\nRun `patmat install --help` for supported options.\n' >&2
+    return 2
+  fi
+
   if [ "$want_help" = "1" ]; then
     local existing_bin=""
     if existing_bin=$(probe_existing_rust_bin "$root"); then
       PATMAT_SHIM_PATH="$self" exec "$existing_bin" install "$@"
     fi
     cat <<'EOF'
-usage: patmat install [--dry-run] [--json] [--help]
+usage: patmat install [--dry-run] [--no-login-autostart] [--desktop ID ...] [--pause-old-queue] [--json] [--help]
 
-Install or upgrade pat&mat symlinks, card pointers, Codex MCP entry, Antigravity allow
-rule, herdr sidebar rows, and Herdr app cards mod (preserves ~/.config/patmat/ presets,
-long-term cards, and unexpired history).
+Install or upgrade pat&mat symlinks, per-user service plan (with login auto-start by default),
+4-desktop client plan, card pointers, Codex MCP entry, Antigravity allow rule, herdr sidebar
+rows, and Herdr app cards mod (preserves ~/.config/patmat/ presets, long-term cards, and history).
 
 Options:
-  --dry-run   Zero-write preview before building or modifying any files
-  --json      Emit structured JSON output
-  -h, --help  Show this help message
+  --dry-run             Zero-write preview before building or modifying any files
+  --no-login-autostart  Disable login auto-start in service plan (keep on-demand start)
+  --desktop ID          Select desktop client(s) for registration/auth steps (repeatable)
+  --pause-old-queue     Arm pre-reinstall old-queue pause gate
+  --verify-bundle DIR   Strictly read-only 6-point verification of a staged release bundle
+  --json                Emit structured JSON output
+  -h, --help            Show this help message
 EOF
     return 0
+  fi
+
+  if [ "$verify_bundle" = "1" ]; then
+    local bin
+    bin=$(resolve_rust_bin)
+    PATMAT_SHIM_PATH="$self" exec "$bin" install "$@"
   fi
 
   # AC1: Branch BEFORE cargo build, download, or daemon wake when --dry-run is requested.
@@ -1216,7 +1253,7 @@ EOF
   fi
   [ -f "$root/SKILL.md" ] || die "SKILL.md not found under ${root}; run this from a complete pat-mat repository."
 
-  # Build checkout-local Rust binary BEFORE changing links, client configs or integrations (rulings Q2).
+  # Use prebuilt bundle binary or build checkout-local Rust binary BEFORE changing links or configs (rulings Q2).
   local bin=""
   [ "$want_json" = "1" ] || printf 'patmat daemon binary:\n'
   if [ -n "${PATMAT_BIN+x}" ] && [ -n "$PATMAT_BIN" ]; then
@@ -1230,6 +1267,9 @@ EOF
     esac
     bin="$PATMAT_BIN"
     [ "$want_json" = "1" ] || printf '  ready      %s (PATMAT_BIN override)\n' "$PATMAT_BIN"
+  elif [ -f "$root/bin/patmat-rs" ] && [ -x "$root/bin/patmat-rs" ]; then
+    bin="$root/bin/patmat-rs"
+    [ "$want_json" = "1" ] || printf '  ready      %s (prebuilt release bundle)\n' "$bin"
   else
     command -v cargo >/dev/null 2>&1 || die "install_failed: cargo not found; install Rust (https://rustup.rs) before running patmat install."
     [ -f "$root/Cargo.toml" ] || die "install_failed: Cargo.toml not found under ${root}."
@@ -1259,6 +1299,7 @@ cmd_uninstall() {
         --) after_sep=1; continue ;;
         --dry-run) dry_run=1; continue ;;
         --purge-data) purge_data=1; continue ;;
+        --continue-with-active-work | --check-active-work) continue ;;
         --json) want_json=1; continue ;;
         -h | --help) want_help=1; continue ;;
       esac

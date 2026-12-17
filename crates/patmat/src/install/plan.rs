@@ -14,10 +14,17 @@ use std::process::{Command, Stdio};
 use patmat_core::VERSION;
 use patmat_core::config::{CONFIG_FILE_NAME, validate_config_toml};
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::service::{
+    DesktopClientInstallPlan, DesktopConfigStrategy, DesktopPairingState, DesktopSetupStatus,
+    DesktopSetupStep, QueueResumeGateRecord, ServiceInstallPlan, TargetPlatform,
+    UninstallImpactPreview, UninstallWorkCategory, UninstallWorkItem, UninstallWorkSummary,
+};
 use patmat_store::{SnapshotCompleteness, inspect_personal_data_readonly};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::daemon::reattach::ExecutionReattachRegistry;
+use patmat::desktop::{ConfigIsolation, all_profiles};
 use crate::install::config::{
     AGY_ALLOW_RULE, AgyInstallPatch, AgyUninstallPatch, CodexMcpInstallPatch, InstallOwnership,
     KNOWN_CLIS, PointerInstallPatch, PointerUninstallPatch, SidebarInstallPatch,
@@ -31,6 +38,8 @@ use crate::install::fs_safe::FileSnapshot;
 use crate::install::manifest::{
     EntryKind, InstallManifest, LoadedManifest, OwnershipEvidence, logical_paths_match,
 };
+use crate::paths::{RuntimePaths, effective_uid};
+use crate::service::{GenericServiceManager, QueueResumeGateStore, ServiceManagerBackend};
 
 /// Resolved install/personal-data directories shared by `InstallEnv::from_process` and `doctor`
 /// (SPEC-SC1).
@@ -237,8 +246,11 @@ impl InstallEnv {
         let binary_path = match &binary_override {
             Some(p) => Some(p.clone()),
             None => {
+                let bundle_bin = repo_root.join("bin/patmat-rs");
                 let release_bin = repo_root.join("target/release/patmat-rs");
-                if is_executable_file(&release_bin) {
+                if is_executable_file(&bundle_bin) {
+                    Some(bundle_bin)
+                } else if is_executable_file(&release_bin) {
                     Some(release_bin)
                 } else {
                     std::env::current_exe().ok()
@@ -387,6 +399,18 @@ pub struct OperationPlan {
     pub incomplete_checks: Vec<IncompleteCheck>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_in_place: Vec<LeftInPlaceEntry>,
+    /// Per-user resident service & login auto-start plan (Issue #47 AC4; default included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_plan: Option<ServiceInstallPlan>,
+    /// 4-desktop-client selection, isolation strategy, and auth/verification steps (Issue #47 AC4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_clients: Vec<DesktopClientInstallPlan>,
+    /// Uninstall work-impact preview & default pause guard (Issue #47 AC4; live task status via #46).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall_impact: Option<UninstallImpactPreview>,
+    /// Persisted pre-reinstall queue pause gate status (Issue #47 AC4; ADR 0009, Q31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_resume_gate: Option<QueueResumeGateRecord>,
 }
 
 impl OperationPlan {
@@ -569,6 +593,79 @@ impl OperationPlan {
             lines.extend(render_left_in_place_lines(
                 &self.left_in_place,
                 self.purge_data,
+            ));
+        }
+
+        if let Some(ref sp) = self.service_plan {
+            lines.push(String::new());
+            lines.push("Per-user service & login auto-start plan:".to_string());
+            lines.push(format!(
+                "  platform    : {} ({})",
+                sp.platform.as_str(),
+                sp.service_manager.as_str()
+            ));
+            lines.push(format!(
+                "  autostart   : {} (unit: {}; manual `daemon stop` does not auto-relaunch)",
+                if sp.login_autostart_enabled {
+                    "enabled (default)"
+                } else {
+                    "disabled (--no-login-autostart; on-demand start remains active)"
+                },
+                sp.unit_path
+            ));
+            lines.push(format!("  owner       : {}", sp.registration_owner));
+        }
+
+        if !self.desktop_clients.is_empty() {
+            lines.push(String::new());
+            lines.push("Desktop management clients (4-client plan; credentials are NEVER written to config):".to_string());
+            for dc in &self.desktop_clients {
+                let strat = match dc.config_strategy {
+                    DesktopConfigStrategy::BackupAndMergeIndependent => "independent_backup_merge",
+                    DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge => {
+                        "shared_cli_isolation_proof_required"
+                    }
+                    DesktopConfigStrategy::InAppSettingsGuidanceOnly => "in_app_settings_guidance",
+                };
+                lines.push(format!(
+                    "  {:<20} detected={:<5} selected={:<5} strategy={} status={:?}",
+                    dc.client_id, dc.detected, dc.selected, strat, dc.status
+                ));
+            }
+        }
+
+        if let Some(ref ui) = self.uninstall_impact {
+            lines.push(String::new());
+            lines.push("Uninstall impact preview:".to_string());
+            lines.push(format!(
+                "  active work : running={}, queued={}, delivery_unknown={} (source: {})",
+                ui.work.running_count,
+                ui.work.queued_count,
+                ui.work.delivery_unknown_count,
+                ui.work.source
+            ));
+            lines.push(format!(
+                "  pause guard : pause_by_default={}, pause_enforced={}, continue_flag={}",
+                ui.pause_by_default, ui.pause_enforced, ui.continue_flag
+            ));
+            if ui.pre_reinstall_queue_pause_planned {
+                lines.push(
+                    "  queue hook  : will arm queue-resume-gate.json so old queued items stay paused until explicit user confirmation after reinstall"
+                        .to_string(),
+                );
+            }
+            if !ui.service_items.is_empty() {
+                lines.push(format!("  service     : {}", ui.service_items.join("; ")));
+            }
+        }
+
+        if let Some(ref gate) = self.queue_resume_gate {
+            lines.push(String::new());
+            lines.push(format!(
+                "Pre-reinstall queue resume gate: paused={} reason={} (unknown_deliveries_remain_isolated={})",
+                gate.paused,
+                gate.reason.as_str(),
+                gate.unknown_deliveries_remain_isolated
             ));
         }
 
@@ -761,11 +858,338 @@ fn run_git_readonly(repo_root: &Path, args: &[&str]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Options for generic multi-platform installation planning (Issue #47 AC4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPlanOptions {
+    /// Include login auto-start by default (`--no-login-autostart` sets `false`).
+    pub include_login_autostart: bool,
+    /// Optional explicit subset of the 4 desktop management clients (`--desktop <client_id>`).
+    pub selected_desktop_clients: Vec<String>,
+    /// Arm the pre-reinstall old-queue pause hook (`--pause-old-queue`).
+    pub pause_old_queue: bool,
+}
+
+impl Default for InstallPlanOptions {
+    fn default() -> Self {
+        Self {
+            include_login_autostart: true,
+            selected_desktop_clients: Vec::new(),
+            pause_old_queue: false,
+        }
+    }
+}
+
+/// Options for uninstall impact preview and active-work pause guard (Issue #47 AC4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UninstallPlanOptions {
+    pub purge_data: bool,
+    pub continue_with_active_work: bool,
+    /// Enforce pause-by-default when active/queued/delivery-unknown work is detected (`--check-active-work`
+    /// or when #46 wires live task status).
+    pub enforce_active_work_pause: bool,
+}
+
+/// Pluggable read-only work-impact provider for uninstall preview (Issue #47 AC4; #46 plugs in live
+/// durable-queue and in-flight task status).
+pub trait UninstallWorkImpactProvider {
+    fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary;
+}
+
+/// Default strictly zero-write passive work-impact provider shipped in #47: inspects preserved
+/// `exec-handles/*.json` active turns and any existing `queue-resume-gate.json` snapshot without
+/// waking the daemon or writing to SQLite.
+pub struct DefaultUninstallWorkImpactProvider;
+
+impl UninstallWorkImpactProvider for DefaultUninstallWorkImpactProvider {
+    fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary {
+        let uid = effective_uid();
+        let probe_paths = RuntimePaths {
+            daemon_lock: env.patmat_state_dir.join("daemon.lock"),
+            spawn_lock: env.patmat_state_dir.join("spawn.lock"),
+            log_dir: env.patmat_state_dir.join("logs"),
+            backups_dir: env.patmat_state_dir.join("backups"),
+            credentials_dir: env.patmat_state_dir.join("credentials"),
+            config_dir: env.patmat_config_dir.clone(),
+            socket_path: env.patmat_state_dir.join("d.sock"),
+            state_dir: env.patmat_state_dir.clone(),
+            runtime_dir: env.patmat_state_dir.clone(),
+            test_mode: cfg!(feature = "test-support")
+                && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1"),
+            uid,
+        };
+
+        let mut running_count = 0usize;
+        let mut queued_count = 0usize;
+        let mut delivery_unknown_count = 0usize;
+        let mut items = Vec::new();
+
+        for handle in ExecutionReattachRegistry::list_readonly(&probe_paths) {
+            if handle.owner_kind.survives_daemon_stop() && handle.active_turn.is_some() {
+                running_count += 1;
+                items.push(UninstallWorkItem {
+                    task_id: handle.handle_id.clone(),
+                    category: UninstallWorkCategory::Running,
+                    target: Some(handle.pane_id.clone()),
+                    summary: format!(
+                        "independent execution handle {} ({}) has an active turn",
+                        handle.handle_id, handle.agent_kind
+                    ),
+                });
+            }
+        }
+
+        if let Ok(Some(gate)) = QueueResumeGateStore::load_readonly(&env.patmat_state_dir, uid) {
+            if gate.paused {
+                queued_count = queued_count.saturating_add(gate.pending_snapshot.queued_count);
+                delivery_unknown_count = delivery_unknown_count
+                    .saturating_add(gate.pending_snapshot.delivery_unknown_count);
+                items.extend(gate.pending_snapshot.items);
+            }
+        }
+
+        UninstallWorkSummary {
+            running_count,
+            queued_count,
+            delivery_unknown_count,
+            items,
+            source: "passive_state_and_exec_handles_v1 (live task queue wired by #46)".to_string(),
+        }
+    }
+}
+
+fn isolated_service_dir_override(env: &InstallEnv) -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+        if let Ok(raw) = std::env::var("PATMAT_SERVICE_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(crate::paths::normalize_tmp_path(Path::new(trimmed)));
+            }
+        }
+        return Some(env.patmat_state_dir.join("service"));
+    }
+    let _ = env;
+    None
+}
+
+fn build_service_install_plan(env: &InstallEnv, include_login_autostart: bool) -> ServiceInstallPlan {
+    let exe = env
+        .binary_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| env.shim_path.to_string_lossy().into_owned());
+    let mgr = GenericServiceManager::current();
+    let dir_override = isolated_service_dir_override(env);
+    mgr.plan_install(
+        &exe,
+        &env.home,
+        dir_override.as_deref(),
+        include_login_autostart,
+    )
+}
+
+fn desktop_app_bundle_candidates(client_id: &str) -> &'static [&'static str] {
+    match client_id {
+        "claude-desktop" => &["Claude.app"],
+        "antigravity-desktop" => &["Antigravity.app"],
+        "codex-desktop" => &["Codex.app", "Codex (Aperitif).app"],
+        "deepseek-desktop" => &["DeepSeek Harness.app", "DeepSeek.app"],
+        _ => &[],
+    }
+}
+
+fn probe_desktop_app_readonly(client_id: &str, home: &Path) -> Option<String> {
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    #[cfg(feature = "test-support")]
+    let test_mode = std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1");
+    #[cfg(not(feature = "test-support"))]
+    let test_mode = false;
+
+    if test_mode {
+        if let Ok(raw) = std::env::var("PATMAT_DESKTOP_PROBE_ROOT") {
+            if !raw.trim().is_empty() {
+                search_roots.push(PathBuf::from(raw));
+            }
+        }
+        search_roots.push(home.join("Applications"));
+    } else {
+        search_roots.push(home.join("Applications"));
+        search_roots.push(PathBuf::from("/Applications"));
+    }
+
+    for root in search_roots {
+        for app_name in desktop_app_bundle_candidates(client_id) {
+            let cand = root.join(app_name);
+            if fs::symlink_metadata(&cand).is_ok() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn build_desktop_client_plans(
+    env: &InstallEnv,
+    selected_clients: &[String],
+) -> Vec<DesktopClientInstallPlan> {
+    let exe_path = env
+        .binary_path
+        .as_deref()
+        .unwrap_or(env.shim_path.as_path());
+    let db_snap = inspect_personal_data_readonly(&env.patmat_state_dir);
+    let paired_ids: HashSet<String> = db_snap
+        .active_management_pairings
+        .iter()
+        .map(|p| p.client_id.clone())
+        .collect();
+
+    let mut plans = Vec::new();
+    for profile in all_profiles() {
+        let client_id = profile.client_id();
+        let reg = profile.registration(exe_path);
+        let detected_app_path = probe_desktop_app_readonly(client_id, &env.home);
+        let detected = detected_app_path.is_some();
+        let selected = selected_clients.iter().any(|s| s == client_id);
+
+        let (config_strategy, config_path, shared_cli_isolation_proven, config_step) =
+            match &reg.isolation {
+                ConfigIsolation::DesktopDedicated { default_config_path } => (
+                    DesktopConfigStrategy::BackupAndMergeIndependent,
+                    Some(default_config_path.clone()),
+                    None,
+                    DesktopSetupStep {
+                        step: "register_mcp_config".to_string(),
+                        status: "pending_registration".to_string(),
+                        summary: format!(
+                            "Backup {default_config_path} and merge `patmat-manage` (connection details only, zero credentials; per-client writer via #35)"
+                        ),
+                        command_hint: Some(format!(
+                            "patmat manage pair --client {client_id} (prints registration snippet & pairs)"
+                        )),
+                    },
+                ),
+                ConfigIsolation::SharedWithCli {
+                    shared_config_path,
+                    shared_cli_name,
+                    safe_to_suggest_shared_write,
+                } => (
+                    DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge,
+                    Some(shared_config_path.clone()),
+                    Some(*safe_to_suggest_shared_write),
+                    DesktopSetupStep {
+                        step: "verify_cli_isolation_before_merge".to_string(),
+                        status: if *safe_to_suggest_shared_write {
+                            "pending_registration".to_string()
+                        } else {
+                            "blocked_needs_isolation_proof".to_string()
+                        },
+                        summary: format!(
+                            "Config {shared_config_path} is shared with `{shared_cli_name}` CLI; must verify CLI cannot escalate before merging `patmat-manage` (zero credentials)"
+                        ),
+                        command_hint: Some(format!(
+                            "patmat manage pair --client {client_id} (enforces runtime provenance & CLI isolation)"
+                        )),
+                    },
+                ),
+                ConfigIsolation::InAppSettingsOnly { manager_hint } => (
+                    DesktopConfigStrategy::InAppSettingsGuidanceOnly,
+                    None,
+                    None,
+                    DesktopSetupStep {
+                        step: "in_app_settings_guidance".to_string(),
+                        status: "guided_in_app".to_string(),
+                        summary: format!(
+                            "Configure `patmat-manage` inside app settings ({manager_hint}); installer never edits internal app storage"
+                        ),
+                        command_hint: None,
+                    },
+                ),
+            };
+
+        let pairing_state = if paired_ids.contains(client_id) {
+            DesktopPairingState::Paired
+        } else if db_snap.db_exists && !db_snap.db_readable {
+            DesktopPairingState::Unknown
+        } else {
+            DesktopPairingState::NotPaired
+        };
+
+        // Spec item 87 / ADR 0009: NEVER report an unverified desktop client as completed!
+        let status = if !detected && !selected {
+            DesktopSetupStatus::SkippedNotDetected
+        } else if config_strategy == DesktopConfigStrategy::InAppSettingsGuidanceOnly {
+            DesktopSetupStatus::GuidedInApp
+        } else if config_strategy == DesktopConfigStrategy::RequireCliIsolationProofBeforeMerge
+            && shared_cli_isolation_proven == Some(false)
+        {
+            DesktopSetupStatus::BlockedNeedsIsolationProof
+        } else if !selected {
+            DesktopSetupStatus::PendingSelection
+        } else if pairing_state != DesktopPairingState::Paired {
+            DesktopSetupStatus::PendingAuth
+        } else {
+            DesktopSetupStatus::PendingVerification
+        };
+
+        let auth_step = DesktopSetupStep {
+            step: "platform_auth_and_pairing".to_string(),
+            status: if pairing_state == DesktopPairingState::Paired {
+                "paired".to_string()
+            } else {
+                "pending_auth".to_string()
+            },
+            summary: format!(
+                "Run OS-native management authorization & pairing for {} (credentials stored strictly in daemon private state, never in client config)",
+                profile.display_name()
+            ),
+            command_hint: Some(format!("patmat manage pair --client {client_id}")),
+        };
+        let verify_step = DesktopSetupStep {
+            step: "verify_management_connection".to_string(),
+            status: "pending_verification".to_string(),
+            summary: "Reload desktop client and verify connection via `patmat doctor --no-start` (never marked completed before verification)".to_string(),
+            command_hint: Some("patmat doctor --no-start".to_string()),
+        };
+
+        plans.push(DesktopClientInstallPlan {
+            client_id: client_id.to_string(),
+            display_name: profile.display_name().to_string(),
+            detected,
+            detected_app_path,
+            selected,
+            config_strategy,
+            config_path,
+            shared_cli_isolation_proven,
+            credentials_written_to_config: false,
+            pairing_state,
+            status,
+            steps: vec![config_step, auth_step, verify_step],
+        });
+    }
+    plans
+}
+
 /// Build a complete, strictly zero-write plan for `patmat install [--dry-run]`.
+#[allow(dead_code)]
 pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
+    plan_install_with_options(env, dry_run, &InstallPlanOptions::default())
+}
+
+/// Build a complete, strictly zero-write plan for `patmat install` with service/desktop/queue options.
+pub fn plan_install_with_options(
+    env: &InstallEnv,
+    dry_run: bool,
+    opts: &InstallPlanOptions,
+) -> ExecutionPlan {
     let git = read_git_state_readonly(&env.repo_root);
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
+    let service_plan = build_service_install_plan(env, opts.include_login_autostart);
+    let desktop_clients = build_desktop_client_plans(env, &opts.selected_desktop_clients);
+    let existing_queue_gate =
+        QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid())
+            .ok()
+            .flatten();
 
     let mut plan = OperationPlan {
         mode: "install".to_string(),
@@ -786,7 +1210,37 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
         parse_errors: Vec::new(),
         incomplete_checks: Vec::new(),
         left_in_place: Vec::new(),
+        service_plan: Some(service_plan.clone()),
+        desktop_clients,
+        uninstall_impact: None,
+        queue_resume_gate: existing_queue_gate,
     };
+    plan.items.push(PlanItem {
+        id: "service:login_autostart".to_string(),
+        kind: "service".to_string(),
+        component: "service".to_string(),
+        action: service_plan.action.clone(),
+        path: service_plan.unit_path.clone(),
+        target: env
+            .binary_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        preserves_symlink: false,
+        permissions: Some("0644".to_string()),
+        backup_planned: false,
+        summary: if service_plan.login_autostart_enabled {
+            format!(
+                "per-user {} service with login auto-start enabled (manual stop pauses scheduling; OS registration via {})",
+                service_plan.service_manager.as_str(),
+                service_plan.registration_owner
+            )
+        } else {
+            format!(
+                "per-user {} service in on-demand mode (--no-login-autostart)",
+                service_plan.service_manager.as_str()
+            )
+        },
+    });
     let mut ops = Vec::new();
 
     // 0. Repository & host prerequisite checks
@@ -2174,9 +2628,65 @@ pub fn plan_uninstall_with_options(
     dry_run: bool,
     purge_data: bool,
 ) -> ExecutionPlan {
+    plan_uninstall_with_provider(
+        env,
+        dry_run,
+        &UninstallPlanOptions {
+            purge_data,
+            ..UninstallPlanOptions::default()
+        },
+        &DefaultUninstallWorkImpactProvider,
+    )
+}
+
+/// Build a strictly zero-write uninstall plan with a pluggable [`UninstallWorkImpactProvider`]
+/// (seam for #46 live task & queue status) and active-work pause guard.
+pub fn plan_uninstall_with_provider(
+    env: &InstallEnv,
+    dry_run: bool,
+    opts: &UninstallPlanOptions,
+    work_provider: &dyn UninstallWorkImpactProvider,
+) -> ExecutionPlan {
+    let purge_data = opts.purge_data;
     let git = read_git_state_readonly(&env.repo_root);
     let manifest_path = InstallManifest::manifest_path(&env.install_state_dir);
     let backup_root = env.install_state_dir.join("backups/install");
+    let existing_queue_gate =
+        QueueResumeGateStore::load_readonly(&env.patmat_state_dir, effective_uid())
+            .ok()
+            .flatten();
+
+    let work = work_provider.inspect_active_work(env);
+    let pause_by_default = work.has_blocking_work() && !opts.continue_with_active_work;
+    let pause_enforced = opts.enforce_active_work_pause && pause_by_default;
+    let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false);
+    let db_regular = state_dir_regular
+        && fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3"))
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(false);
+    let platform = TargetPlatform::current().unwrap_or(TargetPlatform::MacosArm64);
+    let svc_mgr = GenericServiceManager::current();
+    let unit_path = svc_mgr.unit_path(&env.home, isolated_service_dir_override(env).as_deref());
+    let uninstall_impact = UninstallImpactPreview {
+        work: work.clone(),
+        pause_by_default,
+        pause_enforced,
+        continue_explicitly: opts.continue_with_active_work,
+        wait_guidance: "Wait for active tasks to settle or inspect `patmat doctor --no-start` before uninstalling; independent agents are not killed by stopping the daemon.".to_string(),
+        continue_flag: "--continue-with-active-work".to_string(),
+        personal_data_preserved: !purge_data,
+        pre_reinstall_queue_pause_planned: !purge_data && db_regular,
+        service_items: vec![
+            "patmat daemon stop (graceful drain; preserves independent execution side)".to_string(),
+            format!(
+                "remove/disable {} login auto-start unit ({})",
+                platform.service_manager_kind().as_str(),
+                unit_path.display()
+            ),
+        ],
+    };
 
     let mut plan = OperationPlan {
         mode: "uninstall".to_string(),
@@ -2197,7 +2707,31 @@ pub fn plan_uninstall_with_options(
         parse_errors: Vec::new(),
         incomplete_checks: Vec::new(),
         left_in_place: Vec::new(),
+        service_plan: None,
+        desktop_clients: Vec::new(),
+        uninstall_impact: Some(uninstall_impact),
+        queue_resume_gate: existing_queue_gate,
     };
+    if pause_enforced {
+        plan.conflicts.push(ConflictItem {
+            component: "uninstall_work_guard".to_string(),
+            kind: "active_work_pause_guard".to_string(),
+            severity: "error".to_string(),
+            path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+            actual_source: None,
+            actual_version: None,
+            expected_source: None,
+            expected_version: None,
+            message: format!(
+                "uninstall paused by default: detected active/pending work (running={}, queued={}, delivery_unknown={}); wait for work to settle or rerun with --continue-with-active-work.",
+                work.running_count, work.queued_count, work.delivery_unknown_count
+            ),
+            next_step: Some(
+                "Wait for tasks to complete, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                    .to_string(),
+            ),
+        });
+    }
     let mut ops = Vec::new();
 
     let (existing_manifest, manifest_corrupt) =

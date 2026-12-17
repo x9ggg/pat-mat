@@ -46,6 +46,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::Doctor
             | Method::ManageAuthorize
             | Method::ManagePair
+            | Method::ManageUpgrade
             | Method::ManageConnections
             | Method::ManageRevoke
             | Method::ListAgents
@@ -98,7 +99,7 @@ pub fn dispatch(
         )),
         Method::Ping => control::handle_ping(),
         Method::DaemonStatus => control::handle_status(state),
-        Method::DaemonStop => control::handle_stop(state),
+        Method::DaemonStop => control::handle_stop(state, req.params),
         Method::Me => me::handle_me(state, client_kind, peer, req.params),
         Method::Who => who::handle_who(state, client_kind, peer, req.params),
         Method::Card => card::handle_card(state, client_kind, peer, req.params),
@@ -137,6 +138,9 @@ pub fn dispatch(
         }
         Method::ManagePair => {
             manage::handle_manage_pair(state, client_kind, ipc_conn_id, peer, req.params)
+        }
+        Method::ManageUpgrade => {
+            manage::handle_manage_upgrade(state, client_kind, ipc_conn_id, peer, req.params)
         }
         Method::ManageConnections => {
             manage::handle_manage_connections(state, client_kind, ipc_conn_id, peer, req.params)

@@ -12,7 +12,11 @@ use patmat_core::evidence::ManagedTurnState;
 use patmat_core::identity::HostKind;
 use patmat_core::ids::{IdKind, format_id};
 use patmat_core::projection::PEEK_MAX_LINES;
+use patmat_core::reattach::ReattachDecision;
 use patmat_core::screen::ScreenPromptKind;
+use patmat_core::service::{
+    DaemonStartMode, DaemonStopReason, LastDaemonError, QueueResumeGateRecord,
+};
 use patmat_host::HostAdapter;
 use patmat_host::hc::HcAdapter;
 use patmat_host::herdr::HerdrAdapter;
@@ -22,6 +26,7 @@ use patmat_store::Store;
 use crate::daemon::dsh::DshManager;
 use crate::daemon::handlers::manage::ManagementRuntime;
 use crate::daemon::queue::DeliveryQueueScheduler;
+use crate::daemon::reattach::ExecutionReattachRegistry;
 use crate::paths::RuntimePaths;
 
 /// Maximum simultaneous IPC connections (rulings Q1).
@@ -711,6 +716,12 @@ pub struct DaemonState {
     pub daemon_id: String,
     pub pid: u32,
     pub started_at_ms: i64,
+    /// Strictly monotonic single-dispatcher generation incremented on each startup under `daemon.lock`.
+    pub generation: u64,
+    /// How this daemon instance was started (login auto-start, on-demand, explicit, restart, foreground).
+    pub start_mode: DaemonStartMode,
+    /// Opaque OS login/boot session identifier captured at startup.
+    pub login_session_id: Option<String>,
     /// Immutable SQLite schema version cached at startup so `daemon_status` is lock-free.
     pub schema_version: i64,
     pub paths: RuntimePaths,
@@ -737,6 +748,10 @@ pub struct DaemonState {
     pub active_waiters: AtomicUsize,
     pub active_mutations: AtomicUsize,
     pub stopping: AtomicBool,
+    stop_reason: Mutex<Option<DaemonStopReason>>,
+    last_error: Mutex<Option<LastDaemonError>>,
+    queue_resume_gate: Mutex<Option<QueueResumeGateRecord>>,
+    reattach_decisions: Mutex<Vec<ReattachDecision>>,
 }
 
 impl DaemonState {
@@ -754,6 +769,9 @@ impl DaemonState {
             daemon_id,
             pid: std::process::id(),
             started_at_ms,
+            generation: 1,
+            start_mode: DaemonStartMode::ForegroundDebug,
+            login_session_id: None,
             schema_version,
             paths,
             store: Mutex::new(store),
@@ -772,7 +790,35 @@ impl DaemonState {
             active_waiters: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            stop_reason: Mutex::new(None),
+            last_error: Mutex::new(None),
+            queue_resume_gate: Mutex::new(None),
+            reattach_decisions: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_lifecycle_context(
+        mut self,
+        generation: u64,
+        start_mode: DaemonStartMode,
+        login_session_id: Option<String>,
+        last_error: Option<LastDaemonError>,
+        queue_resume_gate: Option<QueueResumeGateRecord>,
+        reattach_decisions: Vec<ReattachDecision>,
+    ) -> Self {
+        self.generation = generation.max(1);
+        self.start_mode = start_mode;
+        self.login_session_id = login_session_id;
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = last_error;
+        *self
+            .queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = queue_resume_gate;
+        *self
+            .reattach_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reattach_decisions;
+        self
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {
@@ -794,6 +840,51 @@ impl DaemonState {
         self.stopping.store(true, Ordering::SeqCst);
         self.waiters.notify_all();
         self.queue.notify_shutdown();
+    }
+
+    pub fn request_stop_with_reason(&self, reason: DaemonStopReason) {
+        {
+            let mut g = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() || matches!(reason, DaemonStopReason::ManualStop | DaemonStopReason::RestartHandoff) {
+                *g = Some(reason);
+            }
+        }
+        self.request_stop();
+    }
+
+    pub fn stop_reason(&self) -> Option<DaemonStopReason> {
+        *self.stop_reason.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn record_last_error(&self, err: LastDaemonError) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    }
+
+    pub fn last_error(&self) -> Option<LastDaemonError> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_queue_paused_pending_confirm(&self) -> bool {
+        self.queue_resume_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|g| g.paused)
+    }
+
+    #[allow(dead_code)] // Consumed by #46 live queue recovery and tests.
+    pub fn reattach_decisions(&self) -> Vec<ReattachDecision> {
+        self.reattach_decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn preserved_exec_handle_count(&self) -> usize {
+        ExecutionReattachRegistry::count_surviving_readonly(&self.paths)
     }
 
     pub fn try_acquire_waiter_slot(&self) -> Result<WaiterSlotGuard<'_>, PatmatError> {

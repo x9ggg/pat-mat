@@ -4247,3 +4247,2047 @@ fn s1_credentials_dir_symlink_revoke_refusal_and_0644_recovery_regressions() {
     );
     sb.stop_daemon();
 }
+
+// ===========================================================================
+// Phase 3 Issue #35 (`[32] 跨 session 发现、重连与管理授权`) End-to-End Integration Tests
+// ===========================================================================
+
+fn install_phase3_mock_herdr(sb: &Sandbox) {
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+printf '%s\n' "$*" >>"$state/herdr.log"
+printf 'HERDR_ENV=%s|HERDR_PANE_ID=%s|HC_TERMINAL_ID=%s|CODEX_THREAD_ID=%s|CLAUDECODE=%s|PATMAT_MANAGE=%s\n' \
+  "${HERDR_ENV:-}" "${HERDR_PANE_ID:-}" "${HC_TERMINAL_ID:-}" "${CODEX_THREAD_ID:-}" "${CLAUDECODE:-}" "${PATMAT_MANAGE:-}" \
+  >>"$state/herdr_env.log"
+sock="${HERDR_SOCKET_PATH:-default}"
+if [ -f "$state/fail_socket" ]; then
+  fail_sock=$(cat "$state/fail_socket")
+  if [ "$sock" = "$fail_sock" ] && [ "${1:-}" = "agent" ]; then
+    printf '{"error":{"code":"connection_refused","message":"session %s temporarily unreachable"}}\n' "$sock" >&2
+    exit 1
+  fi
+fi
+agents_file="$state/agents.json"
+if [ -f "$state/session_agents.json" ]; then
+  if jq -e --arg s "$sock" 'has($s)' "$state/session_agents.json" >/dev/null 2>&1; then
+    agents_file="$state/tmp_agents_$$.json"
+    jq -c --arg s "$sock" '.[$s]' "$state/session_agents.json" >"$agents_file"
+    trap 'rm -f "$agents_file"' EXIT
+  fi
+fi
+case "${1:-}" in
+  session)
+    if [ "${2:-}" = list ]; then
+      if [ -f "$state/sessions_non_authoritative" ]; then
+        exit 0
+      fi
+      if [ -f "$state/sessions.json" ]; then
+        cat "$state/sessions.json"
+      fi
+    fi
+    ;;
+  agent)
+    sub=${2:-}; shift 2
+    case "$sub" in
+      list)
+        cat "$agents_file"
+        ;;
+      get)
+        target=$1
+        out=$(jq -c --arg t "$target" '[.result.agents[] | select(.pane_id == $t or .name == $t)][0] // empty | {result:{agent:.}}' "$agents_file")
+        if [ -z "$out" ]; then
+          printf '{"error":{"code":"not_found","message":"no agent %s"}}\n' "$target" >&2
+          exit 1
+        fi
+        printf '%s\n' "$out"
+        ;;
+      read)
+        target=$1
+        if [ -f "$state/screen_${target}" ]; then
+          cat "$state/screen_${target}"
+        elif [ -f "$state/screen" ]; then
+          cat "$state/screen"
+        else
+          printf '\033[1m›\033[0m \033[2mAsk to do anything\033[0m\n  ? for shortcuts\n'
+        fi
+        ;;
+      prompt)
+        target=$1 text=$2
+        mode=$(cat "$state/prompt_mode" 2>/dev/null || echo ok)
+        if [ "$mode" != blocked ] && [ "$mode" != rejected ]; then
+          jq -cn --arg s "$sock" --arg p "$target" --arg t "$text" '{host:"herdr", socket:$s, pane:$p, text:$t}' >>"$state/deliveries"
+        fi
+        case "$mode" in
+          ok) printf '{"result":{"ok":true}}\n' ;;
+          blocked) printf '{"error":{"code":"agent_blocked","message":"blocked"}}\n' >&2; exit 1 ;;
+          rejected) printf '{"error":{"code":"pane_closed","message":"pane closed"}}\n' >&2; exit 1 ;;
+          unknown) printf 'transport dropped after send\n' >&2; exit 1 ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), script);
+}
+
+fn seed_spawn_relation_in_store(
+    state_dir: &Path,
+    session_id: &str,
+    parent_instance_id: &str,
+    child_instance_id: &str,
+    now_ms: i64,
+) {
+    let store = patmat_store::Store::open(state_dir, now_ms).expect("open store");
+    let op_id = format!("op_seed_{}", &child_instance_id[2..child_instance_id.len().min(18)]);
+    store
+        .connection()
+        .execute(
+            "INSERT INTO operations(operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at) \
+             VALUES(?1, ?2, 'spawn', '00', 'completed', NULL, NULL, ?3, ?3)",
+            (op_id.as_str(), parent_instance_id, now_ms),
+        )
+        .expect("insert seed spawn operation");
+    store
+        .connection()
+        .execute(
+            "INSERT INTO spawn_relations(child_instance_id, parent_instance_id, session_id, operation_id, created_tab_id, created_at, ended_at) \
+             VALUES(?1, ?2, ?3, ?4, NULL, ?5, NULL)",
+            (
+                child_instance_id,
+                parent_instance_id,
+                session_id,
+                op_id.as_str(),
+                now_ms,
+            ),
+        )
+        .expect("insert seed spawn_relations row");
+}
+
+fn set_test_clock(state_dir: &Path, now_ms: i64) {
+    fs::write(state_dir.join("test_clock_ms.txt"), now_ms.to_string()).unwrap();
+}
+
+/// Real macOS PTY shell driver for testing kernel-verified CLI session binding (AC3).
+struct PtyPair {
+    master_fd: libc::c_int,
+    slave_fd: libc::c_int,
+    tty_name: String,
+}
+
+impl PtyPair {
+    fn open() -> Self {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+
+        // Disable echo so written shell commands do not pollute the PTY master stream.
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave, &raw mut term) == 0 {
+                term.c_lflag &= !libc::ECHO;
+                let _ = libc::tcsetattr(slave, libc::TCSANOW, &raw const term);
+            }
+            let _ = libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            let _ = libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+
+        let tty_name = unsafe {
+            let ptr = libc::ttyname(slave);
+            assert!(!ptr.is_null(), "ttyname(slave) returned null");
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        };
+
+        PtyPair {
+            master_fd: master,
+            slave_fd: slave,
+            tty_name,
+        }
+    }
+
+    fn spawn_shell(&self, sb: &Sandbox, extra_envs: &[(&str, &str)]) -> PtyShell {
+        let c_tty = std::ffi::CString::new(self.tty_name.as_str()).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear();
+        cmd.env("PATH", sb.path_env());
+        cmd.env("HOME", &sb.home_dir);
+        cmd.env("MOCK_STATE", &sb.mock_state);
+        cmd.env("PATMAT_TEST_MODE", "1");
+        cmd.env("PATMAT_STATE_DIR", &sb.state_dir);
+        cmd.env("PATMAT_SOCKET", &sb.socket_path);
+        cmd.env("PATMAT_BIN", sb.patmat_bin());
+        for &(k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let fd = libc::open(c_tty.as_ptr(), libc::O_RDWR);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 1 as libc::c_int) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+                if libc::dup2(fd, 0) < 0 || libc::dup2(fd, 1) < 0 || libc::dup2(fd, 2) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(err);
+                }
+                if fd > 2 {
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn /bin/sh on PTY");
+        let seq_dir = tempfile::Builder::new()
+            .prefix("pmpty-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        PtyShell {
+            master_fd: self.master_fd,
+            child,
+            seq_dir,
+            seq: 0,
+        }
+    }
+}
+
+impl Drop for PtyPair {
+    fn drop(&mut self) {
+        unsafe {
+            if self.slave_fd >= 0 {
+                libc::close(self.slave_fd);
+            }
+            if self.master_fd >= 0 {
+                libc::close(self.master_fd);
+            }
+        }
+    }
+}
+
+struct PtyShell {
+    master_fd: libc::c_int,
+    child: Child,
+    seq_dir: TempDir,
+    seq: u64,
+}
+
+impl PtyShell {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn run_sh(&mut self, script: &str) -> (i32, String, String) {
+        self.seq += 1;
+        let cmd_file = self.seq_dir.path().join(format!("c{}.sh", self.seq));
+        let out_file = self.seq_dir.path().join(format!("o{}.txt", self.seq));
+        let err_file = self.seq_dir.path().join(format!("e{}.txt", self.seq));
+        let rc_file = self.seq_dir.path().join(format!("r{}.txt", self.seq));
+        let done_file = self.seq_dir.path().join(format!("d{}.flag", self.seq));
+        let body = format!(
+            "{script} >'{}' 2>'{}'\nprintf '%d' \"$?\" >'{}'\n: >'{}'\n",
+            out_file.display(),
+            err_file.display(),
+            rc_file.display(),
+            done_file.display(),
+        );
+        fs::write(&cmd_file, body).unwrap();
+        // Keep the line sent over the canonical PTY strictly short (< 64 bytes, well under
+        // macOS MAX_CANON) while sourcing directly in the shell so `ppid` stays `self.pid()`.
+        let line = format!(". '{}'\n", cmd_file.display());
+        let bytes = line.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    self.master_fd,
+                    bytes[written..].as_ptr().cast::<libc::c_void>(),
+                    bytes.len() - written,
+                )
+            };
+            assert!(n > 0, "write to PTY master failed");
+            written += n as usize;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done_file.exists() {
+            // Drain PTY master non-blockingly so output buffers never stall.
+            let mut pfd = libc::pollfd {
+                fd: self.master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&raw mut pfd, 1, 20) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut trash = [0u8; 1024];
+                let _ = unsafe {
+                    libc::read(
+                        self.master_fd,
+                        trash.as_mut_ptr().cast::<libc::c_void>(),
+                        trash.len(),
+                    )
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PTY command: {script}"
+            );
+        }
+
+        let rc = fs::read_to_string(&rc_file)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(-1);
+        let stdout = fs::read_to_string(&out_file).unwrap_or_default();
+        let stderr = fs::read_to_string(&err_file).unwrap_or_default();
+        (rc, stdout, stderr)
+    }
+
+    fn drain_master(&self) {
+        let mut pfd = libc::pollfd {
+            fd: self.master_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, 20) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let mut trash = [0u8; 4096];
+            let _ = unsafe {
+                libc::read(
+                    self.master_fd,
+                    trash.as_mut_ptr().cast::<libc::c_void>(),
+                    trash.len(),
+                )
+            };
+        }
+    }
+
+    fn exit_and_wait(mut self) {
+        let cmd = b"exit 0\n";
+        let _ = unsafe {
+            libc::write(
+                self.master_fd,
+                cmd.as_ptr().cast::<libc::c_void>(),
+                cmd.len(),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.drain_master();
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+        }
+        unsafe {
+            let _ = libc::tcflush(self.master_fd, libc::TCIOFLUSH);
+        }
+        let _ = self.child.kill();
+        for _ in 0..50 {
+            self.drain_master();
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PtyShell {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcflush(self.master_fd, libc::TCIOFLUSH);
+        }
+        let _ = self.child.kill();
+        for _ in 0..25 {
+            self.drain_master();
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn phase3_issue35_ac1_cross_session_discovery_reconnect_outage_and_peer_isolation() {
+    let sb = Sandbox::new();
+    install_phase3_mock_herdr(&sb);
+    sb.install_mock_hc();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+
+    let sock_alpha = sb.mock_state.join("alpha.sock");
+    let sock_beta = sb.mock_state.join("beta.sock");
+    fs::write(&sock_alpha, "").unwrap();
+    fs::write(&sock_beta, "").unwrap();
+    let sock_a = sock_alpha.to_string_lossy().into_owned();
+    let sock_b = sock_beta.to_string_lossy().into_owned();
+
+    let now_clock: i64 = 2_000_000_000;
+    set_test_clock(&sb.state_dir, now_clock);
+
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_a, "running": true, "generation": "gen-alpha-1" },
+                { "name": "beta", "socket_path": sock_b, "running": true, "generation": "gen-beta-1" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_a.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web", "short": "前端", "role": "Alpha Web", "doing": "orchestrating" }
+                        },
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Alpha DB", "doing": "schema" }
+                        },
+                        {
+                            "pane_id": "w1:p4", "name": "worker", "agent": "codex",
+                            "agent_status": "working", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
+                            "tokens": { "name": "worker", "short": "子工", "role": "Sub Worker", "doing": "indexing" }
+                        }
+                    ]
+                }
+            },
+            sock_b.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/beta-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Beta DB", "doing": "perf" }
+                        },
+                        {
+                            "pane_id": "w1:p3", "name": "qa", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-qa", "tab_id": "t3",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-qa-1" },
+                            "tokens": { "name": "qa", "short": "测试", "role": "Beta QA", "doing": "regression" }
+                        },
+                        {
+                            "pane_id": "w1:p5", "name": "gone", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-gone", "tab_id": "t5",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-gone-1" },
+                            "tokens": { "name": "gone", "short": "临时", "role": "Ephemeral", "doing": "cleanup" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hc_doing_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    fs::write(
+        sb.mock_state.join("terminals.json"),
+        serde_json::to_string(&json!({
+            "result": {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "reported": true,
+                        "cwd": "/tmp/hc-ops",
+                        "created_ms": 1797118200000_u64,
+                        "terminal_id": "hc-term-ops-1",
+                        "foreground": { "name": "claude", "pid": 4001 },
+                        "program": { "name": "claude", "pid": 4001 },
+                        "status": { "app": "claude", "state": "idle" },
+                        "labels": {
+                            "patmat.name": "ops",
+                            "patmat.short": "运维",
+                            "patmat.role": "Infra",
+                            "patmat.doing": "oncall",
+                            "patmat.doing_at": hc_doing_at.to_string()
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 0. Item 85: Start daemon directly with polluted terminal/agent/management env vars and verify
+    //    `run_foreground` scrubs them before spawning any host probes.
+    let mut daemon_cmd = sb.cmd(&["daemon", "run"]);
+    daemon_cmd
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w9:p9")
+        .env("HERDR_SOCKET_PATH", "/nonexistent/polluted.sock")
+        .env("HC_TERMINAL_ID", "polluted-hc-terminal")
+        .env("CODEX_THREAD_ID", "polluted-codex-thread")
+        .env("CLAUDECODE", "1")
+        .env("PATMAT_MANAGE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon_child = daemon_cmd.spawn().expect("spawn foreground daemon");
+    let sock_deadline = Instant::now() + Duration::from_secs(5);
+    while !sb.socket_path.exists() && Instant::now() < sock_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sb.socket_path.exists(), "daemon failed to bind socket");
+
+    // 1. Initial discovery across 2 herdr sessions + hc/app.
+    let who1_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(
+        who1_out.status.success(),
+        "initial manage who failed: {}",
+        String::from_utf8_lossy(&who1_out.stderr)
+    );
+    let who1: Value = serde_json::from_slice(&who1_out.stdout).unwrap();
+    assert_eq!(who1["data"]["discovery_complete"], true);
+    assert_eq!(who1["data"]["unavailable_sessions"], json!([]));
+
+    // Confirm daemon scrubbed all inherited terminal identity env vars before invoking `herdr`.
+    let env_log = fs::read_to_string(sb.mock_state.join("herdr_env.log")).unwrap_or_default();
+    assert!(!env_log.is_empty(), "expected herdr invocations logged");
+    for line in env_log.lines() {
+        assert_eq!(
+            line,
+            "HERDR_ENV=|HERDR_PANE_ID=|HC_TERMINAL_ID=|CODEX_THREAD_ID=|CLAUDECODE=|PATMAT_MANAGE=",
+            "daemon leaked inherited env var into host subprocess: {line}"
+        );
+    }
+
+    let agents1 = who1["data"]["agents"].as_array().unwrap();
+    let find_agent = |arr: &[Value], addr: &str| -> Value {
+        arr.iter()
+            .find(|a| a["address"] == addr)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing agent {addr} in {arr:?}"))
+    };
+    let alpha_web = find_agent(agents1, "herdr/alpha/web@w1:p1");
+    let alpha_db = find_agent(agents1, "herdr/alpha/db@w1:p2");
+    let alpha_worker = find_agent(agents1, "herdr/alpha/worker@w1:p4");
+    let beta_db = find_agent(agents1, "herdr/beta/db@w1:p2");
+    let beta_qa = find_agent(agents1, "herdr/beta/qa@w1:p3");
+    let hc_ops = find_agent(agents1, "hc/app/ops@t1");
+
+    let alpha_session_id = alpha_web["session_id"].as_str().unwrap().to_string();
+    let alpha_web_id = alpha_web["instance_id"].as_str().unwrap().to_string();
+    let alpha_db_id = alpha_db["instance_id"].as_str().unwrap().to_string();
+    let alpha_worker_id = alpha_worker["instance_id"].as_str().unwrap().to_string();
+    let beta_db_id = beta_db["instance_id"].as_str().unwrap().to_string();
+    let beta_qa_id = beta_qa["instance_id"].as_str().unwrap().to_string();
+    let beta_session_id = beta_db["session_id"].as_str().unwrap().to_string();
+    assert_ne!(alpha_db_id, beta_db_id);
+    assert_eq!(hc_ops["role"], "Infra");
+    assert_eq!(hc_ops["current_task"], "oncall");
+    assert_eq!(hc_ops["reachability"], "live");
+
+    // Seed parent-child spawn relation (`web` -> `worker`) and dispatch a real parent `patmat ask`
+    // so `managed_turns` (`turn=1, state=active`) + `asks` populate cleanly through the daemon.
+    seed_spawn_relation_in_store(
+        &sb.state_dir,
+        &alpha_session_id,
+        &alpha_web_id,
+        &alpha_worker_id,
+        now_clock,
+    );
+    let parent_ask = sb.run_with_stdin(
+        &["ask", "worker", "-s", "Build search index", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+        "Index all docs in alpha workspace.",
+    );
+    assert!(
+        parent_ask.status.success(),
+        "parent ask to sub-agent failed: {}",
+        String::from_utf8_lossy(&parent_ask.stderr)
+    );
+    let parent_ask_doc: Value = serde_json::from_slice(&parent_ask.stdout).unwrap();
+    let worker_ask_id = parent_ask_doc["data"]["id"].as_str().unwrap().to_string();
+
+    // Advance clock +30s and re-run `manage who --json`: verify per-session grouping, parent-child,
+    // role, current_task, turn, turn_state, elapsed_ms, and unique addresses.
+    set_test_clock(&sb.state_dir, now_clock + 30_000);
+    let who2_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(who2_out.status.success());
+    let who2: Value = serde_json::from_slice(&who2_out.stdout).unwrap();
+    let sessions2 = who2["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions2.len(), 3, "expected 3 sessions: {sessions2:?}");
+    let alpha_sess = sessions2
+        .iter()
+        .find(|s| s["host"] == "herdr" && s["session_name"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_sess["status"], "live");
+    let alpha_agents = alpha_sess["agents"].as_array().unwrap();
+    let web_entry = find_agent(alpha_agents, "herdr/alpha/web@w1:p1");
+    let worker_entry = find_agent(alpha_agents, "herdr/alpha/worker@w1:p4");
+    assert_eq!(web_entry["agent_role"], "main");
+    assert!(
+        web_entry["child_instance_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(alpha_worker_id))
+    );
+    assert_eq!(worker_entry["agent_role"], "sub_agent");
+    assert_eq!(worker_entry["parent_instance_id"], alpha_web_id);
+    assert_eq!(worker_entry["parent_pane_id"], "w1:p1");
+    assert_eq!(worker_entry["parent_address"], "herdr/alpha/web@w1:p1");
+    assert_eq!(worker_entry["role"], "Sub Worker");
+    assert_eq!(worker_entry["current_task"], "Build search index");
+    assert_eq!(worker_entry["ask_id"], worker_ask_id);
+    assert_eq!(worker_entry["turn"], 1);
+    assert_eq!(worker_entry["turn_state"], "active");
+    assert!(worker_entry["elapsed_ms"].as_i64().unwrap() >= 0);
+
+    // 2. Collision protection: unqualified `db@w1:p2` MUST fail `ambiguous_target` with 0 new
+    //    deliveries; qualified `herdr/beta/db@w1:p2` and `instance:<alpha_db_id>` deliver strictly
+    //    to the intended session.
+    let deliv_before = sb.deliveries().len();
+    let ambig = sb.run_with_stdin(&["manage", "ask", "db@w1:p2", "--json"], &[], "ping");
+    assert!(!ambig.status.success());
+    let ambig_doc: Value = serde_json::from_slice(&ambig.stdout).unwrap();
+    assert_eq!(ambig_doc["error"]["code"], "ambiguous_target");
+    assert_eq!(sb.deliveries().len(), deliv_before);
+
+    let to_beta = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/db@w1:p2", "--json"],
+        &[],
+        "beta only",
+    );
+    assert!(to_beta.status.success());
+    assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_b);
+
+    let to_alpha_inst = sb.run_with_stdin(
+        &["manage", "ask", &format!("instance:{alpha_db_id}"), "--json"],
+        &[],
+        "alpha instance only",
+    );
+    assert!(to_alpha_inst.status.success());
+    assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_a);
+
+    // 3. Same-session peer chat works, while cross-session ordinary peer `ask` is rejected.
+    let same_sess_peer = sb.run_with_stdin(
+        &["ask", "db", "--json"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_SOCKET_PATH", sock_a.as_str()),
+        ],
+        "same session peer check",
+    );
+    assert!(same_sess_peer.status.success());
+    assert_eq!(sb.deliveries().last().unwrap()["socket"], sock_a);
+
+    for cross_target in ["qa", "ops"] {
+        let cross_peer = sb.run_with_stdin(
+            &["ask", cross_target, "--json"],
+            &[
+                ("HERDR_ENV", "1"),
+                ("HERDR_PANE_ID", "w1:p1"),
+                ("HERDR_SOCKET_PATH", sock_a.as_str()),
+            ],
+            "must not cross session",
+        );
+        assert!(
+            !cross_peer.status.success(),
+            "ordinary peer ask to {cross_target} must not cross sessions"
+        );
+        let doc: Value = serde_json::from_slice(&cross_peer.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "target_not_found");
+    }
+
+    // 4. Partial outage on `herdr/beta` ONLY: alpha and hc/app remain live, beta becomes
+    //    `unreachable` with preserved `last_known_agents`, and SQLite instances are NOT ended!
+    fs::write(sb.mock_state.join("fail_socket"), &sock_b).unwrap();
+    let outage_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(outage_out.status.success());
+    let outage: Value = serde_json::from_slice(&outage_out.stdout).unwrap();
+    assert_eq!(outage["data"]["discovery_complete"], false);
+    assert_eq!(outage["data"]["unavailable_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(outage["data"]["unavailable_sessions"][0]["session_name"], "beta");
+
+    let outage_sessions = outage["data"]["sessions"].as_array().unwrap();
+    let out_alpha = outage_sessions
+        .iter()
+        .find(|s| s["session_name"] == "alpha")
+        .unwrap();
+    let out_beta = outage_sessions
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    let out_hc = outage_sessions
+        .iter()
+        .find(|s| s["host"] == "hc")
+        .unwrap();
+    assert_eq!(out_alpha["status"], "live");
+    assert_eq!(out_alpha["agents"].as_array().unwrap().len(), 3);
+    assert_eq!(out_hc["status"], "live");
+    assert_eq!(out_hc["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(out_beta["status"], "unreachable");
+    assert_eq!(out_beta["agents"].as_array().unwrap().len(), 0);
+    let last_known = out_beta["last_known_agents"].as_array().unwrap();
+    assert_eq!(last_known.len(), 3);
+    assert!(last_known.iter().all(|a| a["reachability"] == "unreachable"));
+
+    // Verify directly in SQLite that none of beta's instances were marked ended during outage!
+    {
+        let store = patmat_store::Store::open_readonly(&sb.state_dir).unwrap();
+        let beta_insts = store.list_instances_in_session(&beta_session_id).unwrap();
+        assert_eq!(beta_insts.len(), 3);
+        assert!(
+            beta_insts.iter().all(|i| i.ended_at.is_none()),
+            "partial outage must NEVER mark unreachable session instances as ended: {beta_insts:?}"
+        );
+    }
+
+    // Asking an unreachable session target or instance returns `host_unavailable` (not exited!).
+    let ask_unreach_addr = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/qa@w1:p3", "--json"],
+        &[],
+        "check unreachable",
+    );
+    assert!(!ask_unreach_addr.status.success());
+    let ask_unreach_doc: Value = serde_json::from_slice(&ask_unreach_addr.stdout).unwrap();
+    assert_eq!(ask_unreach_doc["error"]["code"], "host_unavailable");
+
+    let ask_unreach_inst = sb.run_with_stdin(
+        &["manage", "ask", &format!("instance:{beta_qa_id}"), "--json"],
+        &[],
+        "check unreachable instance",
+    );
+    assert!(!ask_unreach_inst.status.success());
+    let ask_unreach_inst_doc: Value = serde_json::from_slice(&ask_unreach_inst.stdout).unwrap();
+    assert_eq!(ask_unreach_inst_doc["error"]["code"], "host_unavailable");
+
+    // 5. Missed events while unreachable + Reconnect on `herdr/beta`:
+    //    - `db` renamed to `db-renamed` (SAME incarnation -> MUST keep same instance_id!)
+    //    - `qa` recreated on same pane with NEW incarnation (`beta-qa-2` -> MUST get new instance_id!)
+    //    - `gone` exited
+    //    - `newcomer` newly created
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_a.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p1", "name": "web", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-web", "tab_id": "t1",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-web-1" },
+                            "tokens": { "name": "web", "short": "前端", "role": "Alpha Web", "doing": "orchestrating" }
+                        },
+                        {
+                            "pane_id": "w1:p2", "name": "db", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/alpha-db", "tab_id": "t2",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-db-1" },
+                            "tokens": { "name": "db", "short": "数据库", "role": "Alpha DB", "doing": "schema" }
+                        },
+                        {
+                            "pane_id": "w1:p4", "name": "worker", "agent": "codex",
+                            "agent_status": "working", "cwd": "/tmp/alpha-worker", "tab_id": "t4",
+                            "state_change_seq": 1, "agent_session": { "value": "alpha-worker-1" },
+                            "tokens": { "name": "worker", "short": "子工", "role": "Sub Worker", "doing": "indexing" }
+                        }
+                    ]
+                }
+            },
+            sock_b.clone(): {
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p2", "name": "db-renamed", "agent": "codex",
+                            "agent_status": "idle", "cwd": "/tmp/beta-db", "tab_id": "t2",
+                            "state_change_seq": 2, "agent_session": { "value": "beta-db-1" },
+                            "tokens": { "name": "db-renamed", "short": "数据库", "role": "Beta DB", "doing": "perf" }
+                        },
+                        {
+                            "pane_id": "w1:p3", "name": "qa", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-qa", "tab_id": "t3",
+                            "state_change_seq": 2, "agent_session": { "value": "beta-qa-2" },
+                            "tokens": { "name": "qa", "short": "测试", "role": "Beta QA v2", "doing": "fresh" }
+                        },
+                        {
+                            "pane_id": "w1:p6", "name": "newcomer", "agent": "claude",
+                            "agent_status": "idle", "cwd": "/tmp/beta-new", "tab_id": "t6",
+                            "state_change_seq": 1, "agent_session": { "value": "beta-newcomer-1" },
+                            "tokens": { "name": "newcomer", "short": "新工", "role": "Newcomer", "doing": "boot" }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(sb.mock_state.join("fail_socket")).unwrap();
+
+    let reconn_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(reconn_out.status.success());
+    let reconn: Value = serde_json::from_slice(&reconn_out.stdout).unwrap();
+    assert_eq!(reconn["data"]["discovery_complete"], true);
+    let reconn_beta = reconn["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    assert_eq!(reconn_beta["status"], "live");
+    let reconn_beta_live = reconn_beta["agents"].as_array().unwrap();
+    let db_renamed = find_agent(reconn_beta_live, "herdr/beta/db-renamed@w1:p2");
+    let qa_v2 = find_agent(reconn_beta_live, "herdr/beta/qa@w1:p3");
+    let newcomer = find_agent(reconn_beta_live, "herdr/beta/newcomer@w1:p6");
+    assert_eq!(
+        db_renamed["instance_id"].as_str().unwrap(),
+        beta_db_id,
+        "renamed surviving agent with same incarnation must keep same instance_id across reconnect"
+    );
+    assert_ne!(
+        qa_v2["instance_id"].as_str().unwrap(),
+        beta_qa_id,
+        "same-name reopened pane with new incarnation must receive a fresh instance_id"
+    );
+    assert!(newcomer["instance_id"].as_str().unwrap().starts_with("i_"));
+
+    let reconn_beta_exited = reconn_beta["exited_agents"].as_array().unwrap();
+    assert!(
+        reconn_beta_exited
+            .iter()
+            .any(|a| a["instance_id"] == beta_qa_id && a["reachability"] == "exited"),
+        "replaced qa incarnation must be reported as exited: {reconn_beta_exited:?}"
+    );
+    assert!(
+        reconn_beta_exited
+            .iter()
+            .any(|a| a["name"] == "gone" && a["reachability"] == "exited"),
+        "gone agent must be reported as exited: {reconn_beta_exited:?}"
+    );
+
+    // Asking the old exited qa instance returns `stale_instance` mentioning exited!
+    let ask_old_qa = sb.run_with_stdin(
+        &["manage", "ask", &format!("instance:{beta_qa_id}"), "--json"],
+        &[],
+        "old incarnation",
+    );
+    assert!(!ask_old_qa.status.success());
+    let ask_old_qa_doc: Value = serde_json::from_slice(&ask_old_qa.stdout).unwrap();
+    assert_eq!(ask_old_qa_doc["error"]["code"], "stale_instance");
+
+    // 6. Non-authoritative session listing (`undiscovered`) vs authoritative stop (`exited`).
+    fs::write(sb.mock_state.join("sessions_non_authoritative"), "1").unwrap();
+    let undisc_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(undisc_out.status.success());
+    let undisc: Value = serde_json::from_slice(&undisc_out.stdout).unwrap();
+    let undisc_beta = undisc["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    assert_eq!(undisc_beta["status"], "undiscovered");
+    assert!(
+        undisc_beta["last_known_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["reachability"] == "undiscovered")
+    );
+    fs::remove_file(sb.mock_state.join("sessions_non_authoritative")).unwrap();
+
+    // Now stop `beta` authoritatively (`running: false`): beta transitions to `exited` and its
+    // instances are ended, while alpha and hc/app remain `live`.
+    fs::write(
+        sb.mock_state.join("sessions.json"),
+        serde_json::to_string(&json!({
+            "sessions": [
+                { "name": "alpha", "socket_path": sock_a, "running": true, "generation": "gen-alpha-1" },
+                { "name": "beta", "socket_path": sock_b, "running": false, "generation": "gen-beta-1" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stopped_out = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(stopped_out.status.success());
+    let stopped: Value = serde_json::from_slice(&stopped_out.stdout).unwrap();
+    let stopped_beta = stopped["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_name"] == "beta")
+        .unwrap();
+    assert_eq!(stopped_beta["status"], "exited");
+    assert!(
+        stopped_beta
+            .get("agents")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        stopped_beta
+            .get("last_known_agents")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        stopped_beta["exited_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["instance_id"] == beta_db_id && a["reachability"] == "exited")
+    );
+    let ask_exited_sess = sb.run_with_stdin(
+        &["manage", "ask", "herdr/beta/newcomer@w1:p6", "--json"],
+        &[],
+        "beta stopped",
+    );
+    assert!(!ask_exited_sess.status.success());
+    let ask_exited_doc: Value = serde_json::from_slice(&ask_exited_sess.stdout).unwrap();
+    assert_eq!(ask_exited_doc["error"]["code"], "target_not_found");
+    assert!(
+        ask_exited_doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exited")
+    );
+
+    sb.stop_daemon();
+    let _ = daemon_child.wait();
+}
+
+fn phase3_claude_disclaimer_chain(
+    claude_app: &Path,
+    patmat_bin: &Path,
+) -> patmat::desktop::VerifiedChain {
+    let canonical_app = fs::canonicalize(claude_app).unwrap_or_else(|_| claude_app.to_path_buf());
+    let disclaimer_exe =
+        canonical_app.join(patmat::desktop::claude::DISCLAIMER_HELPER_RELATIVE_PATH);
+    let peer_exe = fs::canonicalize(patmat_bin).unwrap_or_else(|_| patmat_bin.to_path_buf());
+    let peer_ctx = patmat::desktop::PeerArgvContext {
+        canonical_peer_executable: &peer_exe,
+        trusted_patmat_executable: &peer_exe,
+    };
+    let disclaimer_str = disclaimer_exe.to_string_lossy().into_owned();
+    let peer_str = peer_exe.to_string_lossy().into_owned();
+    let role = patmat::desktop::classify_process_argv_with_peer(
+        &disclaimer_exe,
+        &[
+            &disclaimer_str,
+            "--pgroup",
+            "--",
+            &peer_str,
+            "mcp",
+            "--manage",
+            "--client",
+            patmat::desktop::claude::CLIENT_ID,
+        ],
+        Some(&peer_ctx),
+        |p| Some(p.to_path_buf()),
+    );
+    let sig = desktop_common::mock_signed_sig(
+        patmat::desktop::claude::DISCLAIMER_HELPER_SIGNING_ID,
+        patmat::desktop::claude::EXPECTED_TEAM_ID,
+        patmat::desktop::SigningPolicy::AppleGenericDeveloperId,
+        false,
+    );
+    let helper = desktop_common::mock_process_node_with_role(0, 0, 0, disclaimer_exe, true, sig, role);
+    desktop_common::mock_helper_launch_chain(
+        &canonical_app,
+        patmat::desktop::claude::EXPECTED_BUNDLE_ID,
+        patmat::desktop::claude::EXPECTED_TEAM_ID,
+        vec![helper],
+        patmat_bin,
+    )
+}
+
+#[test]
+fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
+    let sb = desktop_common::DesktopSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+    let deepseek_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+        .unwrap()
+        .expected_identity();
+
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        deepseek_ident.signing_policy,
+    );
+
+    let claude_chain = phase3_claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
+    let canonical_ds_app = fs::canonicalize(&deepseek_app).unwrap_or_else(|_| deepseek_app.clone());
+    let deepseek_chain = desktop_common::mock_direct_launch_chain(
+        &canonical_ds_app,
+        deepseek_ident.bundle_id,
+        deepseek_ident.team_id,
+        &sb.patmat_bin(),
+    );
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("deepseek-desktop", deepseek_chain.clone()),
+    ]);
+
+    // 1. Pair both clients with default scope -> both MUST start as `legacy_basic`.
+    let pair_claude_out = sb.pair_desktop("claude-desktop", &claude_app);
+    assert!(
+        pair_claude_out.status.success(),
+        "pair claude failed: {}",
+        String::from_utf8_lossy(&pair_claude_out.stderr)
+    );
+    let pair_claude: Value = serde_json::from_slice(&pair_claude_out.stdout).unwrap();
+    assert_eq!(pair_claude["data"]["management_scope"], "legacy_basic");
+    let claude_cred = fs::read_to_string(
+        pair_claude["data"]["credential_path"].as_str().unwrap(),
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let pair_deepseek_out = sb.pair_desktop("deepseek-desktop", &deepseek_app);
+    assert!(
+        pair_deepseek_out.status.success(),
+        "pair deepseek failed: {}",
+        String::from_utf8_lossy(&pair_deepseek_out.stderr)
+    );
+    let pair_deepseek: Value = serde_json::from_slice(&pair_deepseek_out.stdout).unwrap();
+    assert_eq!(pair_deepseek["data"]["management_scope"], "legacy_basic");
+    let deepseek_cred = fs::read_to_string(
+        pair_deepseek["data"]["credential_path"].as_str().unwrap(),
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // Open a live MCP process + raw IPC session for `claude-desktop` under `legacy_basic`.
+    let mut claude_mcp_pre = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = claude_mcp_pre.initialize();
+    let pre_tools: Vec<String> = claude_mcp_pre.tools_list(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(pre_tools, vec!["list_agents", "ask_agent", "get_result"]);
+
+    let mut ipc_claude_pre = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
+    let auth_pre = ipc_claude_pre.call(
+        "manage_authorize",
+        json!({
+            "kind": "desktop_session",
+            "client_id": "claude-desktop",
+            "credential": claude_cred,
+        }),
+    );
+    assert!(auth_pre.error.is_none(), "pre-upgrade auth failed: {auth_pre:?}");
+    let pre_res = auth_pre.result.unwrap();
+    assert_eq!(pre_res["management_scope"], "legacy_basic");
+    assert!(!pre_res["provenance_ambiguous"].as_bool().unwrap_or(false));
+    let pre_conn_id = pre_res["connection_id"].as_str().unwrap().to_string();
+    let pre_desktop_auth = json!({
+        "kind": "desktop",
+        "client_id": "claude-desktop",
+        "credential": claude_cred,
+        "connection_id": pre_conn_id,
+    });
+
+    // Legacy scope allows ONLY baseline 3 ops (Main Agents only).
+    for ok_op in ["list_agents", "ask_agent", "get_result"] {
+        let r = ipc_claude_pre.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": pre_desktop_auth,
+                "operation": ok_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert!(r.error.is_none(), "legacy baseline op {ok_op} must pass: {r:?}");
+    }
+    // Legacy scope rejects ask_agent to sub-agent AND all newly added Phase 3 ops.
+    let sub_chk = ipc_claude_pre.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": pre_desktop_auth,
+            "operation": "ask_agent",
+            "targets_subagent": true,
+        }),
+    );
+    assert_eq!(
+        sub_chk.error.unwrap().data.unwrap()["code"],
+        "not_authorized"
+    );
+    for p3_op in [
+        "send_message",
+        "peek_agent",
+        "answer_dialog",
+        "interrupt_agent",
+        "cancel_task",
+        "start_agent",
+        "close_agent",
+        "rename_agent",
+        "list_tasks",
+        "resolve_delivery",
+    ] {
+        let r = ipc_claude_pre.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": pre_desktop_auth,
+                "operation": p3_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "not_authorized",
+            "legacy client must be rejected for Phase 3 op {p3_op}"
+        );
+    }
+    // Desktop client must NEVER execute CLI-only admin operations.
+    for cli_op in ["pair", "upgrade", "revoke", "connections"] {
+        let r = ipc_claude_pre.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": pre_desktop_auth,
+                "operation": cli_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "auth_denied",
+            "desktop client must be rejected for CLI-only op {cli_op}"
+        );
+    }
+
+    // 2. Explicitly upgrade ONLY `claude-desktop`: pre-upgrade connections are disconnected &
+    //    rejected, `deepseek-desktop` remains `legacy_basic`!
+    let upg_claude = sb.run_cmd(&["manage", "upgrade", "claude-desktop", "--json"], &[], None);
+    assert!(
+        upg_claude.status.success(),
+        "manage upgrade claude-desktop failed: {}",
+        String::from_utf8_lossy(&upg_claude.stderr)
+    );
+    let upg_doc: Value = serde_json::from_slice(&upg_claude.stdout).unwrap();
+    assert_eq!(upg_doc["data"]["previous_scope"], "legacy_basic");
+    assert_eq!(upg_doc["data"]["management_scope"], "full");
+    assert!(upg_doc["data"]["disconnected_connections"].as_u64().unwrap() >= 2);
+
+    // Pre-upgrade MCP process MUST now fail closed on both `tools/list` and direct `tools/call`.
+    assert_eq!(claude_mcp_pre.tools_list(3)["result"]["tools"], json!([]));
+    let stale_call = claude_mcp_pre.call_tool(4, "list_agents", json!({}), None);
+    assert_eq!(stale_call["result"]["isError"], true);
+    assert_eq!(
+        stale_call["result"]["structuredContent"]["error"]["code"],
+        "credential_revoked"
+    );
+    claude_mcp_pre.close_and_wait();
+
+    // Stale pre-upgrade connection replay over IPC MUST fail with `credential_revoked`.
+    let replay_pre = ipc_claude_pre.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": pre_desktop_auth,
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(
+        replay_pre.error.unwrap().data.unwrap()["code"],
+        "credential_revoked"
+    );
+
+    // Confirm `deepseek-desktop` is STILL `legacy_basic` (per-client isolation!).
+    let conns = sb.connections_json();
+    let clients = conns["data"]["clients"].as_array().unwrap();
+    assert_eq!(
+        clients
+            .iter()
+            .find(|c| c["client_id"] == "claude-desktop")
+            .unwrap()["management_scope"],
+        "full"
+    );
+    assert_eq!(
+        clients
+            .iter()
+            .find(|c| c["client_id"] == "deepseek-desktop")
+            .unwrap()["management_scope"],
+        "legacy_basic"
+    );
+
+    // Upgraded `claude-desktop` MUST STILL NOT prematurely advertise unimplemented `#36-#43` tools
+    // in `tools/list` (and direct MCP `tools/call` for unimplemented names stays `-32602`), while
+    // shared `OperationCheck` authorizes Phase 3 ops with zero extra local confirmation prompts.
+    let mut claude_mcp_post = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = claude_mcp_post.initialize();
+    let post_tools: Vec<String> = claude_mcp_post.tools_list(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        post_tools,
+        vec!["list_agents", "ask_agent", "get_result"],
+        "upgraded client must NOT prematurely advertise unimplemented #36-#43 tools"
+    );
+    claude_mcp_post.send_raw(&json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"close_agent","arguments":{}}
+    }));
+    assert_eq!(claude_mcp_post.recv()["error"]["code"], -32602);
+    claude_mcp_post.close_and_wait();
+
+    let mut ipc_claude_post = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
+    let claude_post_auth_res = ipc_claude_post
+        .call(
+            "manage_authorize",
+            json!({
+                "kind": "desktop_session",
+                "client_id": "claude-desktop",
+                "credential": claude_cred,
+            }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(claude_post_auth_res["management_scope"], "full");
+    assert!(!claude_post_auth_res["provenance_ambiguous"].as_bool().unwrap_or(false));
+    let claude_post_auth = json!({
+        "kind": "desktop",
+        "client_id": "claude-desktop",
+        "credential": claude_cred,
+        "connection_id": claude_post_auth_res["connection_id"],
+    });
+    // Even with sensitive local auth policy denied, unambiguous `claude-desktop` succeeds without
+    // prompting extra confirmation!
+    fs::write(
+        sb.state_dir().join("test_sensitive_auth_policy.json"),
+        serde_json::to_string(&json!({ "mode": "deny" })).unwrap(),
+    )
+    .unwrap();
+    for p3_op in ["close_agent", "send_message", "answer_dialog", "start_agent", "peek_agent"] {
+        let r = ipc_claude_post.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": claude_post_auth,
+                "operation": p3_op,
+                "target_summary": "herdr/alpha/web@w1:p1",
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "upgraded unambiguous claude-desktop must authorize {p3_op}: {r:?}"
+        );
+    }
+
+    // 3. Upgrade `deepseek-desktop` (real DeepSeekDesktopProfile -> `provenance_ambiguous == true`):
+    //    - Baseline 3 ops (Main Agents only) still work with NO extra local confirmation.
+    //    - Sensitive Phase 3 ops trigger independent local user confirmation; cancel (`deny`)
+    //      rejects with `auth_denied` and causes ZERO side effects; `approve` succeeds!
+    let upg_ds = sb.run_cmd(&["manage", "upgrade", "deepseek-desktop", "--json"], &[], None);
+    assert!(upg_ds.status.success());
+
+    let mut ipc_ds = RawIpc::connect(sb.socket_path(), ClientKind::ManageMcp);
+    let ds_session_res = ipc_ds
+        .call(
+            "manage_authorize",
+            json!({
+                "kind": "desktop_session",
+                "client_id": "deepseek-desktop",
+                "credential": deepseek_cred,
+            }),
+        )
+        .result
+        .unwrap();
+    assert_eq!(ds_session_res["management_scope"], "full");
+    assert_eq!(ds_session_res["provenance_ambiguous"], true);
+    assert!(ds_session_res["ambiguity_reason"].as_str().is_some());
+    let ds_auth = json!({
+        "kind": "desktop",
+        "client_id": "deepseek-desktop",
+        "credential": deepseek_cred,
+        "connection_id": ds_session_res["connection_id"],
+    });
+
+    // Baseline 3 ops bypass extra local confirmation even when sensitive auth policy is `deny`.
+    for baseline in ["list_agents", "ask_agent", "get_result"] {
+        let r = ipc_ds.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": ds_auth,
+                "operation": baseline,
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "baseline op {baseline} on deepseek-desktop must not require extra confirmation: {r:?}"
+        );
+    }
+
+    // Cancel sensitive Phase 3 ops (`test_sensitive_auth_policy.json` = deny) -> `auth_denied` +
+    // zero deliveries!
+    let delivs_before_cancel = sb.deliveries().len();
+    for sens_op in ["close_agent", "answer_dialog", "send_message", "interrupt_agent", "start_agent"] {
+        let r = ipc_ds.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": ds_auth,
+                "operation": sens_op,
+                "target_summary": "herdr/alpha/web@w1:p1",
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "auth_denied",
+            "canceled local confirmation must reject ambiguous-origin op {sens_op}"
+        );
+    }
+    let sens_sub = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": ds_auth,
+            "operation": "ask_agent",
+            "target_summary": "herdr/alpha/worker@w1:p4",
+            "targets_subagent": true,
+        }),
+    );
+    assert_eq!(sens_sub.error.unwrap().data.unwrap()["code"], "auth_denied");
+    assert_eq!(sb.deliveries().len(), delivs_before_cancel);
+
+    // Approve local confirmation -> sensitive Phase 3 ops succeed and audit log records both
+    // denied and approved decisions!
+    fs::write(
+        sb.state_dir().join("test_sensitive_auth_policy.json"),
+        serde_json::to_string(&json!({ "mode": "approve" })).unwrap(),
+    )
+    .unwrap();
+    for sens_op in ["close_agent", "answer_dialog"] {
+        let r = ipc_ds.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": ds_auth,
+                "operation": sens_op,
+                "target_summary": "herdr/alpha/web@w1:p1",
+                "targets_subagent": false,
+            }),
+        );
+        assert!(
+            r.error.is_none(),
+            "approved local confirmation must allow ambiguous-origin op {sens_op}: {r:?}"
+        );
+    }
+
+    let auth_events = fs::read_to_string(sb.state_dir().join("test_auth_events.jsonl"))
+        .expect("read test_auth_events.jsonl");
+    assert!(
+        auth_events.contains("\"subject\":\"deepseek-desktop\"")
+            && auth_events.contains("\"outcome\":\"denied\"")
+            && auth_events.contains("\"outcome\":\"approved\""),
+        "expected both denied and approved sensitive auth events: {auth_events}"
+    );
+    assert!(
+        !auth_events.contains("\"subject\":\"claude-desktop\""),
+        "unambiguous claude-desktop must not emit sensitive confirmation prompts: {auth_events}"
+    );
+
+    // 4. Negative security checks: bad credential, bad origin chain, revoked credential all fail closed.
+    let bad_cred = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": {
+                "kind": "desktop",
+                "client_id": "deepseek-desktop",
+                "credential": "0".repeat(64),
+                "connection_id": ds_session_res["connection_id"],
+            },
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(bad_cred.error.unwrap().data.unwrap()["code"], "auth_denied");
+
+    // Swap deepseek's origin chain to claude's chain -> origin mismatch fails closed!
+    sb.set_mock_chains(&[
+        ("claude-desktop", claude_chain.clone()),
+        ("deepseek-desktop", claude_chain),
+    ]);
+    let bad_origin = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": ds_auth,
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(
+        bad_origin.error.unwrap().data.unwrap()["code"],
+        "auth_denied"
+    );
+
+    // Restore valid chain, then revoke `deepseek-desktop` -> `credential_revoked`.
+    sb.set_mock_chains(&[("deepseek-desktop", deepseek_chain)]);
+    let rev = sb.revoke_desktop("deepseek-desktop");
+    assert!(rev.status.success());
+    let after_rev = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "operation_check",
+            "auth": ds_auth,
+            "operation": "list_agents",
+            "targets_subagent": false,
+        }),
+    );
+    assert_eq!(
+        after_rev.error.unwrap().data.unwrap()["code"],
+        "credential_revoked"
+    );
+    let after_rev_check = ipc_ds.call(
+        "manage_authorize",
+        json!({
+            "kind": "desktop_check",
+            "client_id": "deepseek-desktop",
+            "credential": deepseek_cred,
+            "connection_id": ds_session_res["connection_id"],
+        }),
+    );
+    assert_eq!(
+        after_rev_check.error.unwrap().data.unwrap()["code"],
+        "credential_revoked"
+    );
+}
+
+#[test]
+fn phase3_issue35_ac3_cli_session_binding_clock_polling_and_non_inheritance() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let (sock_a, _sock_b) = sb.seed_multi_session_roster();
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    sb.set_origin_policy(json!({ "allow_mock_bundles": true, "allowed_clients": ["*"] }));
+    let claude_app = sb.create_mock_app("Claude", "com.anthropic.claudefordesktop", "Q6L2SF6Y3L");
+
+    set_test_clock(&sb.state_dir, 1_000_000);
+
+    // 0. Non-TTY detached execution (new session via `setsid`, zero controlling `/dev/tty`)
+    //    cannot reliably bind a continuous CLI session and transparently falls back to
+    //    per-operation local user auth.
+    let run_detached = |args: &[&str]| -> std::process::Output {
+        let mut c = sb.cmd(args);
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c.output().unwrap()
+    };
+
+    let no_tty_start = run_detached(&["manage", "session", "start", "--json"]);
+    assert!(!no_tty_start.status.success());
+    let no_tty_start_doc: Value = serde_json::from_slice(&no_tty_start.stdout).unwrap();
+    assert_eq!(no_tty_start_doc["error"]["code"], "auth_denied");
+
+    let no_tty_status = run_detached(&["manage", "session", "status", "--json"]);
+    assert!(no_tty_status.status.success());
+    let no_tty_status_doc: Value = serde_json::from_slice(&no_tty_status.stdout).unwrap();
+    assert_eq!(no_tty_status_doc["data"]["active"], false);
+    assert_eq!(no_tty_status_doc["data"]["binding_available"], false);
+    assert_eq!(no_tty_status_doc["data"]["status_reason"], "binding_unavailable");
+
+    let no_tty_who = run_detached(&["manage", "who", "--json"]);
+    assert!(
+        no_tty_who.status.success(),
+        "non-TTY manage who must fall back to per-op auth: {}",
+        String::from_utf8_lossy(&no_tty_who.stderr)
+    );
+
+    // Verify `--yes` is still rejected everywhere (including `manage session start --yes`).
+    let yes_reject = sb.run_no_stdin(&["manage", "session", "start", "--yes"], &[]);
+    assert_eq!(yes_reject.status.code(), Some(2));
+
+    // 1. Open real macOS PTY A and start a continuous bound CLI management session in Shell A.
+    let pty_a = PtyPair::open();
+    let mut shell_a = pty_a.spawn_shell(&sb, &[]);
+
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(rc, 0, "session start in PTY A failed: stdout={out} stderr={err}");
+    let start_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(start_doc["data"]["active"], true);
+    assert_eq!(start_doc["data"]["bound_pid"], shell_a.pid());
+    assert!(
+        start_doc["data"]["bound_tty"]
+            .as_str()
+            .unwrap()
+            .starts_with("/dev/tty")
+    );
+    assert!(!pty_a.tty_name.is_empty());
+    assert_eq!(start_doc["data"]["created_at_ms"], 1_000_000);
+    assert_eq!(start_doc["data"]["last_activity_ms"], 1_000_000);
+    assert_eq!(start_doc["data"]["idle_timeout_ms"], 900_000);
+    let session_id = start_doc["data"]["session_id"].as_str().unwrap().to_string();
+
+    // Flip per-operation auth policy to `deny`: any operation that tries to fall back to Touch ID
+    // will now FAIL with `auth_denied`, proving bound-session reuse vs non-inheritance!
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+
+    // 2. Same invoking CLI instance (Shell A) reuses its bound session seamlessly.
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_eq!(rc, 0, "same shell must reuse bound CLI session: stdout={out} stderr={err}");
+    let who_a: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(who_a["ok"], true);
+
+    // 3. Child process / subshell inside Shell A MUST NOT inherit the CLI session!
+    //    (Include trailing `; rc=$?; exit $rc` so `/bin/sh` actually runs as a child process
+    //    instead of tail-exec optimizing away into a direct child of Shell A.)
+    let (rc, out, _err) =
+        shell_a.run_sh("/bin/sh -c '\"$PATMAT_BIN\" manage who --json; rc=$?; exit $rc'");
+    assert_ne!(rc, 0, "child subshell MUST NOT inherit CLI session: {out}");
+    let child_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(child_doc["error"]["code"], "auth_denied");
+
+    // 4. Separate terminal (PTY B) with copied env vars MUST NOT inherit the CLI session!
+    let pty_b = PtyPair::open();
+    let mut shell_b = pty_b.spawn_shell(&sb, &[("PATMAT_MANAGE_SESSION", session_id.as_str())]);
+    let (rc, out, _err) = shell_b.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(rc, 0, "copied env in PTY B MUST NOT inherit CLI session: {out}");
+    let copy_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(copy_doc["error"]["code"], "auth_denied");
+    shell_b.exit_and_wait();
+
+    // 5. `pair`, `upgrade`, and `revoke` MUST ALWAYS require independent local auth even while
+    //    Shell A's continuous CLI session is active!
+    let (rc_pair, out_pair, _) = shell_a.run_sh(&format!(
+        "\"$PATMAT_BIN\" manage pair claude-desktop --app '{}' --json",
+        claude_app.display()
+    ));
+    assert_ne!(rc_pair, 0, "pair must not reuse CLI session: {out_pair}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_pair).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    let (rc_upg, out_upg, _) =
+        shell_a.run_sh("\"$PATMAT_BIN\" manage upgrade claude-desktop --json");
+    assert_ne!(rc_upg, 0, "upgrade must not reuse CLI session: {out_upg}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_upg).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    let (rc_rev, out_rev, _) =
+        shell_a.run_sh("\"$PATMAT_BIN\" manage revoke claude-desktop --json");
+    assert_ne!(rc_rev, 0, "revoke must not reuse CLI session: {out_rev}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_rev).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // Direct IPC with `ManagementAuth::CliSession` for Pair/Upgrade/Revoke also fails closed.
+    let mut raw_cli = RawIpc::connect(&sb.socket_path, ClientKind::ManageCli);
+    for admin_op in ["pair", "upgrade", "revoke"] {
+        let r = raw_cli.call(
+            "manage_authorize",
+            json!({
+                "kind": "operation_check",
+                "auth": {
+                    "kind": "cli_session",
+                    "session_id": session_id,
+                    "passive": false,
+                },
+                "operation": admin_op,
+                "targets_subagent": false,
+            }),
+        );
+        assert_eq!(
+            r.error.unwrap().data.unwrap()["code"],
+            "auth_denied",
+            "direct IPC cli_session must reject {admin_op}"
+        );
+    }
+
+    // 6. Controlled clock: active op extends idle timer; background polling (`session status`,
+    //    `who --poll`, `connections --poll`) MUST NOT extend idle timer; 15m idle expires session!
+    set_test_clock(&sb.state_dir, 1_600_000); // +10m
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_eq!(rc, 0, "active who at +10m failed: stdout={out} stderr={err}");
+
+    set_test_clock(&sb.state_dir, 1_600_000 + 14 * 60 * 1000); // +14m after last active op
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let st_14m: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(st_14m["data"]["active"], true);
+    assert_eq!(st_14m["data"]["last_activity_ms"], 1_600_000);
+    assert_eq!(st_14m["data"]["idle_remaining_ms"], 60_000);
+
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --poll --json");
+    assert_eq!(rc, 0, "passive who --poll failed: stdout={out} stderr={err}");
+    let (rc, out, err) = shell_a.run_sh("\"$PATMAT_BIN\" manage connections --poll --json");
+    assert_eq!(rc, 0, "passive connections --poll failed: stdout={out} stderr={err}");
+
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let st_after_poll: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        st_after_poll["data"]["last_activity_ms"], 1_600_000,
+        "polling MUST NOT extend idle timeout"
+    );
+
+    // Advance past 15m from last active op (`1_600_000 + 900_000`): ONLY 1m after last poll!
+    set_test_clock(&sb.state_dir, 1_600_000 + 15 * 60 * 1000);
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let st_exp: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(st_exp["data"]["active"], false);
+    assert_eq!(st_exp["data"]["status_reason"], "expired_idle");
+
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(rc, 0, "expired CLI session must fail closed: {out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 7. Explicit logout (`session stop`) invalidates session immediately.
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let (rc, _, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(rc, 0);
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+    let (rc, _, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_eq!(rc, 0);
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session stop --json");
+    assert_eq!(rc, 0);
+    let stop_doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(stop_doc["data"]["active"], false);
+    assert_eq!(stop_doc["data"]["status_reason"], "logged_out");
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(rc, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 8. Instance exit + reopened shell on the EXACT SAME PTY slave device MUST NOT inherit!
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let (rc, out, _) = shell_a.run_sh("\"$PATMAT_BIN\" manage session start --json");
+    assert_eq!(rc, 0);
+    let old_pid = shell_a.pid();
+    let old_tty = serde_json::from_str::<Value>(&out).unwrap()["data"]["bound_tty"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.set_auth_policy(json!({ "mode": "deny" }));
+    shell_a.exit_and_wait();
+
+    // Reopen a brand-new shell C on the EXACT SAME `pty_a` (identical `/dev/ttysNNN`)!
+    let mut shell_c = pty_a.spawn_shell(&sb, &[]);
+    assert_ne!(shell_c.pid(), old_pid);
+    let (rc, out, _) = shell_c.run_sh("\"$PATMAT_BIN\" manage session status --json");
+    assert_eq!(rc, 0);
+    let reopen_st: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(reopen_st["data"]["active"], false);
+    assert_eq!(reopen_st["data"]["bound_tty"], old_tty);
+
+    let (rc, out, _) = shell_c.run_sh("\"$PATMAT_BIN\" manage who --json");
+    assert_ne!(rc, 0, "reopened shell on same TTY MUST NOT inherit session: {out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "auth_denied"
+    );
+
+    // 9. Sub-agent inside `herdr` MUST be rejected from starting or using a CLI management session!
+    sb.set_auth_policy(json!({ "mode": "approve" }));
+    let who_all = sb.run_no_stdin(&["manage", "who", "--json"], &[]);
+    assert!(who_all.status.success());
+    let who_all_doc: Value = serde_json::from_slice(&who_all.stdout).unwrap();
+    let agents = who_all_doc["data"]["agents"].as_array().unwrap();
+    let web_agent = agents
+        .iter()
+        .find(|a| a["address"] == "herdr/alpha/web@w1:p1")
+        .unwrap();
+    let db_agent = agents
+        .iter()
+        .find(|a| a["address"] == "herdr/alpha/db@w1:p2")
+        .unwrap();
+    seed_spawn_relation_in_store(
+        &sb.state_dir,
+        web_agent["session_id"].as_str().unwrap(),
+        web_agent["instance_id"].as_str().unwrap(),
+        db_agent["instance_id"].as_str().unwrap(),
+        2_500_000,
+    );
+
+    let (rc_sub, out_sub, _) = shell_c.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{}' \"$PATMAT_BIN\" manage session start --json",
+        sock_a
+    ));
+    assert_ne!(rc_sub, 0, "sub-agent must not open CLI management session: {out_sub}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out_sub).unwrap()["error"]["code"],
+        "not_authorized"
+    );
+    let (rc_sub_st, out_sub_st, _) = shell_c.run_sh(&format!(
+        "HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_SOCKET_PATH='{}' \"$PATMAT_BIN\" manage session status --json",
+        sock_a
+    ));
+    assert_eq!(rc_sub_st, 0);
+    let sub_st: Value = serde_json::from_str(&out_sub_st).unwrap();
+    assert_eq!(sub_st["data"]["active"], false);
+    assert_eq!(sub_st["data"]["binding_available"], false);
+    assert_eq!(sub_st["data"]["status_reason"], "subagent_forbidden");
+
+    shell_c.exit_and_wait();
+}
+
+#[test]
+fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials() {
+    let sb = desktop_common::DesktopSandbox::new();
+    sb.install_mock_herdr();
+    sb.install_mock_hc();
+    let _hosts = sb.seed_two_host_roster();
+    sb.approve_cli_auth();
+
+    // Create all 4 mock `.app` bundles under isolated `apps_dir`.
+    let agy_ident = patmat::desktop::profile_for_client("antigravity-desktop")
+        .unwrap()
+        .expected_identity();
+    let codex_ident = patmat::desktop::profile_for_client("codex-desktop")
+        .unwrap()
+        .expected_identity();
+    let ds_ident = patmat::desktop::profile_for_client("deepseek-desktop")
+        .unwrap()
+        .expected_identity();
+    let claude_ident = patmat::desktop::profile_for_client("claude-desktop")
+        .unwrap()
+        .expected_identity();
+
+    let agy_app = sb.create_mock_app(
+        "Antigravity",
+        agy_ident.bundle_id,
+        agy_ident.team_id,
+        agy_ident.signing_policy,
+    );
+    let codex_app = sb.create_mock_app(
+        "ChatGPT",
+        codex_ident.bundle_id,
+        codex_ident.team_id,
+        codex_ident.signing_policy,
+    );
+    let deepseek_app = sb.create_mock_app(
+        "DeepSeek Harness",
+        ds_ident.bundle_id,
+        ds_ident.team_id,
+        ds_ident.signing_policy,
+    );
+    let claude_app = sb.create_mock_app(
+        "Claude",
+        claude_ident.bundle_id,
+        claude_ident.team_id,
+        claude_ident.signing_policy,
+    );
+    let _ = &agy_app;
+
+    // Seed isolated client configs (preserving unrelated entries & Antigravity symlink!).
+    let agy_real_target = sb.home_dir().join(".gemini/config/mcp_config.json");
+    let agy_entry_link = sb.home_dir().join(".gemini/antigravity/mcp_config.json");
+    fs::create_dir_all(agy_real_target.parent().unwrap()).unwrap();
+    fs::create_dir_all(agy_entry_link.parent().unwrap()).unwrap();
+    let agy_orig = r#"{"mcpServers":{"existing-agy":{"command":"/usr/bin/true","args":[]}}}"#;
+    fs::write(&agy_real_target, agy_orig).unwrap();
+    std::os::unix::fs::symlink(&agy_real_target, &agy_entry_link).unwrap();
+
+    let codex_cfg = sb.home_dir().join(".codex/config.toml");
+    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let codex_orig = "[mcp_servers.other_cli]\ncommand = \"/usr/bin/true\"\n";
+    fs::write(&codex_cfg, codex_orig).unwrap();
+
+    let claude_cfg = sb
+        .home_dir()
+        .join("Library/Application Support/Claude/claude_desktop_config.json");
+    fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    let claude_orig = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "filesystem": { "command": "/usr/bin/true", "args": [] },
+            "patmat-manage": {
+                "command": sb.patmat_bin().to_string_lossy(),
+                "args": ["mcp", "--manage", "--client", "claude-desktop"]
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(&claude_cfg, &claude_orig).unwrap();
+
+    // Configure valid launch chain for `claude-desktop` so we can verify live connectivity.
+    let claude_chain = phase3_claude_disclaimer_chain(&claude_app, &sb.patmat_bin());
+    sb.set_mock_chains(&[("claude-desktop", claude_chain)]);
+
+    // Pair `claude-desktop` (full scope), `deepseek-desktop` (full scope, unconnected), and
+    // `codex-desktop` (legacy scope, unproven shared-CLI isolation).
+    let pair_claude = sb.run_cmd(
+        &[
+            "manage",
+            "pair",
+            "claude-desktop",
+            "--app",
+            claude_app.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(pair_claude.status.success());
+    let claude_doc: Value = serde_json::from_slice(&pair_claude.stdout).unwrap();
+    let claude_tok = fs::read_to_string(claude_doc["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let pair_ds = sb.run_cmd(
+        &[
+            "manage",
+            "pair",
+            "deepseek-desktop",
+            "--app",
+            deepseek_app.to_str().unwrap(),
+            "--scope",
+            "full",
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(pair_ds.status.success());
+    let ds_doc: Value = serde_json::from_slice(&pair_ds.stdout).unwrap();
+    let ds_tok = fs::read_to_string(ds_doc["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let pair_codex_out = sb.pair_desktop("codex-desktop", &codex_app);
+    assert!(pair_codex_out.status.success());
+    let pair_codex: Value = serde_json::from_slice(&pair_codex_out.stdout).unwrap();
+    let codex_tok = fs::read_to_string(pair_codex["data"]["credential_path"].as_str().unwrap())
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Negative isolation-failure case: inject an isolation failure override on `antigravity-desktop`.
+    fs::write(
+        sb.state_dir().join("test_isolation_overrides.json"),
+        serde_json::to_string(&json!({
+            "antigravity-desktop": {
+                "state": "failed",
+                "reason": "shared agy CLI isolation probe failed"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Before `claude-desktop` connects, EVEN full-scope configured `claude-desktop` MUST NOT
+    // report `complete == true` (connectivity has not been verified yet!).
+    let plan_before_out = sb.run_cmd(
+        &[
+            "manage",
+            "desktop-plan",
+            "--home",
+            sb.home_dir().to_str().unwrap(),
+            "--applications-dir",
+            sb.apps_dir().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        plan_before_out.status.success(),
+        "desktop-plan failed: {}",
+        String::from_utf8_lossy(&plan_before_out.stderr)
+    );
+    let plan_before_raw = String::from_utf8_lossy(&plan_before_out.stdout);
+    let plan_before: Value = serde_json::from_str(&plan_before_raw).unwrap();
+    let find_client = |doc: &Value, id: &str| -> Value {
+        doc["data"]["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["client_id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing client {id}"))
+    };
+    let claude_before = find_client(&plan_before, "claude-desktop");
+    assert_eq!(claude_before["complete"], false);
+    assert_eq!(
+        claude_before["verification_status"],
+        "pending_connectivity_verification"
+    );
+
+    // Connect a live `claude-desktop` MCP session and verify connectivity!
+    let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
+    let _ = claude_mcp.initialize();
+    assert_eq!(
+        claude_mcp.tools_list(2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let plan_after_out = sb.run_cmd(
+        &[
+            "manage",
+            "desktop-plan",
+            "--home",
+            sb.home_dir().to_str().unwrap(),
+            "--applications-dir",
+            sb.apps_dir().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        None,
+    );
+    assert!(plan_after_out.status.success());
+    let plan_after_raw = String::from_utf8_lossy(&plan_after_out.stdout);
+    let plan_after: Value = serde_json::from_str(&plan_after_raw).unwrap();
+    assert_eq!(plan_after["data"]["clients"].as_array().unwrap().len(), 4);
+    assert_eq!(plan_after["data"]["zero_credentials_in_plan"], true);
+    assert_eq!(plan_after["data"]["zero_credentials_in_configs"], true);
+
+    let agy = find_client(&plan_after, "antigravity-desktop");
+    let codex = find_client(&plan_after, "codex-desktop");
+    let ds = find_client(&plan_after, "deepseek-desktop");
+    let claude = find_client(&plan_after, "claude-desktop");
+
+    // Verify all 4 isolation classifications, isolation-failure blocking, and connectivity gating.
+    assert_eq!(agy["config"]["isolation_kind"], "shared_with_cli");
+    assert_eq!(agy["config"]["entry_is_symlink"], true);
+    assert_eq!(agy["config"]["auto_write_allowed"], false);
+    assert_eq!(agy["verification_status"], "blocked_isolation_failure");
+    assert_eq!(agy["complete"], false);
+    assert_eq!(
+        agy["config"]["preserved_unrelated_entries"],
+        json!(["existing-agy"])
+    );
+
+    assert_eq!(codex["config"]["isolation_kind"], "shared_with_cli");
+    assert_eq!(codex["config"]["auto_write_allowed"], false);
+    assert_eq!(codex["verification_status"], "blocked_isolation_failure");
+    assert_eq!(codex["complete"], false);
+    assert_eq!(
+        codex["config"]["preserved_unrelated_entries"],
+        json!(["other_cli"])
+    );
+
+    assert_eq!(ds["config"]["isolation_kind"], "in_app_settings_only");
+    assert_eq!(ds["config"]["auto_write_allowed"], false);
+    assert_eq!(ds["pairing"]["provenance_ambiguous"], true);
+    assert_eq!(
+        ds["verification_status"],
+        "pending_connectivity_verification"
+    );
+    assert_eq!(ds["complete"], false);
+
+    assert_eq!(claude["config"]["isolation_kind"], "desktop_dedicated");
+    assert_eq!(claude["config"]["registered_in_config"], true);
+    assert_eq!(
+        claude["config"]["preserved_unrelated_entries"],
+        json!(["filesystem"])
+    );
+    assert_eq!(claude["verification_status"], "verified");
+    assert_eq!(claude["complete"], true);
+
+    // Zero credentials anywhere in JSON output, text output, or client config files!
+    let text_out = sb.run_cmd(
+        &[
+            "manage",
+            "desktop-plan",
+            "--home",
+            sb.home_dir().to_str().unwrap(),
+            "--applications-dir",
+            sb.apps_dir().to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert!(text_out.status.success());
+    let text_raw = String::from_utf8_lossy(&text_out.stdout);
+    for tok in [&claude_tok, &ds_tok, &codex_tok] {
+        assert!(!plan_before_raw.contains(tok), "plan leaked credential");
+        assert!(!plan_after_raw.contains(tok), "plan leaked credential");
+        assert!(!text_raw.contains(tok), "text plan leaked credential");
+    }
+
+    // Strictly read-only: every config file and symlink must remain byte-for-byte untouched.
+    assert!(fs::symlink_metadata(&agy_entry_link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&agy_real_target).unwrap(), agy_orig);
+    assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), codex_orig);
+    assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), claude_orig);
+
+    claude_mcp.close_and_wait();
+}

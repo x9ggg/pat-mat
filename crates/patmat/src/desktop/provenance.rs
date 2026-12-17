@@ -12,6 +12,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Component, Path, PathBuf};
 
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_proto::ManagementScope;
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::profile::{
@@ -128,6 +129,13 @@ pub struct OriginRequirementRecord {
     pub cdhash: Option<String>,
     #[serde(default)]
     pub test_mode_mock: bool,
+    /// Per-client Phase 3 management scope (Issue #35; ADR 0005). Defaults strictly to
+    /// [`ManagementScope::LegacyBasic`] so existing Phase 1/2 pairings never silently escalate.
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    /// UTC milliseconds when this client was explicitly upgraded to [`ManagementScope::Full`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_upgraded_at: Option<i64>,
 }
 
 /// OS-verified dynamic code-signature evidence for one running process in the launch chain.
@@ -411,6 +419,8 @@ pub fn verify_inspected_bundle(
         allowed_launch_chain: profile.allowed_launch_chain(),
         cdhash: inspected.cdhash.clone(),
         test_mode_mock: inspected.test_mode_mock,
+        management_scope: ManagementScope::LegacyBasic,
+        scope_upgraded_at: None,
     })
 }
 
@@ -1394,6 +1404,33 @@ fn helper_matches_rule(
         && node.signature.team_id.as_deref() == Some(rule.team_id.as_str())
         && node.in_paired_bundle
         && node.canonical_executable == expected_path
+}
+
+/// Full outcome of verified desktop origin evaluation including provenance ambiguity metadata
+/// (Issue #35; ADR 0005 / Q5 / Q29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOriginOutcome {
+    pub verified_role: String,
+    pub provenance_ambiguous: bool,
+    pub ambiguity_reason: Option<String>,
+}
+
+/// Full P0-B + F4 + Phase 3 origin evaluation returning both the verified role and whether the
+/// legal launch chain still has provenance ambiguity requiring independent local user confirmation
+/// on newly added sensitive Phase 3 operations.
+pub fn evaluate_origin_detailed(
+    profile: &dyn DesktopProfile,
+    record: &OriginRequirementRecord,
+    chain: &VerifiedChain,
+    trusted_peer: &TrustedPatmatIdentity,
+) -> Result<VerifiedOriginOutcome, PatmatError> {
+    let verified_role = evaluate_origin_with_invariants(profile, record, chain, trusted_peer)?;
+    let ambiguity_reason = profile.provenance_ambiguity(chain, &verified_role);
+    Ok(VerifiedOriginOutcome {
+        verified_role,
+        provenance_ambiguous: ambiguity_reason.is_some(),
+        ambiguity_reason,
+    })
 }
 
 /// Full P0-B + F4 origin evaluation:

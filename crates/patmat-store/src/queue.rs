@@ -2030,7 +2030,15 @@ impl Store {
                 )
             })?;
 
-        let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
+        type ExistingOperationRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
+        let existing: Option<ExistingOperationRow> = tx
             .query_row(
                 "SELECT principal_id, method, args_sha256, state, request_id, outcome_json
                  FROM operations WHERE operation_id = ?1",

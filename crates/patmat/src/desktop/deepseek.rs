@@ -196,6 +196,20 @@ impl DesktopProfile for DeepSeekDesktopProfile {
         evaluate_against_allowed_chain(chain, &self.allowed_launch_chain())
     }
 
+    fn provenance_ambiguity(
+        &self,
+        _chain: &VerifiedChain,
+        verified_role: &str,
+    ) -> Option<String> {
+        // ADR 0005 / Q5 / Q29: DeepSeek Harness Desktop shares its Electron main process /
+        // generic utility helper across desktop execution contexts without an MCP-only argv
+        // contract, so newly added sensitive Phase 3 management operations require independent
+        // local user confirmation (cancel = zero side effects).
+        Some(format!(
+            "deepseek-desktop verified launch chain ({verified_role}) cannot cryptographically isolate all in-app execution contexts; independent local user confirmation is required for sensitive Phase 3 management operations"
+        ))
+    }
+
     fn conversation_key(&self, _meta: &Value) -> ConversationKey {
         // P0-C: DeepSeek Harness Desktop has no verified product-specific conversation metadata
         // contract. Generic `_meta.{conversation_id,session_id,thread_id}` and other products'

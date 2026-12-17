@@ -7,6 +7,7 @@
 //! - Product profiles (`antigravity.rs`, `codex.rs`, `deepseek.rs`, `claude.rs`): exclusively
 //!   owned by Issues `#16`, `#17`, `#18`, and `#19` respectively.
 
+pub mod plan;
 pub mod profile;
 pub mod provenance;
 pub mod registration;
@@ -16,6 +17,12 @@ pub mod claude;
 pub mod codex;
 pub mod deepseek;
 
+pub use plan::{
+    DesktopAppDiscovery, DesktopClientPlanReport, DesktopConfigInspection, DesktopIsolationKind,
+    DesktopPairingSnapshot, DesktopPairingState, DesktopPairingStatus, DesktopPlanContext,
+    DesktopPlanReport, DesktopPlanSummary, DesktopVerificationStatus, IsolationProofResult,
+    build_desktop_plan, format_desktop_plan_text,
+};
 pub use profile::{
     AllowedChainHopRule, AllowedHelperRule, AllowedIntermediateChain, AllowedLaunchChain,
     ConversationKey, DesktopProfile, ExpectedIdentity, OriginDecision, ProcessArgvRole,
@@ -24,14 +31,14 @@ pub use profile::{
 pub use provenance::{
     FORBIDDEN_ORIGIN_BASENAMES, InspectedBundle, ORIGIN_RECORD_VERSION, OriginRequirementRecord,
     PeerArgvContext, TrustedPatmatIdentity, VerifiedChain, VerifiedCodeSignature,
-    VerifiedProcessNode, classify_process_argv, classify_process_argv_with_context,
-    classify_process_argv_with_peer, evaluate_against_allowed_chain,
-    evaluate_origin_with_invariants, inspect_static_executable_cdhash,
-    is_claude_disclaimer_mcp_argv_with_resolver, is_codex_aperitif_node_service_argv,
-    is_codex_cli_app_server_argv, is_forbidden_origin_basename,
-    is_single_numeric_version_component, is_valid_cdhash_hex, parse_codex_cli_subcommand,
-    path_within_bundle, relative_path_matches, validate_chain_invariants, verify_inspected_bundle,
-    verify_stored_origin_record,
+    VerifiedOriginOutcome, VerifiedProcessNode, classify_process_argv,
+    classify_process_argv_with_context, classify_process_argv_with_peer,
+    evaluate_against_allowed_chain, evaluate_origin_detailed, evaluate_origin_with_invariants,
+    inspect_static_executable_cdhash, is_claude_disclaimer_mcp_argv_with_resolver,
+    is_codex_aperitif_node_service_argv, is_codex_cli_app_server_argv,
+    is_forbidden_origin_basename, is_single_numeric_version_component, is_valid_cdhash_hex,
+    parse_codex_cli_subcommand, path_within_bundle, relative_path_matches,
+    validate_chain_invariants, verify_inspected_bundle, verify_stored_origin_record,
 };
 pub use registration::{
     ConfigIsolation, MANAGEMENT_SERVER_NAME, RegistrationFormat, RegistrationPlan, management_args,
