@@ -54,9 +54,9 @@ You can also say:
 
 ### Ordinary in-host MCP (`patmat mcp`)
 
-`patmat mcp` runs the native Rust stdio MCP server exposing **15 ordinary tools** inside `herdr` or the Herdr app (`hc`):
+`patmat mcp` runs the native Rust stdio MCP server exposing **16 ordinary tools** inside `herdr` or the Herdr app (`hc`):
 
-- `me`, `who`, `card`, `ask`, `reply`, `get_result`, `tell`, `spawn`, `steer`, `stop`, `dismiss`, `peek`, `answer`, `doctor`, `list_presets`
+- `me`, `who`, `card`, `ask`, `reply`, `get_result`, `tell`, `cancel_task`, `spawn`, `steer`, `stop`, `dismiss`, `peek`, `answer`, `doctor`, `list_presets`
 
 It is designed for CLIs whose sandbox blocks the `patmat` command or CLIs without skills. Outside `herdr` and the Herdr app, `patmat mcp` **fails closed with 0 tools** (`tools/list -> []`) and rejects tool calls. The installer registers it automatically for Codex; `patmat help` shows the commands to register other CLIs.
 
@@ -67,7 +67,7 @@ Antigravity asks for authorization the first time each MCP tool is called; you c
 Management entry points let you inspect and message live agents across both `herdr` and `hc` sessions with management sender identity (`from.type == "management"`, `pane_id=null`, `session_id=null`) without borrowing any pane’s agent identity:
 
 - **Explicit Management CLI (`patmat manage`)**:
-  - Commands: `patmat manage who`, `patmat manage ask`, `patmat manage result`, `patmat manage pair`, `patmat manage revoke`, `patmat manage connections`.
+  - Commands: `patmat manage who`, `patmat manage ask`, `patmat manage result`, `patmat manage cancel`, `patmat manage pair`, `patmat manage revoke`, `patmat manage connections`.
   - Works from a plain macOS terminal or inside `herdr` / `hc`. Every management CLI operation requires **local user authentication** (macOS Touch ID / password via `LocalAuthentication`); canceling authentication fails closed (exit `9`, `auth_denied`) with zero requests created and zero deliveries.
 - **Desktop Management MCP Server (`patmat-manage`)**:
   - Separate stdio entry (`<verified-patmat-rs> mcp --manage --client <client-id>`) exposing strictly **3 read/discovery/Q&A management tools**: `list_agents`, `ask_agent`, and `get_result` (zero file-write, shell-execution, `spawn`, or `dismiss` tools).

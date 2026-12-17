@@ -1636,6 +1636,9 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
         "relay tell failed: {}",
         String::from_utf8_lossy(&tell_out.stderr)
     );
+    // Mock `herdr agent prompt` flips `db` to `working`; return `db` to `idle` so subsequent
+    // `ask` calls deliver directly instead of queueing behind a simulated active turn.
+    seed_issue48_herdr_roster(&sb);
 
     let ask_relay_out = run_with_optional_stdin(
         &sb,
@@ -1671,6 +1674,7 @@ fn issue48_ordinary_collab_and_parent_child_parity_direct_vs_private_relay_cli_a
         "relay reply failed: {}",
         String::from_utf8_lossy(&rep_relay_out.stderr)
     );
+    seed_issue48_herdr_roster(&sb);
     let res_direct: Value = serde_json::from_slice(
         &run_with_optional_stdin(&sb, &["result", &ask_id, "--json"], &p1_direct, None).stdout,
     )

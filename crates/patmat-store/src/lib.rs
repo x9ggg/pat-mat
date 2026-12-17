@@ -17,8 +17,10 @@ pub use cards::{
 pub use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState};
 pub use projections::{CardProjectionRecord, ProjectionUpdateOutcome};
 pub use queue::{
-    DeliveryQueueItem, QueueBatchClaimResult, QueueClaimResult, QueueCrashRecoveryReport,
-    QueueEnqueueMeta, TargetQueueState,
+    CancelAuthority, CancelSelector, CancelledTaskRecord, DeliveryQueueItem, ExistingPendingSlot,
+    PendingSlotPolicy, QueueBatchClaimResult, QueueClaimResult, QueueCrashRecoveryReport,
+    QueueEnqueueMeta, QueuedAskAdmission, QueuedNoticeAdmission, RevokeClientOutcome,
+    TargetQueueState,
 };
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
@@ -51,7 +53,8 @@ use patmat_core::evidence::{DeliveryState, ExecutionState, NotificationState, Re
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, format_id, format_message_id, is_legacy_ask_id};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, backup::Backup,
+    params,
 };
 use sha2::{Digest, Sha256};
 
@@ -221,6 +224,8 @@ pub struct PersistedAskRecord {
     pub defer_reason: Option<String>,
     pub last_attempt_at: Option<i64>,
     pub target_paused_reason: Option<String>,
+    pub replaced_by: Option<String>,
+    pub cancel_reason: Option<String>,
     pub task_meta: Option<TaskResultMetaRecord>,
     pub result_revisions: Vec<ResultRevisionRecord>,
     pub last_reply_reconcile: Option<ReplyReconcileMode>,
@@ -681,10 +686,12 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("startup recovery tx: {e}")))?;
 
-        // Phase 3 #39: recover durable `delivery_queue` FIRST so:
+        // Phase 3 #39/#40: recover durable `delivery_queue` FIRST so:
         // - `sending` items become `delivery_unknown` (`uncertain_sent`) AND pause their target;
-        // - `queued` items stay `queued` (`confirmed_not_sent`) and are NOT flipped to `failed`.
-        let _ = queue::recover_queue_on_startup_in_tx(&tx, self.schema_version, now_ms)?;
+        // - `queued` management items for revoked/superseded clients are cancelled (`credential_revoked`);
+        // - remaining `queued` items stay `queued` (`confirmed_not_sent`) and are NOT flipped to `failed`.
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let _ = queue::recover_queue_on_startup_in_tx(&tx, self.schema_version, answered_ms, now_ms)?;
 
         let queued_op_sql = if self.schema_version >= 3 {
             "UPDATE operations SET state = 'failed', updated_at = ?1
@@ -2042,7 +2049,7 @@ impl Store {
         now_ms: i64,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<NoticeAdmission, PatmatError> {
-        self.admit_notice_inner(
+        match self.admit_notice_inner(
             operation_id,
             principal_id,
             canonical_args,
@@ -2051,9 +2058,28 @@ impl Store {
             id_prefix,
             now_ms,
             None,
+            PendingSlotPolicy::default(),
             next_random,
             |_| Ok((String::new(), String::new())),
-        )
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )? {
+            QueuedNoticeAdmission::Admitted { message_id, .. } => {
+                Ok(NoticeAdmission::Admitted { message_id })
+            }
+            QueuedNoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(NoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedNoticeAdmission::PendingSlotOccupied(_) => unreachable!(
+                "PendingSlotPolicy::default() never returns PendingSlotOccupied"
+            ),
+        }
     }
 
     /// Transaction A for one-way `tell` notices with atomic v3 `delivery_queue` persistence
@@ -2073,6 +2099,56 @@ impl Store {
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<NoticeAdmission, PatmatError> {
+        match self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            PendingSlotPolicy::default(),
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )? {
+            QueuedNoticeAdmission::Admitted { message_id, .. } => {
+                Ok(NoticeAdmission::Admitted { message_id })
+            }
+            QueuedNoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(NoticeAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedNoticeAdmission::PendingSlotOccupied(_) => unreachable!(
+                "PendingSlotPolicy::default() never returns PendingSlotOccupied"
+            ),
+        }
+    }
+
+    /// Transaction A for one-way `tell` notices with atomic v3 `delivery_queue` persistence AND
+    /// ordinary single-pending-slot deduplication / atomic replacement (Issue #40 AC1/AC2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_slot(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
         self.admit_notice_inner(
             operation_id,
             principal_id,
@@ -2082,8 +2158,46 @@ impl Store {
             id_prefix,
             now_ms,
             Some(queue_meta),
+            slot_policy,
             next_random,
             render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during queued `tell` admission / slot replacement (#40 AC4).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_notice_with_slot_commit_fault(
+        &mut self,
+        operation_id: &str,
+        principal_id: &str,
+        canonical_args: &[u8],
+        from_instance_id: &str,
+        to_instance_id: &str,
+        id_prefix: &str,
+        now_ms: i64,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
+        self.admit_notice_inner(
+            operation_id,
+            principal_id,
+            canonical_args,
+            from_instance_id,
+            to_instance_id,
+            id_prefix,
+            now_ms,
+            Some(queue_meta),
+            slot_policy,
+            next_random,
+            render_envelope,
+            true,
         )
     }
 
@@ -2098,9 +2212,11 @@ impl Store {
         id_prefix: &str,
         now_ms: i64,
         queue_meta: Option<&QueueEnqueueMeta<'_>>,
+        slot_policy: PendingSlotPolicy<'_>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
-    ) -> Result<NoticeAdmission, PatmatError> {
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<QueuedNoticeAdmission, PatmatError> {
         let digest = sha256_hex(canonical_args);
         let tx = self
             .conn
@@ -2137,7 +2253,7 @@ impl Store {
         if let Some(row) = existing {
             if row.principal_id == principal_id && row.method == "tell" && row.args_sha256 == digest
             {
-                return Ok(NoticeAdmission::Replay {
+                return Ok(QueuedNoticeAdmission::Replay {
                     state: row.state,
                     request_id: row.request_id,
                     outcome_json: row.outcome_json,
@@ -2157,6 +2273,45 @@ impl Store {
             from_instance_id,
             to_instance_id,
         )?;
+
+        // Issue #40 AC1/AC2: check ordinary shared pending slot across `ask` and `tell`.
+        let mut replace_old: Option<DeliveryQueueItem> = None;
+        if let Some(meta) = queue_meta {
+            if slot_policy.enforce_ordinary_slot
+                && patmat_core::queue::is_ordinary_shared_slot_item(
+                    meta.from_type,
+                    meta.origin_class,
+                    meta.message_kind,
+                )
+            {
+                let is_parent_target: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM spawn_relations WHERE child_instance_id = ?1 AND parent_instance_id = ?2 AND ended_at IS NULL)",
+                        params![to_instance_id, from_instance_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                match queue::check_and_prepare_ordinary_slot_in_tx(
+                    &tx,
+                    self.schema_version,
+                    meta.from_id,
+                    meta.target_instance_id,
+                    meta.target_address,
+                    meta.target_host,
+                    slot_policy,
+                    is_parent_target,
+                    now_ms,
+                )? {
+                    queue::OrdinarySlotCheck::Proceed => {}
+                    queue::OrdinarySlotCheck::Occupied(slot) => {
+                        return Ok(QueuedNoticeAdmission::PendingSlotOccupied(Box::new(slot)));
+                    }
+                    queue::OrdinarySlotCheck::Replace(old) => {
+                        replace_old = Some(*old);
+                    }
+                }
+            }
+        }
 
         // Q14: allocate unique message ID in the shared deliveries namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
@@ -2186,6 +2341,20 @@ impl Store {
             )
             .with_stage("admission"));
         };
+
+        let mut replaced_id: Option<String> = None;
+        if let Some(old_item) = replace_old {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            queue::mark_queue_item_replaced_in_tx(
+                &tx,
+                self.schema_version,
+                &old_item,
+                &message_id,
+                answered_ms,
+                now_ms,
+            )?;
+            replaced_id = Some(old_item.message_id);
+        }
 
         tx.execute(
             "INSERT INTO operations (operation_id, principal_id, method, args_sha256, state, request_id, outcome_json, created_at, updated_at)
@@ -2231,10 +2400,31 @@ impl Store {
             )?;
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_tell_slot_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject notice commit fault: {e}"),
+                )
+            })?;
+        }
+
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_notice: {e}")))?;
 
-        Ok(NoticeAdmission::Admitted { message_id })
+        Ok(QueuedNoticeAdmission::Admitted {
+            message_id,
+            replaced_id,
+        })
     }
 
     /// Transaction B: conditionally claim `deliveries.state = 'sending'` before invoking the host
@@ -2315,9 +2505,18 @@ impl Store {
         req: &NewAskParams<'_>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(req, "ask", None, None, None, next_random, |_| {
-            Ok((String::new(), String::new()))
-        })
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            None,
+            PendingSlotPolicy::default(),
+            None,
+            next_random,
+            |_| Ok((String::new(), String::new())),
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
     }
 
     /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence
@@ -2330,15 +2529,18 @@ impl Store {
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
             req,
             "ask",
             None,
             Some(queue_meta),
+            PendingSlotPolicy::default(),
             None,
             next_random,
             render_envelope,
-        )
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
     }
 
     /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` AND v4
@@ -2351,15 +2553,138 @@ impl Store {
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
             req,
             "ask",
             None,
             queue_meta,
+            PendingSlotPolicy::default(),
             task_meta,
             next_random,
             render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
+    }
+
+    /// Transaction A for persistent `ask` requests with atomic v3 `delivery_queue` persistence AND
+    /// ordinary single-pending-slot deduplication / atomic replacement (Issue #40 AC1/AC2).
+    pub fn admit_ask_with_slot(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            None,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
         )
+    }
+
+    /// Transaction A for persistent `ask` requests combining ordinary single-pending-slot
+    /// deduplication/replacement (#40) with v4 `task_results_meta` persistence (#43).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_ask_with_slot_and_meta(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            task_meta,
+            next_random,
+            render_envelope,
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )
+    }
+
+    /// Test-only fault-injection entry point triggering a real SQLite deferred-FK `COMMIT` failure
+    /// during queued `ask` admission / slot replacement (#40 AC4).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn admit_ask_with_slot_commit_fault(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            None,
+            next_random,
+            render_envelope,
+            true,
+        )
+    }
+
+    /// Test-only fault-injection entry point combining slot replacement + v4 `task_results_meta`
+    /// with a real SQLite deferred-FK `COMMIT` failure (#40 AC4 + #43).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_ask_with_slot_and_meta_commit_fault(
+        &mut self,
+        req: &NewAskParams<'_>,
+        queue_meta: &QueueEnqueueMeta<'_>,
+        slot_policy: PendingSlotPolicy<'_>,
+        task_meta: Option<&NewTaskMetaParams<'_>>,
+        next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
+        render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
+        self.admit_ask_inner(
+            req,
+            "ask",
+            None,
+            Some(queue_meta),
+            slot_policy,
+            task_meta,
+            next_random,
+            render_envelope,
+            true,
+        )
+    }
+
+    fn unwrap_non_slot_ask_admission(adm: QueuedAskAdmission) -> Result<AskAdmission, PatmatError> {
+        match adm {
+            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
+            QueuedAskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(AskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedAskAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
     }
 
     /// Transaction A for management `ask_agent` requests (F7): executes the same atomic admission
@@ -2374,9 +2699,18 @@ impl Store {
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(req, "ask", desktop_check, None, None, next_random, |_| {
-            Ok((String::new(), String::new()))
-        })
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
+            req,
+            "ask",
+            desktop_check,
+            None,
+            PendingSlotPolicy::default(),
+            None,
+            next_random,
+            |_| Ok((String::new(), String::new())),
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
     }
 
     /// Transaction A for management `ask_agent` requests with atomic v3 `delivery_queue`
@@ -2389,15 +2723,32 @@ impl Store {
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(
+        match self.admit_ask_inner(
             req,
             "ask",
             desktop_check,
             Some(queue_meta),
+            PendingSlotPolicy::default(),
             None,
             next_random,
             render_envelope,
-        )
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )? {
+            QueuedAskAdmission::Admitted { ask_id, .. } => Ok(AskAdmission::Admitted { ask_id }),
+            QueuedAskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            } => Ok(AskAdmission::Replay {
+                state,
+                request_id,
+                outcome_json,
+            }),
+            QueuedAskAdmission::PendingSlotOccupied(_) => {
+                unreachable!("PendingSlotPolicy::default() never returns PendingSlotOccupied")
+            }
+        }
     }
 
     /// Transaction A for management `ask_agent` or `send_message` targeting a Main Agent with
@@ -2413,15 +2764,18 @@ impl Store {
         next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
     ) -> Result<AskAdmission, PatmatError> {
-        self.admit_ask_inner(
+        Self::unwrap_non_slot_ask_admission(self.admit_ask_inner(
             req,
             op_method,
             desktop_check,
             Some(queue_meta),
+            PendingSlotPolicy::default(),
             task_meta,
             next_random,
             render_envelope,
-        )
+            #[cfg(any(test, feature = "test-support"))]
+            false,
+        )?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2431,10 +2785,12 @@ impl Store {
         op_method: &str,
         desktop_check: Option<&DesktopAdmissionCheck<'_>>,
         queue_meta: Option<&QueueEnqueueMeta<'_>>,
+        slot_policy: PendingSlotPolicy<'_>,
         task_meta: Option<&NewTaskMetaParams<'_>>,
         mut next_random: impl FnMut() -> Result<[u8; 16], PatmatError>,
         render_envelope: impl FnOnce(&str) -> Result<(String, String), PatmatError>,
-    ) -> Result<AskAdmission, PatmatError> {
+        #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
+    ) -> Result<QueuedAskAdmission, PatmatError> {
         let digest = sha256_hex(req.canonical_args);
         let tx = self
             .conn
@@ -2473,7 +2829,7 @@ impl Store {
                 && row.method == op_method
                 && row.args_sha256 == digest
             {
-                return Ok(AskAdmission::Replay {
+                return Ok(QueuedAskAdmission::Replay {
                     state: row.state,
                     request_id: row.request_id,
                     outcome_json: row.outcome_json,
@@ -2494,80 +2850,7 @@ impl Store {
         // validity inside the IMMEDIATE admission transaction so a concurrent `manage revoke`,
         // re-pair credential rotation, or connection disconnect cannot admit an unpersisted ask.
         if let Some(chk) = desktop_check {
-            let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
-                .query_row(
-                    "SELECT credential_hash, paired_at, revoked_at
-                     FROM management_clients WHERE client_id = ?1",
-                    params![chk.client_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("verify desktop client in admit_management_ask: {e}"),
-                    )
-                })?;
-            let Some((cred_hash, paired_at, revoked_at)) = client_row else {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    format!(
-                        "desktop client {} is no longer paired; ask was not admitted.",
-                        chk.client_id
-                    ),
-                )
-                .with_stage("auth"));
-            };
-            if revoked_at.is_some() {
-                return Err(PatmatError::new(
-                    ErrorCode::CredentialRevoked,
-                    format!(
-                        "desktop client {} was revoked before ask admission; ask was not admitted.",
-                        chk.client_id
-                    ),
-                )
-                .with_stage("auth"));
-            }
-            if paired_at != chk.expected_paired_at
-                || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
-            {
-                return Err(PatmatError::new(
-                    ErrorCode::CredentialRevoked,
-                    format!(
-                        "desktop client {} pairing generation changed before ask admission; ask was not admitted.",
-                        chk.client_id
-                    ),
-                )
-                .with_stage("auth"));
-            }
-            let conn_row: Option<(String, Option<i64>)> = tx
-                .query_row(
-                    "SELECT client_id, disconnected_at
-                     FROM management_connections WHERE connection_id = ?1",
-                    params![chk.connection_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("verify management connection in admit_management_ask: {e}"),
-                    )
-                })?;
-            let Some((conn_client_id, disconnected_at)) = conn_row else {
-                return Err(PatmatError::new(
-                    ErrorCode::AuthDenied,
-                    "management connection is no longer valid; ask was not admitted.",
-                )
-                .with_stage("auth"));
-            };
-            if conn_client_id != chk.client_id || disconnected_at.is_some() {
-                return Err(PatmatError::new(
-                    ErrorCode::CredentialRevoked,
-                    "management connection was disconnected or revoked before ask admission; ask was not admitted.",
-                )
-                .with_stage("auth"));
-            }
+            verify_desktop_admission_in_tx(&tx, chk, "ask admission")?;
         }
 
         // Ruling #82 §②: verify inside Transaction A that recipient (and agent sender) are still
@@ -2622,9 +2905,43 @@ impl Store {
             }
         }
 
-        // ADR 0006 + Issue #27: enforce centralized single-layer isolation and single-open-turn
-        // constraints atomically inside Transaction A BEFORE inserting operations/asks.
-        let pending_turn = turns::prepare_managed_turn_in_tx(&tx, self.schema_version, req)?;
+        // ADR 0006 + Issue #27: enforce centralized single-layer isolation BEFORE checking the
+        // ordinary pending slot or allocating a managed turn.
+        let target_parent_id = turns::enforce_ask_isolation_in_tx(&tx, self.schema_version, req)?;
+
+        // Issue #40 AC1/AC2: enforce one unstarted pending item per ordinary (sender, target)
+        // across `ask` and `tell`. Runs BEFORE managed-turn busy check so a parent replacing or
+        // duplicating its own still-queued child ask observes the pending slot cleanly.
+        let mut replace_old: Option<DeliveryQueueItem> = None;
+        if let Some(meta) = queue_meta {
+            if slot_policy.enforce_ordinary_slot
+                && patmat_core::queue::is_ordinary_shared_slot_item(
+                    meta.from_type,
+                    meta.origin_class,
+                    meta.message_kind,
+                )
+            {
+                match queue::check_and_prepare_ordinary_slot_in_tx(
+                    &tx,
+                    self.schema_version,
+                    meta.from_id,
+                    meta.target_instance_id,
+                    meta.target_address,
+                    meta.target_host,
+                    slot_policy,
+                    target_parent_id.is_some(),
+                    req.now_ms,
+                )? {
+                    queue::OrdinarySlotCheck::Proceed => {}
+                    queue::OrdinarySlotCheck::Occupied(slot) => {
+                        return Ok(QueuedAskAdmission::PendingSlotOccupied(Box::new(slot)));
+                    }
+                    queue::OrdinarySlotCheck::Replace(old) => {
+                        replace_old = Some(*old);
+                    }
+                }
+            }
+        }
 
         // Q14: allocate unique ask ID in the shared message namespace (up to 3 retries).
         let mut allocated: Option<String> = None;
@@ -2661,6 +2978,30 @@ impl Store {
                 "failed to allocate a unique ask id after 3 attempts",
             )
             .with_stage("admission"));
+        };
+
+        let mut replaced_id: Option<String> = None;
+        if let Some(old_item) = replace_old {
+            let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+            queue::mark_queue_item_replaced_in_tx(
+                &tx,
+                self.schema_version,
+                &old_item,
+                &ask_id,
+                answered_ms,
+                req.now_ms,
+            )?;
+            replaced_id = Some(old_item.message_id);
+        }
+
+        // Enforce single-open-turn / pending-management / paused-queue constraints and allocate
+        // the next managed turn (if targeting own child). Runs AFTER releasing any replaced
+        // undelivered turn so replacing a queued child ask preserves turn numbering cleanly.
+        let pending_turn = match target_parent_id.as_deref() {
+            Some(parent_id) => {
+                turns::allocate_managed_turn_in_tx(&tx, self.schema_version, req, parent_id)?
+            }
+            None => None,
         };
 
         tx.execute(
@@ -2752,10 +3093,31 @@ impl Store {
             )?;
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        if inject_commit_fault {
+            tx.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO management_connections (
+                     connection_id, client_id, conversation_id, connected_at, disconnected_at
+                 ) VALUES (
+                     'c_fault_inject_ask_slot_commit', '__patmat_nonexistent_fault_client__', NULL, 0, NULL
+                 );",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("inject ask commit fault: {e}"),
+                )
+            })?;
+        }
+
         tx.commit()
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("commit admit_ask: {e}")))?;
 
-        Ok(AskAdmission::Admitted { ask_id })
+        Ok(QueuedAskAdmission::Admitted {
+            ask_id,
+            replaced_id,
+        })
     }
 
     /// Transaction C for persistent `ask` requests (rulings Q8, Q10, Q17 & board #61):
@@ -2964,7 +3326,30 @@ impl Store {
             ));
         };
 
-        // 3. Check open-request expiry before accepting a reply (rulings Q10).
+        // 3. Check open-request expiry and cancelled/replaced status before accepting a reply (Q10, #40).
+        if matches!(ask.queue_state.as_deref(), Some("cancelled") | Some("replaced")) {
+            let (code, msg) = if ask.queue_state.as_deref() == Some("replaced") {
+                (
+                    ErrorCode::Replaced,
+                    format!(
+                        "ask {} was replaced before delivery and no longer accepts replies.",
+                        req.ask_id
+                    ),
+                )
+            } else {
+                (
+                    ErrorCode::Cancelled,
+                    format!(
+                        "ask {} was cancelled before delivery and no longer accepts replies.",
+                        req.ask_id
+                    ),
+                )
+            };
+            return Err(PatmatError::new(code, msg)
+                .with_stage("state")
+                .with_request_id(req.ask_id)
+                .with_delivery(DeliveryState::Failed));
+        }
         if ask.reply.is_none() && ask.expires_at <= req.now_ms {
             return Err(PatmatError::new(
                 ErrorCode::RequestExpired,
@@ -4255,6 +4640,29 @@ impl Store {
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
     ) -> Result<(i64, usize, bool), PatmatError> {
+        let out = self.revoke_management_client_with_queue_coordinated(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+        )?;
+        Ok((
+            out.revoked_at,
+            out.disconnected_connections,
+            out.credential_removed,
+        ))
+    }
+
+    /// Revoke a paired management client coordinated with reversible credential-file staging AND
+    /// atomic cancellation of ONLY that authorization's unstarted `queued` items in the SAME
+    /// `BEGIN IMMEDIATE` transaction (Issue #40 AC3/AC4; F7).
+    pub fn revoke_management_client_with_queue_coordinated(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<RevokeClientOutcome, PatmatError> {
         self.revoke_management_client_coordinated_inner(
             client_id,
             now_ms,
@@ -4276,6 +4684,29 @@ impl Store {
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
     ) -> Result<(i64, usize, bool), PatmatError> {
+        let out = self.revoke_management_client_with_queue_coordinated_with_commit_fault(
+            client_id,
+            now_ms,
+            stage_remove_file,
+            restore_file,
+        )?;
+        Ok((
+            out.revoked_at,
+            out.disconnected_connections,
+            out.credential_removed,
+        ))
+    }
+
+    /// Test-only fault-injection entry point for coordinated revocation + queue cancellation (#40 AC4).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn revoke_management_client_with_queue_coordinated_with_commit_fault(
+        &mut self,
+        client_id: &str,
+        now_ms: i64,
+        stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
+        restore_file: impl FnOnce(),
+    ) -> Result<RevokeClientOutcome, PatmatError> {
         self.revoke_management_client_coordinated_inner(
             client_id,
             now_ms,
@@ -4292,7 +4723,7 @@ impl Store {
         stage_remove_file: impl FnOnce() -> Result<bool, PatmatError>,
         restore_file: impl FnOnce(),
         #[cfg(any(test, feature = "test-support"))] inject_commit_fault: bool,
-    ) -> Result<(i64, usize, bool), PatmatError> {
+    ) -> Result<RevokeClientOutcome, PatmatError> {
         let mut restore_file = Some(restore_file);
         let tx = self
             .conn
@@ -4344,6 +4775,19 @@ impl Store {
                 )
             })?;
 
+        // Issue #40 AC3/AC4: cancel ONLY this client's unstarted `queued` management items inside
+        // the SAME `BEGIN IMMEDIATE` transaction BEFORE staging credential removal and committing,
+        // so any staging or commit failure rolls back auth + queue state atomically.
+        let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
+        let (cancelled_task_ids, affected_target_instance_ids) =
+            queue::cancel_queued_items_for_revoked_client_in_tx(
+                &tx,
+                self.schema_version,
+                client_id,
+                answered_ms,
+                now_ms,
+            )?;
+
         let credential_removed = stage_remove_file()?;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -4377,7 +4821,13 @@ impl Store {
             ));
         }
 
-        Ok((effective_revoked, disconnected, credential_removed))
+        Ok(RevokeClientOutcome {
+            revoked_at: effective_revoked,
+            disconnected_connections: disconnected,
+            credential_removed,
+            cancelled_task_ids,
+            affected_target_instance_ids,
+        })
     }
 
     /// Reconcile per-desktop credential files in `credentials_dir` against the authoritative
@@ -5808,6 +6258,93 @@ fn count_table_rows_ro(conn: &Connection, table: &str) -> Result<usize, rusqlite
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
+/// Re-verify desktop pairing generation (`revoked_at IS NULL`, matching `paired_at` and
+/// `credential_hash`) AND active `management_connections` row atomically inside `BEGIN IMMEDIATE`
+/// (shared by `admit_ask_inner` and `queue::cancel_queue_item_inner`; F7 + Issue #40 AC3/AC4).
+pub(crate) fn verify_desktop_admission_in_tx(
+    tx: &Transaction<'_>,
+    chk: &DesktopAdmissionCheck<'_>,
+    action_label: &str,
+) -> Result<(), PatmatError> {
+    let client_row: Option<(Vec<u8>, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT credential_hash, paired_at, revoked_at
+             FROM management_clients WHERE client_id = ?1",
+            params![chk.client_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("verify desktop client in {action_label}: {e}"),
+            )
+        })?;
+    let Some((cred_hash, paired_at, revoked_at)) = client_row else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "desktop client {} is no longer paired; {action_label} refused.",
+                chk.client_id
+            ),
+        )
+        .with_stage("auth"));
+    };
+    if revoked_at.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::CredentialRevoked,
+            format!(
+                "desktop client {} was revoked before {action_label}; operation refused.",
+                chk.client_id
+            ),
+        )
+        .with_stage("auth"));
+    }
+    if paired_at != chk.expected_paired_at
+        || !constant_time_eq(&cred_hash, chk.expected_credential_hash)
+    {
+        return Err(PatmatError::new(
+            ErrorCode::CredentialRevoked,
+            format!(
+                "desktop client {} pairing generation changed before {action_label}; operation refused.",
+                chk.client_id
+            ),
+        )
+        .with_stage("auth"));
+    }
+    let conn_row: Option<(String, Option<i64>)> = tx
+        .query_row(
+            "SELECT client_id, disconnected_at
+             FROM management_connections WHERE connection_id = ?1",
+            params![chk.connection_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("verify management connection in {action_label}: {e}"),
+            )
+        })?;
+    let Some((conn_client_id, disconnected_at)) = conn_row else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("management connection is no longer valid; {action_label} refused."),
+        )
+        .with_stage("auth"));
+    };
+    if conn_client_id != chk.client_id || disconnected_at.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::CredentialRevoked,
+            format!(
+                "management connection was disconnected or revoked before {action_label}; operation refused."
+            ),
+        )
+        .with_stage("auth"));
+    }
+    Ok(())
+}
+
 fn load_ask_in_conn(
     conn: &Connection,
     schema_version: i64,
@@ -5822,7 +6359,7 @@ fn load_ask_in_conn(
                 a.subject, a.subject_source, a.body, a.created_at, a.expires_at,
                 COALESCE(d.state, 'unknown'), d.host_code, a.execution, a.acceptance,
                 r.operation_id, r.by_instance_id, r.by_address, r.kind, r.body, r.saved_at,
-                n.state, n.error_code
+                n.state, n.error_code, d.evidence_json
              FROM asks a
              JOIN workspace_sessions ws ON ws.session_id = a.to_session_id
              LEFT JOIN deliveries d ON d.message_id = a.id
@@ -5864,6 +6401,11 @@ fn load_ask_in_conn(
                     }
                     None => None,
                 };
+                let evidence_json: Option<String> = row.get(31)?;
+                let replaced_by =
+                    queue::extract_evidence_str(evidence_json.as_deref(), "replaced_by");
+                let cancel_reason =
+                    queue::extract_evidence_str(evidence_json.as_deref(), "cancel_reason");
                 Ok(PersistedAskRecord {
                     id: row.get(0)?,
                     operation_id: row.get(1)?,
@@ -5898,6 +6440,8 @@ fn load_ask_in_conn(
                     defer_reason: None,
                     last_attempt_at: None,
                     target_paused_reason: None,
+                    replaced_by,
+                    cancel_reason,
                     task_meta: None,
                     result_revisions: Vec::new(),
                     last_reply_reconcile: None,

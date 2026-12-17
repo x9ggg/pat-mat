@@ -95,15 +95,17 @@ test_mcp_schema_and_runtime_contract_sync() {
   tools=$(jq -c '.result.tools' <<<"$resp")
 
   # Every tool must declare type=object, additionalProperties=false, and valid required keys.
-  # Phase 2 exposes 15 ordinary tools (Phase 1 9 tools + #21 `me` + #23 `list_presets` + #28 `peek` + #29 `steer`/`stop` + #30 `answer`).
+  # Phase 3 exposes 16 ordinary tools (Phase 2 15 tools + #40 `cancel_task`).
   jq -e '
-    length == 15 and
+    length == 16 and
     any(.[]; .name == "me" and (.inputSchema.properties | length == 0)) and
     any(.[]; .name == "who" and .inputSchema.properties.query.type == "string" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.peers.type == "boolean" and .inputSchema.properties.mine.type == "boolean" and .inputSchema.properties.orphans.type == "boolean") and
     any(.[]; .name == "dismiss" and .inputSchema.properties.reservation_id.type == "string") and
     any(.[]; .name == "card" and .inputSchema.properties.remember.type == "boolean" and .inputSchema.properties.forget.type == "boolean") and
     any(.[]; .name == "doctor" and .inputSchema.properties.no_start.type == "boolean") and
-    any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer") and
+    any(.[]; .name == "ask" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.replace.type == "boolean" and .inputSchema.properties.replace_id.type == "string") and
+    any(.[]; .name == "tell" and .inputSchema.properties.replace.type == "boolean" and .inputSchema.properties.replace_id.type == "string") and
+    any(.[]; .name == "cancel_task" and .inputSchema.properties.id.type == "string" and .inputSchema.properties.operation_id.type == "string") and
     any(.[]; .name == "get_result" and .inputSchema.properties.wait_seconds.type == "integer" and .inputSchema.properties.operation_id.type == "string" and .inputSchema.properties.child.type == "string" and .inputSchema.properties.turn.type == "integer") and
     any(.[]; .name == "list_presets" and .inputSchema.properties.scope.type == "string" and .inputSchema.properties.validate.type == "boolean") and
     any(.[]; .name == "peek" and .inputSchema.required == ["child"] and .inputSchema.properties.child.type == "string" and .inputSchema.properties.lines.type == "integer" and .inputSchema.properties.lines.default == 30 and .inputSchema.properties.lines.maximum == 200) and
@@ -331,7 +333,7 @@ test_bilingual_readme_mcp_and_ledger_contracts() {
 
   ordinary_count=$(printf '%s\n' "$ordinary_names" | wc -l | tr -d ' ')
   mgmt_count=$(printf '%s\n' "$mgmt_names" | wc -l | tr -d ' ')
-  assert_eq "15" "$ordinary_count" "ORDINARY_TOOL_NAMES must contain 15 tools"
+  assert_eq "16" "$ordinary_count" "ORDINARY_TOOL_NAMES must contain 16 tools"
   assert_eq "3" "$mgmt_count" "MANAGEMENT_TOOL_NAMES must contain 3 tools"
 
   local f content readme_ordinary readme_mgmt
@@ -350,7 +352,7 @@ test_bilingual_readme_mcp_and_ledger_contracts() {
         }
       }
     ' "$f" | sort -u)
-    assert_eq "$ordinary_names" "$readme_ordinary" "$(basename "$f") ordinary MCP tool set must match ORDINARY_TOOL_NAMES (15 tools)"
+    assert_eq "$ordinary_names" "$readme_ordinary" "$(basename "$f") ordinary MCP tool set must match ORDINARY_TOOL_NAMES (16 tools)"
     assert_not_contains "$content" "9 ordinary tools" "$(basename "$f") must not claim 9 ordinary tools"
     assert_not_contains "$content" "9 个普通工具" "$(basename "$f") must not claim 9 ordinary tools"
 

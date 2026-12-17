@@ -777,8 +777,9 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let mcp = sb.mcp_call(&alice_env, "tell", json!({"to": "重名", "body": "hi"}));
     results.push(("ambiguous_target", cli_shape, extract_mcp_error(&mcp)));
 
-    // 3. Phase 3 #39 AC2: raw host `"error"` status normalizes to `"blocked"` and durably defers
-    //    on BOTH hosts (`delivery = "queued"`, `defer_reason = "target_blocked"` -> `"queue_ahead"`).
+    // 3. Phase 3 #39 AC2 + #40 AC1: raw host `"error"` status normalizes to `"blocked"` and
+    //    durably defers on BOTH hosts (`delivery = "queued"`, `defer_reason = "target_blocked"`
+    //    for `alice` CLI -> `"queue_ahead"` for distinct sender `bob` MCP).
     let cli_blk = sb.run_with_stdin(&["ask", "err-peer", "--json"], &alice_env, "ping\n");
     assert!(
         cli_blk.status.success(),
@@ -789,7 +790,7 @@ fn collect_parity_matrix(is_herdr: bool) -> Vec<(&'static str, ErrorShape, Error
     let cli_blk_doc: Value = serde_json::from_slice(&cli_blk.stdout).unwrap();
     assert_eq!(cli_blk_doc["data"]["delivery"], "queued");
     assert_eq!(cli_blk_doc["data"]["defer_reason"], "target_blocked");
-    let mcp_blk = sb.mcp_call(&alice_env, "ask", json!({"to": "err-peer", "body": "ping"}));
+    let mcp_blk = sb.mcp_call(&bob_env, "ask", json!({"to": "err-peer", "body": "ping"}));
     assert_ne!(mcp_blk["result"]["isError"].as_bool(), Some(true));
     assert_eq!(mcp_blk["result"]["structuredContent"]["ok"], true);
     assert_eq!(
@@ -1380,6 +1381,8 @@ fn ipc_hello_capabilities_bidirectional_compatibility_and_fail_closed() {
                                     defer_reason: None,
                                     last_attempt_at: None,
                                     target_paused_reason: None,
+                                    replaced_by: None,
+                                    cancel_reason: None,
                                     task_kind: None,
                                     result_mode: None,
                                     result_source: None,

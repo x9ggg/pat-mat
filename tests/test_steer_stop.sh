@@ -155,13 +155,14 @@ test_hc_shim_steer_stop_and_mcp_tool_surface() {
   assert_eq "interrupted" "$(printf '%s\n' "$out" | jq -r '.data.stop_status')"
   assert_contains "$(cat "$MOCK_STATE/log")" "interrupt ${child_addr} --timeout 5 --json"
 
-  # Verify ordinary MCP exposes 15 tools (including peek/answer/steer/stop) and patmat-manage stays strictly 3 tools.
+  # Verify ordinary MCP exposes 16 tools (including peek/answer/steer/stop/cancel_task) and patmat-manage stays strictly 3 tools.
   out=$(
     cat <<'EOF' | PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=0 HC_TERMINAL_ID=t1 "$PATMAT" mcp
 {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
 EOF
   )
-  assert_eq "15" "$(printf '%s\n' "$out" | jq -r '.result.tools | length')" "ordinary MCP must expose 15 tools"
+  assert_eq "16" "$(printf '%s\n' "$out" | jq -r '.result.tools | length')" "ordinary MCP must expose 16 tools"
+  assert_contains "$(printf '%s\n' "$out" | jq -r '[.result.tools[].name] | join(",")')" "cancel_task"
   assert_contains "$(printf '%s\n' "$out" | jq -r '[.result.tools[].name] | join(",")')" "peek"
   assert_contains "$(printf '%s\n' "$out" | jq -r '[.result.tools[].name] | join(",")')" "answer"
   assert_contains "$(printf '%s\n' "$out" | jq -r '[.result.tools[].name] | join(",")')" "steer"
