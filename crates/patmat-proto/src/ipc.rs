@@ -1126,10 +1126,12 @@ pub struct ReplyInfo {
     pub saved_at: i64,
 }
 
-/// Matched automatic transcript result metadata (Phase 3 #43; ADR 0007).
+/// Matched automatic transcript result metadata (Phase 3 #43/#44; ADR 0007).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoResultInfo {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub saved_at: i64,
@@ -1477,6 +1479,17 @@ impl RequestRecord {
             }
             if let Some(ref avail) = self.result_availability {
                 rparts.push(format!("result_availability: {avail}"));
+            }
+            if let Some(ref auto) = self.auto_result {
+                if let Some(ref tsrc) = auto.source {
+                    rparts.push(format!("transcript_source: {tsrc}"));
+                }
+                if let Some(dur) = auto.duration_ms {
+                    rparts.push(format!("turn_duration_ms: {dur}"));
+                }
+            }
+            if let Some(elapsed) = self.elapsed_ms {
+                rparts.push(format!("elapsed_ms: {elapsed}"));
             }
             if !rparts.is_empty() {
                 lines.push(rparts.join("  "));

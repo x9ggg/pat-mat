@@ -3798,7 +3798,7 @@ fn handle_management_dispatch(
         )
     };
     let target_cwd = fresh_target.raw.get("cwd").and_then(Value::as_str);
-    let target_codex_sid = auto_result::extract_codex_session_id_from_target(
+    let target_session_sid = auto_result::extract_transcript_session_id_from_target(
         &fresh_target.kind,
         Some(&target_inc),
         Some(&fresh_target.raw),
@@ -3826,7 +3826,7 @@ fn handle_management_dispatch(
         target_cwd,
         target_kind: Some(&fresh_target.kind),
         target_name: Some(&target_display),
-        codex_session_id: target_codex_sid.as_deref(),
+        codex_session_id: target_session_sid.as_deref(),
         input_marker: None,
         transcript_path: None,
         transcript_baseline_offset: None,
@@ -5060,26 +5060,34 @@ fn evaluate_manage_terminal(
                 record: persisted_to_request_record(ask),
                 error: None,
             }),
-            AutoResultKind::NoOutput => Some(GetResultResult {
-                record: persisted_to_request_record(ask),
-                error: Some(
-                    PatmatError::new(
-                        ErrorCode::NoReply,
-                        format!(
-                            "Codex turn for {} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
-                            ask.id, ask.to_address, ask.id
-                        ),
-                    )
-                    .with_stage("result")
-                    .with_host(ask.to_host.as_str())
-                    .with_target(&ask.to_address)
-                    .with_request_id(&ask.id)
-                    .with_operation_id(&ask.operation_id)
-                    .with_recovery(ErrorRecovery::Waitable)
-                    .with_retry_safe(true)
-                    .normalized(),
-                ),
-            }),
+            AutoResultKind::NoOutput => {
+                let cli_label = match ask.task_meta.as_ref().and_then(|m| m.target_kind.as_deref()) {
+                    Some("codex") => "Codex",
+                    Some("agy") => "AGY",
+                    Some("claude") => "Claude",
+                    _ => "Task",
+                };
+                Some(GetResultResult {
+                    record: persisted_to_request_record(ask),
+                    error: Some(
+                        PatmatError::new(
+                            ErrorCode::NoReply,
+                            format!(
+                                "{cli_label} turn for {} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
+                                ask.id, ask.to_address, ask.id
+                            ),
+                        )
+                        .with_stage("result")
+                        .with_host(ask.to_host.as_str())
+                        .with_target(&ask.to_address)
+                        .with_request_id(&ask.id)
+                        .with_operation_id(&ask.operation_id)
+                        .with_recovery(ErrorRecovery::Waitable)
+                        .with_retry_safe(true)
+                        .normalized(),
+                    ),
+                })
+            }
             AutoResultKind::Interrupted => Some(GetResultResult {
                 record: persisted_to_request_record(ask),
                 error: Some(

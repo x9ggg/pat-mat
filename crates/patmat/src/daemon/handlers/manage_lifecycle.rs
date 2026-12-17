@@ -1538,7 +1538,7 @@ fn dispatch_start_agent_first_prompt(
             Some(d) => format_management_client_auth_scope(d.client_id, d.expected_paired_at),
             None => format!("management_cli:{}", caller.principal_id),
         };
-        let target_codex_sid = auto_result::extract_codex_session_id_from_target(
+        let target_codex_sid = auto_result::extract_transcript_session_id_from_target(
             canonical_kind,
             fresh_agent.incarnation.as_ref().or(Some(active_incarnation)),
             Some(&fresh_agent.raw),
@@ -2128,7 +2128,7 @@ fn dispatch_start_agent_first_prompt(
     };
 
     {
-        let (sid, path, offset) = auto_result::capture_codex_baseline(
+        let (sid, path, offset) = auto_result::capture_transcript_baseline(
             &state.exec_env,
             canonical_kind,
             Some(&verified.incarnation),
@@ -2347,7 +2347,7 @@ fn dispatch_start_agent_first_prompt(
                     now_utc_ms(),
                     random_16,
                 );
-                if let Some(codex_sid) = auto_result::extract_codex_session_id_from_target(
+                if let Some(codex_sid) = auto_result::extract_transcript_session_id_from_target(
                     canonical_kind,
                     Some(new_inc),
                     Some(&upgraded.raw),

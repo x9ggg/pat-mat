@@ -27,8 +27,9 @@ pub use reservations::{
     SpawnReservationRecord, SpawnReservationState,
 };
 pub use results::{
-    AutoResultCommitOutcome, NewTaskMetaParams, OpenAutoResultCandidate, ReplyReconcileMode,
-    ResultRevisionRecord, TaskHistoryFilter, TaskHistoryRow, TaskResultMetaRecord,
+    AutoResultCommitOutcome, LiveTranscriptPeerInfo, NewTaskMetaParams, OpenAutoResultCandidate,
+    ReplyReconcileMode, ResultRevisionRecord, TaskHistoryFilter, TaskHistoryRow,
+    TaskResultMetaRecord, read_agy_conversation_summaries_ro,
 };
 pub use turns::{
     ChildTurnCandidate, ManagedTurnFinalizeResult, ManagedTurnRecord, StopPrepareOutcome,
