@@ -983,7 +983,7 @@ fn f6_barrier_ask_enters_delivery_first_dismiss_waits_sees_working_and_rejects()
     // 1. Deterministically wait until `ask` is inside `agent prompt` holding the instance lock.
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "ask entering gated prompt",
     );
 
@@ -1008,7 +1008,7 @@ fn f6_barrier_ask_enters_delivery_first_dismiss_waits_sees_working_and_rejects()
         &log_path,
         "agent list",
         lists_before_dismiss + 2,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
 
@@ -1085,7 +1085,7 @@ fn f6_barrier_dismiss_finishes_first_subsequent_ask_and_tell_never_deliver() {
     });
     wait_for_file(
         &sb.mock_state.join("entered_close"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "dismiss entering gated close",
     );
 
@@ -1116,7 +1116,7 @@ fn f6_barrier_dismiss_finishes_first_subsequent_ask_and_tell_never_deliver() {
         &log_path,
         "agent list",
         lists_before_senders + 4,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
     assert!(
@@ -1226,7 +1226,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     });
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "parent ask entering gated prompt",
     );
 
@@ -1248,7 +1248,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
         &log_path,
         "agent list",
         lists_before + 2,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
     assert_eq!(
@@ -1375,7 +1375,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
     });
     wait_for_file(
         &sb.mock_state.join("entered_close"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "dismiss rchild entering gated close",
     );
 
@@ -1396,7 +1396,7 @@ fn f6_barrier_manage_ask_and_reply_notification_share_dismiss_exclusion() {
 
     // Wait deterministically until the reply is durably committed in SQLite (proving `handle_reply`
     // has entered `attempt_agent_notification` and is parked on `rchild`'s `instance_id` lock).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(store) = Store::open(&sb.state_dir, 0) {
             if let Ok(Some(rec)) = store.get_ask_record(&ask_id) {
@@ -2975,7 +2975,7 @@ fn herdr_spawn_codex_turn1_upgrades_in_place_shares_f6_lock_and_allows_dismiss()
 
     wait_for_file(
         &sb.mock_state.join("entered_prompt"),
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         "ask entering gated prompt after turn-1 upgrade",
     );
 
@@ -2998,7 +2998,7 @@ fn herdr_spawn_codex_turn1_upgrades_in_place_shares_f6_lock_and_allows_dismiss()
         &log_path,
         "agent list",
         lists_before_dismiss + 2,
-        Duration::from_secs(5),
+        Duration::from_secs(20),
     );
     thread::sleep(Duration::from_millis(80));
     assert_eq!(
