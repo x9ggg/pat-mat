@@ -35,12 +35,12 @@ use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_line
 use patmat_core::queue::ResolveDeliveryAction;
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
-    AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs,
-    GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS,
-    ManagementAuth, PeekAgentArgs, PeekArgs, ReleaseReservationArgs, RenameAgentArgs, ReplyArgs,
-    RequestRecord, ResolveDeliveryArgs, SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs,
-    StopArgs, TellArgs, WhoArgs, management_mcp_tools_for_scope, management_tool_descriptor,
-    ordinary_mcp_tools, rpc_code,
+    AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, CloseAgentArgs,
+    DismissArgs, GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS,
+    MAX_WAIT_SECONDS, ManagementAuth, PeekAgentArgs, PeekArgs, ReleaseReservationArgs,
+    RenameAgentArgs, ReplyArgs, RequestRecord, ResolveDeliveryArgs, SendMessageArgs, SpawnArgs,
+    StartAgentArgs, SteerArgs, StopArgs, TellArgs, WhoArgs, management_mcp_tools_for_scope,
+    management_tool_descriptor, ordinary_mcp_tools, rpc_code,
 };
 #[cfg(test)]
 use patmat_proto::management_mcp_tools;
@@ -56,13 +56,13 @@ use crate::client::{CancelToken, CancellableCall};
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::manage::{
     DesktopMcpSession, call_desktop_answer_dialog, call_desktop_ask_agent,
-    call_desktop_cancel_task, call_desktop_get_result, call_desktop_interrupt_agent,
-    call_desktop_list_agents, call_desktop_list_tasks, call_desktop_peek_agent,
-    call_desktop_rename_agent, call_desktop_resolve_delivery, call_desktop_send_message,
-    call_desktop_start_agent,
-    desktop_mcp_auth_state, format_list_agents_text, format_list_tasks_text,
-    format_manage_ask_line, format_manage_send_line, format_rename_agent_text,
-    format_start_agent_text, read_credential_file,
+    call_desktop_cancel_task, call_desktop_close_agent, call_desktop_get_result,
+    call_desktop_interrupt_agent, call_desktop_list_agents, call_desktop_list_tasks,
+    call_desktop_peek_agent, call_desktop_rename_agent, call_desktop_resolve_delivery,
+    call_desktop_send_message, call_desktop_start_agent, desktop_mcp_auth_state,
+    format_list_agents_text, format_list_tasks_text, format_manage_ask_line,
+    format_manage_send_line, format_rename_agent_text, format_start_agent_text,
+    read_credential_file,
 };
 use crate::paths::RuntimePaths;
 use crate::sys::{RedactedLogEntry, append_redacted_log, is_write_fd_closed};
@@ -832,6 +832,7 @@ enum ParsedManagementTool {
     InterruptAgent(InterruptAgentArgs),
     AnswerDialog(AnswerDialogArgs),
     RenameAgent(RenameAgentArgs),
+    CloseAgent(CloseAgentArgs),
     ListTasks(ListTasksArgs),
     GetResult(GetResultArgs),
     CancelTask(CancelTaskArgs),
@@ -2968,6 +2969,83 @@ fn parse_management_tool_arguments(
                 name,
             }))
         }
+        "close_agent" => {
+            let mut to: Option<String> = None;
+            let mut force = false;
+            let mut confirm_snapshot_id: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "to" => match v.as_str() {
+                        Some(s) if !s.trim().is_empty() => to = Some(s.trim().to_string()),
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "close_agent requires a non-empty string \"to\"",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "force" => match v {
+                        Value::Null => force = false,
+                        Value::Bool(b) => force = b,
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "close_agent: force must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "confirm_snapshot_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !is_id(IdKind::CloseSnapshot, trimmed) {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidId,
+                                    "close_agent: confirm_snapshot_id must match cls_<32 hex>",
+                                )
+                                .with_stage("mcp"));
+                            }
+                            confirm_snapshot_id = Some(trimmed.to_string());
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "close_agent: confirm_snapshot_id must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("close_agent: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(to) = to else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "close_agent requires a non-empty string \"to\"",
+                )
+                .with_stage("mcp"));
+            };
+            if confirm_snapshot_id.is_some() && !force {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "close_agent: confirm_snapshot_id requires force=true",
+                )
+                .with_stage("mcp"));
+            }
+            Ok(ParsedManagementTool::CloseAgent(CloseAgentArgs {
+                to,
+                force,
+                confirm_snapshot_id,
+            }))
+        }
         "list_tasks" => {
             let mut args = ListTasksArgs::default();
             for (k, v) in map {
@@ -3403,6 +3481,28 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                     let text = format_rename_agent_text(&res);
                     let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                     ToolOutcome::ok(text, data, res.warnings)
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedManagementTool::CloseAgent(args) => {
+            match call_desktop_close_agent(call.auth, args) {
+                Ok(res) => {
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    match res.error {
+                        None => {
+                            let text = append_mcp_warnings(res.render_text(), &res.warnings);
+                            ToolOutcome::ok(text, data, res.warnings)
+                        }
+                        Some(ref err) => {
+                            let err = err.clone().normalized();
+                            let text = append_mcp_warnings(
+                                format!("{}\n{}", res.render_text(), err.cli_text()),
+                                &res.warnings,
+                            );
+                            ToolOutcome::err_with_data(text, data, &err)
+                        }
+                    }
                 }
                 Err(err) => ToolOutcome::err(&err),
             }
@@ -4426,6 +4526,82 @@ mod tests {
         assert!(
             text.contains("spawn") && text.contains("simulated EAGAIN"),
             "unexpected error text: {text}"
+        );
+    }
+
+    #[test]
+    fn management_close_agent_argument_validation_and_surface_isolation() {
+        // Ordinary MCP and LegacyBasic management MUST NOT expose `close_agent`.
+        assert!(!ORDINARY_TOOL_NAMES.contains(&"close_agent"));
+        assert!(!MANAGEMENT_TOOL_NAMES.contains(&"close_agent"));
+        assert!(parse_tool_arguments("close_agent", Map::new()).is_err());
+
+        // Direct close parses cleanly.
+        let mut direct = Map::new();
+        direct.insert("to".into(), json!("herdr/alpha/lead@w1:p1"));
+        let Ok(ParsedManagementTool::CloseAgent(ca)) =
+            parse_management_tool_arguments("close_agent", direct)
+        else {
+            panic!("expected ParsedManagementTool::CloseAgent");
+        };
+        assert_eq!(ca.to, "herdr/alpha/lead@w1:p1");
+        assert!(!ca.force);
+        assert!(ca.confirm_snapshot_id.is_none());
+
+        // Force close with valid snapshot parses cleanly.
+        let mut forced = Map::new();
+        forced.insert("to".into(), json!("instance:i_1234567890abcdef"));
+        forced.insert("force".into(), json!(true));
+        forced.insert(
+            "confirm_snapshot_id".into(),
+            json!("cls_0123456789abcdef0123456789abcdef"),
+        );
+        let Ok(ParsedManagementTool::CloseAgent(ca_f)) =
+            parse_management_tool_arguments("close_agent", forced)
+        else {
+            panic!("expected forced ParsedManagementTool::CloseAgent");
+        };
+        assert!(ca_f.force);
+        assert_eq!(
+            ca_f.confirm_snapshot_id.as_deref(),
+            Some("cls_0123456789abcdef0123456789abcdef")
+        );
+
+        // `confirm_snapshot_id` without `force=true` MUST be rejected.
+        let mut bad_no_force = Map::new();
+        bad_no_force.insert("to".into(), json!("lead"));
+        bad_no_force.insert(
+            "confirm_snapshot_id".into(),
+            json!("cls_0123456789abcdef0123456789abcdef"),
+        );
+        assert_eq!(
+            parse_management_tool_arguments("close_agent", bad_no_force)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Invalid `confirm_snapshot_id` format MUST be rejected with InvalidId.
+        let mut bad_snap = Map::new();
+        bad_snap.insert("to".into(), json!("lead"));
+        bad_snap.insert("force".into(), json!(true));
+        bad_snap.insert("confirm_snapshot_id".into(), json!("not-a-snapshot"));
+        assert_eq!(
+            parse_management_tool_arguments("close_agent", bad_snap)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidId
+        );
+
+        // Unknown / forbidden bypass keys like `yes` MUST be rejected.
+        let mut bad_yes = Map::new();
+        bad_yes.insert("to".into(), json!("lead"));
+        bad_yes.insert("yes".into(), json!(true));
+        assert_eq!(
+            parse_management_tool_arguments("close_agent", bad_yes)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
         );
     }
 }

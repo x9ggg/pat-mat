@@ -1301,6 +1301,31 @@ fn evaluate_terminal(
             }),
         };
     }
+    if ask
+        .task_meta
+        .as_ref()
+        .is_some_and(|m| m.result_availability == patmat_core::ResultAvailability::Exited)
+    {
+        let err = PatmatError::new(
+            ErrorCode::NoReply,
+            format!(
+                "Target {} exited or was closed before replying to {}.",
+                ask.to_address, ask.id
+            ),
+        )
+        .with_stage("result")
+        .with_host(ask.to_host.as_str())
+        .with_target(&ask.to_address)
+        .with_request_id(&ask.id)
+        .with_operation_id(&ask.operation_id)
+        .with_recovery(ErrorRecovery::Terminal)
+        .with_retry_safe(false)
+        .normalized();
+        return Some(GetResultResult {
+            record: persisted_to_request_record(ask),
+            error: Some(err),
+        });
+    }
     // Phase 1 ruling #221: ordinary peer asks (`turn.is_none()`) return immediately on
     // UNRESOLVED `delivery == "unknown"` without arming a waiter; Phase 2 #27 managed sub-agent
     // turns (`turn.is_some()`) allow `--wait > 0` to keep observing late explicit replies without

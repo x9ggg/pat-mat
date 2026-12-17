@@ -1194,8 +1194,8 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
     );
     ds_full.close();
 
-    // 3. Unambiguous Full `claude-desktop` sees exactly 6 implemented tools and can invoke
-    //    `send_message` & `list_tasks` without extra confirmation while `close_agent` stays -32602.
+    // 3. Unambiguous Full `claude-desktop` sees all 13 implemented tools and can invoke
+    //    `send_message` & `list_tasks` without extra confirmation while unknown tools stay -32602.
     fs::write(
         sb.state_dir.join("test_sensitive_auth_policy.json"),
         json!({"mode": "deny"}).to_string(),
@@ -1221,13 +1221,14 @@ fn ac1_management_mcp_cli_surface_legacy_isolation_and_ambiguous_confirmation() 
             "interrupt_agent",
             "answer_dialog",
             "rename_agent",
+            "close_agent",
             "list_tasks",
             "cancel_task",
             "resolve_delivery"
         ]
     );
     assert_eq!(
-        claude_mcp.call_tool(3, "close_agent", json!({}))["error"]["code"],
+        claude_mcp.call_tool(3, "nonexistent_tool", json!({}))["error"]["code"],
         -32602
     );
     let send_ok = claude_mcp.call_tool(4, "send_message", json!({"to":"peer","body":"from claude"}));

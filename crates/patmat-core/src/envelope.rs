@@ -1013,6 +1013,44 @@ continue this same turn and send your final result with `patmat reply {ask_id} [
     Ok(RenderedEnvelope { marker, text })
 }
 
+/// Render a system outcome notification delivered to the actual live agent originator when a
+/// target agent is closed or cleaned up upon confirmed parent exit (Phase 3 Issue #38; ADR 0007).
+/// Strictly carries metadata & safe single-line outcome detail — NEVER draft or screen content.
+pub fn render_target_closed_notification_envelope(
+    task_id: &str,
+    target_addr: &str,
+    target_desc: &str,
+    stored_subject: &str,
+    outcome_label: &str,
+    detail: &str,
+) -> Result<RenderedEnvelope, PatmatError> {
+    validate_opaque_id(task_id)?;
+    let clean_addr = escape_peer_header_field(target_addr, true)?;
+    let clean_desc = escape_peer_header_field(target_desc, false)?;
+    let clean_outcome = sanitize_single_line(outcome_label)?;
+    let escaped_subject = escape_subject(&sanitize_single_line(stored_subject)?);
+    let escaped_detail = escape_body_for_envelope(&sanitize_single_line(detail)?);
+    let marker = format!("[pat&mat closed {task_id}]");
+    let subject_part = if escaped_subject.is_empty() {
+        String::new()
+    } else {
+        format!(" subject: {escaped_subject}")
+    };
+    let text = format!(
+        "{marker} target={clean_addr} ({clean_desc}) outcome={clean_outcome}{subject_part}\n\
+{escaped_detail}\n\n\
+— pat&mat: system outcome notice for {task_id}; inspect status with `patmat result {task_id}`."
+    );
+    if text.len() > MAX_RENDERED_MESSAGE_BYTES {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!("rendered host message exceeds {MAX_RENDERED_MESSAGE_BYTES} bytes"),
+        )
+        .with_stage("envelope"));
+    }
+    Ok(RenderedEnvelope { marker, text })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

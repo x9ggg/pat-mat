@@ -432,7 +432,7 @@ fn parse_host_kind(raw: &str) -> rusqlite::Result<HostKind> {
     }
 }
 
-fn decode_queue_item_row(row: &Row<'_>) -> rusqlite::Result<DeliveryQueueItem> {
+pub(crate) fn decode_queue_item_row(row: &Row<'_>) -> rusqlite::Result<DeliveryQueueItem> {
     let kind_raw: String = row.get(3)?;
     let message_kind = QueueMessageKind::parse(&kind_raw).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -533,7 +533,7 @@ const SELECT_QUEUE_ITEM_COLS_V5: &str = "seq, message_id, operation_id, message_
     pre_send_codex_session_id, pre_send_transcript_path, pre_send_transcript_offset,
     priority_seq, retry_of_message_id";
 
-fn queue_item_select_cols(schema_version: i64) -> &'static str {
+pub(crate) fn queue_item_select_cols(schema_version: i64) -> &'static str {
     if schema_version >= 5 {
         SELECT_QUEUE_ITEM_COLS_V5
     } else {
