@@ -53,6 +53,8 @@ fn is_allowed_for_management_client(method: Method) -> bool {
             | Method::ManageRevoke
             | Method::ListAgents
             | Method::AskAgent
+            | Method::SendMessage
+            | Method::ListTasks
             | Method::GetResult
     )
 }
@@ -217,7 +219,7 @@ pub fn dispatch_on_transport(
                 &PatmatError::new(
                     ErrorCode::NotAuthorized,
                     format!(
-                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `get_result`, `manage_*`).",
+                        "method '{}' is not permitted on management connections; use management endpoints (`list_agents`, `ask_agent`, `send_message`, `list_tasks`, `get_result`, `manage_*`).",
                         method.as_str()
                     ),
                 )
@@ -329,6 +331,22 @@ pub fn dispatch_on_transport(
             req.params,
         ),
         Method::AskAgent => manage::handle_ask_agent(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::SendMessage => manage::handle_send_message(
+            state,
+            client_kind,
+            ipc_conn_id,
+            peer,
+            transport,
+            req.params,
+        ),
+        Method::ListTasks => manage::handle_list_tasks(
             state,
             client_kind,
             ipc_conn_id,

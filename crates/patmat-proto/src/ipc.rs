@@ -65,6 +65,8 @@ pub enum Method {
     ManageRevoke,
     ListAgents,
     AskAgent,
+    SendMessage,
+    ListTasks,
     Selftest,
 }
 
@@ -97,6 +99,8 @@ impl Method {
         Method::ManageRevoke,
         Method::ListAgents,
         Method::AskAgent,
+        Method::SendMessage,
+        Method::ListTasks,
         Method::Selftest,
     ];
 
@@ -129,6 +133,8 @@ impl Method {
             Method::ManageRevoke => "manage_revoke",
             Method::ListAgents => "list_agents",
             Method::AskAgent => "ask_agent",
+            Method::SendMessage => "send_message",
+            Method::ListTasks => "list_tasks",
             Method::Selftest => "selftest",
         }
     }
@@ -337,6 +343,10 @@ pub mod capability {
     /// Daemon supports Phase 3 per-user service lifecycle state, manual-stop pause semantics,
     /// execution-side reattach descriptors, and pre-reinstall queue pause gates (`#47`).
     pub const SERVICE_LIFECYCLE_V1: &str = "service.lifecycle.v1";
+    /// Daemon supports Phase 3 shared sub-agent turns between parent and management, `send_message`,
+    /// `list_tasks`, Codex automatic result matching/reconciliation, and original-initiator
+    /// success-notification suppression (`#43`).
+    pub const SHARED_TURNS_RESULTS_V1: &str = "managed.shared_turns_results.v1";
     /// Daemon supports host-permitted private file-relay for restricted ordinary clients while
     /// keeping global management & sessions strictly on direct verifiable IPC (`#48`).
     pub const RESTRICTED_RELAY_V1: &str = "transport.restricted_relay.v1";
@@ -369,6 +379,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::MANAGEMENT_CLI_SESSION_V1,
     capability::MANAGEMENT_DESKTOP_PLAN_V1,
     capability::SERVICE_LIFECYCLE_V1,
+    capability::SHARED_TURNS_RESULTS_V1,
     capability::RESTRICTED_RELAY_V1,
     capability::LOOPBACK_HTTP_V1,
 ];
@@ -1004,6 +1015,43 @@ pub struct ReplyInfo {
     pub saved_at: i64,
 }
 
+/// Matched automatic transcript result metadata (Phase 3 #43; ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoResultInfo {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub saved_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+}
+
+/// One persisted result revision in the auto-result / explicit-reply reconciliation trail (#43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultRevisionInfo {
+    pub revision_seq: i64,
+    pub source: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub discrepancy_against_prev: bool,
+    pub created_at: i64,
+}
+
+/// Reconciliation and discrepancy trace between automatic transcript output and explicit `reply` (#43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultDiscrepancyInfo {
+    pub detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<ResultRevisionInfo>,
+}
+
 /// Standard Q16 request record shared by `ask`, `reply`, and (#9) `get_result`.
 ///
 /// Independently records `delivery`, `execution`, `answer`, `acceptance`, and `notification`
@@ -1034,7 +1082,7 @@ pub struct RequestRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_outcome: Option<ManagedTurnOutcome>,
     /// Distinct result classification separating `answered`, `refused`, `no_reply`, `empty_reply`,
-    /// `read_failed`, and `interrupted` (#27 AC3).
+    /// `read_failed`, `interrupted`, `clarification`, `no_output`, and `failed` (#27 AC3 / #43).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_status: Option<String>,
     /// Durable per-target queue state (`queued`, `sending`, `delivered`, `failed`,
@@ -1050,6 +1098,53 @@ pub struct RequestRecord {
     /// Set when the target's queue is paused (e.g. `delivery_unknown`, #39 AC4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_paused_reason: Option<String>,
+    /// High-level task kind (`peer_ask`, `parent_spawn_prompt`, `parent_child_ask`,
+    /// `management_ask`, `management_send`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<String>,
+    /// Result completion mode (`explicit_reply` or `auto_result`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_mode: Option<String>,
+    /// Authoritative result source (`none`, `auto_transcript`, `explicit_reply`,
+    /// `explicit_reply_corrected`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_source: Option<String>,
+    /// Truthful result availability (`pending`, `available`, `clarification`, `no_output`,
+    /// `unmatched`, `failed`, `refused`, `interrupted`, `exited`, `abandoned`, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_availability: Option<String>,
+    /// Automatically matched transcript result (preserved alongside explicit reply if corrected, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_result: Option<AutoResultInfo>,
+    /// Discrepancy trace and revision history when auto-result and explicit reply both arrive (#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrepancy: Option<ResultDiscrepancyInfo>,
+    /// Authoritative spawning parent instance ID when the target is a sub-agent (#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    /// Observed elapsed wall-clock milliseconds from creation to completion (or query time, #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    /// Completion timestamp in UTC ms once answered/clarified/failed/interrupted (#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    /// True when the original initiator's active query/wait suppressed an unstarted success
+    /// notification (#43 AC4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_suppressed: Option<bool>,
+}
+
+impl RequestRecord {
+    /// Return the authoritative result body (valid explicit `reply` always takes precedence over
+    /// an earlier automatic transcript result, #43 AC3).
+    pub fn authoritative_body(&self) -> Option<&str> {
+        if let Some(ref r) = self.reply {
+            return Some(r.body.as_str());
+        }
+        self.auto_result
+            .as_ref()
+            .and_then(|a| a.body.as_deref())
+    }
 }
 
 /// Result returned by the `ask` IPC method (Issue #8; rulings Q16, Q20).
@@ -1230,9 +1325,42 @@ impl RequestRecord {
                 lines.push(qparts.join("  "));
             }
         }
+        if self.auto_result.is_some()
+            || self.discrepancy.is_some()
+            || matches!(
+                self.result_availability.as_deref(),
+                Some("clarification" | "no_output" | "unmatched" | "failed")
+            )
+        {
+            let mut rparts = Vec::new();
+            if let Some(ref src) = self.result_source {
+                rparts.push(format!("result_source: {src}"));
+            }
+            if let Some(ref avail) = self.result_availability {
+                rparts.push(format!("result_availability: {avail}"));
+            }
+            if !rparts.is_empty() {
+                lines.push(rparts.join("  "));
+            }
+        }
         if let Some(reply) = &self.reply {
             lines.push(format!("reply ({}, by {}):", reply.kind, reply.by_address));
             lines.push(reply.body.clone());
+            if let Some(ref disc) = self.discrepancy {
+                if disc.detected {
+                    lines.push(format!(
+                        "discrepancy: explicit reply superseded earlier auto_result (revisions={})",
+                        disc.revisions.len()
+                    ));
+                }
+            }
+        } else if let Some(auto) = &self.auto_result {
+            lines.push(format!("auto_result ({}):", auto.kind));
+            if let Some(ref body) = auto.body {
+                if !body.is_empty() {
+                    lines.push(body.clone());
+                }
+            }
         }
         lines.join("\n")
     }
@@ -2251,6 +2379,8 @@ pub enum ManageCliOperation {
     Who,
     Connections,
     Ask { args: AskArgs },
+    SendMessage { args: SendMessageArgs },
+    ListTasks { args: ListTasksArgs },
     Result { args: GetResultArgs },
     Pair { args: ManagePairArgs },
     Upgrade { args: ManageUpgradeArgs },
@@ -2655,6 +2785,112 @@ pub struct AskAgentParams {
     pub operation_id: String,
     pub auth: ManagementAuth,
     pub args: AskArgs,
+}
+
+/// Arguments for management `send_message` (Phase 3 #43; ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessageArgs {
+    pub to: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub body: String,
+}
+
+/// Parameters for `send_message` (Phase 3 #43).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessageParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: SendMessageArgs,
+}
+
+/// Arguments for `list_tasks` cross-entry task history query (Phase 3 #43 AC5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTasksArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `list_tasks` (Phase 3 #43 AC5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTasksParams {
+    pub auth: ManagementAuth,
+    #[serde(default)]
+    pub args: ListTasksArgs,
+}
+
+/// Summary-by-default task history item returned by `list_tasks` (Phase 3 #43 AC5).
+/// Deliberately omits full prompt and reply bodies; callers read bodies on demand via `get_result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSummary {
+    pub id: String,
+    pub operation_id: String,
+    pub task_kind: String,
+    pub result_mode: String,
+    pub origin_type: String,
+    pub origin_id: String,
+    pub origin_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    pub target_instance_id: String,
+    pub target_host: HostKind,
+    pub target_session_id: String,
+    pub target_pane_id: String,
+    pub target_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub subject: String,
+    pub status: String,
+    pub delivery: String,
+    pub execution: String,
+    pub answer: String,
+    pub acceptance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_availability: Option<String>,
+    #[serde(default)]
+    pub discrepancy_detected: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+    pub elapsed_ms: i64,
+}
+
+/// Result returned by `list_tasks` (Phase 3 #43 AC5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTasksResult {
+    pub tasks: Vec<TaskSummary>,
+    pub total_matched: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for management `get_result` (rulings Q5, Q16, Q23).

@@ -531,7 +531,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "send_message",
         operation: ManagementOperation::SendMessage,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: true,
     },
     ManagementToolDescriptor {
@@ -573,7 +573,7 @@ pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
         name: "list_tasks",
         operation: ManagementOperation::ListTasks,
         min_scope: ManagementScope::Full,
-        implemented: false,
+        implemented: true,
         sensitive_on_ambiguous_origin: false,
     },
     ManagementToolDescriptor {
@@ -694,16 +694,97 @@ pub fn management_mcp_tools() -> Value {
     ])
 }
 
-/// Management MCP tools filtered by `scope` and currently implemented status (Issue #35; ADR 0005).
+/// Phase 3 full-management MCP tool schemas implemented beyond the 3-tool legacy baseline.
+fn phase3_management_mcp_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "send_message",
+            "description": "Dispatch a task message to a disambiguated Main Agent or bound Sub-Agent across local workspace sessions. Queues safely without interrupting busy parent turns; tracks Codex final output automatically (keeping explicit reply as fallback/authoritative override) and supports optional bounded wait_seconds.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to", "body"],
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target address: preferred instance:<instance_id>, herdr/<session>/<target>, hc/app/<target>, or a globally unique name/label when discovery is complete."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Optional single-line subject (auto-summarized from body when omitted)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Self-contained Markdown task instruction in the user's language."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0,
+                        "description": "Optional bounded wait in seconds for the automatic or explicit result (0 = async default, max 3600)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "list_tasks",
+            "description": "Recover in-flight and historical management delegations, parent-child turns, and peer asks within caller scope. Returns summary rows by default (origin, target, id, status, timestamps, elapsed); fetch full bodies on demand with get_result.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Optional project/working-directory substring filter."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional agent filter matching target or origin address, name, pane, or instance_id."
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "Optional status filter (e.g. in_flight, historical, queued, running, awaiting_reply, blocked, completed, clarification, no_output, refused, failed, interrupted, exited, abandoned, delivery_unknown)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["management", "parent_child", "peer", "peer_ask", "parent_spawn_prompt", "parent_child_ask", "management_ask", "management_send"],
+                        "description": "Optional task category or exact task_kind filter."
+                    },
+                    "since_ms": {
+                        "type": "integer",
+                        "description": "Optional inclusive lower bound timestamp in UTC milliseconds."
+                    },
+                    "until_ms": {
+                        "type": "integer",
+                        "description": "Optional inclusive upper bound timestamp in UTC milliseconds."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 50,
+                        "description": "Maximum number of summary rows to return (default 50, max 500)."
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+/// Management MCP tools filtered by `scope` and currently implemented status (Issue #35, #43; ADR 0005).
 /// Unimplemented tools from later Phase 3 tickets are NEVER advertised.
 pub fn management_mcp_tools_for_scope(scope: ManagementScope) -> Value {
     let visible = visible_management_tool_names_for_scope(scope);
-    let baseline = management_mcp_tools();
-    let baseline_arr = baseline.as_array().cloned().unwrap_or_default();
+    let mut all_schemas = management_mcp_tools()
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    all_schemas.extend(phase3_management_mcp_tools());
     let tools: Vec<Value> = visible
         .into_iter()
         .filter_map(|name| {
-            baseline_arr
+            all_schemas
                 .iter()
                 .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
                 .cloned()
@@ -945,16 +1026,43 @@ mod tests {
     #[test]
     fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
         assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
-        // Currently implemented set is strictly the 3 baseline tools; even `Full` never
-        // prematurely advertises unimplemented tools from #36-#43.
+        // LegacyBasic ALWAYS stays strictly locked to the original 3 baseline tools,
+        // while Full exposes ONLY currently implemented tools (`send_message`, `list_tasks` from #43)
+        // and NEVER advertises unimplemented tools from #36/#37/#38/#40/#42.
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
             vec!["list_agents", "ask_agent", "get_result"]
         );
         assert_eq!(
             visible_management_tool_names_for_scope(ManagementScope::Full),
-            vec!["list_agents", "ask_agent", "get_result"]
+            vec![
+                "list_agents",
+                "ask_agent",
+                "get_result",
+                "send_message",
+                "list_tasks"
+            ]
         );
+        let full_schemas = management_mcp_tools_for_scope(ManagementScope::Full);
+        let full_arr = full_schemas.as_array().unwrap();
+        let full_names: Vec<&str> = full_arr
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            full_names,
+            vec![
+                "list_agents",
+                "ask_agent",
+                "get_result",
+                "send_message",
+                "list_tasks"
+            ]
+        );
+        for t in full_arr {
+            assert_eq!(t["inputSchema"]["type"], "object");
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        }
 
         // Once downstream Phase 3 tools are implemented, `LegacyBasic` MUST still expose ONLY
         // the original 3 tools while `Full` unlocks the implemented Phase 3 tools.

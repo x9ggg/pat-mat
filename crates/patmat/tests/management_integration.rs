@@ -5467,9 +5467,36 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         "legacy_basic"
     );
 
-    // Upgraded `claude-desktop` MUST STILL NOT prematurely advertise unimplemented `#36-#43` tools
-    // in `tools/list` (and direct MCP `tools/call` for unimplemented names stays `-32602`), while
-    // shared `OperationCheck` authorizes Phase 3 ops with zero extra local confirmation prompts.
+    // Upgraded `claude-desktop` MUST expose ONLY implemented Phase 3 tools (`send_message`,
+    // `list_tasks` from #43) in addition to the 3 baseline tools, and MUST STILL NOT prematurely
+    // advertise unimplemented `#36-#42` tools (direct MCP `tools/call` for `close_agent` stays
+    // `-32602`). Meanwhile, un-upgraded `LegacyBasic` `deepseek-desktop` still sees only 3 tools
+    // and rejects `send_message` / `list_tasks` with `-32602`.
+    let mut ds_mcp_legacy = sb.spawn_manage_mcp("deepseek-desktop", &[]);
+    let _ = ds_mcp_legacy.initialize();
+    let ds_legacy_tools: Vec<String> = ds_mcp_legacy.tools_list(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ds_legacy_tools,
+        vec!["list_agents", "ask_agent", "get_result"],
+        "legacy_basic client must still see ONLY the 3 baseline tools"
+    );
+    ds_mcp_legacy.send_raw(&json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"send_message","arguments":{"to":"herdr/alpha/web@w1:p1","body":"hi"}}
+    }));
+    assert_eq!(ds_mcp_legacy.recv()["error"]["code"], -32602);
+    ds_mcp_legacy.send_raw(&json!({
+        "jsonrpc":"2.0","id":4,"method":"tools/call",
+        "params":{"name":"list_tasks","arguments":{}}
+    }));
+    assert_eq!(ds_mcp_legacy.recv()["error"]["code"], -32602);
+    ds_mcp_legacy.close_and_wait();
+
     let mut claude_mcp_post = sb.spawn_manage_mcp("claude-desktop", &[]);
     let _ = claude_mcp_post.initialize();
     let post_tools: Vec<String> = claude_mcp_post.tools_list(2)["result"]["tools"]
@@ -5480,8 +5507,14 @@ fn phase3_issue35_ac2_shared_auth_legacy_upgrade_and_ambiguous_provenance() {
         .collect();
     assert_eq!(
         post_tools,
-        vec!["list_agents", "ask_agent", "get_result"],
-        "upgraded client must NOT prematurely advertise unimplemented #36-#43 tools"
+        vec![
+            "list_agents",
+            "ask_agent",
+            "get_result",
+            "send_message",
+            "list_tasks"
+        ],
+        "upgraded client must expose implemented #43 tools without prematurely advertising unimplemented #36-#42 tools"
     );
     claude_mcp_post.send_raw(&json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -6190,7 +6223,7 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
         "pending_connectivity_verification"
     );
 
-    // Connect a live `claude-desktop` MCP session and verify connectivity!
+    // Connect a live `claude-desktop` (paired with `--scope full`) MCP session and verify connectivity!
     let mut claude_mcp = sb.spawn_manage_mcp("claude-desktop", &[]);
     let _ = claude_mcp.initialize();
     assert_eq!(
@@ -6198,7 +6231,7 @@ fn phase3_issue35_ac4_four_desktop_clients_plan_isolation_and_zero_credentials()
             .as_array()
             .unwrap()
             .len(),
-        3
+        5
     );
 
     let plan_after_out = sb.run_cmd(

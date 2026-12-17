@@ -118,6 +118,20 @@ pub(crate) type ManagedTurnSummary = (
     Option<ManagedTurnOutcome>,
 );
 
+pub(crate) fn load_managed_turn_record_in_conn(
+    conn: &Connection,
+    ask_id: &str,
+) -> Result<Option<ManagedTurnRecord>, PatmatError> {
+    conn.query_row(
+        "SELECT ask_id, child_instance_id, parent_instance_id, turn, state, terminal_outcome, started_at, updated_at, closed_at
+         FROM managed_turns WHERE ask_id = ?1",
+        params![ask_id],
+        decode_managed_turn_row,
+    )
+    .optional()
+    .map_err(|e| store_err(ErrorCode::StoreFailure, format!("load managed_turn {ask_id}: {e}")))
+}
+
 pub(crate) fn load_managed_turn_summary_in_conn(
     conn: &Connection,
     schema_version: i64,
@@ -465,6 +479,7 @@ pub(crate) fn close_managed_turn_on_reply_in_tx(
     schema_version: i64,
     ask_id: &str,
     reply_kind: ReplyKind,
+    allow_auto_override: bool,
     now_ms: i64,
 ) -> Result<Option<ManagedTurnRecord>, PatmatError> {
     if schema_version < 2 {
@@ -506,6 +521,25 @@ pub(crate) fn close_managed_turn_on_reply_in_tx(
                 )
                 .with_stage("state")
                 .with_request_id(ask_id));
+            }
+            Some(ManagedTurnOutcome::Answered) if allow_auto_override => {
+                // Turn was closed earlier by auto-result; valid explicit reply supersedes it
+                // without reopening, advancing turn numbering, or affecting any later turn (#43 AC3).
+                if reply_kind == ReplyKind::Refusal {
+                    tx.execute(
+                        "UPDATE managed_turns SET terminal_outcome = 'refused', updated_at = ?1 WHERE ask_id = ?2",
+                        params![now_ms, ask_id],
+                    )
+                    .map_err(|e| {
+                        store_err(
+                            ErrorCode::StoreFailure,
+                            format!("update auto-closed managed_turn to refused {ask_id}: {e}"),
+                        )
+                    })?;
+                    rec.terminal_outcome = Some(ManagedTurnOutcome::Refused);
+                    rec.updated_at = now_ms;
+                }
+                return Ok(Some(rec));
             }
             _ => {
                 // Already closed via answered/refused: let the caller's replies insert produce
@@ -1122,6 +1156,24 @@ impl Store {
             )));
         }
 
+        // #43 AC1: parent can inspect progress/results of a management-initiated turn on its
+        // sub-agent, but MUST NOT steer or interfere with that turn.
+        if self.is_ask_management_initiated(&open.ask_id)? {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "sub-agent {child_label} turn {} (ask {}) was initiated by management; parent cannot steer a management-owned turn.",
+                    open.turn, open.ask_id
+                ),
+            )
+            .with_stage("auth")
+            .with_target(child_label)
+            .with_request_id(&open.ask_id)
+            .with_next_step(format!(
+                "You can inspect progress or results with `patmat peek {child_label}` or `patmat result --child {child_label}`, and wait for this management turn to finish."
+            )));
+        }
+
         Ok(open)
     }
 
@@ -1302,6 +1354,35 @@ impl Store {
                 turn: target_turn,
                 current_open: open_turn,
             });
+        }
+        // #43 AC1: parent MUST NOT stop or interfere with an open management-initiated turn.
+        let target_from_type: Option<String> = tx
+            .query_row(
+                "SELECT from_type FROM asks WHERE id = ?1",
+                params![target_turn.ask_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check target turn origin in prepare_turn_stop: {e}"),
+                )
+            })?;
+        if target_from_type.as_deref() == Some("management") {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "sub-agent {child_label} turn {} (ask {}) was initiated by management; parent cannot stop a management-owned turn.",
+                    target_turn.turn, target_turn.ask_id
+                ),
+            )
+            .with_stage("auth")
+            .with_target(child_label)
+            .with_request_id(&target_turn.ask_id)
+            .with_next_step(format!(
+                "Inspect status or result with `patmat result --child {child_label}`, or interrupt from a full management entry."
+            )));
         }
         if target_turn.state == ManagedTurnState::AwaitingReply {
             return Ok(StopPrepareOutcome::AwaitingReply(target_turn));
@@ -1566,6 +1647,33 @@ impl Store {
 
         if rec.state == ManagedTurnState::Closed {
             return Ok(ManagedTurnFinalizeResult::AlreadyClosed(rec));
+        }
+
+        // #43 AC1: parent MUST NOT abandon an open management-initiated turn.
+        let ask_from_type: Option<String> = tx
+            .query_row(
+                "SELECT from_type FROM asks WHERE id = ?1",
+                params![rec.ask_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("check turn origin in abandon_managed_turn: {e}"),
+                )
+            })?;
+        if ask_from_type.as_deref() == Some("management") {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "sub-agent {child_label} turn {} (ask {}) was initiated by management; parent cannot abandon a management-owned turn.",
+                    rec.turn, rec.ask_id
+                ),
+            )
+            .with_stage("auth")
+            .with_target(child_label)
+            .with_request_id(&rec.ask_id));
         }
 
         let has_reply: bool = tx

@@ -776,6 +776,16 @@ pub const PERSISTED_EVIDENCE_ALLOWED_KEYS: &[&str] = &[
     "target_gone_reason",
     "batch_size",
     "batch_index",
+    // Codex CLI rollout transcript structural match evidence (Phase 3 #43; scalar metadata only).
+    "source",
+    "session_id",
+    "turn_id",
+    "baseline_offset",
+    "matched_user_offset",
+    "end_offset",
+    "duration_ms",
+    "match_kind",
+    "outcome",
 ];
 
 /// Strict allowlist of JSON keys permitted in persisted `PatmatError` objects.
