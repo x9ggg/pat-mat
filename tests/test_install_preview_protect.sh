@@ -350,12 +350,209 @@ test_unbuilt_dry_run_path_glob_safe_and_ignores_install_state_dir() {
   assert_not_contains "$path_msg" "dir-b/patmat" "PATH glob dir-* must NOT expand to dir-b"
 }
 
+test_unbuilt_purge_dry_run_rejects_non_test_install_state_dir() {
+  # F5(b): Unbuilt `uninstall --purge-data --dry-run` MUST fail closed (exit 1, install_failed,
+  # component=install_state_dir, kind=unsupported_env_override, severity=error) when
+  # PATMAT_INSTALL_STATE_DIR is non-empty and PATMAT_TEST_MODE != 1 across jq, no-jq, and plain text.
+  # Empty override passes; normal `install --dry-run` continues to ignore the override;
+  # zero writes and zero cargo/herdr/hc/daemon invocations occur.
+  local checkout
+  checkout=$(make_unbuilt_checkout)
+
+  local tool
+  for tool in cargo herdr hc; do
+    cat >"$MOCK_BIN/$tool" <<EOF
+#!/usr/bin/env bash
+printf 'FORBIDDEN %s %s\n' "$tool" "\$*" >>"\$MOCK_STATE/forbidden.log"
+exit 99
+EOF
+    chmod +x "$MOCK_BIN/$tool"
+  done
+
+  local no_jq_bin="$TEST_SANDBOX/no-jq-bin"
+  mkdir -p "$no_jq_bin"
+  local cmd target
+  for cmd in env bash dirname basename readlink git cat; do
+    target=$(command -v "$cmd")
+    ln -s "$target" "$no_jq_bin/$cmd"
+  done
+  if PATH="$MOCK_BIN:$no_jq_bin:/bin" command -v jq >/dev/null 2>&1; then
+    fail "no-jq-bin PATH unexpectedly resolves jq"
+  fi
+
+  mkdir -p "$MOCK_HOME/.config/patmat" "$MOCK_HOME/.local/state/patmat"
+  printf 'schema_version = 1\n' >"$MOCK_HOME/.config/patmat/config.toml"
+  printf 'db-marker\n' >"$MOCK_HOME/.local/state/patmat/state.sqlite3"
+  local poison_state="$TEST_SANDBOX/poison-install-state"
+  mkdir -p "$poison_state"
+  printf 'sentinel\n' >"$poison_state/keep.txt"
+
+  local home_before checkout_before poison_before
+  home_before=$(tree_fingerprint "$MOCK_HOME")
+  checkout_before=$(tree_fingerprint "$checkout")
+  poison_before=$(tree_fingerprint "$poison_state")
+
+  # 1. PATMAT_TEST_MODE unset + non-empty PATMAT_INSTALL_STATE_DIR -> exit 1 across jq, no-jq, and text.
+  local rc=0 out_jq out_nojq out_txt
+  out_jq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
+  ) || rc=$?
+  assert_eq 1 "$rc" "unbuilt purge --dry-run --json (jq) must exit 1 on non-test PATMAT_INSTALL_STATE_DIR"
+
+  rc=0
+  out_nojq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
+  ) || rc=$?
+  assert_eq 1 "$rc" "unbuilt purge --dry-run --json (no-jq) must exit 1 on non-test PATMAT_INSTALL_STATE_DIR"
+
+  local tag doc
+  for tag in jq no-jq; do
+    if [ "$tag" = "jq" ]; then
+      doc=$out_jq
+    else
+      doc=$out_nojq
+    fi
+    assert_eq "false" "$(jq -r '.ok' <<<"$doc")" "F5(b)/$tag: ok=false"
+    assert_eq "install_failed" "$(jq -r '.error.code' <<<"$doc")" "F5(b)/$tag: error.code=install_failed"
+    assert_eq "1" "$(jq -r '.error.exit_code' <<<"$doc")" "F5(b)/$tag: error.exit_code=1"
+    assert_eq "install" "$(jq -r '.error.stage' <<<"$doc")" "F5(b)/$tag: error.stage=install"
+    assert_eq "$poison_state" "$(jq -r '.error.target' <<<"$doc")" "F5(b)/$tag: error.target"
+    assert_eq "true" "$(jq -r --arg p "$poison_state" '.data.conflicts | any(.component == "install_state_dir" and .kind == "unsupported_env_override" and .severity == "error" and .path == $p)' <<<"$doc")" "F5(b)/$tag: blocking conflict present"
+    assert_eq "true" "$(jq -r '.data.left_in_place | any(.category == "desktop_app_configs" and .completeness == "unavailable" and (has("count") | not))' <<<"$doc")" "F5(b)/$tag: desktop_app_configs reminder preserved"
+  done
+
+  rc=0
+  out_txt=$(
+    unset PATMAT_TEST_MODE
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run
+  ) || rc=$?
+  assert_eq 1 "$rc" "unbuilt purge --dry-run (text) must exit 1 on non-test PATMAT_INSTALL_STATE_DIR"
+  assert_contains "$out_txt" "[error] install_state_dir/unsupported_env_override:" "F5(b)/text: blocking conflict header"
+  assert_contains "$out_txt" "$poison_state" "F5(b)/text: mentions override path"
+  assert_contains "$out_txt" "Unset PATMAT_INSTALL_STATE_DIR" "F5(b)/text: actionable next step"
+
+  # Also verify PATMAT_TEST_MODE=0 (non-1) fails closed with exit 1.
+  rc=0
+  local out_zero
+  out_zero=$(
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_TEST_MODE=0 PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
+  ) || rc=$?
+  assert_eq 1 "$rc" "PATMAT_TEST_MODE=0 must still fail closed with exit 1"
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$out_zero")" "PATMAT_TEST_MODE=0 error.code=install_failed"
+
+  # Also verify control characters (U+0001) in PATMAT_INSTALL_STATE_DIR emit valid RFC 8259
+  # JSON through the no-jq fallback path and round-trip byte-for-byte.
+  local ctrl_state="${poison_state}/ctrl-"$'\001'"-end"
+  local out_ctrl_nojq
+  rc=0
+  out_ctrl_nojq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$ctrl_state" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
+  ) || rc=$?
+  assert_eq 1 "$rc" "control-char override (no-jq) must exit 1"
+  jq -e . <<<"$out_ctrl_nojq" >/dev/null || { fail "control-char override (no-jq) emitted invalid JSON: $out_ctrl_nojq"; return 1; }
+  assert_eq "install_failed" "$(jq -r '.error.code' <<<"$out_ctrl_nojq")" "control-char override (no-jq): error.code=install_failed"
+  assert_eq "$ctrl_state" "$(jq -r '.error.target' <<<"$out_ctrl_nojq")" "control-char override (no-jq): error.target round-trips U+0001"
+  assert_eq "$ctrl_state" "$(jq -r '.data.conflicts[] | select(.kind=="unsupported_env_override") | .path' <<<"$out_ctrl_nojq")" "control-char override (no-jq): conflict.path round-trips U+0001"
+
+  # 2. Empty PATMAT_INSTALL_STATE_DIR="" with PATMAT_TEST_MODE unset MUST pass (exit 0) across all 3 paths.
+  local ok_jq ok_nojq ok_txt
+  rc=0
+  ok_jq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
+  ) || rc=$?
+  assert_eq 0 "$rc" "empty override (jq) must exit 0"
+  assert_eq "true" "$(jq -r '.ok' <<<"$ok_jq")" "empty override (jq) passes"
+  assert_eq "false" "$(jq -r '.data.conflicts | any(.kind == "unsupported_env_override")' <<<"$ok_jq")" "empty override (jq) has no unsupported_env_override conflict"
+
+  rc=0
+  ok_nojq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run --json
+  ) || rc=$?
+  assert_eq 0 "$rc" "empty override (no-jq) must exit 0"
+  assert_eq "true" "$(jq -r '.ok' <<<"$ok_nojq")" "empty override (no-jq) passes"
+  assert_eq "false" "$(jq -r '.data.conflicts | any(.kind == "unsupported_env_override")' <<<"$ok_nojq")" "empty override (no-jq) has no unsupported_env_override conflict"
+
+  rc=0
+  ok_txt=$(
+    unset PATMAT_TEST_MODE
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="" \
+      "$checkout/scripts/patmat" uninstall --purge-data --dry-run
+  ) || rc=$?
+  assert_eq 0 "$rc" "empty override (text) must exit 0"
+  assert_not_contains "$ok_txt" "unsupported_env_override" "empty override (text) has no unsupported_env_override conflict"
+
+  # 3. Normal `install --dry-run` with PATMAT_TEST_MODE unset MUST ignore non-empty PATMAT_INSTALL_STATE_DIR.
+  local inst_jq inst_nojq inst_txt
+  rc=0
+  inst_jq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" install --dry-run --json
+  ) || rc=$?
+  assert_eq 0 "$rc" "install --dry-run (jq) must exit 0"
+  assert_eq "true" "$(jq -r '.ok' <<<"$inst_jq")" "install --dry-run (jq) ignores non-test PATMAT_INSTALL_STATE_DIR"
+  assert_eq "$MOCK_HOME/.local/state/patmat/install-manifest.json" "$(jq -r '.data.manifest_path' <<<"$inst_jq")" "install --dry-run (jq) keeps default manifest_path"
+  assert_eq "false" "$(jq -r '.data.conflicts | any(.kind == "unsupported_env_override")' <<<"$inst_jq")" "install --dry-run (jq) emits no unsupported_env_override"
+
+  rc=0
+  inst_nojq=$(
+    unset PATMAT_TEST_MODE
+    PATH="$MOCK_BIN:$no_jq_bin:/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" install --dry-run --json
+  ) || rc=$?
+  assert_eq 0 "$rc" "install --dry-run (no-jq) must exit 0"
+  assert_eq "true" "$(jq -r '.ok' <<<"$inst_nojq")" "install --dry-run (no-jq) ignores non-test PATMAT_INSTALL_STATE_DIR"
+  assert_eq "$MOCK_HOME/.local/state/patmat/install-manifest.json" "$(jq -r '.data.manifest_path' <<<"$inst_nojq")" "install --dry-run (no-jq) keeps default manifest_path"
+  assert_eq "false" "$(jq -r '.data.conflicts | any(.kind == "unsupported_env_override")' <<<"$inst_nojq")" "install --dry-run (no-jq) emits no unsupported_env_override"
+
+  rc=0
+  inst_txt=$(
+    unset PATMAT_TEST_MODE
+    PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+      PATMAT_BIN="" PATMAT_INSTALL_STATE_DIR="$poison_state" \
+      "$checkout/scripts/patmat" install --dry-run
+  ) || rc=$?
+  assert_eq 0 "$rc" "install --dry-run (text) must exit 0"
+  assert_not_contains "$inst_txt" "unsupported_env_override" "install --dry-run (text) ignores override"
+
+  # 4. Prove ZERO cargo/herdr/hc invocations, ZERO daemon socket, ZERO file writes!
+  [ ! -f "$MOCK_STATE/forbidden.log" ] || fail "forbidden command executed during unbuilt dry-run: $(cat "$MOCK_STATE/forbidden.log")"
+  [ ! -e "$checkout/target" ] || fail "target/ must not be created during unbuilt dry-run"
+  [ ! -S "$PATMAT_SOCKET" ] || fail "daemon must not be started during unbuilt dry-run"
+  assert_eq "$home_before" "$(tree_fingerprint "$MOCK_HOME")" "HOME mutated during unbuilt F5(b) dry-run tests"
+  assert_eq "$checkout_before" "$(tree_fingerprint "$checkout")" "checkout mutated during unbuilt F5(b) dry-run tests"
+  assert_eq "$poison_before" "$(tree_fingerprint "$poison_state")" "poison state dir mutated during unbuilt F5(b) dry-run tests"
+}
+
 echo "Running install preview & config protection tests..."
 run_test "unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon" test_unbuilt_checkout_dry_run_zero_writes_no_cargo_no_daemon
 run_test "install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref" test_install_sh_dry_run_zero_writes_uncloned_and_existing_with_patmat_ref
 run_test "cli_parse_protection_backups_manifest_recovery_and_doctor" test_cli_parse_protection_backups_manifest_recovery_and_doctor
 run_test "install_sh_dry_run_never_executes_unverified_legacy_checkout_script" test_install_sh_dry_run_never_executes_unverified_legacy_checkout_script
 run_test "unbuilt_dry_run_path_glob_safe_and_ignores_install_state_dir" test_unbuilt_dry_run_path_glob_safe_and_ignores_install_state_dir
+run_test "unbuilt_purge_dry_run_rejects_non_test_install_state_dir" test_unbuilt_purge_dry_run_rejects_non_test_install_state_dir
 
 printf 'install preview/protect tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]

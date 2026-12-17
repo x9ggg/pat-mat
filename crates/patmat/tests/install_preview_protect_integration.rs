@@ -1695,3 +1695,518 @@ fn uninstall_fails_closed_when_manifest_cannot_be_persisted() {
         "pre-uninstall manifest remained stale on disk and was not silently reported as updated"
     );
 }
+
+#[test]
+fn custom_pointer_without_manifest_preserved_across_dry_run_install_reinstall_and_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // Seed custom ## pat&mat (containing `patmat card`) in CLAUDE.md and body-only `patmat card`
+    // (without `## pat&mat` heading) in Codex AGENTS.md, with NO install-manifest.json.
+    fs::create_dir_all(sb.home_dir.join(".claude")).unwrap();
+    fs::create_dir_all(sb.home_dir.join(".codex")).unwrap();
+    let claude_md = sb.home_dir.join(".claude/CLAUDE.md");
+    let codex_md = sb.home_dir.join(".codex/AGENTS.md");
+    let custom_claude_bytes = b"# Intro\n\nBefore text.\n\n## pat&mat\n\nCustom team patmat card guide: run `patmat card --name team`.\n\n# Critical H1\n\nKeep me.\n".to_vec();
+    let body_only_codex_bytes =
+        b"# Team Notes\n\nRemember to run `patmat card --name solo` when starting work.\n".to_vec();
+    fs::write(&claude_md, &custom_claude_bytes).unwrap();
+    fs::write(&codex_md, &body_only_codex_bytes).unwrap();
+
+    let home_before = snapshot_tree(&sb.home_dir);
+
+    // 1. `--dry-run`: zero writes, skips custom pointer, and avoids misleading "since install" copy.
+    let dry = sb
+        .cmd(&["install", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_doc: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let dry_claude_item = dry_doc["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "pointer:claude")
+        .expect("pointer:claude item expected");
+    assert_eq!(dry_claude_item["action"], "skip");
+    assert_eq!(dry_claude_item["backup_planned"], false);
+    assert!(
+        !dry_claude_item["summary"]
+            .as_str()
+            .unwrap()
+            .contains("since install"),
+        "first install without manifest must not say 'since install': {dry_claude_item}"
+    );
+    let dry_claude_conflict = dry_doc["data"]["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == "pointer_claude" && c["kind"] == "user_modified_section")
+        .expect("pointer_claude warning conflict expected");
+    assert_eq!(dry_claude_conflict["severity"], "warn");
+    assert!(
+        !dry_claude_conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("since install"),
+        "first install conflict message must not say 'since install': {dry_claude_conflict}"
+    );
+    assert_eq!(home_before, snapshot_tree(&sb.home_dir));
+
+    // 2. First real `install` (plain text): preserves both files byte-for-byte, avoids
+    //    "since install" copy, and claims neither pointer in install-manifest.json.
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+    let r1_stdout = String::from_utf8_lossy(&r1.stdout);
+    assert!(
+        r1_stdout.contains("skipped") && r1_stdout.contains("CLAUDE.md"),
+        "first install should report skipped CLAUDE.md: {r1_stdout}"
+    );
+    assert!(
+        !r1_stdout.contains("since install"),
+        "first install output must not say 'since install': {r1_stdout}"
+    );
+    assert_eq!(fs::read(&claude_md).unwrap(), custom_claude_bytes);
+    assert_eq!(fs::read(&codex_md).unwrap(), body_only_codex_bytes);
+
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let m1: Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let entries1 = m1["entries"].as_array().unwrap();
+    assert!(
+        entries1.iter().all(|e| e["id"] != "pointer:claude"),
+        "custom ## pat&mat without manifest must not be claimed: {entries1:?}"
+    );
+    let codex_entry1 = entries1
+        .iter()
+        .find(|e| e["id"] == "pointer:codex")
+        .expect("body-only pointer:codex recorded as preexisting");
+    assert_eq!(codex_entry1["ownership"], "preexisting");
+    assert!(codex_entry1.get("section_sha256").is_none());
+
+    // 3. Reinstall: still preserves both files byte-for-byte, avoids "since install" copy,
+    //    and does not claim them.
+    let r2 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+    let d2: Value = serde_json::from_slice(&r2.stdout).unwrap();
+    let r2_claude_item = d2["data"]["plan"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "pointer:claude")
+        .expect("pointer:claude item expected on reinstall");
+    assert_eq!(r2_claude_item["action"], "skip");
+    assert!(
+        !r2_claude_item["summary"]
+            .as_str()
+            .unwrap()
+            .contains("since install"),
+        "reinstall of untracked custom pointer must not say 'since install': {r2_claude_item}"
+    );
+    assert_eq!(fs::read(&claude_md).unwrap(), custom_claude_bytes);
+    assert_eq!(fs::read(&codex_md).unwrap(), body_only_codex_bytes);
+    let m2: Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let entries2 = m2["entries"].as_array().unwrap();
+    assert!(entries2.iter().all(|e| e["id"] != "pointer:claude"));
+    let codex_entry2 = entries2
+        .iter()
+        .find(|e| e["id"] == "pointer:codex")
+        .expect("pointer:codex entry expected");
+    assert_eq!(codex_entry2["ownership"], "preexisting");
+    assert!(codex_entry2.get("section_sha256").is_none());
+
+    // 4. Uninstall: both files remain byte-for-byte unchanged!
+    let un = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    assert_eq!(fs::read(&claude_md).unwrap(), custom_claude_bytes);
+    assert_eq!(fs::read(&codex_md).unwrap(), body_only_codex_bytes);
+}
+
+#[test]
+fn managed_pointer_missing_or_mismatched_digest_not_backfilled_across_reinstall_and_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Fresh install creates tracked Managed pointer entries for claude and codex.
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    let claude_md = sb.home_dir.join(".claude/CLAUDE.md");
+    let codex_md = sb.home_dir.join(".codex/AGENTS.md");
+    let claude_bytes = fs::read(&claude_md).unwrap();
+    let codex_bytes = fs::read(&codex_md).unwrap();
+
+    // 2. Strip section_sha256 from Managed pointer:claude and set a mismatched digest on
+    //    Managed pointer:codex while the files on disk still hold the canonical pointer.
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let mut mdoc: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mismatched_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+    for entry in mdoc["entries"].as_array_mut().unwrap() {
+        if entry["id"] == "pointer:claude" {
+            entry.as_object_mut().unwrap().remove("section_sha256");
+        } else if entry["id"] == "pointer:codex" {
+            entry["section_sha256"] = Value::String(mismatched_sha.to_string());
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_string_pretty(&mdoc).unwrap()).unwrap();
+
+    // 3. Reinstall hits Ready -> RecordNoop; MUST NOT backfill missing section_sha256 or
+    //    overwrite the mismatched digest!
+    let r2 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+
+    let m_after_reinstall: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let claude_entry = m_after_reinstall["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "pointer:claude")
+        .expect("pointer:claude entry expected");
+    assert_eq!(claude_entry["ownership"], "created");
+    assert!(
+        claude_entry.get("section_sha256").is_none() || claude_entry["section_sha256"].is_null(),
+        "reinstall must NEVER backfill missing section_sha256: {claude_entry}"
+    );
+    let codex_entry = m_after_reinstall["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "pointer:codex")
+        .expect("pointer:codex entry expected");
+    assert_eq!(codex_entry["ownership"], "created");
+    assert_eq!(
+        codex_entry["section_sha256"].as_str(),
+        Some(mismatched_sha),
+        "reinstall must NEVER overwrite mismatched section_sha256: {codex_entry}"
+    );
+
+    // 4. Subsequent uninstall must preserve BOTH files byte-for-byte unchanged!
+    let un = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    let un_doc: Value = serde_json::from_slice(&un.stdout).unwrap();
+    let un_items = un_doc["data"]["plan"]["items"].as_array().unwrap();
+    for id in ["pointer:claude", "pointer:codex"] {
+        assert_eq!(
+            un_items
+                .iter()
+                .find(|i| i["id"] == id)
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "uninstall must skip {id}: {un_items:?}"
+        );
+    }
+    assert_eq!(fs::read(&claude_md).unwrap(), claude_bytes);
+    assert_eq!(fs::read(&codex_md).unwrap(), codex_bytes);
+}
+
+#[test]
+fn manifest_same_id_with_different_kind_or_path_does_not_cross_bind_ownership() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Fresh install writes canonical pointers and creates install-manifest.json.
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    let claude_md = sb.home_dir.join(".claude/CLAUDE.md");
+    let codex_md = sb.home_dir.join(".codex/AGENTS.md");
+    let claude_bytes = fs::read(&claude_md).unwrap();
+    let codex_bytes = fs::read(&codex_md).unwrap();
+
+    // 2. Rewrite manifest entries so `pointer:claude` has a DIFFERENT `kind` and `pointer:codex`
+    //    has a DIFFERENT logical `path`, while keeping `ownership = "created"` and valid digests.
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let other_codex_path = sb._root.path().join("other-home/.codex/AGENTS.md");
+    let other_codex_str = other_codex_path.to_string_lossy().into_owned();
+    let mut mdoc: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    for entry in mdoc["entries"].as_array_mut().unwrap() {
+        if entry["id"] == "pointer:claude" {
+            entry["kind"] = Value::String("copied_file".to_string());
+        } else if entry["id"] == "pointer:codex" {
+            entry["path"] = Value::String(other_codex_str.clone());
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_string_pretty(&mdoc).unwrap()).unwrap();
+
+    // 3. Reinstall hits Ready -> RecordNoop; MUST NOT inherit `created` ownership or re-bind the
+    //    historical entries to the current kind / logical path!
+    let r2 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+
+    let m_after_reinstall: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let claude_entry = m_after_reinstall["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "pointer:claude")
+        .expect("historical pointer:claude entry preserved");
+    assert_eq!(
+        claude_entry["kind"], "copied_file",
+        "reinstall must not cross-bind different-kind entry: {claude_entry}"
+    );
+    let codex_entry = m_after_reinstall["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "pointer:codex")
+        .expect("historical pointer:codex entry preserved");
+    assert_eq!(
+        codex_entry["path"], other_codex_str,
+        "reinstall must not cross-bind different-path entry: {codex_entry}"
+    );
+
+    // 4. Subsequent uninstall classifies both current files as Untracked and preserves them!
+    let un = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    let un_doc: Value = serde_json::from_slice(&un.stdout).unwrap();
+    let un_items = un_doc["data"]["plan"]["items"].as_array().unwrap();
+    for id in ["pointer:claude", "pointer:codex"] {
+        assert_eq!(
+            un_items
+                .iter()
+                .find(|i| i["id"] == id)
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "uninstall must treat mismatched {id} as untracked and skip: {un_items:?}"
+        );
+    }
+    assert_eq!(fs::read(&claude_md).unwrap(), claude_bytes);
+    assert_eq!(fs::read(&codex_md).unwrap(), codex_bytes);
+}
+
+#[test]
+fn managed_symlink_missing_or_mismatched_target_not_backfilled_across_reinstall_and_uninstall() {
+    let sb = InstallSandbox::new();
+    sb.install_mock_tools();
+
+    // 1. Fresh install creates tracked Managed symlink entries for skill:claude and skill:codex.
+    let r1 = sb.cmd(&["install"]).output().unwrap();
+    assert_eq!(r1.status.code(), Some(0));
+
+    let claude_link = sb.home_dir.join(".claude/skills/pat-mat");
+    let codex_link = sb.home_dir.join(".agents/skills/pat-mat");
+    assert_eq!(fs::read_link(&claude_link).unwrap(), sb.repo_dir);
+    assert_eq!(fs::read_link(&codex_link).unwrap(), sb.repo_dir);
+
+    // 2. Remove `target` from Managed skill:claude and set a mismatched `target` on Managed
+    //    skill:codex while both symlinks on disk still point to `sb.repo_dir`.
+    let manifest_path = sb
+        .home_dir
+        .join(".local/state/patmat/install-manifest.json");
+    let mut mdoc: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mismatched_target = sb
+        ._root
+        .path()
+        .join("other-checkout")
+        .to_string_lossy()
+        .into_owned();
+    for entry in mdoc["entries"].as_array_mut().unwrap() {
+        if entry["id"] == "skill:claude" {
+            entry.as_object_mut().unwrap().remove("target");
+        } else if entry["id"] == "skill:codex" {
+            entry["target"] = Value::String(mismatched_target.clone());
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_string_pretty(&mdoc).unwrap()).unwrap();
+
+    // 3. No-op reinstall hits RecordNoop; MUST preserve missing/mismatched `target` verbatim!
+    let r2 = sb.cmd(&["install", "--json"]).output().unwrap();
+    assert_eq!(r2.status.code(), Some(0));
+
+    let m_after_reinstall: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let claude_entry = m_after_reinstall["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "skill:claude")
+        .expect("skill:claude entry expected");
+    assert_eq!(claude_entry["ownership"], "created");
+    assert!(
+        claude_entry.get("target").is_none() || claude_entry["target"].is_null(),
+        "no-op reinstall must NEVER backfill missing symlink target: {claude_entry}"
+    );
+    let codex_entry = m_after_reinstall["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "skill:codex")
+        .expect("skill:codex entry expected");
+    assert_eq!(codex_entry["ownership"], "created");
+    assert_eq!(
+        codex_entry["target"].as_str(),
+        Some(mismatched_target.as_str()),
+        "no-op reinstall must NEVER overwrite mismatched symlink target: {codex_entry}"
+    );
+
+    // 4. `uninstall --dry-run --json` and `uninstall --json` must BOTH skip skill:claude and
+    //    skill:codex and leave both symlinks intact on disk!
+    let dry_un = sb
+        .cmd(&["uninstall", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_un.status.code(), Some(0));
+    let dry_doc: Value = serde_json::from_slice(&dry_un.stdout).unwrap();
+    let dry_items = dry_doc["data"]["items"].as_array().unwrap();
+    for id in ["skill:claude", "skill:codex"] {
+        assert_eq!(
+            dry_items
+                .iter()
+                .find(|i| i["id"] == id)
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "dry-run uninstall must skip {id}: {dry_items:?}"
+        );
+    }
+
+    let un = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+    assert_eq!(un.status.code(), Some(0));
+    let un_doc: Value = serde_json::from_slice(&un.stdout).unwrap();
+    let un_items = un_doc["data"]["plan"]["items"].as_array().unwrap();
+    for id in ["skill:claude", "skill:codex"] {
+        assert_eq!(
+            un_items
+                .iter()
+                .find(|i| i["id"] == id)
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "uninstall must skip {id}: {un_items:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_link(&claude_link).unwrap(),
+        sb.repo_dir,
+        "skill:claude symlink must remain intact on disk"
+    );
+    assert_eq!(
+        fs::read_link(&codex_link).unwrap(),
+        sb.repo_dir,
+        "skill:codex symlink must remain intact on disk"
+    );
+}
+
+#[test]
+fn managed_agy_missing_or_mismatched_section_not_backfilled_across_reinstall_and_uninstall() {
+    for case in [None, Some("command(other)")] {
+        let sb = InstallSandbox::new();
+        sb.install_mock_tools();
+
+        // 1. Fresh install creates tracked Managed `permission:agy` with a single
+        //    `command(patmat)` allow rule and valid `section_sha256`.
+        let r1 = sb.cmd(&["install"]).output().unwrap();
+        assert_eq!(r1.status.code(), Some(0));
+
+        let agy_settings = sb.home_dir.join(".gemini/antigravity-cli/settings.json");
+        let agy_bytes_before = fs::read(&agy_settings).unwrap();
+        let agy_json: Value = serde_json::from_slice(&agy_bytes_before).unwrap();
+        assert_eq!(
+            agy_json["permissions"]["allow"],
+            serde_json::json!(["command(patmat)"])
+        );
+
+        // 2. Strip or mismatch `managed_section` on `permission:agy` while keeping valid
+        //    `section_sha256` and `ownership: "created"`.
+        let manifest_path = sb
+            .home_dir
+            .join(".local/state/patmat/install-manifest.json");
+        let mut mdoc: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let mut saved_section_sha = None;
+        for entry in mdoc["entries"].as_array_mut().unwrap() {
+            if entry["id"] == "permission:agy" {
+                saved_section_sha = entry["section_sha256"].as_str().map(str::to_string);
+                match case {
+                    None => {
+                        entry.as_object_mut().unwrap().remove("managed_section");
+                    }
+                    Some(other) => {
+                        entry["managed_section"] = Value::String(other.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            saved_section_sha.is_some(),
+            "permission:agy should retain valid section_sha256"
+        );
+        fs::write(&manifest_path, serde_json::to_string_pretty(&mdoc).unwrap()).unwrap();
+
+        // 3. No-op reinstall hits RecordNoop; MUST preserve missing/mismatched `managed_section`!
+        let r2 = sb.cmd(&["install", "--json"]).output().unwrap();
+        assert_eq!(r2.status.code(), Some(0));
+
+        let m_after_reinstall: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let agy_entry = m_after_reinstall["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "permission:agy")
+            .expect("permission:agy entry expected");
+        assert_eq!(agy_entry["ownership"], "created");
+        assert_eq!(
+            agy_entry["section_sha256"].as_str(),
+            saved_section_sha.as_deref()
+        );
+        match case {
+            None => assert!(
+                agy_entry.get("managed_section").is_none()
+                    || agy_entry["managed_section"].is_null(),
+                "no-op reinstall must NEVER backfill missing managed_section: {agy_entry}"
+            ),
+            Some(other) => assert_eq!(
+                agy_entry["managed_section"].as_str(),
+                Some(other),
+                "no-op reinstall must NEVER overwrite mismatched managed_section: {agy_entry}"
+            ),
+        }
+
+        // 4. Both `uninstall --dry-run --json` and `uninstall --json` must skip `permission:agy`
+        //    and leave `~/.gemini/antigravity-cli/settings.json` byte-for-byte unchanged!
+        let dry_un = sb
+            .cmd(&["uninstall", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(dry_un.status.code(), Some(0));
+        let dry_doc: Value = serde_json::from_slice(&dry_un.stdout).unwrap();
+        assert_eq!(
+            dry_doc["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "permission:agy")
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "case={case:?}: dry-run uninstall must skip permission:agy"
+        );
+
+        let un = sb.cmd(&["uninstall", "--json"]).output().unwrap();
+        assert_eq!(un.status.code(), Some(0));
+        let un_doc: Value = serde_json::from_slice(&un.stdout).unwrap();
+        assert_eq!(
+            un_doc["data"]["plan"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "permission:agy")
+                .map(|i| i["action"].as_str().unwrap()),
+            Some("skip"),
+            "case={case:?}: uninstall must skip permission:agy"
+        );
+        assert_eq!(
+            fs::read(&agy_settings).unwrap(),
+            agy_bytes_before,
+            "case={case:?}: settings.json must remain byte-for-byte unchanged"
+        );
+    }
+}

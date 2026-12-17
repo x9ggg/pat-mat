@@ -4618,6 +4618,53 @@ impl Store {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WalMetadataStatus {
+    /// `-wal` is absent (`NotFound`) or a 0-byte regular file (cleanly truncated).
+    Clean,
+    /// Regular `-wal` file with `len() > 0` (uncheckpointed transactions).
+    UncheckpointedData,
+    /// `-wal` could not be verified (non-`NotFound` stat error, symlink, or non-regular file).
+    Unavailable(String),
+}
+
+fn wal_sidecar_path(db_path: &Path) -> PathBuf {
+    let mut s = db_path.as_os_str().to_os_string();
+    s.push("-wal");
+    PathBuf::from(s)
+}
+
+fn classify_wal_metadata(
+    wal_path: &Path,
+    meta: std::io::Result<fs::Metadata>,
+) -> WalMetadataStatus {
+    match meta {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => WalMetadataStatus::Clean,
+        Err(e) => WalMetadataStatus::Unavailable(format!(
+            "could not stat {}: {e}; WAL state could not be verified (zero-write inspection)",
+            wal_path.display()
+        )),
+        Ok(m) => {
+            let ft = m.file_type();
+            if ft.is_symlink() {
+                WalMetadataStatus::Unavailable(format!(
+                    "refused symlinked WAL file {}; WAL state could not be verified (zero-write inspection)",
+                    wal_path.display()
+                ))
+            } else if !ft.is_file() {
+                WalMetadataStatus::Unavailable(format!(
+                    "{} is not a regular file; WAL state could not be verified (zero-write inspection)",
+                    wal_path.display()
+                ))
+            } else if m.len() > 0 {
+                WalMetadataStatus::UncheckpointedData
+            } else {
+                WalMetadataStatus::Clean
+            }
+        }
+    }
+}
+
 /// Strictly read-only, zero-write inspection of `state.sqlite3` for `patmat uninstall` and
 /// `patmat uninstall --dry-run` `Left in place:` reporting (Issue #33 AC2; SPEC-W2).
 ///
@@ -4629,19 +4676,18 @@ impl Store {
 /// - Reports explicit [`SnapshotCompleteness`] (`Complete`, `MainDatabaseOnly`, `Unavailable`)
 ///   so callers never misinterpret uncheckpointed WAL or unreadable DB snapshots as definitive 0s.
 pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot {
+    let wal_path = wal_sidecar_path(&state_dir.join("state.sqlite3"));
+    let wal_meta = fs::symlink_metadata(&wal_path);
+    inspect_personal_data_readonly_with_wal_meta(state_dir, wal_meta)
+}
+
+fn inspect_personal_data_readonly_with_wal_meta(
+    state_dir: &Path,
+    wal_meta: std::io::Result<fs::Metadata>,
+) -> PersonalDataSnapshot {
     let db_path = state_dir.join("state.sqlite3");
-    let wal_path = {
-        let mut s = db_path.as_os_str().to_os_string();
-        s.push("-wal");
-        PathBuf::from(s)
-    };
-    let wal_meta = fs::symlink_metadata(&wal_path).ok();
-    let wal_has_data = wal_meta
-        .as_ref()
-        .is_some_and(|m| m.file_type().is_file() && m.len() > 0);
-    let wal_suspicious = wal_meta
-        .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink() || !m.file_type().is_file());
+    let wal_path = wal_sidecar_path(&db_path);
+    let wal_status = classify_wal_metadata(&wal_path, wal_meta);
 
     let meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
@@ -4652,11 +4698,17 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
                 completeness: SnapshotCompleteness::Unavailable,
                 ..PersonalDataSnapshot::default()
             };
-            if wal_has_data || wal_suspicious {
-                snap.warning = Some(
-                    "state.sqlite3 is missing while state.sqlite3-wal exists; personal data could not be verified (zero-write inspection)"
-                        .to_string(),
-                );
+            match wal_status {
+                WalMetadataStatus::Clean => {}
+                WalMetadataStatus::UncheckpointedData => {
+                    snap.warning = Some(
+                        "state.sqlite3 is missing while state.sqlite3-wal exists; personal data could not be verified (zero-write inspection)"
+                            .to_string(),
+                    );
+                }
+                WalMetadataStatus::Unavailable(warn) => {
+                    snap.warning = Some(warn);
+                }
             }
             return snap;
         }
@@ -4689,13 +4741,20 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
 
     // Strictly zero-write inspection: ALWAYS open via `?mode=ro&immutable=1` so SQLite never
     // creates or mmaps/mutates `-shm` or `-wal` (even when uncheckpointed WAL+SHM already exist).
-    let wal_incomplete = wal_has_data || wal_suspicious;
-    if wal_incomplete {
-        snap.warning = Some(
-            "uncheckpointed state.sqlite3-wal detected; counts reflect main database pages only and may be incomplete (zero-write inspection)"
-                .to_string(),
-        );
-    }
+    let wal_has_uncheckpointed_data = match wal_status {
+        WalMetadataStatus::Clean => false,
+        WalMetadataStatus::UncheckpointedData => {
+            snap.warning = Some(
+                "uncheckpointed state.sqlite3-wal detected; counts reflect main database pages only and may be incomplete (zero-write inspection)"
+                    .to_string(),
+            );
+            true
+        }
+        WalMetadataStatus::Unavailable(warn) => {
+            snap.warning = Some(warn);
+            return snap;
+        }
+    };
     let uri = sqlite_immutable_ro_uri(&db_path);
     let conn_res = Connection::open_with_flags(
         uri,
@@ -4827,7 +4886,7 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
     snap.completeness = if query_failed {
         snap.db_readable = false;
         SnapshotCompleteness::Unavailable
-    } else if wal_incomplete {
+    } else if wal_has_uncheckpointed_data {
         SnapshotCompleteness::MainDatabaseOnly
     } else {
         SnapshotCompleteness::Complete
@@ -11011,5 +11070,160 @@ mod tests {
                 .is_some_and(|w| w.contains("uncheckpointed"))
         );
         drop(store);
+
+        // 6. Deterministic WAL metadata classification: ONLY `NotFound` (or a 0-byte regular
+        //    file) is clean; `PermissionDenied`, I/O errors, symlinks, and non-regular files MUST
+        //    conservatively degrade to `Unavailable` with an explicit warning and NEVER claim
+        //    uncheckpointed transactions were detected.
+        let clean_dir = TempDir::new().unwrap();
+        {
+            let clean_store = Store::open(clean_dir.path(), t0).unwrap();
+            clean_store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let clean_wal = clean_dir.path().join("state.sqlite3-wal");
+        let clean_shm = clean_dir.path().join("state.sqlite3-shm");
+        let _ = fs::remove_file(&clean_wal);
+        let _ = fs::remove_file(&clean_shm);
+        assert!(!clean_wal.exists() && !clean_shm.exists());
+
+        assert_eq!(
+            classify_wal_metadata(
+                &clean_wal,
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no wal",)),
+            ),
+            WalMetadataStatus::Clean
+        );
+        let snap_injected_not_found = inspect_personal_data_readonly_with_wal_meta(
+            clean_dir.path(),
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no wal")),
+        );
+        assert_eq!(
+            snap_injected_not_found.completeness,
+            SnapshotCompleteness::Complete
+        );
+        assert!(snap_injected_not_found.db_readable);
+        assert!(snap_injected_not_found.warning.is_none());
+        assert!(!clean_wal.exists() && !clean_shm.exists());
+
+        for (label, err_fn) in [
+            (
+                "PermissionDenied",
+                (|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected permission denied",
+                    )
+                }) as fn() -> std::io::Error,
+            ),
+            (
+                "I/O error",
+                (|| std::io::Error::other("injected i/o error")) as fn() -> std::io::Error,
+            ),
+        ] {
+            match classify_wal_metadata(&clean_wal, Err(err_fn())) {
+                WalMetadataStatus::Unavailable(warn) => {
+                    assert!(
+                        warn.contains("state.sqlite3-wal") && !warn.contains("uncheckpointed"),
+                        "{label}: unexpected WAL warning: {warn}"
+                    );
+                }
+                other => panic!("{label}: expected Unavailable, got {other:?}"),
+            }
+
+            // Against a clean checkpointed DB: MUST degrade to Unavailable (NEVER Complete or
+            // MainDatabaseOnly) and MUST NOT create -wal/-shm.
+            let snap_err =
+                inspect_personal_data_readonly_with_wal_meta(clean_dir.path(), Err(err_fn()));
+            assert_eq!(
+                snap_err.completeness,
+                SnapshotCompleteness::Unavailable,
+                "{label}: must degrade to Unavailable"
+            );
+            assert!(snap_err.db_exists);
+            assert!(!snap_err.db_readable);
+            let warn = snap_err
+                .warning
+                .as_deref()
+                .expect("WAL stat error must emit explicit warning");
+            assert!(
+                warn.contains("state.sqlite3-wal") && !warn.contains("uncheckpointed"),
+                "{label}: must not falsely claim uncheckpointed WAL: {warn}"
+            );
+            assert!(!clean_wal.exists() && !clean_shm.exists());
+
+            // Against a missing DB: MUST remain Unavailable WITH an explicit warning so callers
+            // do not mistake the directory for a clean empty environment.
+            let snap_missing_err =
+                inspect_personal_data_readonly_with_wal_meta(missing_dir.path(), Err(err_fn()));
+            assert_eq!(
+                snap_missing_err.completeness,
+                SnapshotCompleteness::Unavailable
+            );
+            assert!(!snap_missing_err.db_exists);
+            assert!(
+                snap_missing_err.warning.as_deref().is_some_and(|w| w
+                    .contains("state.sqlite3-wal")
+                    && !w.contains("uncheckpointed")),
+                "{label}: missing DB + WAL stat error must emit explicit warning"
+            );
+        }
+
+        // 7. Symlinked `-wal` sidecar -> Unavailable + explicit warning (NEVER Complete or
+        //    uncheckpointed claim).
+        let wal_target = clean_dir.path().join("external-wal");
+        fs::write(&wal_target, b"not-a-real-wal").unwrap();
+        symlink(&wal_target, &clean_wal).unwrap();
+        match classify_wal_metadata(&clean_wal, fs::symlink_metadata(&clean_wal)) {
+            WalMetadataStatus::Unavailable(warn) => {
+                assert!(
+                    warn.contains("symlink") && !warn.contains("uncheckpointed"),
+                    "symlink WAL warning mismatch: {warn}"
+                );
+            }
+            other => panic!("symlink WAL: expected Unavailable, got {other:?}"),
+        }
+        let snap_wal_sym = inspect_personal_data_readonly(clean_dir.path());
+        assert_eq!(snap_wal_sym.completeness, SnapshotCompleteness::Unavailable);
+        assert!(snap_wal_sym.db_exists);
+        assert!(!snap_wal_sym.db_readable);
+        assert!(
+            snap_wal_sym
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("symlink") && !w.contains("uncheckpointed")),
+            "expected symlink WAL warning without uncheckpointed claim, got: {:?}",
+            snap_wal_sym.warning
+        );
+        assert!(!clean_shm.exists());
+        fs::remove_file(&clean_wal).unwrap();
+
+        // 8. Non-regular `-wal` sidecar (directory) -> Unavailable + explicit warning.
+        fs::create_dir(&clean_wal).unwrap();
+        match classify_wal_metadata(&clean_wal, fs::symlink_metadata(&clean_wal)) {
+            WalMetadataStatus::Unavailable(warn) => {
+                assert!(
+                    warn.contains("not a regular file") && !warn.contains("uncheckpointed"),
+                    "non-regular WAL warning mismatch: {warn}"
+                );
+            }
+            other => panic!("non-regular WAL: expected Unavailable, got {other:?}"),
+        }
+        let snap_wal_dir = inspect_personal_data_readonly(clean_dir.path());
+        assert_eq!(snap_wal_dir.completeness, SnapshotCompleteness::Unavailable);
+        assert!(snap_wal_dir.db_exists);
+        assert!(!snap_wal_dir.db_readable);
+        assert!(
+            snap_wal_dir
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("not a regular file") && !w.contains("uncheckpointed")),
+            "expected non-regular WAL warning without uncheckpointed claim, got: {:?}",
+            snap_wal_dir.warning
+        );
+        assert!(!clean_shm.exists());
+        fs::remove_dir(&clean_wal).unwrap();
     }
 }

@@ -32,11 +32,12 @@ use crate::install::fs_safe::{
 };
 use crate::install::manifest::{
     AppliedStep, EntryKind, EntryOwnership, InstallManifest, ManifestEntry, RecoveryManifest,
+    logical_paths_match,
 };
 use crate::install::plan::{
     ExecutionPlan, InstallEnv, LeftInPlaceEntry, PlannedOp, ValidationKind,
-    build_purged_left_in_place, inspect_personal_data_for_uninstall, plan_install,
-    plan_uninstall_with_options, render_left_in_place_lines,
+    inspect_personal_data_for_uninstall, plan_install, plan_uninstall_with_options,
+    render_left_in_place_lines,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -331,6 +332,14 @@ pub struct ApplyFailure {
 
 type BeforeWriteHook<'a> = Option<&'a mut dyn FnMut(&Path)>;
 
+fn manifest_entry_matches(
+    entry: &ManifestEntry,
+    expected_kind: EntryKind,
+    logical_path: &Path,
+) -> bool {
+    entry.kind == expected_kind && logical_paths_match(Path::new(&entry.path), logical_path)
+}
+
 /// Execute a pre-validated [`ExecutionPlan`] with immutable timestamped backups, pre-write
 /// concurrency checks, atomic writes, read-back validation, ownership manifest persistence, and
 /// structured [`RecoveryManifest`] generation on mid-flight failure.
@@ -346,8 +355,6 @@ pub fn apply_execution_plan(
     let mut applied_steps: Vec<AppliedStep> = Vec::new();
     let mut output_lines: Vec<String> = Vec::new();
     let mut purged_paths: Vec<String> = Vec::new();
-    let mut purged_active_pairings: Vec<String> = Vec::new();
-    let mut purged_pairings_verified = true;
 
     let mut manifest = match exec_plan.existing_manifest {
         Some(mut m) => {
@@ -468,54 +475,79 @@ pub fn apply_execution_plan(
                 );
                 output_lines.push(status_message.clone());
                 if is_install {
-                    let prev = manifest.find_entry(id).cloned();
-                    let (ownership, preexisting, backup_path, keep_content_sha, keep_section_sha) =
-                        match prev {
-                            Some(p) if *preserve_existing_ownership => (
-                                p.ownership,
-                                p.preexisting,
-                                p.backup_path,
-                                // Preserve the original installer-recorded digests so user edits
-                                // made after install are never silently absorbed as installer-owned.
-                                p.content_sha256.or_else(|| content_sha256.clone()),
-                                p.section_sha256.or_else(|| section_sha256.clone()),
-                            ),
-                            _ => {
-                                // Only adopt untracked artifacts when migrating from a
-                                // manifest-less Phase 1 install explicitly verified by the
-                                // planner; all other already-present entries stay Preexisting.
-                                let (own, pre) = if *adopt_legacy_ownership {
-                                    if *entry_kind == EntryKind::Symlink {
-                                        (EntryOwnership::Created, false)
+                    match manifest.find_entry(id).cloned() {
+                        Some(p) if !manifest_entry_matches(&p, *entry_kind, path) => {
+                            // Never inherit ownership from a historical manifest entry whose kind
+                            // or logical path differs, and never overwrite that entry during a
+                            // no-op install.
+                        }
+                        prev => {
+                            let (
+                                ownership,
+                                preexisting,
+                                backup_path,
+                                keep_target,
+                                keep_managed_section,
+                                keep_content_sha,
+                                keep_section_sha,
+                            ) = match prev {
+                                Some(p) if *preserve_existing_ownership => (
+                                    p.ownership,
+                                    p.preexisting,
+                                    p.backup_path,
+                                    // Preserve original installer-recorded target, managed_section,
+                                    // and digests verbatim so missing deletion credentials are
+                                    // never backfilled and mismatched/post-install values are
+                                    // never silently overwritten during a no-op install.
+                                    p.target,
+                                    p.managed_section,
+                                    p.content_sha256,
+                                    p.section_sha256,
+                                ),
+                                _ => {
+                                    // Only adopt untracked artifacts when migrating from a
+                                    // manifest-less Phase 1 install explicitly verified by the
+                                    // planner; all other already-present entries stay Preexisting.
+                                    let (own, pre) = if *adopt_legacy_ownership {
+                                        if *entry_kind == EntryKind::Symlink {
+                                            (EntryOwnership::Created, false)
+                                        } else {
+                                            (EntryOwnership::Modified, true)
+                                        }
                                     } else {
-                                        (EntryOwnership::Modified, true)
-                                    }
-                                } else {
-                                    (EntryOwnership::Preexisting, true)
-                                };
-                                (
-                                    own,
-                                    pre,
-                                    None,
-                                    content_sha256.clone(),
-                                    section_sha256.clone(),
-                                )
-                            }
-                        };
-                    manifest.upsert_entry(ManifestEntry {
-                        id: id.clone(),
-                        kind: *entry_kind,
-                        component: component.clone(),
-                        path: path.to_string_lossy().into_owned(),
-                        target: target.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        ownership,
-                        managed_section: managed_section.clone(),
-                        content_sha256: keep_content_sha,
-                        section_sha256: keep_section_sha,
-                        preexisting,
-                        backup_path,
-                        updated_at: now_rfc,
-                    });
+                                        (EntryOwnership::Preexisting, true)
+                                    };
+                                    (
+                                        own,
+                                        pre,
+                                        None,
+                                        target.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                                        managed_section.clone(),
+                                        content_sha256.clone(),
+                                        if *adopt_legacy_ownership {
+                                            section_sha256.clone()
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                }
+                            };
+                            manifest.upsert_entry(ManifestEntry {
+                                id: id.clone(),
+                                kind: *entry_kind,
+                                component: component.clone(),
+                                path: path.to_string_lossy().into_owned(),
+                                target: keep_target,
+                                ownership,
+                                managed_section: keep_managed_section,
+                                content_sha256: keep_content_sha,
+                                section_sha256: keep_section_sha,
+                                preexisting,
+                                backup_path,
+                                updated_at: now_rfc,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -816,7 +848,10 @@ pub fn apply_execution_plan(
                 if *is_uninstall_removal {
                     manifest.remove_entry(id);
                 } else {
-                    let prev_own = manifest.find_entry(id).map(|e| e.ownership);
+                    let prev_own = manifest
+                        .find_entry(id)
+                        .filter(|e| manifest_entry_matches(e, *entry_kind, &snapshot.logical_path))
+                        .map(|e| e.ownership);
                     let ownership = if *section_preexisting
                         && !matches!(
                             prev_own,
@@ -871,23 +906,35 @@ pub fn apply_execution_plan(
                 });
                 if is_current {
                     output_lines.push(format!("  ready      herdr integration {herdr_id}"));
-                    manifest.upsert_entry(ManifestEntry {
-                        id: id.clone(),
-                        kind: EntryKind::HerdrIntegration,
-                        component: "herdr_integration".to_string(),
-                        path: format!("herdr integration {herdr_id}"),
-                        target: None,
-                        ownership: manifest
-                            .find_entry(id)
-                            .map(|e| e.ownership)
-                            .unwrap_or(EntryOwnership::Preexisting),
-                        managed_section: None,
-                        content_sha256: None,
-                        section_sha256: None,
-                        preexisting: true,
-                        backup_path: None,
-                        updated_at: now_rfc,
-                    });
+                    let expected_path = format!("herdr integration {herdr_id}");
+                    match manifest.find_entry(id).cloned() {
+                        Some(e)
+                            if e.kind != EntryKind::HerdrIntegration || e.path != expected_path =>
+                        {
+                            // Leave mismatched-kind/path historical entries untouched during a
+                            // no-op install.
+                        }
+                        prev => {
+                            let (ownership, preexisting) = match prev {
+                                Some(e) => (e.ownership, e.preexisting),
+                                None => (EntryOwnership::Preexisting, true),
+                            };
+                            manifest.upsert_entry(ManifestEntry {
+                                id: id.clone(),
+                                kind: EntryKind::HerdrIntegration,
+                                component: "herdr_integration".to_string(),
+                                path: expected_path,
+                                target: None,
+                                ownership,
+                                managed_section: None,
+                                content_sha256: None,
+                                section_sha256: None,
+                                preexisting,
+                                backup_path: None,
+                                updated_at: now_rfc,
+                            });
+                        }
+                    }
                 } else if run_herdr_cmd(env, &["integration", "install", herdr_id]).is_some() {
                     output_lines.push(format!("  installed  herdr integration {herdr_id}"));
                     manifest.upsert_entry(ManifestEntry {
@@ -961,46 +1008,62 @@ pub fn apply_execution_plan(
                         if !file.track_in_manifest {
                             continue;
                         }
-                        let prev = manifest.find_entry(&file.id).cloned();
-                        let (existing_own, prev_sha, prev_preexisting, prev_bak) = match prev {
-                            Some(p) => (
-                                p.ownership,
-                                p.content_sha256
-                                    .or_else(|| file.snapshot.orig_sha256.clone()),
-                                p.preexisting,
-                                p.backup_path,
-                            ),
-                            None => (
-                                if file.adopt_legacy_ownership {
-                                    EntryOwnership::Modified
-                                } else {
-                                    EntryOwnership::Preexisting
-                                },
-                                file.snapshot.orig_sha256.clone(),
-                                true,
-                                None,
-                            ),
-                        };
-                        manifest.upsert_entry(ManifestEntry {
-                            id: file.id.clone(),
-                            kind: EntryKind::CopiedFile,
-                            component: "cards".to_string(),
-                            path: file.snapshot.logical_path.to_string_lossy().into_owned(),
-                            target: Some(
-                                env.repo_root
-                                    .join("mods/patmat")
-                                    .join(&file.filename)
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            ),
-                            ownership: existing_own,
-                            managed_section: None,
-                            content_sha256: prev_sha,
-                            section_sha256: None,
-                            preexisting: prev_preexisting,
-                            backup_path: prev_bak,
-                            updated_at: now_rfc.clone(),
-                        });
+                        match manifest.find_entry(&file.id).cloned() {
+                            Some(p)
+                                if !manifest_entry_matches(
+                                    &p,
+                                    EntryKind::CopiedFile,
+                                    &file.snapshot.logical_path,
+                                ) =>
+                            {
+                                continue;
+                            }
+                            prev => {
+                                let (existing_own, prev_sha, prev_preexisting, prev_bak) =
+                                    match prev {
+                                        Some(p) => (
+                                            p.ownership,
+                                            p.content_sha256,
+                                            p.preexisting,
+                                            p.backup_path,
+                                        ),
+                                        None => (
+                                            if file.adopt_legacy_ownership {
+                                                EntryOwnership::Modified
+                                            } else {
+                                                EntryOwnership::Preexisting
+                                            },
+                                            if file.adopt_legacy_ownership {
+                                                file.snapshot.orig_sha256.clone()
+                                            } else {
+                                                None
+                                            },
+                                            true,
+                                            None,
+                                        ),
+                                    };
+                                manifest.upsert_entry(ManifestEntry {
+                                    id: file.id.clone(),
+                                    kind: EntryKind::CopiedFile,
+                                    component: "cards".to_string(),
+                                    path: file.snapshot.logical_path.to_string_lossy().into_owned(),
+                                    target: Some(
+                                        env.repo_root
+                                            .join("mods/patmat")
+                                            .join(&file.filename)
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                    ),
+                                    ownership: existing_own,
+                                    managed_section: None,
+                                    content_sha256: prev_sha,
+                                    section_sha256: None,
+                                    preexisting: prev_preexisting,
+                                    backup_path: prev_bak,
+                                    updated_at: now_rfc.clone(),
+                                });
+                            }
+                        }
                         continue;
                     }
                     any_changed = true;
@@ -1102,7 +1165,16 @@ pub fn apply_execution_plan(
                         restore_hint,
                     });
 
-                    let prev_own = manifest.find_entry(&file.id).map(|e| e.ownership);
+                    let prev_own = manifest
+                        .find_entry(&file.id)
+                        .filter(|e| {
+                            manifest_entry_matches(
+                                e,
+                                EntryKind::CopiedFile,
+                                &file.snapshot.logical_path,
+                            )
+                        })
+                        .map(|e| e.ownership);
                     let ownership = match prev_own {
                         Some(EntryOwnership::Created) => EntryOwnership::Created,
                         _ if !file.snapshot.existed => EntryOwnership::Created,
@@ -1352,8 +1424,6 @@ pub fn apply_execution_plan(
                 config_dir,
                 state_dir,
                 install_state_dir,
-                active_pairings,
-                pairings_verified,
             } => {
                 ensure_header(
                     &Some("personal data".to_string()),
@@ -1377,8 +1447,6 @@ pub fn apply_execution_plan(
                         output_lines,
                     ));
                 }
-                purged_active_pairings = active_pairings.clone();
-                purged_pairings_verified = *pairings_verified;
 
                 let mut targets: Vec<(&str, &Path)> = vec![
                     ("personal:config", config_dir.as_path()),
@@ -1530,7 +1598,9 @@ pub fn apply_execution_plan(
     let left_in_place = if is_install {
         Vec::new()
     } else if purge_data {
-        build_purged_left_in_place(env, &purged_active_pairings, purged_pairings_verified)
+        // Reuse the pre-deletion planned report so symlinked state dirs and pre-purge
+        // completeness/candidates match `--purge-data --dry-run` verbatim.
+        exec_plan.plan.left_in_place.clone()
     } else {
         // Re-read strictly read-only after apply so newly created install backups are reflected.
         inspect_personal_data_for_uninstall(env).entries

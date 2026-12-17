@@ -1747,3 +1747,974 @@ fn spec_w2_wal_incomplete_snapshot_scans_credentials_honestly_without_false_zero
 
     drop(store);
 }
+
+#[test]
+fn uninstall_dry_run_and_apply_consistency_matrix_across_db_wal_cred_and_symlink_states() {
+    let find_left = |doc: &Value, category: &str| -> Option<Value> {
+        doc["data"]["left_in_place"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["category"] == category)
+            .cloned()
+    };
+    let assert_no_count = |entry: &Value, ctx: &str| {
+        assert!(
+            entry.get("count").is_none() || entry["count"].is_null(),
+            "{ctx}: expected count omitted/null, got {entry}"
+        );
+    };
+    let stat_file = |p: &Path| {
+        let m = fs::symlink_metadata(p).unwrap();
+        (
+            sha256_bytes(&fs::read(p).unwrap()),
+            m.mtime(),
+            m.mtime_nsec(),
+        )
+    };
+    let now = now_epoch_ms();
+
+    // 1. Clean empty environment (no state.sqlite3, no -wal, no credentials/):
+    //    default uninstall dry-run & apply report Complete + count=0;
+    //    --purge-data dry-run & apply omit desktop_app_configs (no false alarm) and match identically.
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        fs::remove_dir_all(&sb.state_dir).unwrap();
+        fs::remove_dir_all(&sb.config_dir).unwrap();
+
+        let before = snapshot_tree(&sb.home_dir);
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "complete");
+        assert_eq!(dry_pairings["count"], 0);
+        assert_eq!(dry_pairings["present"], false);
+        assert_eq!(dry_pairings["summary"], "no active pairings found");
+        let dry_cards = find_left(&dry_doc, "long_term_cards").unwrap();
+        assert_eq!(dry_cards["completeness"], "complete");
+        assert_eq!(dry_cards["count"], 0);
+        assert_eq!(before, snapshot_tree(&sb.home_dir));
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        assert!(
+            find_left(&purge_dry_doc, "desktop_app_configs").is_none(),
+            "clean empty environment must not emit desktop_app_configs false alarm: {purge_dry_doc}"
+        );
+        assert_eq!(before, snapshot_tree(&sb.home_dir));
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+    }
+
+    // 2. Corrupt DB (zero byte/mtime mutation + Unavailable in both default & --purge-data dry-run/apply).
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        let db_path = sb.state_dir.join("state.sqlite3");
+        fs::write(&db_path, b"corrupt-not-sqlite").unwrap();
+        let before_db = stat_file(&db_path);
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_no_count(&dry_pairings, "corrupt DB dry-run pairings");
+        assert!(
+            !dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("no active pairings found")
+        );
+        assert_eq!(before_db, stat_file(&db_path));
+        assert!(!sb.state_dir.join("state.sqlite3-wal").exists());
+        assert!(!sb.state_dir.join("state.sqlite3-shm").exists());
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+        assert_eq!(before_db, stat_file(&db_path));
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_eq!(dry_desktop["present"], false);
+        assert_no_count(&dry_desktop, "corrupt DB purge dry-run");
+        assert_eq!(before_db, stat_file(&db_path));
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert!(!sb.state_dir.exists());
+    }
+
+    // 3. Symlink DB (refused, target untouched, Unavailable across default & --purge-data dry-run/apply).
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        let ext_db = sb._root.path().join("external-real.sqlite3");
+        fs::write(&ext_db, b"external-db-bytes").unwrap();
+        symlink(&ext_db, sb.state_dir.join("state.sqlite3")).unwrap();
+        let before_ext = stat_file(&ext_db);
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_no_count(&dry_pairings, "symlink DB dry-run pairings");
+        assert!(
+            dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("symlink")
+        );
+        assert_eq!(before_ext, stat_file(&ext_db));
+        assert!(!sb.state_dir.join("state.sqlite3-wal").exists());
+        assert!(!sb.state_dir.join("state.sqlite3-shm").exists());
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+        assert_eq!(before_ext, stat_file(&ext_db));
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_no_count(&dry_desktop, "symlink DB purge dry-run");
+        assert_eq!(before_ext, stat_file(&ext_db));
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert_eq!(
+            before_ext,
+            stat_file(&ext_db),
+            "external DB symlink target must never be modified or deleted"
+        );
+    }
+
+    // 4. Missing DB + credentials (chmod 000 credential file proves contents are never read;
+    //    Unavailable with candidate list in both default & --purge-data dry-run/apply).
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        let creds_dir = sb.state_dir.join("credentials");
+        fs::create_dir_all(&creds_dir).unwrap();
+        fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let cred_file = creds_dir.join("claude-desktop.token");
+        fs::write(&cred_file, b"unreadable-secret-token\n").unwrap();
+        fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_eq!(dry_pairings["present"], true);
+        assert_no_count(&dry_pairings, "missing DB + cred dry-run");
+        assert_eq!(
+            dry_pairings["items"],
+            json!(["claude-desktop (credential file present)"])
+        );
+        assert!(!sb.state_dir.join("state.sqlite3").exists());
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_eq!(dry_desktop["present"], true);
+        assert_no_count(&dry_desktop, "missing DB + cred purge dry-run");
+        assert_eq!(dry_desktop["items"], json!(["claude-desktop"]));
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert!(!sb.state_dir.exists());
+    }
+
+    // 5. Uncheckpointed WAL (zero byte & zero mtime change on DB/-wal/-shm across dry-run and
+    //    default uninstall apply; crash-leftover WAL dry-run & --purge-data apply match identically).
+    {
+        let sb_live = RetentionSandbox::new();
+        sb_live.install_mock_tools();
+        let store = Store::open(&sb_live.state_dir, now).unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO management_clients (client_id, client_type, display_name, origin_requirement, credential_hash, paired_at)
+                 VALUES ('wal-client', 'claude_desktop', 'Claude Desktop', 'local', X'0102', ?1)",
+                [now],
+            )
+            .unwrap();
+        let live_creds = sb_live.state_dir.join("credentials");
+        fs::create_dir_all(&live_creds).unwrap();
+        fs::set_permissions(&live_creds, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(live_creds.join("wal-client.token"), b"wal-secret\n").unwrap();
+
+        let db_path = sb_live.state_dir.join("state.sqlite3");
+        let wal_path = sb_live.state_dir.join("state.sqlite3-wal");
+        let shm_path = sb_live.state_dir.join("state.sqlite3-shm");
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+        assert!(shm_path.is_file());
+        let before_live = (
+            stat_file(&db_path),
+            stat_file(&wal_path),
+            stat_file(&shm_path),
+        );
+
+        let dry_out = sb_live.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "main_database_only");
+        assert_no_count(&dry_pairings, "uncheckpointed WAL dry-run");
+        assert_eq!(
+            before_live,
+            (
+                stat_file(&db_path),
+                stat_file(&wal_path),
+                stat_file(&shm_path),
+            ),
+            "uninstall --dry-run must not mutate DB/-wal/-shm bytes or mtime"
+        );
+
+        let apply_out = sb_live.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+        assert_eq!(
+            before_live,
+            (
+                stat_file(&db_path),
+                stat_file(&wal_path),
+                stat_file(&shm_path),
+            ),
+            "default uninstall apply must not mutate DB/-wal/-shm bytes or mtime"
+        );
+
+        // Copy crash-leftover uncheckpointed DB/-wal/-shm before dropping Store so WAL stays > 0.
+        let sb_crash = RetentionSandbox::new();
+        sb_crash.install_mock_tools();
+        fs::copy(&db_path, sb_crash.state_dir.join("state.sqlite3")).unwrap();
+        fs::copy(&wal_path, sb_crash.state_dir.join("state.sqlite3-wal")).unwrap();
+        fs::copy(&shm_path, sb_crash.state_dir.join("state.sqlite3-shm")).unwrap();
+        let crash_creds = sb_crash.state_dir.join("credentials");
+        fs::create_dir_all(&crash_creds).unwrap();
+        fs::set_permissions(&crash_creds, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(crash_creds.join("wal-client.token"), b"wal-secret\n").unwrap();
+        drop(store);
+
+        let crash_db = sb_crash.state_dir.join("state.sqlite3");
+        let crash_wal = sb_crash.state_dir.join("state.sqlite3-wal");
+        let crash_shm = sb_crash.state_dir.join("state.sqlite3-shm");
+        let before_crash = (
+            stat_file(&crash_db),
+            stat_file(&crash_wal),
+            stat_file(&crash_shm),
+        );
+
+        let purge_dry_out =
+            sb_crash.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "main_database_only");
+        assert_eq!(dry_desktop["present"], true);
+        assert_no_count(&dry_desktop, "uncheckpointed WAL purge dry-run");
+        assert_eq!(dry_desktop["items"], json!(["wal-client"]));
+        assert_eq!(
+            before_crash,
+            (
+                stat_file(&crash_db),
+                stat_file(&crash_wal),
+                stat_file(&crash_shm),
+            ),
+            "purge --dry-run must not mutate DB/-wal/-shm bytes or mtime"
+        );
+
+        let purge_apply_out = sb_crash.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert!(!sb_crash.state_dir.exists());
+    }
+
+    // 6. Symlinked `-wal` sidecar degrades to Unavailable (NEVER Complete/MainDatabaseOnly or
+    //    falsely claiming uncheckpointed transactions) across dry-run & apply.
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        {
+            let store = Store::open(&sb.state_dir, now).unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let db_path = sb.state_dir.join("state.sqlite3");
+        let wal_path = sb.state_dir.join("state.sqlite3-wal");
+        let shm_path = sb.state_dir.join("state.sqlite3-shm");
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        let ext_wal = sb._root.path().join("external-wal");
+        fs::write(&ext_wal, b"external-wal-data").unwrap();
+        symlink(&ext_wal, &wal_path).unwrap();
+        let before_db = stat_file(&db_path);
+        let before_ext_wal = stat_file(&ext_wal);
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_no_count(&dry_pairings, "symlink WAL dry-run");
+        assert!(
+            !dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("uncheckpointed")
+        );
+        assert_eq!(before_db, stat_file(&db_path));
+        assert_eq!(before_ext_wal, stat_file(&ext_wal));
+        assert!(!shm_path.exists());
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_no_count(&dry_desktop, "symlink WAL purge dry-run");
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert_eq!(before_ext_wal, stat_file(&ext_wal));
+    }
+
+    // 7. Credential scan failure:
+    //    (a) unreadable chmod 000 credentials/ directory (dry-run + default uninstall + purge dry-run)
+    //    (b) non-directory credentials path (dry-run + default uninstall + purge dry-run & apply)
+    if unsafe { libc::geteuid() } != 0 {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        let creds_dir = sb.state_dir.join("credentials");
+        fs::create_dir_all(&creds_dir).unwrap();
+        fs::write(creds_dir.join("hidden-by-perms.token"), b"secret").unwrap();
+        fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        let dry_txt = sb.run(&["uninstall", "--dry-run"], &[]);
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+
+        fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(dry_out.status.success());
+        assert!(dry_txt.status.success());
+        assert!(apply_out.status.success());
+        assert!(purge_dry_out.status.success());
+
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_eq!(dry_pairings["present"], false);
+        assert_no_count(&dry_pairings, "chmod 000 credentials dry-run");
+        assert!(
+            !dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("no active pairings found"),
+            "unreadable credentials/ must never report no active pairings found: {dry_pairings}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&dry_txt.stdout).contains("no active pairings found"),
+            "text preview must not falsely report no active pairings found"
+        );
+
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_no_count(&dry_desktop, "chmod 000 credentials purge dry-run");
+    }
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        fs::write(sb.state_dir.join("credentials"), b"not-a-directory").unwrap();
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_no_count(&dry_pairings, "non-dir credentials dry-run");
+        assert!(
+            !dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("no active pairings found")
+        );
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_no_count(&dry_desktop, "non-dir credentials purge dry-run");
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert!(!sb.state_dir.exists());
+    }
+
+    // 8. `state` symlink purge:
+    //    (a) symlinked state_dir -> external target with confirmed checkpointed DB pairing
+    //    (b) symlinked state_dir -> external target with missing DB + credential file (Unavailable)
+    //    In BOTH cases, dry-run & apply match identically, copy clarifies only the symlink is
+    //    unlinked and the external target is preserved, and external files remain byte/mtime-intact!
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        fs::remove_dir_all(&sb.state_dir).unwrap();
+        let ext_state = sb._root.path().join("external-state-verified");
+        fs::create_dir_all(&ext_state).unwrap();
+        fs::set_permissions(&ext_state, fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let mut store = Store::open(&ext_state, now).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "claude-desktop",
+                    "Claude Desktop",
+                    "claude-policy",
+                    &[0xaa; 32],
+                    now,
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = fs::remove_file(ext_state.join("state.sqlite3-wal"));
+        let _ = fs::remove_file(ext_state.join("state.sqlite3-shm"));
+        let ext_creds = ext_state.join("credentials");
+        fs::create_dir_all(&ext_creds).unwrap();
+        let ext_cred_file = ext_creds.join("claude-desktop.token");
+        fs::write(&ext_cred_file, b"external-cred-must-survive\n").unwrap();
+        symlink(&ext_state, &sb.state_dir).unwrap();
+
+        let ext_db = ext_state.join("state.sqlite3");
+        let before_ext = (stat_file(&ext_db), stat_file(&ext_cred_file));
+
+        let nonpurge_dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(nonpurge_dry_out.status.success());
+        let nonpurge_dry_doc: Value = serde_json::from_slice(&nonpurge_dry_out.stdout).unwrap();
+        let nonpurge_pairings = find_left(&nonpurge_dry_doc, "active_management_pairings").unwrap();
+        let nonpurge_next = nonpurge_pairings["next_step"].as_str().unwrap_or_default();
+        assert!(
+            nonpurge_next.contains("only unlinks the state directory symlink")
+                && nonpurge_next.contains("external target directory intact")
+                && !nonpurge_next.contains("(or `patmat uninstall --purge-data`"),
+            "8(a) symlink state_dir non-purge next_step must clarify --purge-data preserves external target: {nonpurge_next}"
+        );
+        assert_eq!(before_ext, (stat_file(&ext_db), stat_file(&ext_cred_file)));
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["present"], true);
+        assert_eq!(dry_desktop["count"], 1);
+        assert!(
+            dry_desktop.get("completeness").is_none() || dry_desktop["completeness"].is_null(),
+            "verified success-state JSON should keep completeness omitted: {dry_desktop}"
+        );
+        assert_eq!(dry_desktop["items"], json!(["claude-desktop"]));
+        let summary = dry_desktop["summary"].as_str().unwrap();
+        assert!(
+            !summary.contains("will be purged") && !summary.contains("will be deleted"),
+            "symlink state purge must not claim external credentials will be purged/deleted: {summary}"
+        );
+        assert!(
+            summary.contains("symlink")
+                && summary.contains("unlinked")
+                && summary.contains("preserved"),
+            "symlink state purge must clarify unlink & external preservation: {summary}"
+        );
+        assert_eq!(before_ext, (stat_file(&ext_db), stat_file(&ext_cred_file)));
+        assert!(
+            fs::symlink_metadata(&sb.state_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let purge_dry_txt = sb.run(&["uninstall", "--purge-data", "--dry-run"], &[]);
+        assert!(purge_dry_txt.status.success());
+        let dry_txt_str = String::from_utf8_lossy(&purge_dry_txt.stdout);
+        assert!(
+            !dry_txt_str.contains("will be purged") && !dry_txt_str.contains("will be deleted"),
+            "symlink state purge text must not claim credentials are deleted:\n{dry_txt_str}"
+        );
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"], purge_dry_doc["data"]["left_in_place"],
+            "apply must reuse pre-deletion planned left_in_place verbatim for symlink state purge"
+        );
+        assert!(
+            fs::symlink_metadata(&sb.state_dir).is_err(),
+            "state_dir symlink itself must be unlinked"
+        );
+        assert_eq!(
+            before_ext,
+            (stat_file(&ext_db), stat_file(&ext_cred_file)),
+            "external state target DB and credentials must remain untouched after symlink purge"
+        );
+    }
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        fs::remove_dir_all(&sb.state_dir).unwrap();
+        let ext_state = sb._root.path().join("external-state-cred-only");
+        let ext_creds = ext_state.join("credentials");
+        fs::create_dir_all(&ext_creds).unwrap();
+        let ext_cred_file = ext_creds.join("claude-desktop.token");
+        fs::write(&ext_cred_file, b"external-unverified-cred\n").unwrap();
+        symlink(&ext_state, &sb.state_dir).unwrap();
+        let before_cred = stat_file(&ext_cred_file);
+
+        let nonpurge_dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(nonpurge_dry_out.status.success());
+        let nonpurge_dry_doc: Value = serde_json::from_slice(&nonpurge_dry_out.stdout).unwrap();
+        let nonpurge_pairings = find_left(&nonpurge_dry_doc, "active_management_pairings").unwrap();
+        let nonpurge_next = nonpurge_pairings["next_step"].as_str().unwrap_or_default();
+        assert!(
+            nonpurge_next.contains("only unlinks the state directory symlink")
+                && nonpurge_next.contains("external target directory intact")
+                && !nonpurge_next.contains("(or `patmat uninstall --purge-data`"),
+            "8(b) symlink state_dir non-purge next_step must clarify --purge-data preserves external target: {nonpurge_next}"
+        );
+        assert_eq!(before_cred, stat_file(&ext_cred_file));
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_eq!(dry_desktop["present"], true);
+        assert_no_count(&dry_desktop, "symlink state cred-only purge dry-run");
+        assert_eq!(dry_desktop["items"], json!(["claude-desktop"]));
+        let summary = dry_desktop["summary"].as_str().unwrap();
+        assert!(
+            !summary.contains("will be purged")
+                && !summary.contains("will be deleted")
+                && summary.contains("symlink")
+                && summary.contains("unlinked")
+                && summary.contains("preserved"),
+            "unexpected symlink state cred-only summary: {summary}"
+        );
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert!(fs::symlink_metadata(&sb.state_dir).is_err());
+        assert_eq!(before_cred, stat_file(&ext_cred_file));
+    }
+
+    // 8(c). Dangling `patmat_state_dir` symlink -> MUST degrade long_term_cards,
+    //       history_and_logs (present=true), active_management_pairings, and purge
+    //       desktop_app_configs to Unavailable (never Complete/count=0/"no active pairings found"),
+    //       and `--purge-data` unlinks only the dangling symlink with dry-run/apply parity.
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        fs::remove_dir_all(&sb.state_dir).unwrap();
+        let missing_target = sb._root.path().join("unmounted-dotfiles-state");
+        symlink(&missing_target, &sb.state_dir).unwrap();
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_cards = find_left(&dry_doc, "long_term_cards").unwrap();
+        let dry_history = find_left(&dry_doc, "history_and_logs").unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_cards["completeness"], "unavailable");
+        assert_eq!(dry_cards["present"], false);
+        assert_no_count(&dry_cards, "dangling state symlink cards dry-run");
+        assert_eq!(dry_history["present"], true);
+        assert_eq!(dry_history["completeness"], "unavailable");
+        assert_no_count(&dry_history, "dangling state symlink history dry-run");
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_eq!(dry_pairings["present"], false);
+        assert_no_count(&dry_pairings, "dangling state symlink pairings dry-run");
+        assert!(
+            !dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("no active pairings found"),
+            "dangling state symlink must not report no active pairings found: {dry_pairings}"
+        );
+        let dry_pairings_next = dry_pairings["next_step"].as_str().unwrap_or_default();
+        assert!(
+            dry_pairings_next.contains("only unlinks the state directory symlink")
+                && dry_pairings_next.contains("external target directory intact")
+                && !dry_pairings_next.contains("or run `patmat uninstall --purge-data`"),
+            "8(c) dangling symlink state_dir non-purge next_step must clarify --purge-data preserves external target: {dry_pairings_next}"
+        );
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            apply_doc["data"]["left_in_place"], dry_doc["data"]["left_in_place"],
+            "default uninstall apply must match dry-run for dangling state symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&sb.state_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "default uninstall must preserve dangling state symlink"
+        );
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_eq!(dry_desktop["present"], false);
+        assert_no_count(&dry_desktop, "dangling state symlink purge dry-run");
+        let summary = dry_desktop["summary"].as_str().unwrap();
+        assert!(
+            !summary.contains("will be purged")
+                && !summary.contains("will be deleted")
+                && summary.contains("symlink")
+                && summary.contains("unlinked")
+                && summary.contains("preserved"),
+            "unexpected dangling state symlink purge summary: {summary}"
+        );
+        assert!(
+            dry_desktop["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("external state target directory"),
+            "expected external target reminder in next_step: {dry_desktop}"
+        );
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"], purge_dry_doc["data"]["left_in_place"],
+            "purge apply must match dry-run verbatim for dangling state symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&sb.state_dir).is_err(),
+            "dangling state symlink itself must be unlinked by --purge-data"
+        );
+    }
+
+    // 8(d). Non-directory `patmat_state_dir` symlink (symlink -> regular file) -> fails closed
+    //       on uninspectable manifest (`ENOTDIR`), still reports `Unavailable` across
+    //       cards/history/pairings and `--purge-data --dry-run` desktop_app_configs, and leaves
+    //       the external regular file untouched.
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        fs::remove_dir_all(&sb.state_dir).unwrap();
+        let ext_file = sb._root.path().join("not-a-state-dir.txt");
+        fs::write(&ext_file, b"external-regular-file\n").unwrap();
+        symlink(&ext_file, &sb.state_dir).unwrap();
+        let before_file = stat_file(&ext_file);
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(
+            !dry_out.status.success(),
+            "non-directory state_dir symlink must fail closed on uninspectable manifest"
+        );
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        assert_eq!(dry_doc["ok"], false);
+        assert!(
+            dry_doc["data"]["parse_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["format"] == "manifest"),
+            "expected manifest parse_error for non-directory state_dir symlink: {dry_doc}"
+        );
+        let dry_cards = find_left(&dry_doc, "long_term_cards").unwrap();
+        let dry_history = find_left(&dry_doc, "history_and_logs").unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_cards["completeness"], "unavailable");
+        assert_no_count(&dry_cards, "non-dir state symlink cards dry-run");
+        assert_eq!(dry_history["present"], true);
+        assert_eq!(dry_history["completeness"], "unavailable");
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_eq!(dry_pairings["present"], false);
+        assert_no_count(&dry_pairings, "non-dir state symlink pairings dry-run");
+        assert!(
+            !dry_pairings["summary"]
+                .as_str()
+                .unwrap()
+                .contains("no active pairings found")
+        );
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(!purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_eq!(dry_desktop["present"], false);
+        assert_no_count(&dry_desktop, "non-dir state symlink purge dry-run");
+        assert_eq!(before_file, stat_file(&ext_file));
+    }
+
+    // 8(e). Regular `patmat_state_dir` containing a nested `credentials` symlink -> external dir
+    //       with a sentinel `.token` file: non-purge reports Unavailable with next_step clarifying
+    //       `--purge-data` preserves any external target outside the state directory; purge dry-run
+    //       and apply match verbatim, never claim external pairing credentials will be purged/deleted,
+    //       remove local `state_dir`, and preserve the external sentinel byte/mtime-intact!
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        let ext_creds = sb._root.path().join("external-nested-creds");
+        fs::create_dir_all(&ext_creds).unwrap();
+        let ext_token = ext_creds.join("claude-desktop.token");
+        fs::write(&ext_token, b"nested-cred-symlink-sentinel\n").unwrap();
+        symlink(&ext_creds, sb.state_dir.join("credentials")).unwrap();
+        let before_token = stat_file(&ext_token);
+
+        let dry_out = sb.run(&["uninstall", "--dry-run", "--json"], &[]);
+        assert!(dry_out.status.success());
+        let dry_doc: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+        let dry_pairings = find_left(&dry_doc, "active_management_pairings").unwrap();
+        assert_eq!(dry_pairings["completeness"], "unavailable");
+        assert_eq!(dry_pairings["present"], false);
+        assert_no_count(&dry_pairings, "nested credentials symlink dry-run pairings");
+        let dry_next = dry_pairings["next_step"].as_str().unwrap_or_default();
+        assert!(
+            dry_next.contains("removes local state and unlinks the `credentials` symlink")
+                && dry_next.contains("preserving any external target outside the state directory"),
+            "nested credentials symlink non-purge next_step must clarify external target preservation: {dry_next}"
+        );
+        assert_eq!(before_token, stat_file(&ext_token));
+
+        let apply_out = sb.run(&["uninstall", "--json"], &[]);
+        assert!(apply_out.status.success());
+        let apply_doc: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+        assert_eq!(
+            find_left(&apply_doc, "active_management_pairings").unwrap(),
+            dry_pairings
+        );
+        assert_eq!(before_token, stat_file(&ext_token));
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_state_item = purge_dry_doc["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "personal:state")
+            .expect("expected personal:state item");
+        let state_summary = dry_state_item["summary"].as_str().unwrap();
+        assert!(
+            state_summary.contains("unlink symlinked credentials entry")
+                && state_summary.contains("outside the state directory preserved")
+                && !state_summary.contains("backups & credentials"),
+            "nested credentials symlink personal:state summary must not claim external credentials are removed: {state_summary}"
+        );
+
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["completeness"], "unavailable");
+        assert_eq!(dry_desktop["present"], false);
+        assert_no_count(&dry_desktop, "nested credentials symlink purge dry-run");
+        let desktop_summary = dry_desktop["summary"].as_str().unwrap();
+        assert!(
+            !desktop_summary.contains("pairing credentials will be purged")
+                && !desktop_summary.contains("will be deleted")
+                && desktop_summary.contains("local state directory will be purged")
+                && desktop_summary.contains("credentials symlink is unlinked only")
+                && desktop_summary.contains("outside the state directory is preserved"),
+            "unexpected nested credentials symlink desktop_app_configs summary: {desktop_summary}"
+        );
+        let desktop_next = dry_desktop["next_step"].as_str().unwrap_or_default();
+        assert!(
+            desktop_next.contains("external credentials target directory")
+                && desktop_next.contains("outside the state directory")
+                && desktop_next.contains("patmat-manage"),
+            "unexpected nested credentials symlink desktop_app_configs next_step: {desktop_next}"
+        );
+        assert_eq!(before_token, stat_file(&ext_token));
+
+        let purge_dry_txt = sb.run(&["uninstall", "--purge-data", "--dry-run"], &[]);
+        assert!(purge_dry_txt.status.success());
+        let dry_txt_str = String::from_utf8_lossy(&purge_dry_txt.stdout);
+        assert!(
+            !dry_txt_str.contains("pairing credentials will be purged")
+                && !dry_txt_str.contains("will be deleted")
+                && dry_txt_str.contains("credentials symlink is unlinked only"),
+            "nested credentials symlink purge text must distinguish local purge vs external credentials preservation:\n{dry_txt_str}"
+        );
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"], purge_dry_doc["data"]["left_in_place"],
+            "purge apply must match dry-run verbatim for nested credentials symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&sb.state_dir).is_err(),
+            "local state_dir must be removed by --purge-data"
+        );
+        assert_eq!(
+            before_token,
+            stat_file(&ext_token),
+            "external credentials sentinel must remain byte- and mtime-intact after --purge-data"
+        );
+    }
+
+    // 9. Success-state non-symlink `--purge-data` consistency check (JSON compatibility:
+    //    completeness omitted, count=1, summary says credentials will be purged, dry-run == apply).
+    {
+        let sb = RetentionSandbox::new();
+        sb.install_mock_tools();
+        {
+            let mut store = Store::open(&sb.state_dir, now).unwrap();
+            store
+                .upsert_management_client(
+                    "claude-desktop",
+                    "claude-desktop",
+                    "Claude Desktop",
+                    "claude-policy",
+                    &[0xbb; 32],
+                    now,
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = fs::remove_file(sb.state_dir.join("state.sqlite3-wal"));
+        let _ = fs::remove_file(sb.state_dir.join("state.sqlite3-shm"));
+
+        let purge_dry_out = sb.run(&["uninstall", "--purge-data", "--dry-run", "--json"], &[]);
+        assert!(purge_dry_out.status.success());
+        let purge_dry_doc: Value = serde_json::from_slice(&purge_dry_out.stdout).unwrap();
+        let dry_desktop = find_left(&purge_dry_doc, "desktop_app_configs").unwrap();
+        assert_eq!(dry_desktop["present"], true);
+        assert_eq!(dry_desktop["count"], 1);
+        assert!(
+            dry_desktop.get("completeness").is_none() || dry_desktop["completeness"].is_null(),
+            "verified success-state JSON should keep completeness omitted: {dry_desktop}"
+        );
+        assert!(
+            dry_desktop["summary"]
+                .as_str()
+                .unwrap()
+                .contains("will be purged")
+        );
+
+        let purge_apply_out = sb.run(&["uninstall", "--purge-data", "--json"], &[]);
+        assert!(purge_apply_out.status.success());
+        let purge_apply_doc: Value = serde_json::from_slice(&purge_apply_out.stdout).unwrap();
+        assert_eq!(
+            purge_apply_doc["data"]["left_in_place"],
+            purge_dry_doc["data"]["left_in_place"]
+        );
+        assert!(!sb.state_dir.exists());
+    }
+}

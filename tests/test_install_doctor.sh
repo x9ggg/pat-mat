@@ -68,7 +68,7 @@ Before text.
 
 ## pat&mat
 
-Old outdated patmat card pointer line.
+When working inside herdr or the Herdr app (environment variable HERDR_ENV=1, or HC_TERMINAL_ID set), on receiving a task first run `patmat card --name "<a name that lets the user recognize this session at a glance, at most 12 columns wide: about 6 CJK characters or 12 Latin letters>" --role "<what you own>" --doing "<what you are doing>"` to post your card, and update --doing when you switch tasks. Write the name, role, and doing in the user's language, putting the key point first: the sidebar shows only the first ~20 columns of role and doing. To collaborate with other agents, or when you receive a message starting with [pat&mat (the Herdr app wraps it in an <hc> tag), use the pat-mat skill; if that skill is not available, run `patmat help`.
 
 # Critical User Section
 
@@ -91,7 +91,41 @@ EOF
   assert_contains "$content" "Never delete this H1 section!"
   assert_contains "$content" "## Later H2"
   assert_contains "$content" "Keep this too."
-  assert_not_contains "$content" "Old outdated patmat card pointer line."
+  assert_not_contains "$content" "at most 12 columns wide"
+  assert_contains "$content" "Inside herdr or the Herdr app"
+}
+
+test_install_preserves_custom_pointer_without_manifest() {
+  setup_install_env
+  mkdir -p "$MOCK_HOME/.claude"
+  cat >"$MOCK_HOME/.claude/CLAUDE.md" <<'EOF'
+# Intro
+
+Before text.
+
+## pat&mat
+
+Old outdated patmat card pointer line.
+
+# Critical User Section
+
+Never delete this H1 section!
+
+## Later H2
+
+Keep this too.
+EOF
+  local orig_content
+  orig_content=$(cat "$MOCK_HOME/.claude/CLAUDE.md")
+
+  local out rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" "$PATMAT" install) || rc=$?
+  assert_eq 0 "$rc" "install with custom pointer without manifest must exit 0"
+  assert_contains "$out" "skipped    $MOCK_HOME/.claude/CLAUDE.md"
+  assert_not_contains "$out" "updated    card pointer -> $MOCK_HOME/.claude/CLAUDE.md"
+  assert_not_contains "$out" "since install"
+
+  assert_eq "$orig_content" "$(cat "$MOCK_HOME/.claude/CLAUDE.md")" "custom ## pat&mat pointer without manifest must be preserved untouched"
 }
 
 test_install_agy_settings_order_symlink_and_deny() {
@@ -418,6 +452,7 @@ test_doctor_cli_and_mcp_diagnostic_parity() {
 echo "Running install & doctor tests..."
 run_test "install_fresh_idempotent_and_doctor" test_install_fresh_idempotent_and_doctor
 run_test "install_pointer_update_preserves_h1_heading" test_install_pointer_update_preserves_h1_heading
+run_test "install_preserves_custom_pointer_without_manifest" test_install_preserves_custom_pointer_without_manifest
 run_test "install_agy_settings_order_symlink_and_deny" test_install_agy_settings_order_symlink_and_deny
 run_test "doctor_codex_old_mcp_and_missing_pane_id" test_doctor_codex_old_mcp_and_missing_pane_id
 run_test "mods_main_js_logic" test_mods_main_js_logic

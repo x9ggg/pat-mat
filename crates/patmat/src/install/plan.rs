@@ -670,8 +670,6 @@ pub enum PlannedOp {
         config_dir: PathBuf,
         state_dir: PathBuf,
         install_state_dir: PathBuf,
-        active_pairings: Vec<String>,
-        pairings_verified: bool,
     },
 }
 
@@ -1052,6 +1050,30 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                             let adopt_legacy_ptr =
                                 matches!(ptr_ev, OwnershipEvidence::LegacyWithoutManifest)
                                     && is_known_phase1_pointer_sha256(section_sha256.as_deref());
+                            let record_section_sha256 = match ptr_ev {
+                                OwnershipEvidence::Managed(e) => {
+                                    // Never backfill a missing removal digest or overwrite a
+                                    // mismatched digest on an existing Managed entry during a
+                                    // no-op install.
+                                    if e.section_sha256.is_some()
+                                        && e.section_sha256.as_deref() == section_sha256.as_deref()
+                                    {
+                                        e.section_sha256.clone()
+                                    } else {
+                                        None
+                                    }
+                                }
+                                OwnershipEvidence::LegacyWithoutManifest => {
+                                    if adopt_legacy_ptr {
+                                        section_sha256
+                                    } else {
+                                        None
+                                    }
+                                }
+                                OwnershipEvidence::Preexisting | OwnershipEvidence::Untracked => {
+                                    None
+                                }
+                            };
                             plan.items.push(PlanItem {
                                 id: ptr_id.clone(),
                                 kind: "config_file".to_string(),
@@ -1075,7 +1097,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 target: Some(snap.real_target.clone()),
                                 managed_section: Some("## pat&mat".to_string()),
                                 content_sha256: content_sha,
-                                section_sha256,
+                                section_sha256: record_section_sha256,
                                 status_message: format!(
                                     "  ready      {} has the card pointer",
                                     instr_path.display()
@@ -1085,6 +1107,66 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                             });
                         }
                         PointerInstallPatch::PreservedUserModified => {
+                            let (conflict_message, item_summary, note_message) = match ptr_ev {
+                                OwnershipEvidence::LegacyWithoutManifest => (
+                                    format!(
+                                        "{} already has a custom ## pat&mat section (not a known Phase 1 pointer); left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "custom ## pat&mat section does not match a known Phase 1 pointer; preserved"
+                                        .to_string(),
+                                    format!(
+                                        "  skipped    {} already has a custom ## pat&mat section; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Preexisting => (
+                                    format!(
+                                        "{} ## pat&mat section existed before patmat install; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "## pat&mat existed before install; preserved".to_string(),
+                                    format!(
+                                        "  skipped    {} ## pat&mat existed before patmat install; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Untracked => (
+                                    format!(
+                                        "{} ## pat&mat section is not tracked in ownership manifest; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "## pat&mat is not tracked in ownership manifest; preserved"
+                                        .to_string(),
+                                    format!(
+                                        "  skipped    {} ## pat&mat is not tracked in install-manifest.json; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Managed(e) if e.section_sha256.is_none() => (
+                                    format!(
+                                        "{} ## pat&mat manifest entry lacks section digest; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "## pat&mat manifest entry lacks required digest; preserved"
+                                        .to_string(),
+                                    format!(
+                                        "  skipped    {} ## pat&mat lacks digest evidence in install-manifest.json; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                                OwnershipEvidence::Managed(_) => (
+                                    format!(
+                                        "{} ## pat&mat section was modified by user since install; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                    "user modified ## pat&mat since install; preserved".to_string(),
+                                    format!(
+                                        "  skipped    {} has user-modified ## pat&mat section; left unchanged",
+                                        instr_path.display()
+                                    ),
+                                ),
+                            };
                             plan.conflicts.push(ConflictItem {
                                 component: format!("pointer_{}", cli.bin),
                                 kind: "user_modified_section".to_string(),
@@ -1094,10 +1176,7 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 actual_version: None,
                                 expected_source: None,
                                 expected_version: None,
-                                message: format!(
-                                    "{} ## pat&mat section was modified by user since install; left unchanged",
-                                    instr_path.display()
-                                ),
+                                message: conflict_message,
                                 next_step: Some(
                                     "Review your custom ## pat&mat section or run `patmat pointer` to compare with the canonical pointer.".to_string(),
                                 ),
@@ -1114,15 +1193,11 @@ pub fn plan_install(env: &InstallEnv, dry_run: bool) -> ExecutionPlan {
                                 preserves_symlink: snap.is_symlink,
                                 permissions: snap.mode.map(fmt_mode),
                                 backup_planned: false,
-                                summary: "user modified ## pat&mat since install; preserved"
-                                    .to_string(),
+                                summary: item_summary,
                             });
                             ops.push(PlannedOp::PrintNote {
                                 cli_header: cli_header.clone(),
-                                message: format!(
-                                    "  skipped    {} has user-modified ## pat&mat section; left unchanged",
-                                    instr_path.display()
-                                ),
+                                message: note_message,
                             });
                         }
                         PointerInstallPatch::Wrote {
@@ -3167,6 +3242,9 @@ pub fn plan_uninstall_with_options(
         let state_is_symlink = state_meta
             .as_ref()
             .is_some_and(|m| m.file_type().is_symlink());
+        let cred_is_symlink = !state_is_symlink
+            && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
+                .is_ok_and(|m| m.file_type().is_symlink());
         let state_exists = state_meta.is_some();
         if state_exists {
             let mut detail_parts = Vec::new();
@@ -3224,6 +3302,13 @@ pub fn plan_uninstall_with_options(
                             inventory.active_pairings.len(),
                             inventory.active_pairings.join(", ")
                         ));
+                    } else if !inventory.db_incomplete
+                        && inventory.pairings_completeness != SnapshotCompleteness::Complete
+                    {
+                        detail_parts.push(
+                            "management pairings not fully verified (credentials directory could not be scanned)"
+                                .to_string(),
+                        );
                     }
                 }
             }
@@ -3244,6 +3329,11 @@ pub fn plan_uninstall_with_options(
                 backup_planned: false,
                 summary: if state_is_symlink {
                     "unlink symlinked patmat state directory (symlink target preserved)".to_string()
+                } else if cred_is_symlink {
+                    format!(
+                        "permanently remove local patmat state directory (long-term cards, history, logs & backups) and unlink symlinked credentials entry (any external credentials target outside the state directory preserved; {})",
+                        detail_parts.join("; ")
+                    )
                 } else {
                     format!(
                         "permanently remove patmat state, long-term cards, history, logs, backups & credentials ({})",
@@ -3274,14 +3364,12 @@ pub fn plan_uninstall_with_options(
             config_dir: env.patmat_config_dir.clone(),
             state_dir: env.patmat_state_dir.clone(),
             install_state_dir: env.install_state_dir.clone(),
-            active_pairings: inventory.active_pairings.clone(),
-            pairings_verified: inventory.pairings_verified,
         });
 
         plan.left_in_place = build_purged_left_in_place(
             env,
             &inventory.active_pairings,
-            inventory.pairings_verified,
+            inventory.pairings_completeness,
         );
     } else {
         plan.left_in_place = inventory.entries;
@@ -3350,26 +3438,138 @@ pub(crate) struct PersonalDataInventory {
     pub active_pairings: Vec<String>,
     pub db_completeness: SnapshotCompleteness,
     pub db_incomplete: bool,
-    pub pairings_verified: bool,
+    pub pairings_completeness: SnapshotCompleteness,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CredentialScanResult {
+    candidates: Vec<String>,
+    complete: bool,
+    warning: Option<String>,
 }
 
 /// Strictly metadata-only scan of `credentials/` for valid credential filenames (`.token`,
 /// `.cred`, `.key`). NEVER opens or reads credential file contents; ignores hidden dotfiles,
 /// `.tmp`, `.prev`, subdirectories, and symlinks (SPEC-W2).
-fn scan_credential_candidates_metadata_only(cred_dir: &Path) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(cred_dir) else {
-        return Vec::new();
+///
+/// ONLY directory `ErrorKind::NotFound` counts as a clean empty directory (`complete = true`).
+/// Failures opening/iterating `cred_dir`, symlink/non-directory `cred_dir`, or reading entry
+/// metadata retain any already-discovered candidates and mark `complete = false`.
+fn scan_credential_candidates_metadata_only(cred_dir: &Path) -> CredentialScanResult {
+    match fs::symlink_metadata(cred_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: true,
+                warning: None,
+            };
+        }
+        Err(e) => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!(
+                    "could not inspect credentials directory {}: {e}",
+                    cred_dir.display()
+                )),
+            };
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!(
+                    "refused symlinked credentials directory {}",
+                    cred_dir.display()
+                )),
+            };
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!("{} is not a directory", cred_dir.display())),
+            };
+        }
+        Ok(_) => {}
+    }
+
+    let rd = match fs::read_dir(cred_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: true,
+                warning: None,
+            };
+        }
+        Err(e) => {
+            return CredentialScanResult {
+                candidates: Vec::new(),
+                complete: false,
+                warning: Some(format!(
+                    "could not read credentials directory {}: {e}",
+                    cred_dir.display()
+                )),
+            };
+        }
     };
+
+    collect_credential_candidates_from_entries(
+        cred_dir,
+        rd.map(|res| res.map(|e| (e.path(), e.file_name()))),
+        |p| fs::symlink_metadata(p),
+    )
+}
+
+fn collect_credential_candidates_from_entries<I, F>(
+    cred_dir: &Path,
+    entries: I,
+    mut stat_fn: F,
+) -> CredentialScanResult
+where
+    I: IntoIterator<Item = std::io::Result<(PathBuf, std::ffi::OsString)>>,
+    F: FnMut(&Path) -> std::io::Result<fs::Metadata>,
+{
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+    let mut complete = true;
+    let mut warning: Option<String> = None;
+
+    for entry_res in entries {
+        let (path, file_name) = match entry_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                complete = false;
+                warning.get_or_insert_with(|| {
+                    format!(
+                        "could not read entry in credentials directory {}: {e}",
+                        cred_dir.display()
+                    )
+                });
+                continue;
+            }
+        };
+        let meta = match stat_fn(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                complete = false;
+                warning.get_or_insert_with(|| {
+                    format!("could not inspect credential entry {}: {e}", path.display())
+                });
+                continue;
+            }
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        let Some(name) = file_name.to_str() else {
+            complete = false;
+            warning.get_or_insert_with(|| {
+                format!(
+                    "unrecognized non-UTF-8 entry in credentials directory {}",
+                    cred_dir.display()
+                )
+            });
             continue;
         };
         if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".prev") {
@@ -3386,7 +3586,12 @@ fn scan_credential_candidates_metadata_only(cred_dir: &Path) -> Vec<String> {
             ids.insert(cid.to_string());
         }
     }
-    ids.into_iter().collect()
+
+    CredentialScanResult {
+        candidates: ids.into_iter().collect(),
+        complete,
+        warning,
+    }
 }
 
 /// Inspect `~/.config/patmat`, `long_term_cards`, `~/.local/state/patmat`, and active management
@@ -3481,12 +3686,32 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
     };
 
     // 2. Read-only SQLite snapshot (`long_term_cards`, history counts, active pairings)
+    let state_dir_symlink_issue: Option<String> = match fs::symlink_metadata(&env.patmat_state_dir)
+    {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(&env.patmat_state_dir) {
+            Ok(target_meta) if target_meta.is_dir() => None,
+            Ok(_) => Some("state directory symlink points to a non-directory".to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Some("state directory symlink is dangling".to_string())
+            }
+            Err(err) => Some(format!("state directory symlink target unavailable: {err}")),
+        },
+        _ => None,
+    };
     let db_snap = inspect_personal_data_readonly(&env.patmat_state_dir);
     let db_path = env.patmat_state_dir.join("state.sqlite3");
-    let db_incomplete = match db_snap.completeness {
+    let effective_db_completeness = if state_dir_symlink_issue.is_some() {
+        SnapshotCompleteness::Unavailable
+    } else {
+        db_snap.completeness
+    };
+    let effective_db_warning = state_dir_symlink_issue
+        .as_deref()
+        .or(db_snap.warning.as_deref());
+    let db_incomplete = match effective_db_completeness {
         SnapshotCompleteness::Complete => false,
         SnapshotCompleteness::MainDatabaseOnly => true,
-        SnapshotCompleteness::Unavailable => db_snap.db_exists || db_snap.warning.is_some(),
+        SnapshotCompleteness::Unavailable => db_snap.db_exists || effective_db_warning.is_some(),
     };
 
     let card_items: Vec<String> = db_snap
@@ -3498,52 +3723,52 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         })
         .collect();
     let long_term_card_count = db_snap.long_term_cards.len();
-    let (cards_present, cards_count, cards_completeness, cards_summary) = match db_snap.completeness
-    {
-        SnapshotCompleteness::Complete => (
-            long_term_card_count > 0,
-            Some(long_term_card_count),
-            Some(SnapshotCompleteness::Complete),
-            if long_term_card_count > 0 {
-                format!(
-                    "{long_term_card_count} saved Main Agent long-term card(s) (never auto-expired)"
-                )
-            } else {
-                "none found".to_string()
-            },
-        ),
-        SnapshotCompleteness::MainDatabaseOnly => (
-            long_term_card_count > 0,
-            None,
-            Some(SnapshotCompleteness::MainDatabaseOnly),
-            if long_term_card_count > 0 {
-                format!(
-                    "at least {long_term_card_count} saved Main Agent long-term card(s) in main DB (may be incomplete; excludes uncheckpointed WAL)"
-                )
-            } else {
-                "not fully verified (0 in main DB pages; may be incomplete because database inspection excludes uncheckpointed WAL)"
+    let (cards_present, cards_count, cards_completeness, cards_summary) =
+        match effective_db_completeness {
+            SnapshotCompleteness::Complete => (
+                long_term_card_count > 0,
+                Some(long_term_card_count),
+                Some(SnapshotCompleteness::Complete),
+                if long_term_card_count > 0 {
+                    format!(
+                        "{long_term_card_count} saved Main Agent long-term card(s) (never auto-expired)"
+                    )
+                } else {
+                    "none found".to_string()
+                },
+            ),
+            SnapshotCompleteness::MainDatabaseOnly => (
+                long_term_card_count > 0,
+                None,
+                Some(SnapshotCompleteness::MainDatabaseOnly),
+                if long_term_card_count > 0 {
+                    format!(
+                        "at least {long_term_card_count} saved Main Agent long-term card(s) in main DB (may be incomplete; excludes uncheckpointed WAL)"
+                    )
+                } else {
+                    "not fully verified (0 in main DB pages; may be incomplete because database inspection excludes uncheckpointed WAL)"
                         .to_string()
-            },
-        ),
-        SnapshotCompleteness::Unavailable => {
-            if db_incomplete {
-                let w = db_snap.warning.as_deref().unwrap_or("database unavailable");
-                (
-                    false,
-                    None,
-                    Some(SnapshotCompleteness::Unavailable),
-                    format!("not verified ({w})"),
-                )
-            } else {
-                (
-                    false,
-                    Some(0),
-                    Some(SnapshotCompleteness::Complete),
-                    "none found".to_string(),
-                )
+                },
+            ),
+            SnapshotCompleteness::Unavailable => {
+                if db_incomplete {
+                    let w = effective_db_warning.unwrap_or("database unavailable");
+                    (
+                        false,
+                        None,
+                        Some(SnapshotCompleteness::Unavailable),
+                        format!("not verified ({w})"),
+                    )
+                } else {
+                    (
+                        false,
+                        Some(0),
+                        Some(SnapshotCompleteness::Complete),
+                        "none found".to_string(),
+                    )
+                }
             }
-        }
-    };
+        };
 
     let cards_entry = LeftInPlaceEntry {
         category: "long_term_cards".to_string(),
@@ -3560,7 +3785,9 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
     // 3. History, logs & backups (`~/.local/state/patmat/`)
     let mut state_parts: Vec<String> = Vec::new();
     let mut state_items: Vec<String> = Vec::new();
-    if db_snap.db_exists {
+    if let Some(ref issue) = state_dir_symlink_issue {
+        state_parts.push(format!("symlinked directory ({issue})"));
+    } else if db_snap.db_exists {
         state_items.push("state.sqlite3".to_string());
         match db_snap.completeness {
             SnapshotCompleteness::Complete => {
@@ -3622,8 +3849,8 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         label: "history, logs & state".to_string(),
         path: env.patmat_state_dir.to_string_lossy().into_owned(),
         present: state_present,
-        completeness: (db_snap.db_exists || db_snap.warning.is_some())
-            .then_some(db_snap.completeness),
+        completeness: (db_snap.db_exists || effective_db_warning.is_some())
+            .then_some(effective_db_completeness),
         count: if db_incomplete {
             None
         } else {
@@ -3641,7 +3868,13 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
     let mut pairing_items: Vec<String> = Vec::new();
     let mut active_client_ids: Vec<String> = Vec::new();
 
-    if db_snap.completeness == SnapshotCompleteness::Complete {
+    let mut cred_scan = CredentialScanResult {
+        candidates: Vec::new(),
+        complete: true,
+        warning: None,
+    };
+
+    if effective_db_completeness == SnapshotCompleteness::Complete {
         for client in &db_snap.active_management_pairings {
             if seen_clients.insert(client.client_id.clone()) {
                 active_client_ids.push(client.client_id.clone());
@@ -3649,15 +3882,28 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
             }
         }
     } else {
-        let cred_candidates = scan_credential_candidates_metadata_only(&cred_dir);
-        let cred_set: BTreeSet<&str> = cred_candidates.iter().map(String::as_str).collect();
+        if state_dir_symlink_issue.is_none() {
+            cred_scan = scan_credential_candidates_metadata_only(&cred_dir);
+        }
+        let cred_set: BTreeSet<&str> = cred_scan.candidates.iter().map(String::as_str).collect();
         for client in &db_snap.active_management_pairings {
             if seen_clients.insert(client.client_id.clone()) {
                 active_client_ids.push(client.client_id.clone());
-                let suffix = if cred_set.contains(client.client_id.as_str()) {
-                    "main DB + credential file present; unverified due to uncheckpointed WAL"
-                } else {
-                    "main DB only; unverified due to uncheckpointed WAL"
+                let suffix = match effective_db_completeness {
+                    SnapshotCompleteness::MainDatabaseOnly => {
+                        if cred_set.contains(client.client_id.as_str()) {
+                            "main DB + credential file present; unverified due to uncheckpointed WAL"
+                        } else {
+                            "main DB only; unverified due to uncheckpointed WAL"
+                        }
+                    }
+                    _ => {
+                        if cred_set.contains(client.client_id.as_str()) {
+                            "main DB + credential file present; database inspection incomplete"
+                        } else {
+                            "main DB only; database inspection incomplete"
+                        }
+                    }
                 };
                 pairing_items.push(format!(
                     "{} ({}; {suffix})",
@@ -3665,7 +3911,7 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
                 ));
             }
         }
-        for cid in cred_candidates {
+        for cid in &cred_scan.candidates {
             if seen_clients.insert(cid.clone()) {
                 active_client_ids.push(cid.clone());
                 pairing_items.push(format!("{cid} (credential file present)"));
@@ -3673,9 +3919,21 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         }
     }
 
+    let state_is_symlink =
+        fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
+    let cred_is_symlink = !state_is_symlink
+        && fs::symlink_metadata(&cred_dir).is_ok_and(|m| m.file_type().is_symlink());
+    let purge_clause = if state_is_symlink {
+        "(note: `patmat uninstall --purge-data` only unlinks the state directory symlink and leaves any external target directory intact)"
+    } else if cred_is_symlink {
+        "(note: `patmat uninstall --purge-data` removes local state and unlinks the `credentials` symlink, preserving any external target outside the state directory)"
+    } else {
+        "(or `patmat uninstall --purge-data` after stopping the daemon)"
+    };
+
     let pairings_present = !pairing_items.is_empty();
-    let (pairings_verified, pairings_count, pairings_completeness, pairings_summary, pairings_next) =
-        match db_snap.completeness {
+    let (pairings_count, pairings_completeness, pairings_summary, pairings_next) =
+        match effective_db_completeness {
             SnapshotCompleteness::Complete => {
                 let summary = if pairings_present {
                     format!(
@@ -3691,28 +3949,38 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
                         .map(String::as_str)
                         .unwrap_or("<client-id>");
                     Some(format!(
-                        "Run `patmat manage revoke {example}` to revoke authorization (or `patmat uninstall --purge-data` after stopping the daemon)."
+                        "Run `patmat manage revoke {example}` to revoke authorization {purge_clause}."
                     ))
                 } else {
                     None
                 };
                 (
-                    true,
                     Some(pairing_items.len()),
-                    Some(SnapshotCompleteness::Complete),
+                    SnapshotCompleteness::Complete,
                     summary,
                     next,
                 )
             }
             SnapshotCompleteness::MainDatabaseOnly => {
+                let cred_note = cred_scan
+                    .warning
+                    .as_deref()
+                    .map(|w| format!("; {w}"))
+                    .unwrap_or_default();
                 let summary = if pairings_present {
+                    let quant = if cred_scan.complete {
+                        "possibly present"
+                    } else {
+                        "at least"
+                    };
                     format!(
-                        "current authorization could not be fully verified (possibly present: {} candidate(s); database inspection excludes uncheckpointed WAL)",
+                        "current authorization could not be fully verified ({quant}: {} candidate(s); database inspection excludes uncheckpointed WAL{cred_note})",
                         pairing_items.len()
                     )
                 } else {
-                    "current authorization could not be fully verified (database inspection excludes uncheckpointed WAL; pairings may exist in uncheckpointed WAL)"
-                        .to_string()
+                    format!(
+                        "current authorization could not be fully verified (database inspection excludes uncheckpointed WAL; pairings may exist in uncheckpointed WAL{cred_note})"
+                    )
                 };
                 let next = if pairings_present {
                     let example = active_client_ids
@@ -3720,7 +3988,7 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
                         .map(String::as_str)
                         .unwrap_or("<client-id>");
                     Some(format!(
-                        "Verify with `patmat manage connections` or run `patmat manage revoke {example}` to revoke authorization (or `patmat uninstall --purge-data` after stopping the daemon)."
+                        "Verify with `patmat manage connections` or run `patmat manage revoke {example}` to revoke authorization {purge_clause}."
                     ))
                 } else {
                     Some(
@@ -3728,54 +3996,85 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
                             .to_string(),
                     )
                 };
-                (
-                    false,
-                    None,
-                    Some(SnapshotCompleteness::MainDatabaseOnly),
-                    summary,
-                    next,
-                )
+                (None, SnapshotCompleteness::MainDatabaseOnly, summary, next)
             }
             SnapshotCompleteness::Unavailable => {
+                let mut reasons: Vec<&str> = Vec::new();
+                if db_incomplete {
+                    reasons.push(effective_db_warning.unwrap_or("database unavailable"));
+                } else if pairings_present {
+                    reasons.push("state.sqlite3 absent");
+                }
+                if !cred_scan.complete {
+                    reasons.push(
+                        cred_scan
+                            .warning
+                            .as_deref()
+                            .unwrap_or("credentials directory could not be scanned"),
+                    );
+                }
+
                 if pairings_present {
                     let example = active_client_ids
                         .first()
                         .map(String::as_str)
                         .unwrap_or("<client-id>");
-                    let reason = if db_incomplete {
-                        db_snap.warning.as_deref().unwrap_or("database unavailable")
+                    let reason = reasons.join("; ");
+                    let quant = if cred_scan.complete {
+                        "possibly present"
                     } else {
-                        "state.sqlite3 absent"
+                        "at least"
                     };
                     (
-                        false,
                         None,
-                        Some(SnapshotCompleteness::Unavailable),
+                        SnapshotCompleteness::Unavailable,
                         format!(
-                            "current authorization could not be fully verified (possibly present: {} credential file candidate(s); {reason})",
+                            "current authorization could not be fully verified ({quant}: {} candidate(s); {reason})",
                             pairing_items.len()
                         ),
                         Some(format!(
-                            "Run `patmat manage revoke {example}` to revoke authorization (or `patmat uninstall --purge-data` after stopping the daemon)."
+                            "Run `patmat manage revoke {example}` to revoke authorization {purge_clause}."
                         )),
                     )
-                } else if db_incomplete {
-                    let w = db_snap.warning.as_deref().unwrap_or("database unavailable");
+                } else if !reasons.is_empty() {
+                    let reason = reasons.join("; ");
+                    let next = if state_is_symlink {
+                        if db_incomplete {
+                            format!(
+                                "Inspect the external state target directory (state.sqlite3 and credentials/) manually {purge_clause}."
+                            )
+                        } else {
+                            format!(
+                                "Inspect the external state target directory (credentials/) manually {purge_clause}."
+                            )
+                        }
+                    } else if cred_is_symlink {
+                        if db_incomplete {
+                            format!(
+                                "Inspect state.sqlite3 and any external credentials target directory manually {purge_clause}."
+                            )
+                        } else {
+                            format!(
+                                "Inspect any external credentials target directory manually {purge_clause}."
+                            )
+                        }
+                    } else if db_incomplete {
+                        "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                            .to_string()
+                    } else {
+                        "Inspect credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
+                            .to_string()
+                    };
                     (
-                        false,
                         None,
-                        Some(SnapshotCompleteness::Unavailable),
-                        format!("current authorization could not be fully verified ({w})"),
-                        Some(
-                            "Inspect state.sqlite3 and credentials/ manually, or run `patmat uninstall --purge-data` after stopping the daemon."
-                                .to_string(),
-                        ),
+                        SnapshotCompleteness::Unavailable,
+                        format!("current authorization could not be fully verified ({reason})"),
+                        Some(next),
                     )
                 } else {
                     (
-                        true,
                         Some(0),
-                        Some(SnapshotCompleteness::Complete),
+                        SnapshotCompleteness::Complete,
                         "no active pairings found".to_string(),
                         None,
                     )
@@ -3788,7 +4087,7 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         label: "management pairings".to_string(),
         path: cred_dir.to_string_lossy().into_owned(),
         present: pairings_present,
-        completeness: pairings_completeness,
+        completeness: Some(pairings_completeness),
         count: pairings_count,
         summary: pairings_summary,
         items: pairing_items,
@@ -3820,38 +4119,71 @@ pub(crate) fn inspect_personal_data_for_uninstall(env: &InstallEnv) -> PersonalD
         state_summary,
         long_term_card_count,
         active_pairings: active_client_ids,
-        db_completeness: db_snap.completeness,
+        db_completeness: effective_db_completeness,
         db_incomplete,
-        pairings_verified,
+        pairings_completeness,
     }
 }
 
 pub(crate) fn build_purged_left_in_place(
     env: &InstallEnv,
     active_pairings: &[String],
-    pairings_verified: bool,
+    pairings_completeness: SnapshotCompleteness,
 ) -> Vec<LeftInPlaceEntry> {
     let mut entries = Vec::new();
+    let pairings_verified = pairings_completeness == SnapshotCompleteness::Complete;
     if !active_pairings.is_empty() || !pairings_verified {
+        let state_is_symlink =
+            fs::symlink_metadata(&env.patmat_state_dir).is_ok_and(|m| m.file_type().is_symlink());
+        let cred_is_symlink = !state_is_symlink
+            && fs::symlink_metadata(env.patmat_state_dir.join("credentials"))
+                .is_ok_and(|m| m.file_type().is_symlink());
+        let summary = match (state_is_symlink, cred_is_symlink, pairings_completeness) {
+            (true, _, SnapshotCompleteness::Complete) => {
+                "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (true, _, SnapshotCompleteness::MainDatabaseOnly) => {
+                "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (true, _, SnapshotCompleteness::Unavailable) => {
+                "only the state directory symlink is unlinked (external target directory and its pairing credentials are preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, true, SnapshotCompleteness::Complete) => {
+                "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, true, SnapshotCompleteness::MainDatabaseOnly) => {
+                "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline because uncheckpointed WAL exists), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, true, SnapshotCompleteness::Unavailable) => {
+                "local state directory will be purged while the credentials symlink is unlinked only (any external target outside the state directory is preserved; authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, false, SnapshotCompleteness::Complete) => {
+                "pairing credentials will be purged, but external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, false, SnapshotCompleteness::MainDatabaseOnly) => {
+                "pairing credentials will be purged (authorization state could not be fully verified offline; excludes uncheckpointed WAL), and external Desktop app MCP entries are not edited by patmat"
+            }
+            (false, false, SnapshotCompleteness::Unavailable) => {
+                "pairing credentials will be purged (authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
+            }
+        };
+        let next_step = if state_is_symlink {
+            "Inspect or remove preserved credentials in the external state target directory and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        } else if cred_is_symlink {
+            "Inspect or remove any preserved credentials in an external credentials target directory (if outside the state directory) and remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        } else {
+            "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
+        };
         entries.push(LeftInPlaceEntry {
             category: "desktop_app_configs".to_string(),
             label: "desktop app configs".to_string(),
             path: "external Desktop MCP configs".to_string(),
             present: !active_pairings.is_empty(),
-            completeness: (!pairings_verified).then_some(SnapshotCompleteness::MainDatabaseOnly),
+            completeness: (!pairings_verified).then_some(pairings_completeness),
             count: pairings_verified.then_some(active_pairings.len()),
-            summary: if pairings_verified {
-                "pairing credentials will be purged, but external Desktop app MCP entries are not edited by patmat"
-                    .to_string()
-            } else {
-                "pairing credentials will be purged (authorization state could not be fully verified offline), and external Desktop app MCP entries are not edited by patmat"
-                    .to_string()
-            },
+            summary: summary.to_string(),
             items: active_pairings.to_vec(),
-            next_step: Some(
-                "Remove any manual `patmat-manage` entries from your Desktop app MCP settings if desired."
-                    .to_string(),
-            ),
+            next_step: Some(next_step.to_string()),
         });
     }
     entries.push(LeftInPlaceEntry {
@@ -4798,6 +5130,274 @@ mod tests {
                 .expect_err(&format!("must reject real user path {bad_str}"));
                 assert_eq!(err.code, ErrorCode::InvalidArgument);
             }
+        }
+    }
+
+    #[test]
+    fn credential_scan_marks_errors_incomplete_retains_candidates_and_never_reads_contents() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist");
+
+        // 1. ONLY directory NotFound counts as a clean empty directory.
+        let missing_res = scan_credential_candidates_metadata_only(&missing);
+        assert!(missing_res.complete);
+        assert!(missing_res.candidates.is_empty());
+        assert!(missing_res.warning.is_none());
+
+        // 2. Valid metadata-only scan discovers .token/.cred/.key (even chmod 000 files, proving
+        //    contents are never read) and ignores dotfiles, .tmp, .prev, subdirs, and symlinks.
+        let cred_dir = dir.path().join("credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let empty_res = scan_credential_candidates_metadata_only(&cred_dir);
+        assert!(empty_res.complete);
+        assert!(empty_res.candidates.is_empty());
+
+        let alpha = cred_dir.join("alpha.token");
+        let beta = cred_dir.join("beta.cred");
+        let gamma = cred_dir.join("gamma.key");
+        fs::write(&alpha, b"never-read-secret").unwrap();
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&beta, b"never-read-secret").unwrap();
+        fs::write(&gamma, b"never-read-secret").unwrap();
+        fs::write(cred_dir.join(".hidden.token"), b"ignored").unwrap();
+        fs::write(cred_dir.join("alpha.token.tmp"), b"ignored").unwrap();
+        fs::write(cred_dir.join("alpha.token.prev"), b"ignored").unwrap();
+        fs::write(cred_dir.join("notes.txt"), b"ignored").unwrap();
+        fs::create_dir_all(cred_dir.join("subdir.token")).unwrap();
+        let ext = dir.path().join("ext.token");
+        fs::write(&ext, b"ignored").unwrap();
+        symlink(&ext, cred_dir.join("sym.token")).unwrap();
+
+        let clean_res = scan_credential_candidates_metadata_only(&cred_dir);
+        assert!(clean_res.complete);
+        assert!(clean_res.warning.is_none());
+        assert_eq!(clean_res.candidates, vec!["alpha", "beta", "gamma"]);
+
+        // 3. Mid-iteration read_dir error AND entry symlink_metadata error MUST retain all
+        //    already-discovered candidates while marking complete = false.
+        let iter_err_res = collect_credential_candidates_from_entries(
+            &cred_dir,
+            vec![
+                Ok((alpha.clone(), std::ffi::OsString::from("alpha.token"))),
+                Err(std::io::Error::other("simulated read_dir failure")),
+                Ok((beta.clone(), std::ffi::OsString::from("beta.cred"))),
+            ],
+            |p| fs::symlink_metadata(p),
+        );
+        assert!(!iter_err_res.complete);
+        assert!(iter_err_res.warning.is_some());
+        assert_eq!(iter_err_res.candidates, vec!["alpha", "beta"]);
+
+        let missing_entry = cred_dir.join("vanished.token");
+        let stat_err_res = collect_credential_candidates_from_entries(
+            &cred_dir,
+            vec![
+                Ok((alpha.clone(), std::ffi::OsString::from("alpha.token"))),
+                Ok((
+                    missing_entry.clone(),
+                    std::ffi::OsString::from("vanished.token"),
+                )),
+                Ok((gamma.clone(), std::ffi::OsString::from("gamma.key"))),
+            ],
+            |p| {
+                if p == missing_entry {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated stat failure",
+                    ))
+                } else {
+                    fs::symlink_metadata(p)
+                }
+            },
+        );
+        assert!(!stat_err_res.complete);
+        assert!(stat_err_res.warning.is_some());
+        assert_eq!(stat_err_res.candidates, vec!["alpha", "gamma"]);
+
+        // 4. Non-directory, symlinked, and unreadable cred_dir MUST mark complete = false.
+        let file_cred = dir.path().join("cred-as-file");
+        fs::write(&file_cred, b"not-a-dir").unwrap();
+        let file_res = scan_credential_candidates_metadata_only(&file_cred);
+        assert!(!file_res.complete);
+        assert!(file_res.warning.is_some());
+
+        let sym_cred = dir.path().join("cred-symlink");
+        symlink(&cred_dir, &sym_cred).unwrap();
+        let sym_res = scan_credential_candidates_metadata_only(&sym_cred);
+        assert!(!sym_res.complete);
+        assert!(sym_res.warning.is_some());
+
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied_res = scan_credential_candidates_metadata_only(&cred_dir);
+            fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!denied_res.complete);
+            assert!(denied_res.warning.is_some());
+        }
+    }
+
+    #[test]
+    fn build_purged_left_in_place_reflects_completeness_and_state_symlink_truthfully() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let state_dir = home.join(".local/state/patmat");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let make_env = |st: PathBuf| InstallEnv {
+            home: home.clone(),
+            path_env: "/usr/bin:/bin".to_string(),
+            shim_path: repo.join("scripts/patmat"),
+            repo_root: repo.clone(),
+            binary_path: None,
+            binary_override: None,
+            herdr_config_path: home.join(".config/herdr/config.toml"),
+            herdr_app_home: home.join(".config/herdr-app"),
+            install_state_dir: st.clone(),
+            patmat_config_dir: home.join(".config/patmat"),
+            patmat_state_dir: st,
+            ignored_install_state_dir_env: None,
+            pinned_ref: None,
+            has_herdr: false,
+            has_hc: false,
+            herdr_app_cli: false,
+        };
+
+        let env = make_env(state_dir.clone());
+
+        // 1. Clean empty environment: NO desktop_app_configs false alarm.
+        let clean = build_purged_left_in_place(&env, &[], SnapshotCompleteness::Complete);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0].category, "repository");
+
+        // 2. Verified active pairings: keep success-state JSON shape (completeness=None, count=Some).
+        let active = build_purged_left_in_place(
+            &env,
+            &["claude-desktop".to_string()],
+            SnapshotCompleteness::Complete,
+        );
+        let d_active = active
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert!(d_active.present);
+        assert_eq!(d_active.completeness, None);
+        assert_eq!(d_active.count, Some(1));
+        assert!(d_active.summary.contains("will be purged"));
+
+        // 3. MainDatabaseOnly vs Unavailable emitted accurately with count=None.
+        let wal = build_purged_left_in_place(
+            &env,
+            &["wal-app".to_string()],
+            SnapshotCompleteness::MainDatabaseOnly,
+        );
+        let d_wal = wal
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert_eq!(
+            d_wal.completeness,
+            Some(SnapshotCompleteness::MainDatabaseOnly)
+        );
+        assert_eq!(d_wal.count, None);
+
+        let unavail = build_purged_left_in_place(&env, &[], SnapshotCompleteness::Unavailable);
+        let d_unavail = unavail
+            .iter()
+            .find(|e| e.category == "desktop_app_configs")
+            .unwrap();
+        assert!(!d_unavail.present);
+        assert_eq!(
+            d_unavail.completeness,
+            Some(SnapshotCompleteness::Unavailable)
+        );
+        assert_eq!(d_unavail.count, None);
+
+        // 4. Symlinked patmat_state_dir: MUST NOT claim credentials are purged/deleted.
+        let ext_target = dir.path().join("external-state-target");
+        fs::create_dir_all(&ext_target).unwrap();
+        let sym_state = home.join(".local/state/patmat-symlink");
+        symlink(&ext_target, &sym_state).unwrap();
+        let sym_env = make_env(sym_state);
+        for (pairings, comp) in [
+            (
+                vec!["claude-desktop".to_string()],
+                SnapshotCompleteness::Complete,
+            ),
+            (
+                vec!["wal-app".to_string()],
+                SnapshotCompleteness::MainDatabaseOnly,
+            ),
+            (vec![], SnapshotCompleteness::Unavailable),
+        ] {
+            let entries = build_purged_left_in_place(&sym_env, &pairings, comp);
+            let d = entries
+                .iter()
+                .find(|e| e.category == "desktop_app_configs")
+                .expect("expected desktop_app_configs entry");
+            assert!(
+                !d.summary.contains("will be purged") && !d.summary.contains("will be deleted"),
+                "symlink state_dir summary must not claim credentials are deleted/purged: {}",
+                d.summary
+            );
+            assert!(
+                d.summary.contains("symlink")
+                    && d.summary.contains("unlinked")
+                    && d.summary.contains("preserved"),
+                "symlink state_dir summary must clarify unlink & target preservation: {}",
+                d.summary
+            );
+        }
+
+        // 5. Regular patmat_state_dir with nested `credentials` symlink: MUST distinguish
+        //    purging local state from unlinking the credentials symlink (external target outside
+        //    state dir preserved), and NEVER claim pairing credentials will be purged/deleted.
+        let ext_creds = dir.path().join("external-creds-target");
+        fs::create_dir_all(&ext_creds).unwrap();
+        let nested_state = home.join(".local/state/patmat-nested-cred-sym");
+        fs::create_dir_all(&nested_state).unwrap();
+        symlink(&ext_creds, nested_state.join("credentials")).unwrap();
+        let nested_env = make_env(nested_state);
+        for (pairings, comp) in [
+            (
+                vec!["claude-desktop".to_string()],
+                SnapshotCompleteness::Complete,
+            ),
+            (
+                vec!["wal-app".to_string()],
+                SnapshotCompleteness::MainDatabaseOnly,
+            ),
+            (vec![], SnapshotCompleteness::Unavailable),
+        ] {
+            let entries = build_purged_left_in_place(&nested_env, &pairings, comp);
+            let d = entries
+                .iter()
+                .find(|e| e.category == "desktop_app_configs")
+                .expect("expected desktop_app_configs entry");
+            assert!(
+                !d.summary.contains("pairing credentials will be purged")
+                    && !d.summary.contains("will be deleted"),
+                "nested credentials symlink summary must not claim pairing credentials are purged/deleted: {}",
+                d.summary
+            );
+            assert!(
+                d.summary.contains("local state directory will be purged")
+                    && d.summary.contains("credentials symlink is unlinked only")
+                    && d.summary
+                        .contains("outside the state directory is preserved"),
+                "nested credentials symlink summary must distinguish local state purge vs external credentials preservation: {}",
+                d.summary
+            );
+            let next = d.next_step.as_deref().unwrap_or_default();
+            assert!(
+                next.contains("external credentials target directory")
+                    && next.contains("outside the state directory")
+                    && next.contains("patmat-manage"),
+                "nested credentials symlink next_step must mention external credentials target & patmat-manage: {next}"
+            );
         }
     }
 }

@@ -2175,7 +2175,7 @@ pub fn patch_pointer_install(
                 return PointerInstallPatch::PreservedUserModified;
             }
             InstallOwnership::LegacyWithoutManifest => {
-                if !existing[start..end].contains("patmat card") {
+                if !is_known_phase1_pointer_sha256(info.section_sha256.as_deref()) {
                     return PointerInstallPatch::PreservedUserModified;
                 }
             }
@@ -2533,8 +2533,10 @@ network_access = false
 
     #[test]
     fn pointer_patch_preserves_h1_headings_and_user_modifications() {
-        let orig = "# Intro\n\nBefore.\n\n## pat&mat\n\nOld patmat card line.\n\n# Critical H1\n\nKeep me.\n";
-        let updated = patch_pointer_install(Some(orig), InstallOwnership::LegacyWithoutManifest);
+        let orig = format!(
+            "# Intro\n\nBefore.\n\n{LEGACY_V010_POINTER_TEXT}\n\n# Critical H1\n\nKeep me.\n\n## Later H2\n\nKeep H2.\n"
+        );
+        let updated = patch_pointer_install(Some(&orig), InstallOwnership::LegacyWithoutManifest);
         let PointerInstallPatch::Updated {
             new_content,
             section_sha256,
@@ -2545,7 +2547,30 @@ network_access = false
         assert!(new_content.contains("# Intro"));
         assert!(new_content.contains("# Critical H1"));
         assert!(new_content.contains("Keep me."));
-        assert!(!new_content.contains("Old patmat card line."));
+        assert!(new_content.contains("## Later H2"));
+        assert!(new_content.contains("Keep H2."));
+        assert!(!new_content.contains("at most 12 columns wide"));
+        assert!(new_content.contains(POINTER_TEXT));
+
+        // Custom/unrecognized ## pat&mat text (even when containing `patmat card`) must NEVER be
+        // overwritten under LegacyWithoutManifest!
+        let fabricated_legacy = "# Intro\n\nBefore.\n\n## pat&mat\n\nOld patmat card line.\n\n# Critical H1\n\nKeep me.\n";
+        assert_eq!(
+            patch_pointer_install(
+                Some(fabricated_legacy),
+                InstallOwnership::LegacyWithoutManifest,
+            ),
+            PointerInstallPatch::PreservedUserModified
+        );
+
+        // Body text mentioning `patmat card` without a `## pat&mat` heading stays Ready with no digest.
+        let body_only = "# Intro\n\nRemember to run `patmat card` manually.\n";
+        assert_eq!(
+            patch_pointer_install(Some(body_only), InstallOwnership::LegacyWithoutManifest),
+            PointerInstallPatch::Ready {
+                section_sha256: None
+            }
+        );
 
         // User edits outside ## pat&mat (appending footer) -> uninstall still removes ## pat&mat cleanly!
         let with_footer = format!("{new_content}\n# Footer\n\nKeep footer.\n");

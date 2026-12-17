@@ -92,7 +92,7 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 | :--- | :---: | :--- | :--- |
 | `usage` / `invalid_argument` | `2` | `terminal` | Check syntax with `patmat <subcommand> --help`. Use `--` before values that start with `-` (e.g., `patmat who -- --literal`, `patmat spawn codex -- --model o3`). |
 | `target_not_found` / `ambiguous_target` | `5` | `terminal` / `needs_user` | Run `patmat who` (or `patmat find <query>`) and address the peer by its exact full name or `instance_id`. |
-| `blocked` / `input_not_empty` / `input_state_unknown` / `delivery_failed` | `6` | `needs_user` / `waitable` | The target pane is waiting on a confirmation prompt, has unsent draft text, or its input state could not be verified. On ANSI-stripped hosts (`hc`), plain-text placeholders remain `input_state=unknown` so automatic `spawn --prompt` / `post_start_once` refuses safely (`retry_safe=true`, preserving the created child address and `operation_id`); inspect the pane and send an explicit `patmat ask <child>`. |
+| `blocked` / `input_not_empty` / `input_state_unknown` / `delivery_failed` | `6` | `needs_user` / `waitable` | The target pane is waiting on a confirmation prompt, has unsent draft text, or its input state could not be verified. On ANSI-stripped hosts (`hc`), plain-text placeholders remain `input_state=unknown`: `spawn --prompt` fails closed with exit `6` (`delivery_failed`, `retry_safe=true`, preserving the created child address and `operation_id`), whereas no-prompt `spawn` with preset `post_start_once` exits `0` and skips `post_start_once` (`after_start.state=failed`, `error_code=not_ready`). Inspect the pane and send an explicit `patmat ask <child>` once ready. |
 | `delivery_unknown` | `7` | `waitable` | Delivery to the host could not be confirmed. Check `patmat result <ask_id>` and the target pane before deciding whether to resend. |
 | `wait_timeout` | `8` | `waitable` | The peer has not replied yet; the ask remains open. Poll later with `patmat result <ask_id>` or `patmat result <ask_id> --wait 60`. |
 | `auth_denied` | `9` | `needs_user` | Local Touch ID / password confirmation was canceled or Desktop provenance verification failed. Retry and approve the system prompt, or check pairing via `patmat manage connections`. |
@@ -117,15 +117,15 @@ When you are ready to verify live daemon and host connectivity, run `patmat doct
 ## 4. Uninstall & `--purge-data` Issues
 
 - **`patmat uninstall --purge-data` refuses while the daemon is running or with unsupported env overrides (`install_failed`, exit `1`)**:
-  - `--purge-data` checks `daemon.lock` before deleting any files so a live daemon cannot race with personal-data deletion, and fails closed in production builds if an unsupported `PATMAT_INSTALL_STATE_DIR` override is set. Run:
+  - `--purge-data` checks `daemon.lock` before deleting any files so a live daemon cannot race with personal-data deletion, and fails closed (`install_failed`, exit `1`, conflict `install_state_dir/unsupported_env_override`) on any non-empty `PATMAT_INSTALL_STATE_DIR`: compiled production builds reject any non-empty `PATMAT_INSTALL_STATE_DIR` even when `PATMAT_TEST_MODE=1` is set (only `test-support` builds with `PATMAT_TEST_MODE=1` honor it), and the unbuilt `scripts/patmat uninstall --purge-data --dry-run` preview likewise fails closed outside `PATMAT_TEST_MODE=1` (normal `install --dry-run` ignores the override). Unset `PATMAT_INSTALL_STATE_DIR` if set, then run:
     ```bash
     patmat daemon stop
     patmat uninstall --purge-data
     ```
 - **Previewing before deleting**:
-  - Run `patmat uninstall --dry-run` or `patmat uninstall --purge-data --dry-run` first. Both are strictly zero-write and list every retained path under `Left in place:`.
+  - Run `patmat uninstall --dry-run` or `patmat uninstall --purge-data --dry-run` first. Both are strictly zero-write and list retained items under `Left in place:`: non-purge `uninstall --dry-run` lists `active_management_pairings` (alongside config, long-term cards, history/logs, and the repository checkout), whereas `--purge-data --dry-run` includes an external `desktop_app_configs` reminder in compiled `patmat-rs` whenever active pairings exist or pairing authorization cannot be fully verified (and in unbuilt basic preview whenever DB, WAL, `credentials/`, related state symlinks, or an uninspectable state directory are detected).
 - **Symlinked `~/.config/patmat` or `~/.local/state/patmat`**:
-  - `--purge-data` unlinks only the symlink and preserves your external dotfiles target directory.
+  - `--purge-data` unlinks only the symlink and preserves your external dotfiles target directory (both compiled and unbuilt `--purge-data --dry-run` previews explicitly report symlink-only unlinking with external target preservation).
 
 ---
 
