@@ -1,12 +1,15 @@
-//! Daemon control handlers: `ping`, `daemon_status`, `daemon_stop` (rulings Q5, Q7).
+//! Daemon control handlers: `ping`, `daemon_status`, `daemon_stop` (rulings Q5, Q7, Q23).
 
 use std::sync::atomic::Ordering;
 
 use patmat_core::VERSION;
-use patmat_proto::{DaemonStatusResult, PROTO_VERSION, RpcError};
+use patmat_core::service::DaemonStopReason;
+use patmat_proto::{DaemonStatusResult, DaemonStopParams, PROTO_VERSION, RpcError, rpc_code};
 use serde_json::{Value, json};
 
 use crate::daemon::state::DaemonState;
+use crate::service::available_hosts_from_exec_env;
+use crate::sys::now_utc_ms;
 
 pub fn handle_ping() -> Result<Value, RpcError> {
     Ok(json!({ "ok": true }))
@@ -14,6 +17,7 @@ pub fn handle_ping() -> Result<Value, RpcError> {
 
 pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
     let schema_version = state.schema_version;
+    let uptime_ms = now_utc_ms().saturating_sub(state.started_at_ms).max(0);
     let res = DaemonStatusResult {
         daemon_id: state.daemon_id.clone(),
         pid: state.pid,
@@ -30,16 +34,39 @@ pub fn handle_status(state: &DaemonState) -> Result<Value, RpcError> {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        uptime_ms: Some(uptime_ms),
+        generation: Some(state.generation),
+        start_mode: Some(state.start_mode),
+        paused_by_manual_stop: Some(false),
+        available_hosts: available_hosts_from_exec_env(&state.exec_env),
+        last_error: state.last_error(),
+        queue_paused_pending_confirm: Some(state.is_queue_paused_pending_confirm()),
+        preserved_exec_handles: Some(state.preserved_exec_handle_count()),
     };
     serde_json::to_value(res)
-        .map_err(|e| RpcError::new(patmat_proto::rpc_code::INTERNAL_ERROR, e.to_string()))
+        .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()))
 }
 
-pub fn handle_stop(state: &DaemonState) -> Result<Value, RpcError> {
-    state.request_stop();
+pub fn handle_stop(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let parsed: DaemonStopParams = if params.is_null() {
+        DaemonStopParams::default()
+    } else {
+        serde_json::from_value(params).map_err(|e| {
+            RpcError::new(
+                rpc_code::INVALID_PARAMS,
+                format!("invalid daemon_stop params: {e}"),
+            )
+        })?
+    };
+    let reason = parsed.reason.unwrap_or(DaemonStopReason::ManualStop);
+    let paused = reason == DaemonStopReason::ManualStop;
+    state.request_stop_with_reason(reason);
     Ok(json!({
         "stopping": true,
         "daemon_id": state.daemon_id,
         "pid": state.pid,
+        "stop_reason": reason.as_str(),
+        "paused_by_manual_stop": paused,
+        "preserved_exec_handles": state.preserved_exec_handle_count(),
     }))
 }

@@ -8,6 +8,7 @@
 //! - `plan`: zero-write planner for `install --dry-run` and `uninstall --dry-run`.
 //! - `mod`: CLI entrypoints and transactional/recoverable execution engine.
 
+pub mod bundle;
 pub mod config;
 pub mod fs_safe;
 pub mod manifest;
@@ -16,15 +17,18 @@ pub mod plan;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
+use patmat_core::service::{QueuePauseReason, TargetPlatform, UninstallWorkSummary};
 use serde_json::json;
 
+use patmat::desktop::profile_for_client;
+use crate::install::bundle::verify_staged_bundle;
 use crate::install::config::{inspect_agy_allows_patmat, parse_toml};
 use crate::install::fs_safe::{
     BackupSession, atomic_write_verified, ensure_private_install_dir, now_utc_timestamps,
@@ -35,43 +39,196 @@ use crate::install::manifest::{
     logical_paths_match,
 };
 use crate::install::plan::{
-    ExecutionPlan, InstallEnv, LeftInPlaceEntry, PlannedOp, ValidationKind,
-    inspect_personal_data_for_uninstall, plan_install, plan_uninstall_with_options,
+    DefaultUninstallWorkImpactProvider, ExecutionPlan, InstallEnv, InstallPlanOptions,
+    LeftInPlaceEntry, PlannedOp, UninstallPlanOptions, ValidationKind,
+    inspect_personal_data_for_uninstall, plan_install_with_options, plan_uninstall_with_provider,
     render_left_in_place_lines,
 };
+#[cfg(test)]
+use crate::install::plan::plan_install;
+use crate::paths::effective_uid;
+use crate::service::QueueResumeGateStore;
+use crate::sys::now_utc_ms;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InstallCliArgs {
     dry_run: bool,
     as_json: bool,
     purge_data: bool,
     help: bool,
+    include_login_autostart: bool,
+    selected_desktops: Vec<String>,
+    pause_old_queue: bool,
+    continue_with_active_work: bool,
+    check_active_work: bool,
+    verify_bundle: Option<PathBuf>,
+    target: Option<TargetPlatform>,
+    expected_version: Option<String>,
+    archive: Option<PathBuf>,
+    checksums: Option<PathBuf>,
+}
+
+impl Default for InstallCliArgs {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            as_json: false,
+            purge_data: false,
+            help: false,
+            include_login_autostart: true,
+            selected_desktops: Vec::new(),
+            pause_old_queue: false,
+            continue_with_active_work: false,
+            check_active_work: false,
+            verify_bundle: None,
+            target: None,
+            expected_version: None,
+            archive: None,
+            checksums: None,
+        }
+    }
 }
 
 fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, PatmatError> {
     let mut parsed = InstallCliArgs::default();
     let mut after_sep = false;
-    for arg in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
         if !after_sep {
             match arg.as_str() {
                 "--" => {
                     after_sep = true;
+                    i += 1;
                     continue;
                 }
                 "--dry-run" => {
                     parsed.dry_run = true;
+                    i += 1;
                     continue;
                 }
                 "--json" => {
                     parsed.as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-login-autostart" if cmd == "install" => {
+                    parsed.include_login_autostart = false;
+                    i += 1;
+                    continue;
+                }
+                "--pause-old-queue" if cmd == "install" => {
+                    parsed.pause_old_queue = true;
+                    i += 1;
+                    continue;
+                }
+                "--desktop" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --desktop requires a desktop client ID",
+                        )
+                        .with_next_step(
+                            "Supported desktop IDs: claude-desktop, antigravity-desktop, codex-desktop, deepseek-desktop",
+                        ));
+                    };
+                    if profile_for_client(val).is_none() {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("install: unsupported desktop client '{val}'"),
+                        )
+                        .with_next_step(
+                            "Supported desktop IDs: claude-desktop, antigravity-desktop, codex-desktop, deepseek-desktop",
+                        ));
+                    }
+                    if !parsed.selected_desktops.iter().any(|s| s == val) {
+                        parsed.selected_desktops.push(val.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                "--verify-bundle" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --verify-bundle requires a staged bundle directory path",
+                        ));
+                    };
+                    parsed.verify_bundle = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+                "--target" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --target requires a target platform (macos-arm64, linux-x64, linux-arm64, windows-x64)",
+                        ));
+                    };
+                    let Some(tp) = TargetPlatform::parse(val) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("install: unsupported target platform '{val}'"),
+                        )
+                        .with_next_step(
+                            "Supported targets: macos-arm64, linux-x64, linux-arm64, windows-x64",
+                        ));
+                    };
+                    parsed.target = Some(tp);
+                    i += 2;
+                    continue;
+                }
+                "--expected-version" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --expected-version requires a version string",
+                        ));
+                    };
+                    parsed.expected_version = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+                "--archive" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --archive requires an archive file path",
+                        ));
+                    };
+                    parsed.archive = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+                "--checksums" if cmd == "install" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "install: --checksums requires a SHA256SUMS file path",
+                        ));
+                    };
+                    parsed.checksums = Some(PathBuf::from(val));
+                    i += 2;
                     continue;
                 }
                 "--purge-data" if cmd == "uninstall" => {
                     parsed.purge_data = true;
+                    i += 1;
+                    continue;
+                }
+                "--continue-with-active-work" if cmd == "uninstall" => {
+                    parsed.continue_with_active_work = true;
+                    i += 1;
+                    continue;
+                }
+                "--check-active-work" if cmd == "uninstall" => {
+                    parsed.check_active_work = true;
+                    i += 1;
                     continue;
                 }
                 "-h" | "--help" => {
                     parsed.help = true;
+                    i += 1;
                     continue;
                 }
                 _ => {}
@@ -82,53 +239,67 @@ fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, 
                 .with_next_step(format!("Run `patmat {cmd} --help` for supported options.")),
         );
     }
+    if parsed.archive.is_some() != parsed.checksums.is_some() {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "install: --archive and --checksums must be passed together",
+        ));
+    }
     Ok(parsed)
 }
 
 fn print_install_help(cmd: &str) {
     if cmd == "install" {
         println!(
-            "usage: patmat install [--dry-run] [--json] [--help]\n\n\
-             Install or upgrade pat&mat symlinks, card pointers, Codex MCP entry, Antigravity allow\n\
+            "usage: patmat install [--dry-run] [--no-login-autostart] [--desktop ID ...] [--pause-old-queue] [--json] [--help]\n\
+             \x20      patmat install --verify-bundle DIR [--target TARGET] [--expected-version VER] [--archive FILE --checksums FILE] [--json]\n\n\
+             Install or upgrade pat&mat symlinks, per-user service plan (with login auto-start by\n\
+             default), desktop management plan, card pointers, Codex MCP entry, Antigravity allow\n\
              rule, herdr sidebar rows, and Herdr app cards mod.\n\
              Upgrades preserve ~/.config/patmat/config.toml (custom presets & retention), long-term\n\
              cards, and unexpired history.\n\n\
              Options:\n  \
-               --dry-run   Zero-write preview of files, links, permissions, restarts, and conflicts\n  \
-               --json      Emit structured JSON output\n  \
-               --          End option parsing (no positional arguments accepted)\n  \
-               -h, --help  Show this help message\n\n\
+               --dry-run              Zero-write preview of files, service plan, 4-desktop plan, permissions, and conflicts\n  \
+               --no-login-autostart   Keep on-demand service only (disable login auto-start in service plan)\n  \
+               --desktop ID           Select desktop client(s) for registration/auth steps (repeatable)\n  \
+               --pause-old-queue      Arm pre-reinstall old-queue pause gate (awaits explicit user confirmation)\n  \
+               --verify-bundle DIR    Strictly read-only 6-point verification of a staged prebuilt release bundle\n  \
+               --json                 Emit structured JSON output\n  \
+               --                     End option parsing (no positional arguments accepted)\n  \
+               -h, --help             Show this help message\n\n\
              Environment:\n  \
                PATMAT_REF  Optional git tag, branch, or commit pin recorded in the ownership manifest\n\n\
              Common failures:\n  \
-               exit 1 (install_failed)  Malformed TOML/JSON/UTF-8 target config (original preserved untouched)\n  \
+               exit 1 (install_failed)  Malformed TOML/JSON/UTF-8 target config or failed bundle verification (original untouched)\n  \
                exit 2 (usage)           Unknown flag or unexpected positional argument\n\n\
              See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
         );
     } else {
         println!(
-            "usage: patmat uninstall [--dry-run] [--purge-data] [--json] [--help]\n\n\
+            "usage: patmat uninstall [--dry-run] [--purge-data] [--check-active-work] [--continue-with-active-work] [--json] [--help]\n\n\
              Remove symlinks, card pointers, MCP entry, allow rule, default sidebar rows, and cards\n\
              mod still owned by patmat install while preserving user edits and backups.\n\n\
-             By default, uninstall deletes ZERO personal data and prints a `Left in place:` summary\n\
-             listing ~/.config/patmat/ (presets), long-term cards, ~/.local/state/patmat/ (history,\n\
-             logs, backups), and active management pairings.\n\n\
+             By default, uninstall deletes ZERO personal data, prints an uninstall impact preview\n\
+             and `Left in place:` summary, and arms the pre-reinstall old-queue pause gate when\n\
+             preserved state exists.\n\n\
              Options:\n  \
-               --dry-run     Zero-write preview of planned removals, preserved edits, and `Left in place:`\n  \
-               --purge-data  Explicitly remove patmat personal data (~/.config/patmat/ and\n                \
-                             ~/.local/state/patmat/, including long-term cards, history, logs, backups,\n                \
-                             and management pairing credentials). Stop the daemon first (`patmat daemon stop`).\n                \
-                             Combine with `--dry-run` to preview before deleting.\n  \
-               --json        Emit structured JSON output\n  \
-               --            End option parsing (no positional arguments accepted)\n  \
-               -h, --help    Show this help message\n\n\
+               --dry-run                   Zero-write preview of planned removals, impact preview, and `Left in place:`\n  \
+               --check-active-work         Pause uninstall if active/queued/delivery_unknown work is detected\n  \
+               --continue-with-active-work Explicitly override the active-work pause guard\n  \
+               --purge-data                Explicitly remove patmat personal data (~/.config/patmat/ and\n                              \
+                                           ~/.local/state/patmat/, including long-term cards, history, logs, backups,\n                              \
+                                           and management pairing credentials). Stop the daemon first (`patmat daemon stop`).\n                              \
+                                           Combine with `--dry-run` to preview before deleting.\n  \
+               --json                      Emit structured JSON output\n  \
+               --                          End option parsing (no positional arguments accepted)\n  \
+               -h, --help                  Show this help message\n\n\
              Examples:\n  \
                patmat uninstall --dry-run\n  \
                patmat uninstall\n  \
                patmat uninstall --purge-data --dry-run\n  \
                patmat daemon stop && patmat uninstall --purge-data\n\n\
              Common failures:\n  \
-               exit 1 (install_failed)  Corrupt target config, concurrent edit, or running daemon on --purge-data\n  \
+               exit 1 (install_failed)  Corrupt target config, active work pause guard, or running daemon on --purge-data\n  \
                exit 2 (usage)           Unknown flag or unexpected positional argument\n\n\
              See also: docs/privacy-and-retention.md, docs/troubleshooting.md"
         );
@@ -174,6 +345,68 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
         return 0;
     }
 
+    if let Some(ref staged_dir) = parsed.verify_bundle {
+        let target = match parsed.target.or_else(TargetPlatform::current) {
+            Some(t) => t,
+            None => {
+                let err = PatmatError::new(
+                    ErrorCode::InstallFailed,
+                    "current OS/architecture is not one of the 4 official release targets; pass --target explicitly or install from source.",
+                )
+                .with_stage("install");
+                print_cli_error(&err, parsed.as_json);
+                return err.exit_code;
+            }
+        };
+        let archive_pair = match (&parsed.archive, &parsed.checksums) {
+            (Some(a), Some(c)) => Some((a.as_path(), c.as_path())),
+            _ => None,
+        };
+        let report = verify_staged_bundle(
+            staged_dir,
+            target,
+            parsed.expected_version.as_deref(),
+            archive_pair,
+        );
+        if parsed.as_json {
+            let doc = if report.ok {
+                json!({ "ok": true, "data": report, "warnings": [] })
+            } else {
+                let msg = report
+                    .errors
+                    .first()
+                    .map(|e| format!("{}: {}", e.check.as_str(), e.message))
+                    .unwrap_or_else(|| "release bundle verification failed".to_string());
+                let err = PatmatError::new(ErrorCode::InstallFailed, msg)
+                    .with_stage("install")
+                    .normalized();
+                json!({ "ok": false, "error": err, "data": report, "warnings": [] })
+            };
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        } else if report.ok {
+            println!(
+                "Verified release bundle ({}, version={}): all 6 checks passed (version, architecture, launcher, manifest, permissions, integrity).",
+                target.as_str(),
+                report.patmat_version.as_deref().unwrap_or("unknown")
+            );
+        } else {
+            eprintln!("patmat: install_failed: release bundle verification failed:");
+            for e in &report.errors {
+                eprintln!(
+                    "  [{}] {}: {}",
+                    e.check.as_str(),
+                    e.path.as_deref().unwrap_or("<bundle>"),
+                    e.message
+                );
+            }
+        }
+        return if report.ok {
+            0
+        } else {
+            ErrorCode::InstallFailed.exit_code()
+        };
+    }
+
     let env = match InstallEnv::from_process() {
         Ok(e) => e,
         Err(err) => {
@@ -183,9 +416,26 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
     };
 
     let exec_plan = if mode == "install" {
-        plan_install(&env, parsed.dry_run)
+        plan_install_with_options(
+            &env,
+            parsed.dry_run,
+            &InstallPlanOptions {
+                include_login_autostart: parsed.include_login_autostart,
+                selected_desktop_clients: parsed.selected_desktops.clone(),
+                pause_old_queue: parsed.pause_old_queue,
+            },
+        )
     } else {
-        plan_uninstall_with_options(&env, parsed.dry_run, parsed.purge_data)
+        plan_uninstall_with_provider(
+            &env,
+            parsed.dry_run,
+            &UninstallPlanOptions {
+                purge_data: parsed.purge_data,
+                continue_with_active_work: parsed.continue_with_active_work,
+                enforce_active_work_pause: parsed.check_active_work,
+            },
+            &DefaultUninstallWorkImpactProvider,
+        )
     };
 
     if parsed.dry_run {
@@ -232,7 +482,33 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
     }
 
     match apply_execution_plan(&env, exec_plan, None) {
-        Ok(res) => {
+        Ok(mut res) => {
+            if mode == "install" && parsed.pause_old_queue {
+                let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
+                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                    .unwrap_or(false);
+                if state_dir_regular {
+                    let existing_summary = res
+                        .plan
+                        .queue_resume_gate
+                        .as_ref()
+                        .map(|g| g.pending_snapshot.clone())
+                        .unwrap_or_else(|| UninstallWorkSummary {
+                            source: "pre_reinstall_hook".to_string(),
+                            ..UninstallWorkSummary::default()
+                        });
+                    if let Ok(gate) = QueueResumeGateStore::arm(
+                        &env.patmat_state_dir,
+                        effective_uid(),
+                        QueuePauseReason::PreReinstallHook,
+                        now_utc_ms(),
+                        Some(VERSION.to_string()),
+                        existing_summary,
+                    ) {
+                        res.plan.queue_resume_gate = Some(gate);
+                    }
+                }
+            }
             if parsed.as_json {
                 let doc = if mode == "uninstall" {
                     json!({
@@ -1593,6 +1869,41 @@ pub fn apply_execution_plan(
         output_lines.push(format!(
             "backups:\n  saved      {bdir} (non-overwritable timestamped backups)"
         ));
+    }
+
+    if !is_install && !purge_data {
+        // Pre-reinstall queue pause hook (Issue #47 AC4; ADR 0009, Q31): when uninstall preserves
+        // a real non-symlink state directory containing state.sqlite3, arm `queue-resume-gate.json`
+        // so reinstalling + login auto-start never silently dispatches old queued work before
+        // explicit user confirmation.
+        let state_dir_regular = fs::symlink_metadata(&env.patmat_state_dir)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            .unwrap_or(false);
+        let db_regular = state_dir_regular
+            && fs::symlink_metadata(env.patmat_state_dir.join("state.sqlite3"))
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false);
+        if db_regular {
+            let work_snapshot = exec_plan
+                .plan
+                .uninstall_impact
+                .as_ref()
+                .map(|ui| ui.work.clone())
+                .unwrap_or_else(|| UninstallWorkSummary {
+                    source: "uninstall_preserved_data".to_string(),
+                    ..UninstallWorkSummary::default()
+                });
+            if let Ok(gate) = QueueResumeGateStore::arm(
+                &env.patmat_state_dir,
+                effective_uid(),
+                QueuePauseReason::UninstallPreservedData,
+                now_utc_ms(),
+                Some(VERSION.to_string()),
+                work_snapshot,
+            ) {
+                exec_plan.plan.queue_resume_gate = Some(gate);
+            }
+        }
     }
 
     let left_in_place = if is_install {

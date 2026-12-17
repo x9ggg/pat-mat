@@ -5,6 +5,7 @@
 
 pub mod address;
 pub mod answer;
+pub mod bundle;
 pub mod config;
 pub mod doctor;
 pub mod envelope;
@@ -16,8 +17,10 @@ pub mod ids;
 pub mod presets;
 pub mod projection;
 pub mod readiness;
+pub mod reattach;
 pub mod roster;
 pub mod screen;
+pub mod service;
 pub mod spawn;
 pub mod worktree;
 

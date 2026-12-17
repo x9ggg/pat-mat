@@ -729,3 +729,556 @@ fn passive_daemon_status_and_stop_create_zero_dirs_and_reject_unsafe_runtime_pat
     let stop_live = run_cmd(&["daemon", "stop"], &absent_state, &absent_sock);
     assert!(stop_live.status.success());
 }
+
+struct ChildKillGuard(std::process::Child);
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn issue47_service_lifecycle_manual_stop_relogin_and_zero_wake_status() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s1"},"tokens":{"name":"web"}}]}}"#,
+    )
+    .unwrap();
+    let service_dir = sb.state_dir.join("service-isolated");
+    fs::create_dir_all(&service_dir).unwrap();
+
+    // 1. Cold-start via explicit `patmat daemon start --json` -> generation 1, explicit_start.
+    let start1 = sb
+        .cmd(&["daemon", "start", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .env("PATMAT_LOGIN_SESSION_ID", "login-sess-1")
+        .output()
+        .unwrap();
+    assert!(
+        start1.status.success(),
+        "daemon start failed: stderr={}",
+        String::from_utf8_lossy(&start1.stderr)
+    );
+    let d1: Value = serde_json::from_slice(&start1.stdout).unwrap();
+    assert_eq!(d1["ok"], true);
+    assert_eq!(d1["data"]["started"], true);
+    assert_eq!(d1["data"]["already_running"], false);
+    assert_eq!(d1["data"]["generation"], 1);
+    assert_eq!(d1["data"]["start_mode"], "explicit_start");
+    let pid1 = d1["data"]["pid"].as_u64().unwrap();
+    let id1 = d1["data"]["daemon_id"].as_str().unwrap().to_string();
+
+    // 2. Idempotent second `daemon start` returns the EXACT same single dispatcher.
+    let start2 = sb
+        .cmd(&["daemon", "start", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .env("PATMAT_LOGIN_SESSION_ID", "login-sess-1")
+        .output()
+        .unwrap();
+    assert!(start2.status.success());
+    let d2: Value = serde_json::from_slice(&start2.stdout).unwrap();
+    assert_eq!(d2["data"]["started"], false);
+    assert_eq!(d2["data"]["already_running"], true);
+    assert_eq!(d2["data"]["pid"], pid1);
+    assert_eq!(d2["data"]["daemon_id"], id1);
+
+    // 3. Register an independent Main Agent execution handle backed by a real live child process.
+    let exec_child = ChildKillGuard(
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let exec_pid = exec_child.0.id();
+    let (exec_start_us, _) = patmat_host::process::process_start_time_and_ppid(exec_pid as i32)
+        .expect("start time for independent child");
+    let handles_dir = sb.state_dir.join("exec-handles");
+    fs::create_dir_all(&handles_dir).unwrap();
+    fs::set_permissions(&handles_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let handle_path = handles_dir.join("exec_main_1.json");
+    let desc = patmat_core::reattach::ExecutionReattachDescriptor {
+        schema_version: patmat_core::reattach::REATTACH_DESCRIPTOR_SCHEMA_VERSION,
+        handle_id: "exec_main_1".into(),
+        instance_id: "i_main_1".into(),
+        owner_kind: patmat_core::reattach::ExecutionOwnerKind::IndependentMainAgent,
+        transport: patmat_core::reattach::ExecutionTransportKind::HostTerminal,
+        host: patmat_core::identity::HostKind::Herdr,
+        session_name: "dev".into(),
+        endpoint: "/tmp/herdr.sock".into(),
+        host_generation: "g1".into(),
+        pane_id: "w1:p1".into(),
+        agent_kind: "codex".into(),
+        wrapper_pid: None,
+        wrapper_start_time_us: None,
+        exec_pid,
+        exec_start_time_us: i64::try_from(exec_start_us).unwrap(),
+        acp_session_id: None,
+        active_turn: Some(1),
+        active_request_id: Some("req-exec-1".into()),
+        reattach_socket: None,
+        last_event_seq: 5,
+        last_daemon_generation: 1,
+        detached_at_ms: None,
+        updated_at_ms: 1_700_000_000_000,
+        invariants: patmat_core::reattach::ExecutionSideInvariants::REQUIRED,
+    };
+    fs::write(&handle_path, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
+    fs::set_permissions(&handle_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 4. Zero-wake `daemon status --json` while running reports process, login item, version,
+    //    uptime, available hosts, preserved handles, and wake operations.
+    let st_run = sb
+        .cmd(&["daemon", "status", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert!(st_run.status.success());
+    let st_doc: Value = serde_json::from_slice(&st_run.stdout).unwrap();
+    assert_eq!(st_doc["ok"], true);
+    assert_eq!(st_doc["data"]["state"], "running");
+    assert_eq!(st_doc["data"]["generation"], 1);
+    assert!(st_doc["data"]["uptime_ms"].as_i64().is_some());
+    assert!(st_doc["data"]["login_item"].is_object());
+    assert!(
+        st_doc["data"]["available_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["host"] == "herdr" && h["installed"] == true)
+    );
+    assert_eq!(st_doc["data"]["preserved_exec_handles"], 1);
+    assert!(!st_doc["data"]["wake_operations"].as_array().unwrap().is_empty());
+
+    // 5. Manual `daemon stop --json` pauses scheduling AND preserves the independent child process!
+    let stop = sb
+        .cmd(&["daemon", "stop", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .env("PATMAT_LOGIN_SESSION_ID", "login-sess-1")
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+    let stop_doc: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(stop_doc["data"]["paused_by_manual_stop"], true);
+    assert_eq!(stop_doc["data"]["preserved_exec_handles"], 1);
+    assert_eq!(
+        unsafe { libc::kill(exec_pid as libc::pid_t, 0) },
+        0,
+        "manual daemon stop must preserve independent execution child process alive"
+    );
+
+    // 6. Simulated service-manager restart (`--service-restart`) AND same-session `--login-autostart`
+    //    MUST exit 0 immediately WITHOUT relaunching the daemon!
+    for flag in ["--service-restart", "--login-autostart"] {
+        let sup = sb
+            .cmd(&["daemon", "run", flag])
+            .env("PATMAT_SERVICE_DIR", &service_dir)
+            .env("PATMAT_LOGIN_SESSION_ID", "login-sess-1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            sup.status.code(),
+            Some(0),
+            "manual stop suppression for {flag} must exit 0 cleanly: stderr={}",
+            String::from_utf8_lossy(&sup.stderr)
+        );
+        assert!(
+            !sb.socket_path.exists(),
+            "{flag} must NOT relaunch daemon within same login session after manual stop"
+        );
+    }
+
+    // 7. Zero-wake `daemon status --json` while manually stopped reports full passive diagnostics
+    //    (exits 4, does NOT wake daemon).
+    let st_paused = sb
+        .cmd(&["daemon", "status", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    assert_eq!(st_paused.status.code(), Some(4));
+    assert!(!sb.socket_path.exists(), "daemon status must never wake daemon");
+    let sp_doc: Value = serde_json::from_slice(&st_paused.stdout).unwrap();
+    assert_eq!(sp_doc["ok"], false);
+    assert_eq!(sp_doc["error"]["code"], "daemon_unavailable");
+    assert_eq!(sp_doc["data"]["state"], "paused_by_manual_stop");
+    assert_eq!(sp_doc["data"]["paused_by_manual_stop"], true);
+    assert_eq!(sp_doc["data"]["preserved_exec_handles"], 1);
+    assert!(!sp_doc["data"]["repair_guidance"].as_array().unwrap().is_empty());
+
+    // 8. Next active call (`who --json`) wakes the daemon on demand -> generation 2, and
+    //    reattaches the surviving independent execution handle cleanly!
+    let who = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .env("PATMAT_LOGIN_SESSION_ID", "login-sess-1")
+        .output()
+        .unwrap();
+    assert!(
+        who.status.success(),
+        "active who must wake daemon after manual stop: stderr={}",
+        String::from_utf8_lossy(&who.stderr)
+    );
+    let st_woken = sb
+        .cmd(&["daemon", "status", "--json"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .output()
+        .unwrap();
+    let sw_doc: Value = serde_json::from_slice(&st_woken.stdout).unwrap();
+    assert_eq!(sw_doc["data"]["generation"], 2);
+    assert_eq!(sw_doc["data"]["start_mode"], "on_demand");
+    let updated_handle: patmat_core::reattach::ExecutionReattachDescriptor =
+        serde_json::from_str(&fs::read_to_string(&handle_path).unwrap()).unwrap();
+    assert_eq!(updated_handle.last_daemon_generation, 2);
+    assert_eq!(updated_handle.detached_at_ms, None);
+
+    // 9. Manual stop again, then re-login (`PATMAT_LOGIN_SESSION_ID=login-sess-2`) -> login
+    //    auto-start IS allowed and starts generation 3!
+    let stop2 = sb
+        .cmd(&["daemon", "stop"])
+        .env("PATMAT_SERVICE_DIR", &service_dir)
+        .env("PATMAT_LOGIN_SESSION_ID", "login-sess-1")
+        .output()
+        .unwrap();
+    assert!(stop2.status.success());
+
+    let _relogin_fg = ChildKillGuard(
+        sb.cmd(&["daemon", "run", "--login-autostart"])
+            .env("PATMAT_SERVICE_DIR", &service_dir)
+            .env("PATMAT_LOGIN_SESSION_ID", "login-sess-2")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut started_gen3 = false;
+    for _ in 0..40 {
+        let out = sb
+            .cmd(&["daemon", "status", "--json"])
+            .env("PATMAT_SERVICE_DIR", &service_dir)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(doc["data"]["generation"], 3);
+            assert_eq!(doc["data"]["start_mode"], "login_autostart");
+            started_gen3 = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        started_gen3,
+        "re-login with new PATMAT_LOGIN_SESSION_ID must allow --login-autostart"
+    );
+    let stop3 = sb.cmd(&["daemon", "stop"]).output().unwrap();
+    assert!(stop3.status.success());
+}
+
+#[test]
+fn issue47_upgrade_restart_handoff_crash_recovery_and_foreground_isolation() {
+    let sb = Sandbox::new();
+    sb.install_mock_herdr();
+    let sock_b = sb.mock_state.join("herdr-b.sock");
+    fs::write(&sock_b, "mock-b").unwrap();
+    fs::write(
+        sb.mock_state.join("session_agents.json"),
+        serde_json::to_string(&json!({
+            sock_b.to_string_lossy().as_ref(): {
+                "result": { "agents": [{
+                    "pane_id": "w2:p1", "name": "api", "agent": "codex",
+                    "agent_status": "idle", "cwd": "/tmp/api",
+                    "agent_session": {"agent": "codex", "source": "herdr:codex", "kind": "id", "value": "sb-1"},
+                    "tokens": {"name": "api"}
+                }]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[{"pane_id":"w2:p1","name":"api","agent":"codex","agent_status":"idle","cwd":"/tmp/api","agent_session":{"agent":"codex","source":"herdr:codex","kind":"id","value":"sb-1"},"tokens":{"name":"api"}}]}}"#,
+    )
+    .unwrap();
+
+    // 1. Foreground `daemon run` started with dirty starter terminal identity MUST scrub it
+    //    before handling any requests!
+    let mut fg_guard = ChildKillGuard(
+        sb.cmd(&["daemon", "run"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w9:p9")
+            .env("HERDR_SOCKET_PATH", "/tmp/dirty-starter.sock")
+            .env("CODEX_THREAD_ID", "dirty-starter-thread")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready_id = String::new();
+    for _ in 0..40 {
+        let out = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+        if out.status.success() {
+            let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(doc["data"]["start_mode"], "foreground_debug");
+            assert_eq!(doc["data"]["generation"], 1);
+            ready_id = doc["data"]["daemon_id"].as_str().unwrap().to_string();
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!ready_id.is_empty(), "foreground daemon run did not become ready");
+
+    // Request from session B resolves strictly per-request and never sees starter w9:p9.
+    let who_b = sb
+        .cmd(&["who", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w2:p1")
+        .env("HERDR_SOCKET_PATH", &sock_b)
+        .output()
+        .unwrap();
+    assert!(who_b.status.success());
+    let herdr_log = fs::read_to_string(sb.mock_state.join("herdr.log")).unwrap_or_default();
+    assert!(
+        !herdr_log.contains("w9:p9") && !herdr_log.contains("dirty-starter.sock"),
+        "foreground daemon leaked starter identity into host subprocess env: {herdr_log}"
+    );
+
+    // 2. Concurrent restart/upgrade handoff racing with parallel callers -> single dispatcher,
+    //    monotonic generation bump, zero overlapping daemons.
+    let barrier = Arc::new(Barrier::new(9));
+    let bin = sb.patmat_bin();
+    let path_env = sb.path_env();
+    let home = sb.home_dir.clone();
+    let mock = sb.mock_state.clone();
+    let state_dir = sb.state_dir.clone();
+    let sock = sb.socket_path.clone();
+
+    let b_restart = Arc::clone(&barrier);
+    let (r_bin, r_path, r_home, r_mock, r_state, r_sock) = (
+        bin.clone(),
+        path_env.clone(),
+        home.clone(),
+        mock.clone(),
+        state_dir.clone(),
+        sock.clone(),
+    );
+    let restart_handle = thread::spawn(move || {
+        b_restart.wait();
+        let mut c = Command::new(&r_bin);
+        c.args(["daemon", "restart", "--json"]);
+        c.env_clear();
+        c.env("PATH", &r_path);
+        c.env("HOME", &r_home);
+        c.env("MOCK_STATE", &r_mock);
+        c.env("PATMAT_TEST_MODE", "1");
+        c.env("PATMAT_STATE_DIR", &r_state);
+        c.env("PATMAT_SOCKET", &r_sock);
+        c.output().unwrap()
+    });
+
+    let mut caller_handles = Vec::new();
+    for _ in 0..8 {
+        let b_c = Arc::clone(&barrier);
+        let (c_bin, c_path, c_home, c_mock, c_state, c_sock) = (
+            bin.clone(),
+            path_env.clone(),
+            home.clone(),
+            mock.clone(),
+            state_dir.clone(),
+            sock.clone(),
+        );
+        caller_handles.push(thread::spawn(move || {
+            b_c.wait();
+            let mut c = Command::new(&c_bin);
+            c.args(["who", "--json"]);
+            c.env_clear();
+            c.env("PATH", &c_path);
+            c.env("HOME", &c_home);
+            c.env("MOCK_STATE", &c_mock);
+            c.env("PATMAT_TEST_MODE", "1");
+            c.env("PATMAT_STATE_DIR", &c_state);
+            c.env("PATMAT_SOCKET", &c_sock);
+            c.env("HERDR_ENV", "1");
+            c.env("HERDR_PANE_ID", "w2:p1");
+            c.output().unwrap()
+        }));
+    }
+
+    let restart_out = restart_handle.join().unwrap();
+    for h in caller_handles {
+        let _ = h.join().unwrap();
+    }
+    let _ = fg_guard.0.wait();
+    assert!(
+        restart_out.status.success(),
+        "daemon restart failed: stderr={}",
+        String::from_utf8_lossy(&restart_out.stderr)
+    );
+    let rdoc: Value = serde_json::from_slice(&restart_out.stdout).unwrap();
+    assert_eq!(rdoc["data"]["restarted"], true);
+    assert_eq!(rdoc["data"]["previous_daemon_id"], ready_id);
+    assert_eq!(rdoc["data"]["generation"], 2);
+    assert_eq!(rdoc["data"]["start_mode"], "restart");
+    let pid_gen2 = rdoc["data"]["pid"].as_u64().unwrap() as i32;
+
+    // 3. Crash recovery (SIGKILL leaves stale socket + service-state.json in Running state):
+    //    passive status detects crash without waking; daemon start recovers & logs redacted error.
+    unsafe {
+        libc::kill(pid_gen2, libc::SIGKILL);
+    }
+    for _ in 0..40 {
+        if unsafe { libc::kill(pid_gen2, 0) } != 0 {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let st_crashed = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    assert_eq!(st_crashed.status.code(), Some(4));
+    let sc_doc: Value = serde_json::from_slice(&st_crashed.stdout).unwrap();
+    assert_eq!(sc_doc["data"]["state"], "crashed");
+
+    let recovered = sb.cmd(&["daemon", "start", "--json"]).output().unwrap();
+    assert!(recovered.status.success());
+    let rec_doc: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(rec_doc["data"]["generation"], 3);
+    let st_rec = sb.cmd(&["daemon", "status", "--json"]).output().unwrap();
+    let sr_doc: Value = serde_json::from_slice(&st_rec.stdout).unwrap();
+    assert_eq!(
+        sr_doc["data"]["last_error"]["code"],
+        "daemon_crash_recovered"
+    );
+}
+
+#[test]
+fn issue47_wait_timeout_and_disconnect_release_waiters() {
+    let sb = Sandbox::new();
+    let herdr_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE:?}
+case "${1:-}" in
+  agent)
+    case "${2:-}" in
+      list) cat "$state/agents.json" ;;
+      get)
+        case "${3:-}" in
+          w1:p1 | web) printf '{"result":{"agent":{"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-web"},"tokens":{"name":"web"}}}}\n' ;;
+          w1:p2 | db) printf '{"result":{"agent":{"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"idle","cwd":"/tmp/db","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-db"},"tokens":{"name":"db"}}}}\n' ;;
+          *) printf '{"error":{"code":"not_found","message":"no agent"}}\n' >&2; exit 1 ;;
+        esac
+        ;;
+      prompt) printf '{"result":{"delivered":true}}\n' ;;
+    esac
+    ;;
+  pane)
+    if [ "${2:-}" = get ]; then
+      printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"w1"}}}\n' "$3"
+    fi
+    ;;
+esac
+"#;
+    write_exec(&sb.bin_dir.join("herdr"), herdr_script);
+    fs::write(
+        sb.mock_state.join("agents.json"),
+        r#"{"result":{"agents":[
+          {"pane_id":"w1:p1","name":"web","agent":"claude","agent_status":"idle","cwd":"/tmp/web","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-web"},"tokens":{"name":"web"}},
+          {"pane_id":"w1:p2","name":"db","agent":"claude","agent_status":"idle","cwd":"/tmp/db","state_change_seq":1,"agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":"s-db"},"tokens":{"name":"db"}}
+        ]}}"#,
+    )
+    .unwrap();
+
+    // Admit an unanswered ask so `result --wait` blocks waiting for a reply.
+    let mut ask_child = sb
+        .cmd(&["ask", "db", "-s", "wait-cleanup-test", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ask_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"please wait test")
+        .unwrap();
+    drop(ask_child.stdin.take());
+    let ask_out = ask_child.wait_with_output().unwrap();
+    assert!(
+        ask_out.status.success(),
+        "ask failed: stderr={}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    let ask_doc: Value = serde_json::from_slice(&ask_out.stdout).unwrap();
+    let ask_id = ask_doc["data"]["id"].as_str().unwrap().to_string();
+
+    // 1. Timeout releases wait slot (`active_waiters == 0`).
+    let wait_timeout = sb
+        .cmd(&["result", &ask_id, "--wait", "1", "--json"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p1")
+        .output()
+        .unwrap();
+    assert_eq!(wait_timeout.status.code(), Some(8));
+    let st1: Value =
+        serde_json::from_slice(&sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout)
+            .unwrap();
+    assert_eq!(
+        st1["data"]["active_waiters"], 0,
+        "wait timeout must release active_waiters immediately: {st1}"
+    );
+
+    // 2. Abrupt client disconnect (`SIGKILL`) releases wait slot (`active_waiters == 0`).
+    let mut waiter = ChildKillGuard(
+        sb.cmd(&["result", &ask_id, "--wait", "30", "--json"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut saw_waiter = false;
+    for _ in 0..40 {
+        let st: Value = serde_json::from_slice(
+            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        if st["data"]["active_waiters"] == 1 {
+            saw_waiter = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(saw_waiter, "daemon should report active_waiters == 1 while waiting");
+
+    let _ = waiter.0.kill();
+    let _ = waiter.0.wait();
+
+    let mut released = false;
+    for _ in 0..60 {
+        let st: Value = serde_json::from_slice(
+            &sb.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        if st["data"]["active_waiters"] == 0 {
+            released = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        released,
+        "abrupt waiter disconnect must release daemon active_waiters promptly"
+    );
+}

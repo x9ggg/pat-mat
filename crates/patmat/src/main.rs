@@ -10,6 +10,7 @@ mod manage;
 mod mcp;
 mod paths;
 mod selftest;
+mod service;
 mod sys;
 
 fn main() {

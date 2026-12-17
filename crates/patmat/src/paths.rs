@@ -296,6 +296,63 @@ impl RuntimePaths {
         self.config_dir.join(CONFIG_FILE_NAME)
     }
 
+    /// Private persisted service lifecycle state (`service-state.json`, mode 0600).
+    pub fn service_state_path(&self) -> PathBuf {
+        self.state_dir.join("service-state.json")
+    }
+
+    /// Private pre-reinstall queue pause gate (`queue-resume-gate.json`, mode 0600).
+    #[allow(dead_code)] // Convenience accessor paired with `QueueResumeGateStore` for #46.
+    pub fn queue_resume_gate_path(&self) -> PathBuf {
+        self.state_dir.join("queue-resume-gate.json")
+    }
+
+    /// Private directory storing execution-side cross-service-switch reattach descriptors (`0700`).
+    pub fn exec_handles_dir(&self) -> PathBuf {
+        self.state_dir.join("exec-handles")
+    }
+
+    /// Per-user OS service / login-autostart unit directory (strictly isolated under
+    /// `PATMAT_SERVICE_DIR` or `state_dir/service` when `self.test_mode` is true so tests
+    /// NEVER touch real user `~/Library/LaunchAgents` or `~/.config/systemd/user`).
+    pub fn service_unit_dir(&self) -> PathBuf {
+        #[cfg(feature = "test-support")]
+        if self.test_mode {
+            if let Ok(raw) = std::env::var("PATMAT_SERVICE_DIR") {
+                if !raw.is_empty() {
+                    let cand = normalize_tmp_path(Path::new(&raw));
+                    if cand.is_absolute() && !is_real_user_patmat_path(&cand) {
+                        return cand;
+                    }
+                }
+            }
+            return self.state_dir.join("service");
+        }
+        #[cfg(all(test, not(feature = "test-support")))]
+        if self.test_mode {
+            return self.state_dir.join("service");
+        }
+
+        let home = effective_user_home(self.uid)
+            .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let rel = patmat_core::service::TargetPlatform::current()
+            .unwrap_or(patmat_core::service::TargetPlatform::MacosArm64)
+            .default_service_unit_rel_path();
+        home.join(rel)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(home)
+    }
+
+    /// Full path to the per-user OS service/login-autostart unit file.
+    pub fn service_unit_path(&self, platform: patmat_core::service::TargetPlatform) -> PathBuf {
+        let fname = Path::new(platform.default_service_unit_rel_path())
+            .file_name()
+            .unwrap_or_else(|| OsStr::new("patmat.service"));
+        self.service_unit_dir().join(fname)
+    }
+
     /// Create and verify `state_dir`, `logs`, `backups`, and `runtime_dir` with mode `0700` and
     /// same-UID ownership, rejecting symlinks or foreign-owned directories (rulings Q6).
     pub fn ensure_private_dirs(&self) -> Result<(), PatmatError> {

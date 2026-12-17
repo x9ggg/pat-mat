@@ -319,11 +319,160 @@ EOF
   assert_eq "test_mode_isolated" "$(jq -r '.data.checks[] | select(.layer=="daemon" and .component=="daemon") | .code' <<<"$doc_json")"
 }
 
+make_release_bundle_dir() {
+  local release_dir=$1 target=$2 ver=$3 marker=$4 tamper_inner=${5:-0}
+  local stage="$TEST_SANDBOX/bundle-build-${marker}-${tamper_inner}"
+  rm -rf "$stage" "$release_dir"
+  mkdir -p "$stage/scripts" "$stage/bin" "$stage/mods/patmat" "$release_dir"
+
+  cp "$REPO_ROOT/scripts/patmat" "$stage/scripts/patmat"
+  chmod 755 "$stage/scripts/patmat"
+  cp "$PATMAT_BIN" "$stage/bin/patmat-rs"
+  chmod 755 "$stage/bin/patmat-rs"
+  printf '# pat-mat skill %s\n' "$marker" >"$stage/SKILL.md"
+  chmod 644 "$stage/SKILL.md"
+  cp "$REPO_ROOT/mods/patmat/main.js" "$stage/mods/patmat/main.js"
+  cp "$REPO_ROOT/mods/patmat/mod.json" "$stage/mods/patmat/mod.json"
+  chmod 644 "$stage/mods/patmat/main.js" "$stage/mods/patmat/mod.json"
+
+  local f sha sz mode exec_bool files_json="[]"
+  for f in scripts/patmat bin/patmat-rs SKILL.md mods/patmat/main.js mods/patmat/mod.json; do
+    sha=$(shasum -a 256 "$stage/$f" | awk '{print tolower($1)}')
+    sz=$(wc -c <"$stage/$f" | awk '{print $1}')
+    if [ "$f" = "scripts/patmat" ] || [ "$f" = "bin/patmat-rs" ]; then
+      mode="0755"
+      exec_bool="true"
+    else
+      mode="0644"
+      exec_bool="false"
+    fi
+    files_json=$(jq -c --arg p "$f" --arg sha "$sha" --argjson sz "$sz" --arg mode "$mode" --argjson ex "$exec_bool" \
+      '. + [{path:$p, sha256:$sha, size_bytes:$sz, mode:$mode, executable:$ex, required:true}]' <<<"$files_json")
+  done
+
+  local os_name="macos" arch_name="arm64"
+  case "$target" in
+    macos-arm64) os_name="macos"; arch_name="arm64" ;;
+    linux-x64) os_name="linux"; arch_name="x64" ;;
+    linux-arm64) os_name="linux"; arch_name="arm64" ;;
+    windows-x64) os_name="windows"; arch_name="x64" ;;
+  esac
+  jq -n --arg ver "$ver" --arg target "$target" --arg os "$os_name" --arg arch "$arch_name" --argjson files "$files_json" \
+    '{schema_version:1, patmat_version:$ver, target:$target, os:$os, arch:$arch, launcher_path:"scripts/patmat", binary_path:"bin/patmat-rs", git_commit:"release-fixture", files:$files}' \
+    >"$stage/bundle-manifest.json"
+  chmod 644 "$stage/bundle-manifest.json"
+
+  if [ "$tamper_inner" = "1" ]; then
+    printf '# tampered after manifest\n' >>"$stage/SKILL.md"
+  fi
+
+  local archive_name="patmat-${ver}-${target}.tar.gz"
+  tar -czf "$release_dir/$archive_name" -C "$stage" .
+  local arch_sha
+  arch_sha=$(shasum -a 256 "$release_dir/$archive_name" | awk '{print tolower($1)}')
+  printf '%s  %s\n' "$arch_sha" "$archive_name" >"$release_dir/SHA256SUMS"
+}
+
+test_install_sh_release_bundle_dry_run_verify_and_failure_protection() {
+  install_mock_herdr
+  make_dummy_bin claude
+  cat >"$MOCK_STATE/integration_status" <<'EOF'
+claude: current (/mock)
+EOF
+
+  local host_target=""
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64 | Darwin:aarch64) host_target="macos-arm64" ;;
+    Linux:x86_64 | Linux:amd64) host_target="linux-x64" ;;
+    Linux:aarch64 | Linux:arm64) host_target="linux-arm64" ;;
+    *)
+      # Unsupported host architecture for native execution: still verify dry-run with PATMAT_TARGET.
+      host_target="macos-arm64"
+      ;;
+  esac
+
+  local dest="$TEST_SANDBOX/pat-mat-release"
+
+  # 1. Default one-command `install.sh --dry-run --json` selects release bundle with ZERO writes
+  #    and ZERO downloads (trap curl, git, cargo!).
+  local tool
+  for tool in curl git cargo; do
+    cat >"$MOCK_BIN/$tool" <<EOF
+#!/usr/bin/env bash
+printf 'FORBIDDEN %s %s\n' "$tool" "\$*" >>"\$MOCK_STATE/forbidden_release_dry.log"
+exit 99
+EOF
+    chmod +x "$MOCK_BIN/$tool"
+  done
+
+  local dry_json
+  dry_json=$(PATH="$(mock_path)" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
+    "$REPO_ROOT/install.sh" --dry-run --json)
+  assert_eq "true" "$(jq -r '.ok' <<<"$dry_json")"
+  assert_eq "release" "$(jq -r '.data.install_method' <<<"$dry_json")" "default install.sh must select prebuilt release bundle"
+  assert_eq "$host_target" "$(jq -r '.data.target' <<<"$dry_json")"
+  assert_eq "6" "$(jq -r '.data.verification_checks | length' <<<"$dry_json")"
+  assert_eq "true" "$(jq -r '.data.service_plan.login_autostart_enabled' <<<"$dry_json")"
+  assert_eq "4" "$(jq -r '.data.desktop_clients | length' <<<"$dry_json")"
+  [ ! -e "$dest" ] || fail "release --dry-run must NOT create PATMAT_HOME"
+  [ ! -f "$MOCK_STATE/forbidden_release_dry.log" ] || fail "release --dry-run must NOT call curl/git/cargo: $(cat "$MOCK_STATE/forbidden_release_dry.log")"
+  rm -f "$MOCK_BIN/curl" "$MOCK_BIN/git" "$MOCK_BIN/cargo"
+
+  # 2. Verified prebuilt release bundle install against local `file://` release fixture!
+  local rel_v1="$TEST_SANDBOX/rel-v1"
+  make_release_bundle_dir "$rel_v1" "$host_target" "0.1.0" "bundle-v1" 0
+
+  local out
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_v1" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1)
+  assert_contains "$out" "Done."
+  [ -x "$dest/bin/patmat-rs" ] || fail "prebuilt release install must place executable bin/patmat-rs"
+  assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1"
+
+  # 3. Failure protection: missing download, bad SHA256SUMS, and tampered inner manifest entry
+  #    MUST all fail BEFORE touching the existing working installation!
+  local rc=0
+  local empty_rel="$TEST_SANDBOX/rel-empty"
+  mkdir -p "$empty_rel"
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$empty_rel" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "download failure must exit 1"
+  assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "download failure must leave existing install untouched"
+
+  local rel_bad_sum="$TEST_SANDBOX/rel-bad-sum"
+  make_release_bundle_dir "$rel_bad_sum" "$host_target" "0.1.0" "bundle-badsum" 0
+  printf '0000000000000000000000000000000000000000000000000000000000000000  patmat-0.1.0-%s.tar.gz\n' "$host_target" >"$rel_bad_sum/SHA256SUMS"
+  rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_bad_sum" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "bad SHA256SUMS must exit 1"
+  assert_contains "$out" "SHA-256 mismatch"
+  assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "checksum failure must leave existing install untouched"
+
+  local rel_tampered="$TEST_SANDBOX/rel-tampered"
+  make_release_bundle_dir "$rel_tampered" "$host_target" "0.1.0" "bundle-tampered" 1
+  rc=0
+  out=$(PATH="$(mock_path):$MOCK_HOME/.local/bin" HOME="$MOCK_HOME" MOCK_STATE="$MOCK_STATE" \
+    PATMAT_HOME="$dest" PATMAT_TARGET="$host_target" \
+    PATMAT_RELEASE_BASE_URL="file://$rel_tampered" PATMAT_RELEASE_VERSION="0.1.0" \
+    "$REPO_ROOT/install.sh" 2>&1) || rc=$?
+  assert_eq 1 "$rc" "tampered inner bundle file must fail 6-point verification"
+  assert_contains "$(cat "$dest/SKILL.md")" "bundle-v1" "6-point verification failure must leave existing install untouched"
+}
+
 echo "Running install.sh tests..."
 run_test "install_sh_clone_pin_upgrade_and_errors" test_install_sh_clone_pin_upgrade_and_errors
 run_test "install_build_failure_leaves_configs_untouched" test_install_build_failure_leaves_configs_untouched
 run_test "install_sh_upgrade_preflight_preserves_existing_install" test_install_sh_upgrade_preflight_preserves_existing_install
 run_test "install_real_checkout_source_build_path" test_install_real_checkout_source_build_path
+run_test "install_sh_release_bundle_dry_run_verify_and_failure_protection" test_install_sh_release_bundle_dry_run_verify_and_failure_protection
 
 printf 'install.sh tests: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 [ "$TESTS_FAILED" -eq 0 ]
