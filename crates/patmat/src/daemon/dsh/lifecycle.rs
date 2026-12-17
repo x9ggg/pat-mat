@@ -12,7 +12,7 @@
 //!    ordinary `patmat-rs mcp` via ACP `session/new`, re-verifies bindings before every operation
 //!    and delivery, and tears down cleanly on close/exit/shutdown.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use patmat_core::readiness::StartupIdentityStage;
 use patmat_core::reattach::{
     ContinuityGapKind, DetachedTaskStatus, ExecutionOwnerKind, ExecutionReattachDescriptor,
     ExecutionSideInvariants, ExecutionTransportKind, REATTACH_DESCRIPTOR_SCHEMA_VERSION,
-    ReattachDecision, ReattachObservation,
+    ReattachDecision, ReattachObservation, verify_reattach_continuity,
 };
 use patmat_core::results::extract_transcript_session_id_from_stored;
 use patmat_core::screen::InputState;
@@ -682,6 +682,14 @@ pub struct DshManager {
     subprocess_limiter: Arc<SubprocessLimiter>,
     /// In-memory authenticated selftest run contexts, per-run resources, and delivery audit.
     runs: Mutex<SelftestRunRegistry>,
+    /// Weak back-reference to owning `DaemonState` for deferred post-outage reattach (#46 AC2).
+    daemon_state: OnceLock<Weak<DaemonState>>,
+    /// Current daemon startup generation used for deferred reattach fencing.
+    daemon_generation: AtomicU64,
+    /// Surviving detached handle IDs whose host was temporarily unreachable at daemon startup.
+    deferred_reattach_handles: Mutex<HashSet<String>>,
+    /// Serializes deferred reattach probes so concurrent host calls never double-attach.
+    deferred_reattach_lock: Mutex<()>,
 }
 
 impl Default for DshManager {
@@ -701,6 +709,10 @@ impl DshManager {
             next_transport_gen: AtomicU64::new(1),
             subprocess_limiter,
             runs: Mutex::new(SelftestRunRegistry::default()),
+            daemon_state: OnceLock::new(),
+            daemon_generation: AtomicU64::new(0),
+            deferred_reattach_handles: Mutex::new(HashSet::new()),
+            deferred_reattach_lock: Mutex::new(()),
         }
     }
 
@@ -1131,6 +1143,10 @@ impl DshManager {
         new_daemon_generation: u64,
         now_ms: i64,
     ) -> Vec<ReattachDecision> {
+        let _ = self.daemon_state.set(Arc::downgrade(state));
+        self.daemon_generation
+            .store(new_daemon_generation, Ordering::SeqCst);
+
         let prior_descriptors: HashMap<String, ExecutionReattachDescriptor> =
             ExecutionReattachRegistry::list_readonly(&state.paths)
                 .into_iter()
@@ -1152,6 +1168,7 @@ impl DshManager {
         );
 
         let mut should_sweep_auto_results = false;
+        let mut deferred_ids: Vec<String> = Vec::new();
         for decision in &mut decisions {
             let (handle_id, task_status) = match decision {
                 ReattachDecision::Reattached {
@@ -1159,6 +1176,32 @@ impl DshManager {
                     task_status,
                     ..
                 } => (handle_id.clone(), *task_status),
+                ReattachDecision::ContinuityGap {
+                    handle_id,
+                    gap: ContinuityGapKind::PaneMismatch,
+                    detail,
+                    ..
+                } => {
+                    // When the host was temporarily unreachable during startup while the detached
+                    // `dsh` bridge & process remained alive, defer reattach until the host recovers
+                    // (strictly NEVER deferring confirmed pane replacements!).
+                    if detail.contains("__host_missing:") {
+                        if let Some(desc) = prior_descriptors.get(handle_id) {
+                            if desc.owner_kind.survives_daemon_stop()
+                                && desc.transport == ExecutionTransportKind::DetachedAcpBridge
+                                && is_pid_alive(desc.exec_pid)
+                                && desc.reattach_socket.as_deref().is_some_and(|sock| {
+                                    verify_bridge_socket_safe(Path::new(sock), state.paths.uid)
+                                        && probe_detached_bridge(Path::new(sock), state.paths.uid)
+                                            .is_ok_and(|p| p.ok && p.dsh_pid == desc.exec_pid)
+                                })
+                            {
+                                deferred_ids.push(handle_id.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 ReattachDecision::ContinuityGap { .. } => continue,
             };
             let Some(desc) = prior_descriptors.get(&handle_id) else {
@@ -1200,11 +1243,159 @@ impl DshManager {
             }
         }
 
+        if !deferred_ids.is_empty() {
+            let mut deferred = self
+                .deferred_reattach_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for hid in deferred_ids {
+                deferred.insert(hid);
+            }
+        }
+
         if should_sweep_auto_results {
             crate::daemon::auto_result::observe_open_auto_results_sweep(state);
         }
 
         decisions
+    }
+
+    /// Re-verify and reattach any surviving detached `dsh` handles that were deferred during
+    /// daemon startup because their host was temporarily unreachable (#46 AC2).
+    ///
+    /// Fast O(1) no-op when no handles are deferred. Still enforces all 4 continuity axes and
+    /// never silently recreates or re-dispatches on any gap.
+    pub fn try_reattach_deferred_handles(&self) {
+        let has_deferred = !self
+            .deferred_reattach_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if !has_deferred {
+            return;
+        }
+        let Some(state) = self.daemon_state.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if state.is_stopping() {
+            return;
+        }
+        let _guard = self
+            .deferred_reattach_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending: Vec<String> = self
+            .deferred_reattach_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+
+        let daemon_gen = self.daemon_generation.load(Ordering::SeqCst).max(1);
+        let descriptors: HashMap<String, ExecutionReattachDescriptor> =
+            ExecutionReattachRegistry::list_readonly(&state.paths)
+                .into_iter()
+                .map(|d| (d.handle_id.clone(), d))
+                .collect();
+        let verifier = DshStartupReattachVerifier {
+            state: state.as_ref(),
+            limiter: &self.subprocess_limiter,
+        };
+
+        let mut resolved_ids: Vec<String> = Vec::new();
+        let mut should_sweep_auto_results = false;
+        let now_ms = now_utc_ms();
+
+        for handle_id in pending {
+            let Some(mut desc) = descriptors.get(&handle_id).cloned() else {
+                resolved_ids.push(handle_id);
+                continue;
+            };
+            if self.get_by_instance_id(&desc.instance_id).is_some() {
+                resolved_ids.push(handle_id);
+                continue;
+            }
+            let obs = verifier.observe_handle(&desc);
+            let mut decision = verify_reattach_continuity(&desc, daemon_gen, &obs);
+            match &decision {
+                ReattachDecision::Reattached {
+                    latest_event_seq,
+                    task_status,
+                    ..
+                } => {
+                    let status_copy = *task_status;
+                    desc.last_daemon_generation = daemon_gen;
+                    desc.last_event_seq = *latest_event_seq;
+                    desc.detached_at_ms = None;
+                    desc.updated_at_ms = now_ms;
+                    let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
+                    if let (Some(sock), Some(expected_sid)) = (
+                        desc.reattach_socket.as_deref(),
+                        desc.acp_session_id.as_deref(),
+                    ) {
+                        match self.attach_verified_detached_session(
+                            &state,
+                            &desc,
+                            Path::new(sock),
+                            daemon_gen,
+                            expected_sid,
+                        ) {
+                            Ok(()) => {
+                                if matches!(
+                                    status_copy,
+                                    DetachedTaskStatus::CompletedWhileDetached
+                                        | DetachedTaskStatus::Idle
+                                ) {
+                                    should_sweep_auto_results = true;
+                                }
+                            }
+                            Err(err) => {
+                                decision = ReattachDecision::ContinuityGap {
+                                    handle_id: desc.handle_id.clone(),
+                                    instance_id: desc.instance_id.clone(),
+                                    gap: ContinuityGapKind::BridgeUnreachable,
+                                    detail: err.message,
+                                    allow_silent_redispatch: false,
+                                };
+                            }
+                        }
+                    }
+                    state.upsert_reattach_decision(decision);
+                    resolved_ids.push(handle_id);
+                }
+                ReattachDecision::ContinuityGap {
+                    gap: ContinuityGapKind::PaneMismatch,
+                    detail,
+                    ..
+                } if detail.contains("__host_missing:")
+                    && obs.exec_alive
+                    && obs.bridge_reachable =>
+                {
+                    // Host is still transiently unreachable; keep deferred for next probe.
+                }
+                ReattachDecision::ContinuityGap { .. } => {
+                    state.upsert_reattach_decision(decision);
+                    resolved_ids.push(handle_id);
+                }
+            }
+        }
+
+        if !resolved_ids.is_empty() {
+            let mut deferred = self
+                .deferred_reattach_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for hid in resolved_ids {
+                deferred.remove(&hid);
+            }
+        }
+        if should_sweep_auto_results {
+            crate::daemon::auto_result::observe_open_auto_results_sweep(&state);
+        }
     }
 
     fn attach_verified_detached_session(
@@ -3493,15 +3684,141 @@ impl DshManager {
             .get_by_instance_id(expected_instance_id)
             .or_else(|| self.get_session(expected_host, expected_endpoint, expected_pane_id));
         let Some(sess) = sess else {
-            // Ensure any leftover descriptor for this exact owned instance_id is cleaned up
-            // without touching any host pane that may now belong to a replacement instance!
-            let _ = ExecutionReattachRegistry::unregister(
-                &state.paths,
-                &format!("dsh_{expected_instance_id}"),
-            );
+            // Check whether an unattached surviving detached `dsh` descriptor still exists on disk
+            // (e.g. after a host-unreachable restart) and tear it down safely after strict
+            // ownership, process, and host-terminal verification (#46 AC2).
+            let handle_id = format!("dsh_{expected_instance_id}");
+            self.deferred_reattach_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle_id);
+            let mut closed_tab = false;
+            let mut closed_tab_id = None;
+            if let Some(desc) = ExecutionReattachRegistry::list_readonly(&state.paths)
+                .into_iter()
+                .find(|d| d.handle_id == handle_id || d.instance_id == expected_instance_id)
+            {
+                if desc.owner_kind != expected_owner_kind {
+                    return Err(PatmatError::new(
+                        ErrorCode::NotAuthorized,
+                        format!(
+                            "dsh instance {} has role {} (expected {}); refusing cleanup",
+                            desc.instance_id,
+                            desc.owner_kind.as_str(),
+                            expected_owner_kind.as_str()
+                        ),
+                    )
+                    .with_stage("dismiss")
+                    .with_host(expected_host.as_str()));
+                }
+                let exact_desc = desc.instance_id == expected_instance_id
+                    && desc.host == expected_host
+                    && normalize_endpoint(&desc.endpoint) == normalize_endpoint(expected_endpoint)
+                    && desc.host_generation == expected_host_generation
+                    && desc.pane_id == expected_pane_id;
+                if exact_desc {
+                    let mut hc_env = Vec::new();
+                    let mut bridge_verified = false;
+                    if let Some(ref sock) = desc.reattach_socket {
+                        if verify_bridge_socket_safe(Path::new(sock), state.paths.uid) {
+                            if let Ok(probe) =
+                                probe_detached_bridge(Path::new(sock), state.paths.uid)
+                            {
+                                if probe.ok && probe.dsh_pid == desc.exec_pid {
+                                    hc_env = probe.hc_env;
+                                    bridge_verified = true;
+                                }
+                            }
+                        }
+                    }
+                    let wrapper_pid = desc.wrapper_pid.unwrap_or(0);
+                    let tmp_binding = DshHostBinding {
+                        host: desc.host,
+                        endpoint: normalize_endpoint(&desc.endpoint),
+                        host_generation: desc.host_generation.clone(),
+                        session_name: desc.session_name.clone(),
+                        workspace_session_id: String::new(),
+                        pane_id: desc.pane_id.clone(),
+                        full_name: String::new(),
+                        short_label: None,
+                        role: None,
+                        doing: None,
+                        cwd: String::new(),
+                        wrapper_pid,
+                        wrapper_start_us: desc
+                            .wrapper_start_time_us
+                            .and_then(|v| u64::try_from(v).ok())
+                            .unwrap_or(0),
+                        dsh_pid: desc.exec_pid,
+                        dsh_start_us: u64::try_from(desc.exec_start_time_us).unwrap_or(0),
+                        executable: String::new(),
+                        profile: "acp".to_string(),
+                        transport_gen: 1,
+                        acp_session_id: desc.acp_session_id.clone().unwrap_or_default(),
+                        instance_id: desc.instance_id.clone(),
+                        incarnation: expected_incarnation.clone(),
+                    };
+                    let host_still_ours = probe_host_terminal(
+                        state,
+                        desc.host,
+                        &desc.endpoint,
+                        &desc.host_generation,
+                        &desc.pane_id,
+                        &hc_env,
+                        &self.subprocess_limiter,
+                    )
+                    .ok()
+                    .is_some_and(|p| verify_host_terminal_probe(&tmp_binding, &p).is_ok());
+                    if bridge_verified {
+                        if let Some(ref sock) = desc.reattach_socket {
+                            let _ = shutdown_detached_bridge(Path::new(sock), state.paths.uid);
+                        }
+                    }
+                    if host_still_ours {
+                        match desc.host {
+                            HostKind::Hc => {
+                                let expected_procs = vec![
+                                    (tmp_binding.wrapper_pid, Some(tmp_binding.wrapper_start_us)),
+                                    (tmp_binding.dsh_pid, Some(tmp_binding.dsh_start_us)),
+                                ];
+                                let _ = cleanup_unhanded_hc_terminal(
+                                    state,
+                                    &desc.endpoint,
+                                    &desc.host_generation,
+                                    None,
+                                    &desc.pane_id,
+                                    &hc_env,
+                                    &expected_procs,
+                                    &self.subprocess_limiter,
+                                );
+                            }
+                            HostKind::Herdr => {
+                                let tab_to_close = created_tab_id.map(str::to_string);
+                                let closed = close_herdr_pane_or_tab_checked(
+                                    state,
+                                    &desc.endpoint,
+                                    &desc.host_generation,
+                                    &desc.pane_id,
+                                    tab_to_close.as_deref(),
+                                    tmp_binding.wrapper_pid,
+                                    tmp_binding.dsh_pid,
+                                    &self.subprocess_limiter,
+                                );
+                                if closed && tab_to_close.is_some() {
+                                    closed_tab = true;
+                                    closed_tab_id = tab_to_close;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = ExecutionReattachRegistry::unregister(&state.paths, &desc.handle_id);
+            } else {
+                let _ = ExecutionReattachRegistry::unregister(&state.paths, &handle_id);
+            }
             return Ok(CloseEvidence {
-                closed_tab: false,
-                closed_tab_id: None,
+                closed_tab,
+                closed_tab_id,
             });
         };
 

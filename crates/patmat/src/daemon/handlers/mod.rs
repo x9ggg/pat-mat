@@ -49,6 +49,7 @@ fn is_allowed_for_management_client(method: Method) -> bool {
         Method::Hello
             | Method::Ping
             | Method::DaemonStatus
+            | Method::DaemonWorkInventory
             | Method::Doctor
             | Method::ManageAuthorize
             | Method::ManagePair
@@ -249,6 +250,9 @@ pub fn dispatch_on_transport(
         Method::Ping => control::handle_ping(),
         Method::DaemonStatus => control::handle_status(state),
         Method::DaemonStop => control::handle_stop(state, req.params),
+        Method::DaemonWorkInventory => control::handle_work_inventory(state),
+        Method::DaemonPrepareUninstall => control::handle_prepare_uninstall(state, req.params),
+        Method::DaemonResumeQueue => control::handle_resume_queue(state, req.params),
         Method::Me => me::handle_me(state, client_kind, peer, req.params),
         Method::Who => who::handle_who(state, client_kind, peer, req.params),
         Method::Card => card::handle_card(state, client_kind, peer, req.params),

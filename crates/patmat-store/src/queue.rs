@@ -376,6 +376,9 @@ pub enum QueueBatchClaimResult {
     },
     /// Target's queue is paused (e.g. `delivery_unknown`); must NOT dispatch until resolved (#42).
     TargetPaused(TargetQueueState),
+    /// Head item is held back by `queue-resume-gate.json` after uninstall/reinstall until explicit
+    /// user confirmation (`patmat daemon resume-queue --confirm`, #46; ADR 0009).
+    QueueResumeGatePaused,
     /// Earlier pending item(s) exist ahead of the requested head message for this target.
     NotHead,
     /// Target is a sub-agent currently busy with an active managed turn for another ask.
@@ -541,7 +544,7 @@ pub(crate) fn queue_item_select_cols(schema_version: i64) -> &'static str {
     }
 }
 
-fn queue_fifo_order_by(schema_version: i64) -> &'static str {
+pub(crate) fn queue_fifo_order_by(schema_version: i64) -> &'static str {
     if schema_version >= 5 {
         "COALESCE(priority_seq, seq) ASC, seq ASC"
     } else {
@@ -1533,7 +1536,7 @@ fn load_item_subject_and_body_in_tx(
 ///
 /// Returns `Ok(None)` when authorized (or non-desktop `auth_scope`), or `Ok(Some(client_id))`
 /// when the pairing is missing, revoked, or superseded by a newer pairing generation.
-fn check_management_auth_active_in_tx(
+pub(crate) fn check_management_auth_active_in_tx(
     tx: &Transaction<'_>,
     auth_scope: &str,
 ) -> Result<Option<String>, PatmatError> {
@@ -1562,7 +1565,7 @@ fn check_management_auth_active_in_tx(
     }
 }
 
-enum QueueCancelMode<'a> {
+pub(crate) enum QueueCancelMode<'a> {
     Replaced {
         new_message_id: &'a str,
     },
@@ -1581,7 +1584,7 @@ enum QueueCancelMode<'a> {
 /// Atomically transition ONE `state = 'queued'` row to `replaced` or `cancelled`, updating
 /// `delivery_queue`, `deliveries`, `operations`, `asks.expires_at`, and undelivered
 /// `managed_turns` inside the caller's `BEGIN IMMEDIATE` transaction.
-fn transition_queued_item_terminal_in_tx(
+pub(crate) fn transition_queued_item_terminal_in_tx(
     tx: &Transaction<'_>,
     schema_version: i64,
     item: &DeliveryQueueItem,
@@ -3252,6 +3255,24 @@ impl Store {
         required_head_message_id: Option<&str>,
         now_ms: i64,
     ) -> Result<QueueBatchClaimResult, PatmatError> {
+        self.claim_next_delivery_batch_with_gate(
+            target_instance_id,
+            required_head_message_id,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Claim the next compatible FIFO batch while honoring an optional pre-reinstall
+    /// `queue-resume-gate.json` cutoff (`None` = not paused; `Some(None)` = all queued items
+    /// paused; `Some(Some(max_seq))` = items with `seq <= max_seq` paused, #46 AC3/AC4).
+    pub fn claim_next_delivery_batch_with_gate(
+        &mut self,
+        target_instance_id: &str,
+        required_head_message_id: Option<&str>,
+        paused_gate_cutoff: Option<Option<i64>>,
+        now_ms: i64,
+    ) -> Result<QueueBatchClaimResult, PatmatError> {
         if self.schema_version < 3 {
             return Ok(QueueBatchClaimResult::NotQueued);
         }
@@ -3346,58 +3367,7 @@ impl Store {
         }
 
         if pending[0].state != QueueItemState::Queued {
-            // 3c. (#42 AC4) If the head queued item is a confirmed redispatch, atomically verify inside
-        //     `BEGIN IMMEDIATE` that the original `delivery_unknown` item did NOT receive late
-        //     authoritative evidence (`replies`, `auto_result`, or `auto_confirmed_received`)
-        //     before this retry claims send right — guaranteeing ZERO duplicate host deliveries!
-        if let Some(ref orig_id) = pending[0].retry_of_message_id {
-            let orig_has_late_evidence: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM replies WHERE ask_id = ?1
-                        UNION ALL
-                        SELECT 1 FROM task_results_meta WHERE ask_id = ?1 AND auto_result_saved_at IS NOT NULL
-                        UNION ALL
-                        SELECT 1 FROM delivery_resolutions WHERE message_id = ?1 AND resolution_state = 'auto_confirmed_received'
-                    )",
-                    params![orig_id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("check late evidence before retry claim {orig_id}: {e}"),
-                    )
-                })?;
-            if orig_has_late_evidence {
-                let head = &pending[0];
-                let answered_ms = retention_days_to_ms(self.retention.answered_ask_days);
-                transition_queued_item_terminal_in_tx(
-                    &tx,
-                    self.schema_version,
-                    head,
-                    QueueCancelMode::CancelledByLateEvidence {
-                        original_message_id: orig_id,
-                    },
-                    answered_ms,
-                    now_ms,
-                )?;
-                let head_id = head.message_id.clone();
-                let orig_cloned = orig_id.clone();
-                tx.commit().map_err(|e| {
-                    store_err(
-                        ErrorCode::StoreFailure,
-                        format!("commit late-evidence retry cancellation in batch claim: {e}"),
-                    )
-                })?;
-                return Ok(QueueBatchClaimResult::SupersededByLateEvidence {
-                    message_id: head_id,
-                    original_message_id: orig_cloned,
-                });
-            }
-        }
-
-        if let Some(req_id) = required_head_message_id {
+            if let Some(req_id) = required_head_message_id {
                 if pending
                     .iter()
                     .any(|it| it.message_id == req_id && it.state == QueueItemState::Queued)
@@ -3406,6 +3376,17 @@ impl Store {
                 }
             }
             return Ok(QueueBatchClaimResult::NotQueued);
+        }
+
+        // 3a. Enforce pre-reinstall `queue-resume-gate.json` cutoff atomically BEFORE send claim
+        //     so old queued items can NEVER be dispatched until explicit user confirmation (#46).
+        let is_seq_gated = |seq: i64| match paused_gate_cutoff {
+            None => false,
+            Some(None) => true,
+            Some(Some(max_seq)) => seq <= max_seq,
+        };
+        if is_seq_gated(pending[0].seq) {
+            return Ok(QueueBatchClaimResult::QueueResumeGatePaused);
         }
 
         // 3b. Atomic authorization verification for queued management items (Issue #40 AC3/AC4):
@@ -3667,6 +3648,7 @@ impl Store {
         let plan = {
             let candidates: Vec<BatchSelectionCandidate<'_>> = pending
                 .iter()
+                .take_while(|it| !is_seq_gated(it.seq))
                 .map(|it| BatchSelectionCandidate {
                     message_id: &it.message_id,
                     origin_class: if it.retry_of_message_id.is_some() {

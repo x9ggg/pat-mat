@@ -257,6 +257,9 @@ pub enum DeliveryDeferReason {
     RecoveredUnsent,
     /// Host reported transient busy / rate-limit refusal with `receipt = false`.
     HostBusy,
+    /// Old queued work is paused by `queue-resume-gate.json` after uninstall/reinstall pending
+    /// explicit user confirmation (`patmat daemon resume-queue --confirm`, #46; ADR 0009).
+    QueueResumeGatePaused,
 }
 
 impl DeliveryDeferReason {
@@ -272,6 +275,7 @@ impl DeliveryDeferReason {
             DeliveryDeferReason::TurnActive => "turn_active",
             DeliveryDeferReason::RecoveredUnsent => "recovered_unsent",
             DeliveryDeferReason::HostBusy => "host_busy",
+            DeliveryDeferReason::QueueResumeGatePaused => "queue_resume_gate_paused",
         }
     }
 
@@ -287,6 +291,7 @@ impl DeliveryDeferReason {
             "turn_active" => Some(DeliveryDeferReason::TurnActive),
             "recovered_unsent" => Some(DeliveryDeferReason::RecoveredUnsent),
             "host_busy" => Some(DeliveryDeferReason::HostBusy),
+            "queue_resume_gate_paused" => Some(DeliveryDeferReason::QueueResumeGatePaused),
             _ => None,
         }
     }
@@ -311,6 +316,9 @@ impl DeliveryDeferReason {
                 "recovered confirmed-not-sent after restart; awaiting safe idle"
             }
             DeliveryDeferReason::HostBusy => "host temporarily busy; retrying when idle",
+            DeliveryDeferReason::QueueResumeGatePaused => {
+                "old queued work paused after uninstall/reinstall; awaiting explicit user confirmation"
+            }
         }
     }
 }

@@ -20,7 +20,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use patmat_core::VERSION;
 use patmat_core::error::{ErrorCode, PatmatError};
@@ -28,6 +28,7 @@ use patmat_core::service::{QueuePauseReason, TargetPlatform, UninstallWorkSummar
 use serde_json::json;
 
 use patmat::desktop::profile_for_client;
+use crate::client::DaemonClient;
 use crate::install::bundle::verify_staged_bundle;
 use crate::install::config::{inspect_agy_allows_patmat, parse_toml};
 use crate::install::fs_safe::{
@@ -39,10 +40,11 @@ use crate::install::manifest::{
     logical_paths_match,
 };
 use crate::install::plan::{
-    DefaultUninstallWorkImpactProvider, ExecutionPlan, InstallEnv, InstallPlanOptions,
-    LeftInPlaceEntry, PlannedOp, UninstallPlanOptions, ValidationKind,
+    ConflictItem, DefaultUninstallWorkImpactProvider, ExecutionPlan, InstallEnv,
+    InstallPlanOptions, LeftInPlaceEntry, PlannedOp, UninstallPlanOptions,
+    UninstallWorkImpactProvider, ValidationKind, inspect_active_work_with_cutoff,
     inspect_personal_data_for_uninstall, plan_install_with_options, plan_uninstall_with_provider,
-    render_left_in_place_lines,
+    render_left_in_place_lines, resolve_matching_live_daemon_paths,
 };
 #[cfg(test)]
 use crate::install::plan::plan_install;
@@ -61,6 +63,8 @@ struct InstallCliArgs {
     pause_old_queue: bool,
     continue_with_active_work: bool,
     check_active_work: bool,
+    wait_for_active_work: bool,
+    wait_timeout_secs: u64,
     verify_bundle: Option<PathBuf>,
     target: Option<TargetPlatform>,
     expected_version: Option<String>,
@@ -80,6 +84,8 @@ impl Default for InstallCliArgs {
             pause_old_queue: false,
             continue_with_active_work: false,
             check_active_work: false,
+            wait_for_active_work: false,
+            wait_timeout_secs: 60,
             verify_bundle: None,
             target: None,
             expected_version: None,
@@ -226,6 +232,54 @@ fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, 
                     i += 1;
                     continue;
                 }
+                "--wait" if cmd == "uninstall" => {
+                    parsed.wait_for_active_work = true;
+                    i += 1;
+                    continue;
+                }
+                "--wait-timeout" if cmd == "uninstall" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            "uninstall: --wait-timeout requires a positive integer number of seconds (1..=600)",
+                        ));
+                    };
+                    let Ok(secs) = val.parse::<u64>() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("uninstall: invalid --wait-timeout '{val}' (expected 1..=600)"),
+                        ));
+                    };
+                    if secs == 0 || secs > 600 {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("uninstall: --wait-timeout {secs} out of range (expected 1..=600)"),
+                        ));
+                    }
+                    parsed.wait_for_active_work = true;
+                    parsed.wait_timeout_secs = secs;
+                    i += 2;
+                    continue;
+                }
+                other if cmd == "uninstall" && other.starts_with("--wait=") => {
+                    let raw = &other["--wait=".len()..];
+                    let Ok(secs) = raw.parse::<u64>() else {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("uninstall: invalid --wait='{raw}' (expected 1..=600)"),
+                        ));
+                    };
+                    if secs == 0 || secs > 600 {
+                        return Err(PatmatError::new(
+                            ErrorCode::Usage,
+                            format!("uninstall: --wait={secs} out of range (expected 1..=600)"),
+                        ));
+                    }
+                    parsed.wait_for_active_work = true;
+                    parsed.wait_timeout_secs = secs;
+                    i += 1;
+                    continue;
+                }
                 "-h" | "--help" => {
                     parsed.help = true;
                     i += 1;
@@ -243,6 +297,18 @@ fn parse_install_cli_args(cmd: &str, args: &[String]) -> Result<InstallCliArgs, 
         return Err(PatmatError::new(
             ErrorCode::Usage,
             "install: --archive and --checksums must be passed together",
+        ));
+    }
+    if parsed.wait_for_active_work && parsed.dry_run {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "uninstall: --wait cannot be combined with --dry-run (preview is instant and zero-write)",
+        ));
+    }
+    if parsed.wait_for_active_work && parsed.continue_with_active_work {
+        return Err(PatmatError::new(
+            ErrorCode::Usage,
+            "uninstall: --wait and --continue-with-active-work are mutually exclusive",
         ));
     }
     Ok(parsed)
@@ -276,16 +342,18 @@ fn print_install_help(cmd: &str) {
         );
     } else {
         println!(
-            "usage: patmat uninstall [--dry-run] [--purge-data] [--check-active-work] [--continue-with-active-work] [--json] [--help]\n\n\
+            "usage: patmat uninstall [--dry-run] [--purge-data] [--wait | --wait-timeout SECS | --continue-with-active-work] [--check-active-work] [--json] [--help]\n\n\
              Remove symlinks, card pointers, MCP entry, allow rule, default sidebar rows, and cards\n\
              mod still owned by patmat install while preserving user edits and backups.\n\n\
-             By default, uninstall deletes ZERO personal data, prints an uninstall impact preview\n\
-             and `Left in place:` summary, and arms the pre-reinstall old-queue pause gate when\n\
-             preserved state exists.\n\n\
+             By default, uninstall inspects running, queued, and delivery_unknown tasks and pauses\n\
+             if any exist, deletes ZERO personal data, prints an uninstall impact preview and\n\
+             `Left in place:` summary, and arms `queue-resume-gate.json` when preserved state exists.\n\n\
              Options:\n  \
                --dry-run                   Zero-write preview of planned removals, impact preview, and `Left in place:`\n  \
-               --check-active-work         Pause uninstall if active/queued/delivery_unknown work is detected\n  \
-               --continue-with-active-work Explicitly override the active-work pause guard\n  \
+               --wait                      Wait until active running/queued/unknown work finishes before uninstalling (default 60s)\n  \
+               --wait-timeout SECS         Wait up to SECS (1..=600) for active work to finish before pausing\n  \
+               --continue-with-active-work Explicitly override the active-work pause guard (old queue stays paused across reinstall)\n  \
+               --check-active-work         Explicitly enable active-work pause guard (enabled by default)\n  \
                --purge-data                Explicitly remove patmat personal data (~/.config/patmat/ and\n                              \
                                            ~/.local/state/patmat/, including long-term cards, history, logs, backups,\n                              \
                                            and management pairing credentials). Stop the daemon first (`patmat daemon stop`).\n                              \
@@ -296,6 +364,8 @@ fn print_install_help(cmd: &str) {
              Examples:\n  \
                patmat uninstall --dry-run\n  \
                patmat uninstall\n  \
+               patmat uninstall --wait --wait-timeout 30\n  \
+               patmat uninstall --continue-with-active-work\n  \
                patmat uninstall --purge-data --dry-run\n  \
                patmat daemon stop && patmat uninstall --purge-data\n\n\
              Common failures:\n  \
@@ -415,7 +485,28 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
         }
     };
 
-    let exec_plan = if mode == "install" {
+    if mode == "uninstall" && parsed.wait_for_active_work {
+        let deadline = Instant::now() + Duration::from_secs(parsed.wait_timeout_secs);
+        let poll_interval = Duration::from_millis(
+            if cfg!(feature = "test-support")
+                && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1")
+            {
+                50
+            } else {
+                250
+            },
+        );
+        loop {
+            let work = DefaultUninstallWorkImpactProvider.inspect_active_work(&env);
+            if !work.has_blocking_work() || Instant::now() >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(rem.min(poll_interval));
+        }
+    }
+
+    let mut exec_plan = if mode == "install" {
         plan_install_with_options(
             &env,
             parsed.dry_run,
@@ -426,13 +517,14 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
             },
         )
     } else {
+        let _ = parsed.check_active_work;
         plan_uninstall_with_provider(
             &env,
             parsed.dry_run,
             &UninstallPlanOptions {
                 purge_data: parsed.purge_data,
                 continue_with_active_work: parsed.continue_with_active_work,
-                enforce_active_work_pause: parsed.check_active_work,
+                enforce_active_work_pause: true,
             },
             &DefaultUninstallWorkImpactProvider,
         )
@@ -449,6 +541,113 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
             println!("{}", exec_plan.plan.render_preview_text());
         }
         return exec_plan.plan.exit_code();
+    }
+
+    // Pre-apply concurrency synchronization for real `uninstall` (#46 AC4):
+    // Re-verify live active work atomically against the running daemon (or read-only store) right
+    // BEFORE removing any files/symlinks so a concurrent enqueue arriving after planning or
+    // `--wait` is NEVER missed and either pauses uninstall cleanly or is captured into
+    // `queue-resume-gate.json` under `--continue-with-active-work`.
+    if mode == "uninstall" && !exec_plan.plan.has_blocking_errors() {
+        #[cfg(feature = "test-support")]
+        if std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1") {
+            let pause_flag = env
+                .patmat_state_dir
+                .join("test_pause_before_uninstall_apply.flag");
+            if pause_flag.exists() {
+                let _ = fs::remove_file(&pause_flag);
+                let _ = fs::write(
+                    env.patmat_state_dir
+                        .join("test_paused_before_uninstall_apply.marker"),
+                    "paused",
+                );
+                let release_flag = env
+                    .patmat_state_dir
+                    .join("test_pause_before_uninstall_apply.release");
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                while !release_flag.exists() && Instant::now() < wait_deadline {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+
+        let mut synced_via_daemon = false;
+        if let Some(rt_paths) = resolve_matching_live_daemon_paths(&env) {
+            if rt_paths.socket_path.exists() {
+                if let Ok(mut client) =
+                    DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Cli)
+                {
+                    if let Ok(prep) = client.daemon_prepare_uninstall(
+                        parsed.continue_with_active_work,
+                        parsed.purge_data,
+                    ) {
+                        synced_via_daemon = true;
+                        if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                            ui.work = prep.work.clone();
+                            ui.pause_by_default =
+                                prep.work.has_blocking_work() && !parsed.continue_with_active_work;
+                            ui.pause_enforced = ui.pause_by_default;
+                        }
+                        if prep.queue_resume_gate.is_some() {
+                            exec_plan.plan.queue_resume_gate = prep.queue_resume_gate;
+                        }
+                        if !prep.allowed {
+                            exec_plan.plan.conflicts.push(ConflictItem {
+                                component: "uninstall_work_guard".to_string(),
+                                kind: "active_work_pause_guard".to_string(),
+                                severity: "error".to_string(),
+                                path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                                actual_source: None,
+                                actual_version: None,
+                                expected_source: None,
+                                expected_version: None,
+                                message: format!(
+                                    "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                                    prep.work.running_count,
+                                    prep.work.queued_count,
+                                    prep.work.delivery_unknown_count
+                                ),
+                                next_step: Some(
+                                    "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !synced_via_daemon && !parsed.continue_with_active_work {
+            let fresh_work = DefaultUninstallWorkImpactProvider.inspect_active_work(&env);
+            if fresh_work.has_blocking_work() {
+                if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                    ui.work = fresh_work.clone();
+                    ui.pause_by_default = true;
+                    ui.pause_enforced = true;
+                }
+                exec_plan.plan.conflicts.push(ConflictItem {
+                    component: "uninstall_work_guard".to_string(),
+                    kind: "active_work_pause_guard".to_string(),
+                    severity: "error".to_string(),
+                    path: Some(env.patmat_state_dir.to_string_lossy().into_owned()),
+                    actual_source: None,
+                    actual_version: None,
+                    expected_source: None,
+                    expected_version: None,
+                    message: format!(
+                        "uninstall paused by default: detected active/pending work concurrently before apply (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
+                        fresh_work.running_count,
+                        fresh_work.queued_count,
+                        fresh_work.delivery_unknown_count
+                    ),
+                    next_step: Some(
+                        "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
     }
 
     // Pre-parse / pre-flight blocking gate: ZERO files or links are modified if ANY target
@@ -488,22 +687,27 @@ fn run_install_or_uninstall(mode: &str, args: &[String]) -> i32 {
                     .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
                     .unwrap_or(false);
                 if state_dir_regular {
-                    let existing_summary = res
-                        .plan
-                        .queue_resume_gate
-                        .as_ref()
-                        .map(|g| g.pending_snapshot.clone())
-                        .unwrap_or_else(|| UninstallWorkSummary {
-                            source: "pre_reinstall_hook".to_string(),
-                            ..UninstallWorkSummary::default()
-                        });
-                    if let Ok(gate) = QueueResumeGateStore::arm(
+                    let (fresh_summary, fresh_cutoff) = inspect_active_work_with_cutoff(&env);
+                    let existing_summary = if fresh_summary.total_active() > 0 {
+                        fresh_summary
+                    } else {
+                        res.plan
+                            .queue_resume_gate
+                            .as_ref()
+                            .map(|g| g.pending_snapshot.clone())
+                            .unwrap_or_else(|| UninstallWorkSummary {
+                                source: "pre_reinstall_hook".to_string(),
+                                ..UninstallWorkSummary::default()
+                            })
+                    };
+                    if let Ok(gate) = QueueResumeGateStore::arm_with_cutoff(
                         &env.patmat_state_dir,
                         effective_uid(),
                         QueuePauseReason::PreReinstallHook,
                         now_utc_ms(),
                         Some(VERSION.to_string()),
                         existing_summary,
+                        fresh_cutoff,
                     ) {
                         res.plan.queue_resume_gate = Some(gate);
                     }
@@ -1884,24 +2088,53 @@ pub fn apply_execution_plan(
                 .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
                 .unwrap_or(false);
         if db_regular {
-            let work_snapshot = exec_plan
-                .plan
-                .uninstall_impact
-                .as_ref()
-                .map(|ui| ui.work.clone())
-                .unwrap_or_else(|| UninstallWorkSummary {
-                    source: "uninstall_preserved_data".to_string(),
-                    ..UninstallWorkSummary::default()
-                });
-            if let Ok(gate) = QueueResumeGateStore::arm(
-                &env.patmat_state_dir,
-                effective_uid(),
-                QueuePauseReason::UninstallPreservedData,
-                now_utc_ms(),
-                Some(VERSION.to_string()),
-                work_snapshot,
-            ) {
-                exec_plan.plan.queue_resume_gate = Some(gate);
+            // Re-sync live daemon or zero-mutation read-only snapshot right at uninstall
+            // completion so any task enqueued concurrently during uninstall is captured under
+            // `max_paused_queue_seq` and NEVER auto-delivered after reinstall (#46 AC3/AC4).
+            let mut armed_via_daemon = false;
+            if let Some(rt_paths) = resolve_matching_live_daemon_paths(env) {
+                if rt_paths.socket_path.exists() {
+                    if let Ok(mut client) =
+                        DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Cli)
+                    {
+                        if let Ok(prep) = client.daemon_prepare_uninstall(true, false) {
+                            if let Some(ref mut ui) = exec_plan.plan.uninstall_impact {
+                                ui.work = prep.work;
+                            }
+                            if let Some(gate) = prep.queue_resume_gate {
+                                exec_plan.plan.queue_resume_gate = Some(gate);
+                                armed_via_daemon = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !armed_via_daemon {
+                let (fresh_summary, fresh_cutoff) = inspect_active_work_with_cutoff(env);
+                let work_snapshot = if fresh_summary.total_active() > 0 {
+                    fresh_summary
+                } else {
+                    exec_plan
+                        .plan
+                        .uninstall_impact
+                        .as_ref()
+                        .map(|ui| ui.work.clone())
+                        .unwrap_or_else(|| UninstallWorkSummary {
+                            source: "uninstall_preserved_data".to_string(),
+                            ..UninstallWorkSummary::default()
+                        })
+                };
+                if let Ok(gate) = QueueResumeGateStore::arm_with_cutoff(
+                    &env.patmat_state_dir,
+                    effective_uid(),
+                    QueuePauseReason::UninstallPreservedData,
+                    now_utc_ms(),
+                    Some(VERSION.to_string()),
+                    work_snapshot,
+                    fresh_cutoff,
+                ) {
+                    exec_plan.plan.queue_resume_gate = Some(gate);
+                }
             }
         }
     }

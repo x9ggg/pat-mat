@@ -2384,6 +2384,38 @@ fn probe_parent_exit_from_host(
         host_generation: parent_sess.host_generation.clone(),
     };
 
+    // Formal `dsh` Main Agents live in `state.dsh` (augmented over host roster): check ACP
+    // binding liveness directly so a live `dsh` parent is NEVER falsely declared exited (#46 AC2).
+    if is_dsh_instance(
+        state,
+        &ws,
+        &parent_inst.pane_id,
+        &parent_inst.kind,
+        parent_inst,
+        None,
+    ) {
+        let addr = HostAddress {
+            session: ws.clone(),
+            pane_id: parent_inst.pane_id.clone(),
+        };
+        if let Some(res) = dsh::inspect_if_dsh(state, &addr) {
+            return match res {
+                Ok(live) if live_agent_matches_instance(parent_sess.host, &live, parent_inst) => {
+                    ParentLivenessVerdict::StillAlive
+                }
+                Ok(_) => ParentLivenessVerdict::ConfirmedExited {
+                    session_authoritatively_exited: false,
+                },
+                Err(e) if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) => {
+                    ParentLivenessVerdict::ConfirmedExited {
+                        session_authoritatively_exited: false,
+                    }
+                }
+                Err(_) => ParentLivenessVerdict::HostUnreachable,
+            };
+        }
+    }
+
     match parent_sess.host {
         HostKind::Herdr => {
             // 1. Check authoritative herdr session list when available.
@@ -2641,24 +2673,113 @@ fn cleanup_one_confirmed_exited_parent(
             continue;
         }
 
-        if is_dsh_instance(
+        let child_is_dsh = is_dsh_instance(
             state,
             &ws,
             &child_inst.pane_id,
             &child_inst.kind,
             &child_inst,
             None,
-        ) {
-            continue;
-        }
-
+        );
         let child_address = format_qualified_address(
             parent_sess.host,
             &parent_sess.session_name,
             child_inst.current_name.as_deref(),
             &child_inst.pane_id,
         );
-        let should_finalize = if session_authoritatively_exited {
+        let should_finalize = if child_is_dsh {
+            let child_addr = HostAddress {
+                session: ws.clone(),
+                pane_id: child_inst.pane_id.clone(),
+            };
+            let verified = VerifiedInstance {
+                instance_id: child_inst.instance_id.clone(),
+                session: ws.clone(),
+                pane_id: child_inst.pane_id.clone(),
+                kind: child_inst.kind.clone(),
+                incarnation: Incarnation {
+                    kind: child_inst.incarnation_kind.clone(),
+                    value: child_inst.incarnation_value.clone(),
+                    source: "daemon:dsh_acp".into(),
+                },
+            };
+            if session_authoritatively_exited {
+                let _ = dsh::dismiss_or_host(
+                    state,
+                    adapter,
+                    &verified,
+                    &DismissSpec {
+                        force: true,
+                        created_tab_id: rel.created_tab_id.clone(),
+                        current_tab_id: None,
+                    },
+                );
+                true
+            } else {
+                match dsh::inspect_if_dsh(state, &child_addr) {
+                    Some(Ok(live_ch)) => {
+                        if live_agent_matches_instance(parent_sess.host, &live_ch, &child_inst) {
+                            match dsh::dismiss_or_host(
+                                state,
+                                adapter,
+                                &verified,
+                                &DismissSpec {
+                                    force: true,
+                                    created_tab_id: rel.created_tab_id.clone(),
+                                    current_tab_id: None,
+                                },
+                            ) {
+                                Ok(_) => true,
+                                Err(e)
+                                    if matches!(
+                                        e.code,
+                                        ErrorCode::TargetNotFound | ErrorCode::TargetGone
+                                    ) =>
+                                {
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            // Replacement instance occupies old child's pane -> leave untouched,
+                            // finalize ONLY old child's SQLite records.
+                            true
+                        }
+                    }
+                    Some(Err(e))
+                        if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) =>
+                    {
+                        let _ = dsh::dismiss_or_host(
+                            state,
+                            adapter,
+                            &verified,
+                            &DismissSpec {
+                                force: true,
+                                created_tab_id: rel.created_tab_id.clone(),
+                                current_tab_id: None,
+                            },
+                        );
+                        true
+                    }
+                    Some(Err(_)) => false,
+                    None => {
+                        // No live daemon-held `dsh` binding remains for this child; clean up any
+                        // lingering descriptor strictly scoped to its `instance_id` and finalize.
+                        let _ = dsh::dismiss_or_host(
+                            state,
+                            adapter,
+                            &verified,
+                            &DismissSpec {
+                                force: true,
+                                created_tab_id: rel.created_tab_id.clone(),
+                                current_tab_id: None,
+                            },
+                        );
+                        true
+                    }
+                }
+            }
+        } else if session_authoritatively_exited {
             true
         } else {
             let child_addr = HostAddress {
@@ -2810,7 +2931,31 @@ pub fn start_parent_exit_monitor(state: Arc<DaemonState>) {
         });
 }
 
+/// Non-blocking startup reconciliation for any parent instance that was ALREADY marked ended in
+/// SQLite prior to a daemon crash/restart while its owned sub-agents remained active (#46 AC2).
+/// Strictly probes host liveness first so `HostUnreachable` NEVER triggers premature cleanup,
+/// and performs zero host subprocesses when no ended parents have active children.
+pub fn reconcile_ended_parents_on_startup(state: Arc<DaemonState>) {
+    let has_ended_parents = {
+        let store = state.store();
+        store
+            .list_ended_parent_instances_with_active_children()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    };
+    if !has_ended_parents {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("parent-exit-rec".into())
+        .spawn(move || {
+            let _ = cleanup_confirmed_exited_parents(&state, &[]);
+        });
+}
+
 fn sweep_parent_exits_once(state: &Arc<DaemonState>) {
+    state.dsh.try_reattach_deferred_handles();
+    let _ = cleanup_confirmed_exited_parents(state, &[]);
     let Some(_guard) = ParentCleanupGuard::try_enter() else {
         return;
     };

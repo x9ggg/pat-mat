@@ -4095,11 +4095,12 @@ fn run_daemon(args: &[String]) -> i32 {
         "status" => run_daemon_status(&args[1..]),
         "stop" => run_daemon_stop(&args[1..]),
         "restart" => run_daemon_restart(&args[1..]),
+        "resume-queue" => run_daemon_resume_queue(&args[1..]),
         other => {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "daemon: unknown subcommand {other} (expected start, stop, restart, status, run)"
+                    "daemon: unknown subcommand {other} (expected start, stop, restart, status, resume-queue, run)"
                 ),
             )
             .with_next_step("Run `patmat daemon --help` for usage.");
@@ -4290,7 +4291,7 @@ fn run_daemon_status(args: &[String]) -> i32 {
             }
             if queue_paused {
                 repair_guidance.push(
-                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall."
+                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall. Inspect with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`)."
                         .to_string(),
                 );
             }
@@ -4402,7 +4403,7 @@ fn run_daemon_status(args: &[String]) -> i32 {
             }
             if st.queue_paused_pending_confirm == Some(true) {
                 repair_guidance.push(
-                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall."
+                    "Old queued work is paused pending explicit user confirmation after uninstall/reinstall. Inspect with `patmat daemon resume-queue --dry-run`, then confirm with `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`)."
                         .to_string(),
                 );
             }
@@ -4639,6 +4640,219 @@ fn run_daemon_restart(args: &[String]) -> i32 {
                 println!(
                     "Started patmat daemon: id={} pid={} version={}",
                     h.daemon_id, h.pid, h.daemon_version
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_daemon_resume_queue(args: &[String]) -> i32 {
+    let want_json = want_json_flag(args);
+    let mut as_json = false;
+    let mut confirm = false;
+    let mut dry_run = false;
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_subcommand_help("daemon resume-queue");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                "--confirm" => {
+                    confirm = true;
+                    continue;
+                }
+                "--dry-run" => {
+                    dry_run = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("daemon resume-queue: unexpected argument {a}"),
+        )
+        .with_next_step("Run `patmat daemon resume-queue --help` for usage.");
+        print_daemon_err(&err, want_json);
+        return err.exit_code;
+    }
+
+    if confirm && dry_run {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "daemon resume-queue: --confirm and --dry-run cannot be used together",
+        )
+        .with_next_step(
+            "Use `--dry-run` to preview without changing state, or `--confirm` to resume eligible queued items.",
+        );
+        print_daemon_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    if !confirm {
+        // Strictly zero-write, zero-wake preview path.
+        let preview = match DaemonClient::connect_existing(&paths, ClientKind::Doctor) {
+            Ok(mut client) => match client.daemon_resume_queue(false, None) {
+                Ok(res) => res,
+                Err(err) => {
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+            },
+            Err(err) => {
+                if err.code != ErrorCode::DaemonUnavailable
+                    || err.message.contains("symlink")
+                    || err.message.contains("not a directory")
+                {
+                    print_daemon_err(&err, as_json);
+                    return err.exit_code;
+                }
+                let gate = QueueResumeGateStore::load_readonly(&paths.state_dir, paths.uid)
+                    .ok()
+                    .flatten();
+                let is_paused = gate.as_ref().is_some_and(|g| g.paused);
+                let active = patmat_store::inspect_active_work_readonly(&paths.state_dir);
+                let queued_ids: Vec<String> = active
+                    .summary
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.category == patmat_core::service::UninstallWorkCategory::Queued
+                    })
+                    .map(|i| i.task_id.clone())
+                    .collect();
+                let unknown_ids: Vec<String> = active
+                    .summary
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.category == patmat_core::service::UninstallWorkCategory::DeliveryUnknown
+                    })
+                    .map(|i| i.task_id.clone())
+                    .collect();
+                patmat_proto::DaemonResumeQueueResult {
+                    confirmed: false,
+                    already_resumed: !is_paused,
+                    confirmed_at_ms: gate.as_ref().and_then(|g| g.confirmed_at_ms),
+                    confirmed_by: gate.as_ref().and_then(|g| g.confirmed_by.clone()),
+                    resumed_targets: Vec::new(),
+                    resumed_queued_count: queued_ids.len(),
+                    resumed_queued_ids: queued_ids,
+                    excluded_revoked_count: 0,
+                    excluded_ended_count: 0,
+                    isolated_delivery_unknown_count: unknown_ids.len(),
+                    isolated_delivery_unknown_ids: unknown_ids,
+                    unknown_deliveries_remain_isolated: true,
+                    queue_resume_gate: gate,
+                }
+            }
+        };
+
+        if dry_run || preview.already_resumed {
+            if as_json {
+                let doc = json!({ "ok": true, "data": preview, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else if preview.already_resumed {
+                println!(
+                    "Queue resume gate is not paused (isolated delivery_unknown={}).",
+                    preview.isolated_delivery_unknown_count
+                );
+            } else {
+                println!(
+                    "Queue resume gate preview (paused=true, zero changes performed): eligible_queued={}, isolated_delivery_unknown={}",
+                    preview.resumed_queued_count, preview.isolated_delivery_unknown_count
+                );
+                if !preview.resumed_queued_ids.is_empty() {
+                    println!("  eligible queued : {}", preview.resumed_queued_ids.join(", "));
+                }
+                if !preview.isolated_delivery_unknown_ids.is_empty() {
+                    println!(
+                        "  isolated unknown: {} (require `patmat manage resolve-delivery`)",
+                        preview.isolated_delivery_unknown_ids.join(", ")
+                    );
+                }
+                println!(
+                    "  next            : Run `patmat daemon resume-queue --confirm` to resume eligible queued items."
+                );
+            }
+            return 0;
+        }
+
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "old queued work is paused after uninstall/reinstall (eligible_queued={}, isolated_delivery_unknown={}); explicit `--confirm` is required to resume eligible pending items.",
+                preview.resumed_queued_count, preview.isolated_delivery_unknown_count
+            ),
+        )
+        .with_stage("daemon")
+        .with_recovery(ErrorRecovery::NeedsUser)
+        .with_next_step(
+            "Inspect pending items with `patmat daemon resume-queue --dry-run`, then rerun `patmat daemon resume-queue --confirm` (delivery_unknown items still require `patmat manage resolve-delivery`).",
+        )
+        .normalized();
+        if as_json {
+            let doc = json!({
+                "ok": false,
+                "error": err,
+                "data": preview,
+                "warnings": [],
+            });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        }
+        eprintln!("{}", err.cli_text());
+        return err.exit_code;
+    }
+
+    // Explicit user confirmation: connect or start the resident daemon and execute atomic resume.
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::Cli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_daemon_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    match client.daemon_resume_queue(true, Some("cli:explicit_user_confirm".to_string())) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else if res.already_resumed {
+                println!(
+                    "Queue resume gate was already confirmed (isolated delivery_unknown={}).",
+                    res.isolated_delivery_unknown_count
+                );
+            } else {
+                println!(
+                    "Confirmed queue resume: resumed {} eligible queued item(s) across {} target(s) (excluded revoked={}, ended={}; isolated delivery_unknown={} still require `patmat manage resolve-delivery`).",
+                    res.resumed_queued_count,
+                    res.resumed_targets.len(),
+                    res.excluded_revoked_count,
+                    res.excluded_ended_count,
+                    res.isolated_delivery_unknown_count
                 );
             }
             0
@@ -5127,16 +5341,17 @@ Common failures:
   exit 9 (auth_denied) Management client not paired, revoked, or launcher provenance unverified",
 
         "daemon" => "\
-usage: patmat daemon <start [--json] | stop [--json] | restart [--json] | status [--json] | run> [--help]
+usage: patmat daemon <start [--json] | stop [--json] | restart [--json] | status [--json] | resume-queue [--confirm|--dry-run] [--json] | run> [--help]
 
 Manage the resident per-user pat&mat daemon (`~/.local/state/patmat/`).
 
 Subcommands:
-  start    Explicitly start the resident daemon if not already running (idempotent)
-  stop     Gracefully drain and pause scheduling (never auto-starts; preserves independent agents)
-  restart  Serialized single-dispatcher stop + start handoff using the current binary
-  status   Passively inspect daemon, login item, version, uptime, hosts, and errors (zero-wake)
-  run      Run the daemon in the foreground for debugging or login-service supervision
+  start         Explicitly start the resident daemon if not already running (idempotent)
+  stop          Gracefully drain and pause scheduling (never auto-starts; preserves independent agents)
+  restart       Serialized single-dispatcher stop + start handoff using the current binary
+  status        Passively inspect daemon, login item, version, uptime, hosts, and errors (zero-wake)
+  resume-queue  Preview or explicitly confirm resuming eligible old queued items after uninstall/reinstall
+  run           Run the daemon in the foreground for debugging or login-service supervision
 
 Common failures:
   exit 4 (daemon_unavailable) Daemon is not running (`status`/`stop`) or lock is already held (`run`)
@@ -5173,6 +5388,19 @@ Required before running `patmat uninstall --purge-data`.",
 usage: patmat daemon restart [--json] [--help]
 
 Perform a serialized single-dispatcher stop + start handoff using the current binary.",
+
+        "daemon resume-queue" => "\
+usage: patmat daemon resume-queue [--confirm | --dry-run] [--json] [--help]
+
+Inspect or explicitly confirm resuming eligible confirmed-unsent queued items preserved across
+uninstall/reinstall (`queue-resume-gate.json`).
+
+Options:
+  --dry-run   Zero-write, zero-wake preview of eligible queued items and isolated delivery_unknown items
+  --confirm   Explicitly confirm resuming ONLY eligible confirmed-unsent queued items (revoked/ended
+              items are excluded; delivery_unknown items STILL remain isolated for `patmat manage resolve-delivery`)
+  --json      Emit structured JSON output
+  -h, --help  Show this help message",
 
         "version" => "\
 usage: patmat version [--help]

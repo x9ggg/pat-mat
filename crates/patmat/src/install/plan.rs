@@ -17,13 +17,16 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::service::{
     DesktopClientInstallPlan, DesktopConfigStrategy, DesktopPairingState, DesktopSetupStatus,
     DesktopSetupStep, QueueResumeGateRecord, ServiceInstallPlan, TargetPlatform,
-    UninstallImpactPreview, UninstallWorkCategory, UninstallWorkItem, UninstallWorkSummary,
+    UninstallImpactPreview, UninstallWorkSummary,
 };
-use patmat_store::{SnapshotCompleteness, inspect_personal_data_readonly};
+use patmat_store::{
+    SnapshotCompleteness, inspect_active_work_readonly, inspect_personal_data_readonly,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::daemon::reattach::ExecutionReattachRegistry;
+use crate::client::DaemonClient;
+use crate::daemon::handlers::control::merge_surviving_exec_handles_into_summary;
 use patmat::desktop::{ConfigIsolation, all_profiles};
 use crate::install::config::{
     AGY_ALLOW_RULE, AgyInstallPatch, AgyUninstallPatch, CodexMcpInstallPatch, InstallOwnership,
@@ -644,6 +647,13 @@ impl OperationPlan {
                 ui.work.delivery_unknown_count,
                 ui.work.source
             ));
+            for item in &ui.work.items {
+                let target_txt = item.target.as_deref().unwrap_or("-");
+                lines.push(format!(
+                    "    - [{:?}] {} ({}): {}",
+                    item.category, item.task_id, target_txt, item.summary
+                ));
+            }
             lines.push(format!(
                 "  pause guard : pause_by_default={}, pause_enforced={}, continue_flag={}",
                 ui.pause_by_default, ui.pause_enforced, ui.continue_flag
@@ -879,81 +889,115 @@ impl Default for InstallPlanOptions {
     }
 }
 
-/// Options for uninstall impact preview and active-work pause guard (Issue #47 AC4).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Options for uninstall impact preview and active-work pause guard (Issue #46, #47 AC4).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UninstallPlanOptions {
     pub purge_data: bool,
     pub continue_with_active_work: bool,
-    /// Enforce pause-by-default when active/queued/delivery-unknown work is detected (`--check-active-work`
-    /// or when #46 wires live task status).
+    /// Enforce pause-by-default when running, queued, or `delivery_unknown` work is detected (#46 AC3).
     pub enforce_active_work_pause: bool,
 }
 
-/// Pluggable read-only work-impact provider for uninstall preview (Issue #47 AC4; #46 plugs in live
-/// durable-queue and in-flight task status).
+impl Default for UninstallPlanOptions {
+    fn default() -> Self {
+        Self {
+            purge_data: false,
+            continue_with_active_work: false,
+            enforce_active_work_pause: true,
+        }
+    }
+}
+
+/// Pluggable read-only work-impact provider for uninstall preview (Issue #47 AC4; #46 wires live
+/// durable-queue and in-flight task inventory).
 pub trait UninstallWorkImpactProvider {
     fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary;
 }
 
-/// Default strictly zero-write passive work-impact provider shipped in #47: inspects preserved
-/// `exec-handles/*.json` active turns and any existing `queue-resume-gate.json` snapshot without
-/// waking the daemon or writing to SQLite.
+/// Resolve process `RuntimePaths` ONLY when its `state_dir` matches `env.patmat_state_dir`,
+/// ensuring isolated unit tests with custom `InstallEnv` never talk to an unrelated daemon.
+pub(crate) fn resolve_matching_live_daemon_paths(env: &InstallEnv) -> Option<RuntimePaths> {
+    let rt = RuntimePaths::resolve().ok()?;
+    let norm_rt = crate::paths::normalize_tmp_path(&rt.state_dir);
+    let norm_env = crate::paths::normalize_tmp_path(&env.patmat_state_dir);
+    if norm_rt == norm_env { Some(rt) } else { None }
+}
+
+/// Strictly zero-write, zero-wake inspection of running, queued, and `delivery_unknown` work
+/// plus the monotonic `delivery_queue.seq` upper bound (#46 AC3/AC4):
+/// - If a live daemon matching `env.patmat_state_dir` is already accepting connections, queries
+///   `daemon_work_inventory` (zero-wake, sees 100% of live committed WAL state).
+/// - Otherwise reads `state.sqlite3` via zero-mutation `inspect_active_work_readonly` (preserving
+///   DB/-wal/-shm bytes and mtimes even when WAL is uncheckpointed) and merges surviving active
+///   `exec-handles/*.json` without double-counting.
+pub(crate) fn inspect_active_work_with_cutoff(
+    env: &InstallEnv,
+) -> (UninstallWorkSummary, Option<i64>) {
+    let uid = effective_uid();
+    if let Some(rt_paths) = resolve_matching_live_daemon_paths(env) {
+        if rt_paths.socket_path.exists() {
+            if let Ok(mut client) =
+                DaemonClient::connect_existing(&rt_paths, patmat_proto::ClientKind::Doctor)
+            {
+                if let Ok(inv) = client.daemon_work_inventory() {
+                    return (inv.work, inv.max_queue_seq);
+                }
+            }
+        }
+    }
+
+    let probe_paths = RuntimePaths {
+        daemon_lock: env.patmat_state_dir.join("daemon.lock"),
+        spawn_lock: env.patmat_state_dir.join("spawn.lock"),
+        log_dir: env.patmat_state_dir.join("logs"),
+        backups_dir: env.patmat_state_dir.join("backups"),
+        credentials_dir: env.patmat_state_dir.join("credentials"),
+        config_dir: env.patmat_config_dir.clone(),
+        socket_path: env.patmat_state_dir.join("d.sock"),
+        state_dir: env.patmat_state_dir.clone(),
+        runtime_dir: env.patmat_state_dir.clone(),
+        test_mode: cfg!(feature = "test-support")
+            && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1"),
+        uid,
+    };
+
+    let active = inspect_active_work_readonly(&env.patmat_state_dir);
+    let mut summary = active.summary;
+    merge_surviving_exec_handles_into_summary(&probe_paths, &mut summary);
+
+    // Only fall back to `queue-resume-gate.json` snapshot when SQLite itself was absent/unreadable
+    // (avoiding double-counting tasks already read directly from `state.sqlite3`).
+    if !active.db_readable {
+        if let Ok(Some(gate)) = QueueResumeGateStore::load_readonly(&env.patmat_state_dir, uid) {
+            if gate.paused {
+                summary.queued_count = summary
+                    .queued_count
+                    .saturating_add(gate.pending_snapshot.queued_count);
+                summary.delivery_unknown_count = summary
+                    .delivery_unknown_count
+                    .saturating_add(gate.pending_snapshot.delivery_unknown_count);
+                summary.items.extend(gate.pending_snapshot.items);
+            }
+        }
+    }
+
+    summary.source = if active.db_readable {
+        format!("{}+exec_handles", summary.source)
+    } else {
+        "passive_state_and_exec_handles".to_string()
+    };
+
+    (summary, active.max_queue_seq)
+}
+
+/// Default strictly zero-write, zero-wake work-impact provider (#46 AC3): inspects live daemon
+/// inventory (when already running) or read-only SQLite + surviving `exec-handles/*.json`
+/// without ever waking a stopped daemon or mutating `state_dir`.
 pub struct DefaultUninstallWorkImpactProvider;
 
 impl UninstallWorkImpactProvider for DefaultUninstallWorkImpactProvider {
     fn inspect_active_work(&self, env: &InstallEnv) -> UninstallWorkSummary {
-        let uid = effective_uid();
-        let probe_paths = RuntimePaths {
-            daemon_lock: env.patmat_state_dir.join("daemon.lock"),
-            spawn_lock: env.patmat_state_dir.join("spawn.lock"),
-            log_dir: env.patmat_state_dir.join("logs"),
-            backups_dir: env.patmat_state_dir.join("backups"),
-            credentials_dir: env.patmat_state_dir.join("credentials"),
-            config_dir: env.patmat_config_dir.clone(),
-            socket_path: env.patmat_state_dir.join("d.sock"),
-            state_dir: env.patmat_state_dir.clone(),
-            runtime_dir: env.patmat_state_dir.clone(),
-            test_mode: cfg!(feature = "test-support")
-                && std::env::var("PATMAT_TEST_MODE").as_deref() == Ok("1"),
-            uid,
-        };
-
-        let mut running_count = 0usize;
-        let mut queued_count = 0usize;
-        let mut delivery_unknown_count = 0usize;
-        let mut items = Vec::new();
-
-        for handle in ExecutionReattachRegistry::list_readonly(&probe_paths) {
-            if handle.owner_kind.survives_daemon_stop() && handle.active_turn.is_some() {
-                running_count += 1;
-                items.push(UninstallWorkItem {
-                    task_id: handle.handle_id.clone(),
-                    category: UninstallWorkCategory::Running,
-                    target: Some(handle.pane_id.clone()),
-                    summary: format!(
-                        "independent execution handle {} ({}) has an active turn",
-                        handle.handle_id, handle.agent_kind
-                    ),
-                });
-            }
-        }
-
-        if let Ok(Some(gate)) = QueueResumeGateStore::load_readonly(&env.patmat_state_dir, uid) {
-            if gate.paused {
-                queued_count = queued_count.saturating_add(gate.pending_snapshot.queued_count);
-                delivery_unknown_count = delivery_unknown_count
-                    .saturating_add(gate.pending_snapshot.delivery_unknown_count);
-                items.extend(gate.pending_snapshot.items);
-            }
-        }
-
-        UninstallWorkSummary {
-            running_count,
-            queued_count,
-            delivery_unknown_count,
-            items,
-            source: "passive_state_and_exec_handles_v1 (live task queue wired by #46)".to_string(),
-        }
+        inspect_active_work_with_cutoff(env).0
     }
 }
 
@@ -2674,7 +2718,7 @@ pub fn plan_uninstall_with_provider(
         pause_by_default,
         pause_enforced,
         continue_explicitly: opts.continue_with_active_work,
-        wait_guidance: "Wait for active tasks to settle or inspect `patmat doctor --no-start` before uninstalling; independent agents are not killed by stopping the daemon.".to_string(),
+        wait_guidance: "Wait for active tasks with `patmat uninstall --wait` (or `--wait-timeout <seconds>`) or inspect `patmat doctor --no-start`; resolve any `delivery_unknown` tasks via `patmat manage resolve-delivery`. Independent agents are not killed by stopping the daemon.".to_string(),
         continue_flag: "--continue-with-active-work".to_string(),
         personal_data_preserved: !purge_data,
         pre_reinstall_queue_pause_planned: !purge_data && db_regular,
@@ -2723,11 +2767,11 @@ pub fn plan_uninstall_with_provider(
             expected_source: None,
             expected_version: None,
             message: format!(
-                "uninstall paused by default: detected active/pending work (running={}, queued={}, delivery_unknown={}); wait for work to settle or rerun with --continue-with-active-work.",
+                "uninstall paused by default: detected active/pending work (running={}, queued={}, delivery_unknown={}); wait with `patmat uninstall --wait` or rerun with --continue-with-active-work.",
                 work.running_count, work.queued_count, work.delivery_unknown_count
             ),
             next_step: Some(
-                "Wait for tasks to complete, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
+                "Wait for tasks to complete (`patmat uninstall --wait`), resolve any `delivery_unknown` items via `patmat manage resolve-delivery`, or pass `patmat uninstall --continue-with-active-work` to proceed while keeping old queued items paused for reinstall."
                     .to_string(),
             ),
         });

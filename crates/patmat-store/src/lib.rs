@@ -6,6 +6,7 @@ pub mod cards;
 pub mod close;
 pub mod projections;
 pub mod queue;
+pub mod recovery;
 pub mod reservations;
 pub mod results;
 pub mod turns;
@@ -28,6 +29,7 @@ pub use queue::{
     QueueClaimResult, QueueCrashRecoveryReport, QueueEnqueueMeta, QueuedAskAdmission,
     QueuedNoticeAdmission, ResolveDeliveryParams, RevokeClientOutcome, TargetQueueState,
 };
+pub use recovery::{ActiveWorkSnapshot, QueueResumeEligibility, inspect_active_work_readonly};
 pub use reservations::{
     NewSpawnReservationParams, SpawnAdmission, SpawnCapacitySnapshot, SpawnReservationDetail,
     SpawnReservationRecord, SpawnReservationState,
@@ -6721,7 +6723,7 @@ fn inspect_personal_data_readonly_with_wal_meta(
     snap
 }
 
-fn sqlite_immutable_ro_uri(path: &Path) -> String {
+pub(crate) fn sqlite_immutable_ro_uri(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut encoded = String::with_capacity(raw.len() + 32);
     encoded.push_str("file:");
@@ -6737,7 +6739,7 @@ fn sqlite_immutable_ro_uri(path: &Path) -> String {
     encoded
 }
 
-fn table_exists_ro(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+pub(crate) fn table_exists_ro(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
     Ok(conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",

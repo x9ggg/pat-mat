@@ -25,9 +25,11 @@ use patmat_core::transport::{
     relay_response_signing_input,
 };
 use patmat_proto::{
-    ClientKind, DaemonStatusResult, DaemonStopParams, FrameError, HelloParams, HelloResult,
-    MAX_FRAME_BYTES, Method, PROTO_VERSION, RpcRequest, RpcResponse, capability,
-    read_frame_cancellable, rpc_code, write_frame,
+    ClientKind, DaemonPrepareUninstallParams, DaemonPrepareUninstallResult,
+    DaemonResumeQueueParams, DaemonResumeQueueResult, DaemonStatusResult, DaemonStopParams,
+    DaemonWorkInventoryResult, FrameError, HelloParams, HelloResult, MAX_FRAME_BYTES, Method,
+    PROTO_VERSION, RpcRequest, RpcResponse, capability, read_frame_cancellable, rpc_code,
+    write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1306,6 +1308,38 @@ impl DaemonClient {
         } else {
             self.call("daemon_stop", &serde_json::json!({}))
         }
+    }
+
+    pub fn daemon_work_inventory(&mut self) -> Result<DaemonWorkInventoryResult, PatmatError> {
+        self.call("daemon_work_inventory", &serde_json::json!({}))
+    }
+
+    pub fn daemon_prepare_uninstall(
+        &mut self,
+        continue_with_active_work: bool,
+        purge_data: bool,
+    ) -> Result<DaemonPrepareUninstallResult, PatmatError> {
+        self.call(
+            "daemon_prepare_uninstall",
+            &DaemonPrepareUninstallParams {
+                continue_with_active_work,
+                purge_data,
+            },
+        )
+    }
+
+    pub fn daemon_resume_queue(
+        &mut self,
+        confirm: bool,
+        confirmed_by: Option<String>,
+    ) -> Result<DaemonResumeQueueResult, PatmatError> {
+        self.call(
+            "daemon_resume_queue",
+            &DaemonResumeQueueParams {
+                confirm,
+                confirmed_by,
+            },
+        )
     }
 }
 
