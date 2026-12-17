@@ -24,6 +24,7 @@ use patmat_core::readiness::{
 };
 use patmat_core::screen::ScreenPromptKind;
 use patmat_core::spawn::{build_spawn_cli_args, candidate_spawn_names};
+use patmat_core::transport::HostRelayPolicy;
 use serde_json::Value;
 
 use crate::process::{
@@ -317,6 +318,28 @@ impl HerdrAdapter {
     }
 }
 
+fn parse_relay_policy_value(obj: &Value) -> HostRelayPolicy {
+    if let Some(b) = obj.get("allow_private_relay").and_then(Value::as_bool) {
+        return if b {
+            HostRelayPolicy::ExplicitlyPermitted
+        } else {
+            HostRelayPolicy::ExplicitlyForbidden
+        };
+    }
+    if let Some(s) = obj.get("private_relay").and_then(Value::as_str) {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "allow" | "permit" | "permitted" | "enabled" => {
+                return HostRelayPolicy::ExplicitlyPermitted;
+            }
+            "deny" | "forbid" | "forbidden" | "disabled" => {
+                return HostRelayPolicy::ExplicitlyForbidden;
+            }
+            _ => {}
+        }
+    }
+    HostRelayPolicy::Unspecified
+}
+
 impl HostAdapter for HerdrAdapter {
     fn host_kind(&self) -> HostKind {
         HostKind::Herdr
@@ -456,6 +479,65 @@ impl HostAdapter for HerdrAdapter {
         Err(PatmatError::new(ErrorCode::IdentityUnverified, msg)
             .with_stage("identity")
             .with_host("herdr"))
+    }
+
+    fn private_relay_policy(&self, claims: &CallerClaims) -> HostRelayPolicy {
+        let Ok(bin) = self.bin() else {
+            return HostRelayPolicy::Unspecified;
+        };
+        let Ok(out) = run_host_command(
+            bin,
+            &["session", "list", "--json"],
+            &self.exec_env,
+            &[],
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        ) else {
+            return HostRelayPolicy::Unspecified;
+        };
+        if out.status != Some(0) {
+            return HostRelayPolicy::Unspecified;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+            return HostRelayPolicy::Unspecified;
+        };
+        let top = parse_relay_policy_value(&val);
+        if top == HostRelayPolicy::ExplicitlyForbidden {
+            return HostRelayPolicy::ExplicitlyForbidden;
+        }
+        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
+            return top;
+        };
+        let claimed_sock = claims
+            .socket_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(normalize_path_str);
+        let running: Vec<&Value> = sessions
+            .iter()
+            .filter(|s| s.get("running").and_then(Value::as_bool) == Some(true))
+            .collect();
+        let matched = if let Some(ref norm_sock) = claimed_sock {
+            running.into_iter().find(|s| {
+                s.get("socket_path")
+                    .and_then(Value::as_str)
+                    .map(normalize_path_str)
+                    .as_deref()
+                    == Some(norm_sock.as_str())
+            })
+        } else if running.len() == 1 {
+            Some(running[0])
+        } else {
+            None
+        };
+        if let Some(sess) = matched {
+            let sess_pol = parse_relay_policy_value(sess);
+            if sess_pol != HostRelayPolicy::Unspecified {
+                return sess_pol;
+            }
+        }
+        top
     }
 
     fn update_card(&self, target: &VerifiedInstance, card: &CardPatch) -> HostResult<HostAgent> {

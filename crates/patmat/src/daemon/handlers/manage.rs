@@ -32,6 +32,7 @@ use patmat_core::ids::{
 };
 use patmat_core::projection::WaitingOn;
 use patmat_core::queue::{QueueItemState, QueueMessageKind, QueueOriginClass};
+use patmat_core::transport::TransportChannel;
 use patmat_host::{
     HostAdapter, HostAddress, HostAgent, WorkspaceSession, process::is_process_descendant,
 };
@@ -834,8 +835,21 @@ pub fn handle_manage_authorize(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
+    if !transport.allows_management() {
+        return Err(RpcError::application(
+            &PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "management authorization and management sessions are forbidden over {}; global management requires a direct verifiable local IPC connection.",
+                    transport.as_str()
+                ),
+            )
+            .with_stage("auth"),
+        ));
+    }
     let parsed: ManageAuthorizeParams = serde_json::from_value(params).map_err(|e| {
         RpcError::new(
             rpc_code::INVALID_PARAMS,
@@ -1252,6 +1266,7 @@ pub fn handle_manage_authorize(
                 client_kind,
                 ipc_conn_id,
                 peer,
+                transport,
                 &auth,
                 ManagementAuthRequest {
                     operation,
@@ -1346,9 +1361,21 @@ pub(crate) fn authorize_management_operation(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     auth: &ManagementAuth,
     req: ManagementAuthRequest<'_>,
 ) -> Result<VerifiedManagementCaller, PatmatError> {
+    if !transport.allows_management() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "management operation '{}' is forbidden over {}; global management strictly requires a direct verifiable local IPC connection.",
+                req.operation.as_str(),
+                transport.as_str()
+            ),
+        )
+        .with_stage("auth"));
+    }
     let verb = cli_verb_for_operation(req.operation);
     let cli_only = req.operation.is_cli_only();
 
@@ -1628,6 +1655,7 @@ pub fn handle_manage_pair(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: ManagePairParams = serde_json::from_value(params).map_err(|e| {
@@ -1654,6 +1682,7 @@ pub fn handle_manage_pair(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::Pair,
@@ -1796,6 +1825,7 @@ pub fn handle_manage_upgrade(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: ManageUpgradeParams = serde_json::from_value(params).map_err(|e| {
@@ -1822,6 +1852,7 @@ pub fn handle_manage_upgrade(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::Upgrade,
@@ -1918,6 +1949,7 @@ pub fn handle_manage_connections(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: ManageConnectionsParams = serde_json::from_value(params).map_err(|e| {
@@ -1931,6 +1963,7 @@ pub fn handle_manage_connections(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::Connections,
@@ -1995,6 +2028,7 @@ pub fn handle_manage_revoke(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: ManageRevokeParams = serde_json::from_value(params).map_err(|e| {
@@ -2021,6 +2055,7 @@ pub fn handle_manage_revoke(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::Revoke,
@@ -2995,6 +3030,7 @@ pub fn handle_list_agents(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: ListAgentsParams = serde_json::from_value(params).map_err(|e| {
@@ -3008,6 +3044,7 @@ pub fn handle_list_agents(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::ListAgents,
@@ -3176,6 +3213,7 @@ pub fn handle_ask_agent(
     client_kind: ClientKind,
     ipc_conn_id: u64,
     peer: PeerCreds,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: AskAgentParams = serde_json::from_value(params).map_err(|e| {
@@ -3207,6 +3245,7 @@ pub fn handle_ask_agent(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::AskAgent,
@@ -3851,6 +3890,7 @@ pub fn handle_manage_get_result(
     ipc_conn_id: u64,
     peer: PeerCreds,
     peer_fd: RawFd,
+    transport: TransportChannel,
     params: Value,
 ) -> Result<Value, RpcError> {
     let parsed: ManageGetResultParams = serde_json::from_value(params).map_err(|e| {
@@ -3932,6 +3972,7 @@ pub fn handle_manage_get_result(
         client_kind,
         ipc_conn_id,
         peer,
+        transport,
         &parsed.auth,
         ManagementAuthRequest {
             operation: ManagementOperation::GetResult,

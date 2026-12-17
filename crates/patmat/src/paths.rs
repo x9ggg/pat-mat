@@ -312,6 +312,41 @@ impl RuntimePaths {
         self.state_dir.join("exec-handles")
     }
 
+    /// Private directory for host-permitted restricted-client file relay (`0700`; Issue #48).
+    pub fn relay_dir(&self) -> PathBuf {
+        self.state_dir.join("relay")
+    }
+
+    /// Private `0600` daemon-published relay descriptor (`relay/relay.json`).
+    pub fn relay_descriptor_path(&self) -> PathBuf {
+        self.relay_dir().join("relay.json")
+    }
+
+    /// Private `0700` directory holding pending relay request files (`relay/requests/`).
+    pub fn relay_requests_dir(&self) -> PathBuf {
+        self.relay_dir().join("requests")
+    }
+
+    /// Private `0700` directory holding signed relay response files (`relay/responses/`).
+    pub fn relay_responses_dir(&self) -> PathBuf {
+        self.relay_dir().join("responses")
+    }
+
+    /// Private `0700` directory holding requester `flock` lease files (`relay/leases/`).
+    pub fn relay_leases_dir(&self) -> PathBuf {
+        self.relay_dir().join("leases")
+    }
+
+    /// Ephemeral `0600` per-daemon-incarnation bearer token for the optional loopback HTTP entry.
+    pub fn loopback_token_path(&self) -> PathBuf {
+        self.runtime_dir.join("loopback.token")
+    }
+
+    /// Ephemeral `0600` bound loopback socket address file (`127.0.0.1:<port>` or `[::1]:<port>`).
+    pub fn loopback_addr_path(&self) -> PathBuf {
+        self.runtime_dir.join("loopback.addr")
+    }
+
     /// Per-user OS service / login-autostart unit directory (strictly isolated under
     /// `PATMAT_SERVICE_DIR` or `state_dir/service` when `self.test_mode` is true so tests
     /// NEVER touch real user `~/Library/LaunchAgents` or `~/.config/systemd/user`).
@@ -550,6 +585,78 @@ pub fn verify_existing_private_dir(path: &Path, uid: u32) -> Result<bool, Patmat
         )
         .with_stage("daemon")),
     }
+}
+
+/// Verify an existing regular file strictly read-only: rejects symlinks, non-regular files,
+/// foreign UID ownership, group/world permission bits (`mode & 0o077 != 0`), and sizes exceeding
+/// `max_bytes` (Issue #48).
+pub fn verify_private_regular_file(
+    path: &Path,
+    uid: u32,
+    max_bytes: u64,
+    stage: &'static str,
+) -> Result<fs::Metadata, PatmatError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PatmatError::new(
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ErrorCode::DaemonUnavailable
+            } else {
+                ErrorCode::AuthDenied
+            },
+            format!("cannot inspect private file {}: {e}", path.display()),
+        )
+        .with_stage(stage)
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("refusing symlinked private file {}", path.display()),
+        )
+        .with_stage(stage));
+    }
+    if !meta.file_type().is_file() {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!("private path {} is not a regular file", path.display()),
+        )
+        .with_stage(stage));
+    }
+    if meta.uid() != uid {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "private file {} is owned by uid {}, expected {uid}",
+                path.display(),
+                meta.uid()
+            ),
+        )
+        .with_stage(stage));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            format!(
+                "private file {} has unsafe permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            ),
+        )
+        .with_stage(stage)
+        .with_next_step(format!("Run chmod 0600 \"{}\".", path.display())));
+    }
+    if meta.len() > max_bytes {
+        return Err(PatmatError::new(
+            ErrorCode::MessageTooLarge,
+            format!(
+                "private file {} is {} bytes, exceeding limit {max_bytes}",
+                path.display(),
+                meta.len()
+            ),
+        )
+        .with_stage(stage));
+    }
+    Ok(meta)
 }
 
 /// Ensure a directory exists, is not a symlink, is owned by `uid`, and has mode `0700`.
