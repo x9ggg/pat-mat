@@ -945,7 +945,9 @@ pub(crate) fn observe_open_managed_turn_for_caller(
         },
         pane_id: ask.to_pane_id.clone(),
     };
-    match adapter.inspect(&addr, now_utc_ms()) {
+    match crate::daemon::dsh::inspect_if_dsh(state, &addr)
+        .unwrap_or_else(|| adapter.inspect(&addr, now_utc_ms()))
+    {
         Ok(live) => {
             let same_inc = if !live.listed || live.kind != child_inst.kind {
                 false
@@ -1002,7 +1004,9 @@ pub(crate) fn observe_open_managed_turn_for_caller(
                             ))
                             .normalized()
                         })?;
-                    let recovered_live = snap.agents.iter().any(|a| {
+                    let snap_agents =
+                        crate::daemon::dsh::augment_roster(state, &addr.session, snap.agents);
+                    let recovered_live = snap_agents.iter().any(|a| {
                         a.pane_id == ask.to_pane_id
                             && a.listed
                             && a.identity_verified
@@ -1021,7 +1025,7 @@ pub(crate) fn observe_open_managed_turn_for_caller(
                             &store,
                             HostKind::Hc,
                             &ask.to_session_id,
-                            &snap.agents,
+                            &snap_agents,
                             &snap.transient_live,
                         )?
                     };

@@ -31,7 +31,7 @@ test_presets_shim_scopes_defaults_and_isolation() {
   assert_eq "default_approval" "$(jq -r '.data.presets[] | select(.name=="implement") | .permission' <<<"$out")"
   assert_eq "true" "$(jq -r '.data.clients[] | select(.kind=="codex") | .verified' <<<"$out")"
   assert_eq "false" "$(jq -r '.data.clients[] | select(.kind=="claude") | .verified' <<<"$out")"
-  assert_eq "false" "$(jq -r '.data.clients[] | select(.kind=="dsh") | .allowed' <<<"$out")"
+  assert_eq "true" "$(jq -r '.data.clients[] | select(.kind=="dsh") | .allowed' <<<"$out")"
   [ ! -e "$PATMAT_CONFIG_DIR/config.toml" ] || fail "presets must not create absent config.toml"
 
   # Human text output clearly separates main/sub and shows allowed/installed/verified.
@@ -105,13 +105,13 @@ EOF
   assert_contains "$out" "safety baseline"
   assert_not_contains "$(cat "$MOCK_STATE/log")" "agent start"
 
-  # 4. dsh via preset override still fails with exit 12 (`client_unsupported`).
+  # 4. Unsupported shell override with preset fails closed with exit 2 (`unsupported_kind`).
   rc=0
   out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" \
     HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
-    "$PATMAT" spawn dsh --preset review --cwd /tmp 2>&1) || rc=$?
-  assert_eq 12 "$rc" "spawn dsh --preset review must keep exit 12"
-  assert_contains "$out" "client_unsupported"
+    "$PATMAT" spawn bash --preset review --cwd /tmp 2>&1) || rc=$?
+  assert_eq 2 "$rc" "spawn bash --preset review must exit 2"
+  assert_contains "$out" "unsupported_kind"
 
   # 5. MCP list_presets + spawn with preset only
   out=$(

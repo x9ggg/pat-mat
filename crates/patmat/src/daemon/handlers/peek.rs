@@ -18,9 +18,9 @@ use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::evidence::ManagedTurnState;
 use patmat_core::identity::HostKind;
 use patmat_core::projection::{
-    HERDR_PROGRESS_TOKEN_KEYS, PEEK_MAX_BYTES, PEEK_MAX_LINES, WaitingOn, derive_waiting_on,
-    extract_peek_lines_and_blocking, format_compact_progress_label, format_peek_summary,
-    validate_peek_lines,
+    HERDR_PROGRESS_TOKEN_KEYS, PEEK_MAX_BYTES, PEEK_MAX_LINES, PeekScreenExtraction, WaitingOn,
+    derive_waiting_on, extract_peek_lines_and_blocking, format_compact_progress_label,
+    format_peek_summary, validate_peek_lines,
 };
 use patmat_core::screen::{InputState, ScreenPromptKind};
 use patmat_host::{
@@ -528,20 +528,24 @@ pub(crate) fn sync_subagent_progress_under_lock_with_host_write(
                 updated_at: info.updated_at,
                 clear_only: false,
             };
-            let addr = HostAddress {
-                session: session.clone(),
-                pane_id: pane_id.to_string(),
-            };
-            let _ = adapter.project_progress(&addr, &patch);
+            if !state.dsh.has_binding_for(session, pane_id) {
+                let addr = HostAddress {
+                    session: session.clone(),
+                    pane_id: pane_id.to_string(),
+                };
+                let _ = adapter.project_progress(&addr, &patch);
+            }
             Some(info)
         }
         (Some(info), false) => Some(info),
         (None, true) => {
-            let addr = HostAddress {
-                session: session.clone(),
-                pane_id: pane_id.to_string(),
-            };
-            let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+            if !state.dsh.has_binding_for(session, pane_id) {
+                let addr = HostAddress {
+                    session: session.clone(),
+                    pane_id: pane_id.to_string(),
+                };
+                let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+            }
             None
         }
         (None, false) => None,
@@ -593,11 +597,13 @@ pub(crate) fn scrub_stale_progress_with_lock(
 ) {
     let lock = state.instance_locks.lock_for(instance_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let addr = HostAddress {
-        session: session.clone(),
-        pane_id: pane_id.to_string(),
-    };
-    let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+    if !state.dsh.has_binding_for(session, pane_id) {
+        let addr = HostAddress {
+            session: session.clone(),
+            pane_id: pane_id.to_string(),
+        };
+        let _ = adapter.project_progress(&addr, &ProgressProjectionPatch::clear(now));
+    }
 }
 
 pub(crate) fn live_child_matches_selector(
@@ -988,69 +994,111 @@ pub fn handle_peek(
         session: caller.session.clone(),
         pane_id: live_child.pane_id.clone(),
     };
-    let snap = adapter.read_screen(&child_addr, read_lines).map_err(|e| {
-        if e.code == ErrorCode::TargetNotFound || e.code == ErrorCode::TargetGone {
-            RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::TargetGone,
-                    format!(
-                        "sub-agent '{}' ({}) is no longer live; screen cannot be peeked.",
-                        child_sel, live_child.pane_id
-                    ),
-                )
-                .with_stage("peek")
-                .with_host(host_kind.as_str())
-                .with_target(&live_child.pane_id),
-            )
-        } else {
-            RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::ReadFailed,
-                    format!(
-                        "failed to read live screen for sub-agent '{}' ({}): {}",
-                        child_sel, live_child.pane_id, e.message
-                    ),
-                )
-                .with_stage("peek")
-                .with_host(host_kind.as_str())
-                .with_target(&live_child.pane_id)
-                .with_retry_safe(true),
-            )
-        }
-    })?;
-
+    let is_dsh_child = live_child.kind == "dsh"
+        || child_inst.kind == "dsh"
+        || state.dsh.has_binding_for(&caller.session, &live_child.pane_id);
     let caps = adapter.capabilities();
-    let screen = snap.assess_for_host();
-    let mut extracted = extract_peek_lines_and_blocking(
-        &snap.raw_ansi,
-        requested_lines,
-        PEEK_MAX_BYTES,
-        &screen,
-        &live_child.status,
-    );
-    let dialog_analysis = analyze_blocking_dialog(&snap.raw_ansi, &screen, &live_child.status);
-    let (answerable_meta, block_reason) = match dialog_analysis {
-        DialogAnalysis::ParentAnswerable(parsed) => {
-            let fingerprint = sha256_hex_bytes(&parsed.canonical_material);
-            let reason = parsed.prompt_kind.as_str().to_string();
-            (
-                Some((parsed.prompt_kind, parsed.allowed_actions, fingerprint)),
-                Some(reason),
-            )
-        }
-        DialogAnalysis::RequiresHuman { reason, .. } => {
-            if let Some(ref mut blk) = extracted.blocking {
-                blk.requires_human = true;
-                blk.parent_answerable = false;
+
+    let (
+        screen,
+        extracted,
+        answerable_meta,
+        block_reason,
+        read_coverage,
+        read_degradation,
+        host_reported_incomplete,
+    ) = if is_dsh_child {
+        let obs = dsh::observe_acp_blocking(state, &child_addr)
+            .map_err(|e| RpcError::application(&e))?;
+        let total = obs.lines.len();
+        let extracted = PeekScreenExtraction {
+            lines: obs.lines,
+            total_lines: total,
+            truncated: false,
+            blocking: obs.blocking,
+        };
+        (
+            obs.screen,
+            extracted,
+            obs.answerable_meta,
+            obs.block_reason,
+            patmat_host::ScreenReadCoverage::ScrollbackRequested,
+            None,
+            false,
+        )
+    } else {
+        let snap = adapter.read_screen(&child_addr, read_lines).map_err(|e| {
+            if e.code == ErrorCode::TargetNotFound || e.code == ErrorCode::TargetGone {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!(
+                            "sub-agent '{}' ({}) is no longer live; screen cannot be peeked.",
+                            child_sel, live_child.pane_id
+                        ),
+                    )
+                    .with_stage("peek")
+                    .with_host(host_kind.as_str())
+                    .with_target(&live_child.pane_id),
+                )
+            } else {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::ReadFailed,
+                        format!(
+                            "failed to read live screen for sub-agent '{}' ({}): {}",
+                            child_sel, live_child.pane_id, e.message
+                        ),
+                    )
+                    .with_stage("peek")
+                    .with_host(host_kind.as_str())
+                    .with_target(&live_child.pane_id)
+                    .with_retry_safe(true),
+                )
             }
-            (None, Some(reason.to_string()))
-        }
-        DialogAnalysis::NotBlocked => (None, None),
+        })?;
+
+        let screen = snap.assess_for_host();
+        let mut extracted = extract_peek_lines_and_blocking(
+            &snap.raw_ansi,
+            requested_lines,
+            PEEK_MAX_BYTES,
+            &screen,
+            &live_child.status,
+        );
+        let dialog_analysis = analyze_blocking_dialog(&snap.raw_ansi, &screen, &live_child.status);
+        let (answerable_meta, block_reason) = match dialog_analysis {
+            DialogAnalysis::ParentAnswerable(parsed) => {
+                let fingerprint = sha256_hex_bytes(&parsed.canonical_material);
+                let reason = parsed.prompt_kind.as_str().to_string();
+                (
+                    Some((parsed.prompt_kind, parsed.allowed_actions, fingerprint)),
+                    Some(reason),
+                )
+            }
+            DialogAnalysis::RequiresHuman { reason, .. } => {
+                if let Some(ref mut blk) = extracted.blocking {
+                    blk.requires_human = true;
+                    blk.parent_answerable = false;
+                }
+                (None, Some(reason.to_string()))
+            }
+            DialogAnalysis::NotBlocked => (None, None),
+        };
+        let read_coverage = snap.coverage;
+        let read_degradation = snap.degradation;
+        let host_reported_incomplete = snap.host_reported_incomplete;
+        drop(snap);
+        (
+            screen,
+            extracted,
+            answerable_meta,
+            block_reason,
+            read_coverage,
+            read_degradation,
+            host_reported_incomplete,
+        )
     };
-    let read_coverage = snap.coverage;
-    let read_degradation = snap.degradation;
-    let host_reported_incomplete = snap.host_reported_incomplete;
-    drop(snap);
 
     // 6. Synchronize monotonic compact progress projection (strictly allowlisted metadata ONLY).
     //    Compute `waiting_on_override = Some(WaitingOn::User)` BEFORE syncing so downgraded

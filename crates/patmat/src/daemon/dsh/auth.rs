@@ -1809,6 +1809,19 @@ impl SelftestRunRegistry {
         !instance_id.is_empty() && self.known_dsh_instances.contains(instance_id)
     }
 
+    /// Rebind an in-flight formal `dsh` launch's provisional `instance_id` to its final committed
+    /// SQLite `instance_id` (preserving exact `known_dsh_instances` capacity accounting).
+    pub fn rebind_known_dsh_instance(&mut self, old_id: &str, new_id: &str) {
+        if old_id == new_id || new_id.is_empty() {
+            return;
+        }
+        self.known_dsh_instances.remove(old_id);
+        self.known_dsh_instances.insert(new_id.to_string());
+        if let Some(rid) = self.instance_to_run.remove(old_id) {
+            self.instance_to_run.insert(new_id.to_string(), rid);
+        }
+    }
+
     /// Record a real ACP delivery dispatch for `(run_id, host, endpoint, pane_id, instance_id)`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_acp_delivery(

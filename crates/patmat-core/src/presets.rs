@@ -717,38 +717,49 @@ pub fn evaluate_client_status(kind: &str, installed_map: &InstalledCliMap) -> Pr
         .map(str::to_string);
     let installed = binary_path.is_some();
 
-    let (verified, verified_version, note) = match lookup_tested_version_baseline(lookup_kind) {
-        Some(entry) => {
-            let is_verified = entry.evidence == BaselineEvidence::HistoricalLivePass;
-            let ver = entry.tested_version.map(str::to_string);
-            let note = match entry.evidence {
-                BaselineEvidence::HistoricalLivePass => format!(
-                    "verified baseline {} ({})",
-                    entry.tested_version.unwrap_or("unknown"),
-                    entry.evidence_note
-                ),
-                BaselineEvidence::ObservedNotPassed => format!(
-                    "unverified (observed {}; {})",
-                    entry.observed_version.unwrap_or("unknown"),
-                    entry.evidence_note
-                ),
-                BaselineEvidence::Untested => {
-                    format!("unverified ({})", entry.evidence_note)
-                }
-                BaselineEvidence::Forbidden => {
-                    format!("disallowed for ordinary spawn ({})", entry.evidence_note)
-                }
-            };
-            (is_verified, ver, note)
-        }
-        None => {
-            let note = if allowed {
-                "unverified (allowed coding agent CLI; no Phase 1 live verification record)"
-                    .to_string()
-            } else {
-                "disallowed CLI kind".to_string()
-            };
-            (false, None, note)
+    let (verified, verified_version, note) = if lookup_kind == "dsh" {
+        let ver = lookup_tested_version_baseline("dsh_acp")
+            .and_then(|e| e.tested_version)
+            .map(str::to_string);
+        (
+            false,
+            ver,
+            "allowed via formal ACP stdio adapter (0.2.2-rc.5; pane-input permanently forbidden; live LLM formal execution requires explicit opt-in verification)".to_string(),
+        )
+    } else {
+        match lookup_tested_version_baseline(lookup_kind) {
+            Some(entry) => {
+                let is_verified = entry.evidence == BaselineEvidence::HistoricalLivePass;
+                let ver = entry.tested_version.map(str::to_string);
+                let note = match entry.evidence {
+                    BaselineEvidence::HistoricalLivePass => format!(
+                        "verified baseline {} ({})",
+                        entry.tested_version.unwrap_or("unknown"),
+                        entry.evidence_note
+                    ),
+                    BaselineEvidence::ObservedNotPassed => format!(
+                        "unverified (observed {}; {})",
+                        entry.observed_version.unwrap_or("unknown"),
+                        entry.evidence_note
+                    ),
+                    BaselineEvidence::Untested => {
+                        format!("unverified ({})", entry.evidence_note)
+                    }
+                    BaselineEvidence::Forbidden => {
+                        format!("disallowed for ordinary spawn ({})", entry.evidence_note)
+                    }
+                };
+                (is_verified, ver, note)
+            }
+            None => {
+                let note = if allowed {
+                    "unverified (allowed coding agent CLI; no Phase 1 live verification record)"
+                        .to_string()
+                } else {
+                    "disallowed CLI kind".to_string()
+                };
+                (false, None, note)
+            }
         }
     };
 
@@ -1339,9 +1350,15 @@ fn expand_preset_args_for_host(
         }
     }
 
-    // 2. Model structured flag (omitted if overridden via `args` or CLI `--`).
+    // 2. Model structured flag (omitted if overridden via `args` or CLI `--`; `dsh` uses ACP
+    //    `session/set_config_option` instead of CLI `--model` flags).
     if let Some(model) = preset.model.as_deref() {
-        if !cli_has_model {
+        if canonical_kind == "dsh" {
+            warnings.push(
+                "dsh runs strictly via `--profile acp` and selects models via ACP config options rather than CLI `--model` flags."
+                    .to_string(),
+            );
+        } else if !cli_has_model {
             let src = if preset.model_from_user {
                 ArgSourceKind::UserConfig
             } else {
@@ -2374,8 +2391,10 @@ name = "审阅"
             ]
         );
 
-        // Overriding `<kind>` to `dsh` MUST still fail with ClientUnsupported (exit 12).
-        let dsh_err = resolve_spawn_with_preset(
+        // Overriding `<kind>` to `dsh` on a preset with `reasoning_effort` fails cleanly because
+        // `dsh` runs strictly via `--profile acp` without CLI reasoning-effort flags; using `dsh`
+        // with a preset without `reasoning_effort` succeeds cleanly with zero CLI flags (#45).
+        let dsh_effort_err = resolve_spawn_with_preset(
             &cfg,
             "review",
             Some("dsh"),
@@ -2387,8 +2406,23 @@ name = "审阅"
             None,
         )
         .unwrap_err();
-        assert_eq!(dsh_err.code, ErrorCode::ClientUnsupported);
-        assert_eq!(dsh_err.exit_code, 12);
+        assert_eq!(dsh_effort_err.code, ErrorCode::InvalidArgument);
+
+        let dsh_cfg = parse_config_toml("[presets.dsh-sub]\nkind = \"dsh\"\n").unwrap();
+        let dsh_plan = resolve_spawn_with_preset(
+            &dsh_cfg,
+            "dsh-sub",
+            None,
+            None,
+            None,
+            None,
+            &[],
+            HostKind::Herdr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dsh_plan.canonical_kind, "dsh");
+        assert!(dsh_plan.effective_args.is_empty());
 
         // Using `main` scope preset with `spawn` MUST be rejected.
         let main_err = resolve_spawn_with_preset(
@@ -2431,7 +2465,7 @@ name = "审阅"
         assert!(kimi.allowed && !kimi.installed && !kimi.verified);
 
         let dsh = list.iter().find(|c| c.kind == "dsh").unwrap();
-        assert!(!dsh.allowed && dsh.installed && !dsh.verified);
+        assert!(dsh.allowed && dsh.installed && !dsh.verified);
     }
 
     #[test]
@@ -2754,8 +2788,8 @@ text = "Always include file paths."
             assert!(err.message.contains("sub-agent"));
         }
 
-        // `dsh` kind MUST return `ClientUnsupported` (exit 12; belongs to #45).
-        let dsh_err = resolve_main_agent_with_preset(
+        // `dsh` kind is now allowed for formal Main Agent ACP launch (#45) with zero CLI flags.
+        let dsh_main = resolve_main_agent_with_preset(
             &cfg,
             "main",
             Some("dsh"),
@@ -2766,8 +2800,8 @@ text = "Always include file paths."
             HostKind::Herdr,
             None,
         )
-        .unwrap_err();
-        assert_eq!(dsh_err.code, ErrorCode::ClientUnsupported);
-        assert_eq!(dsh_err.exit_code, 12);
+        .unwrap();
+        assert_eq!(dsh_main.canonical_kind, "dsh");
+        assert!(dsh_main.effective_args.is_empty());
     }
 }

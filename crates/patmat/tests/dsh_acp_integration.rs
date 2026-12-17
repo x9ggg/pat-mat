@@ -1333,29 +1333,29 @@ fn dsh_spawn_stays_disabled_and_selftest_reports_unverified_without_auth_and_pas
         .as_array()
         .unwrap();
     assert!(
-        !spawn_enum.iter().any(|v| v == "dsh"),
-        "ordinary MCP spawn.kind.enum must exclude dsh"
+        spawn_enum.iter().any(|v| v == "dsh"),
+        "ordinary MCP spawn.kind.enum must include dsh after Issue #45 formal ACP launch"
     );
 
-    // 1b. CLI `patmat spawn dsh` MUST exit 12 (`client_unsupported`) and NEVER touch panes!
+    // 1b. `patmat spawn dsh` is formally enabled via ACP (never `client_unsupported`, and never
+    //     writes raw pane input even when `dsh` binary/auth fails closed during launch).
     let (sock, _host_gen, pane_a, _pane_r) = seed_mock_herdr_session(&sb);
     let spawn_cli = sb
         .cmd(&["spawn", "dsh", "--json"])
         .env("HERDR_ENV", "1")
         .env("HERDR_PANE_ID", &pane_a)
         .env("HERDR_SOCKET_PATH", &sock)
+        .env("PATMAT_DSH_BIN", "/nonexistent/dsh-missing-bin")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(
-        spawn_cli.status.code(),
-        Some(12),
-        "patmat spawn dsh must exit 12; stdout={} stderr={}",
-        String::from_utf8_lossy(&spawn_cli.stdout),
-        String::from_utf8_lossy(&spawn_cli.stderr),
-    );
     let spawn_json: Value = serde_json::from_slice(&spawn_cli.stdout).unwrap();
-    assert_eq!(spawn_json["error"]["code"], "client_unsupported");
+    assert_ne!(
+        spawn_json["error"]["code"], "client_unsupported",
+        "formal spawn dsh must not return client_unsupported; stdout={}",
+        String::from_utf8_lossy(&spawn_cli.stdout)
+    );
+    assert_eq!(sb.pane_write_count(), 0);
 
     // 1c. `patmat selftest --client dsh` without `--yes` in non-TTY MUST exit 2 before launch!
     use std::os::unix::process::CommandExt;

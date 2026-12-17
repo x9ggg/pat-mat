@@ -356,15 +356,15 @@ test_mcp_spawn_dismiss_structured_content_and_codex_thread_switch() {
   assert_eq "false" "$(jq -r '.result.isError' <<<"$r3")" "thread-B real parent dismiss must succeed"
   assert_eq "true" "$(jq -r '.result.structuredContent.ok' <<<"$r3")"
 
-  if ! mcp_call_wait_id 4 '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"dsh","cwd":"/tmp"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}'; then
+  if ! mcp_call_wait_id 4 '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spawn","arguments":{"kind":"bash","cwd":"/tmp"},"_meta":{"x-codex-turn-metadata":{"thread_id":"thread-B"}}}}'; then
     mcp_close_session "$mcp_pid" 1
-    fail "timed out waiting for MCP spawn dsh response (id=4)"
+    fail "timed out waiting for MCP spawn bash response (id=4)"
     return 1
   fi
   r4=$MCP_LAST_RESP
-  assert_eq "true" "$(jq -r '.result.isError' <<<"$r4")" "MCP spawn dsh must fail"
-  assert_eq "client_unsupported" "$(jq -r '.result.structuredContent.error.code' <<<"$r4")"
-  assert_eq "12" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$r4")"
+  assert_eq "true" "$(jq -r '.result.isError' <<<"$r4")" "MCP spawn bash must fail"
+  assert_eq "unsupported_kind" "$(jq -r '.result.structuredContent.error.code' <<<"$r4")"
+  assert_eq "2" "$(jq -r '.result.structuredContent.error.exit_code' <<<"$r4")"
 
   mcp_close_session "$mcp_pid" 0 || mcp_rc=$?
   assert_eq 0 "$mcp_rc" "MCP process must exit cleanly after EOF drain"

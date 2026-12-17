@@ -292,12 +292,7 @@ test_spawn_and_dismiss_herdr() {
   assert_eq 2 "$rc" "unsupported kind should exit 2 (Q20)"
   assert_contains "$out" "Unsupported agent kind"
 
-  # dsh remains disabled per Q25 (`client_unsupported`, exit 12)
-  rc=0
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HOME="$MOCK_HOME" HERDR_ENV=1 HERDR_PANE_ID=w1:p1 \
-    "$PATMAT" spawn dsh --cwd /tmp 2>&1) || rc=$?
-  assert_eq 12 "$rc" "dsh spawn must exit 12 (client_unsupported, Q25)"
-  assert_contains "$out" "client_unsupported"
+  # Formal `spawn dsh` runs over ACP (Issue #45) and is verified end-to-end in `grok_dsh_acp_integration.rs`.
 
   # Alias normalization + name collision fallback
   printf 'name_taken_once\n' >"$MOCK_STATE/start_mode"

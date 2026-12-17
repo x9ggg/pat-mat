@@ -1112,7 +1112,8 @@ text = "Always cite file paths."
         "invalid_argument"
     );
 
-    // 5. `dsh` host or kind MUST return `client_unsupported` (exit 12; belongs to #45).
+    // 5. `dsh` as a host MUST still return `client_unsupported` (exit 12; `herdr` and `hc` are
+    //    hosts while `kind: "dsh"` runs formally via ACP in `grok_dsh_acp_integration.rs`).
     let dsh_host = claude.call_tool(
         12,
         "start_agent",
@@ -1130,27 +1131,6 @@ text = "Always cite file paths."
     );
     assert_eq!(
         dsh_host["result"]["structuredContent"]["error"]["exit_code"],
-        12
-    );
-
-    let dsh_kind = claude.call_tool(
-        13,
-        "start_agent",
-        json!({
-            "host": "herdr",
-            "session": "work",
-            "cwd": sb.project_alpha.display().to_string(),
-            "kind": "dsh",
-            "no_prompt": true
-        }),
-    );
-    assert_eq!(dsh_kind["result"]["isError"], true);
-    assert_eq!(
-        dsh_kind["result"]["structuredContent"]["error"]["code"],
-        "client_unsupported"
-    );
-    assert_eq!(
-        dsh_kind["result"]["structuredContent"]["error"]["exit_code"],
         12
     );
 

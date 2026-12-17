@@ -461,11 +461,11 @@ pub fn normalize_cwd_for_match(cwd: &str) -> String {
 
 /// Canonicalize whether a target CLI kind supports automatic transcript result collection.
 pub fn supports_auto_result_kind(target_kind: &str) -> bool {
-    matches!(target_kind, "codex" | "agy" | "claude")
+    matches!(target_kind, "codex" | "agy" | "claude" | "grok" | "dsh")
 }
 
 /// Extract a verified CLI session/conversation ID from an [`Incarnation`] for any auto-result CLI
-/// (`codex`, `agy`, `claude`).
+/// (`codex`, `agy`, `claude`, `grok`, `dsh`).
 ///
 /// Always returns `None` for terminal-only or process-only incarnations (`host_terminal`,
 /// `process`, `terminal`, `herdr:spawn_terminal`, `herdr:terminal_id`), ensuring unverified
@@ -474,7 +474,10 @@ pub fn extract_transcript_session_id(target_kind: &str, inc: &Incarnation) -> Op
     if target_kind == "codex" {
         return crate::codex_transcript::extract_codex_session_id(inc);
     }
-    if !matches!(target_kind, "agy" | "claude") {
+    if target_kind == "dsh" {
+        return crate::dsh_transcript::extract_dsh_acp_session_id(inc);
+    }
+    if !matches!(target_kind, "agy" | "claude" | "grok") {
         return None;
     }
     if matches!(
@@ -507,6 +510,10 @@ pub fn extract_transcript_session_id(target_kind: &str, inc: &Incarnation) -> Op
             inc.kind.as_str(),
             "host_session" | "claude_session" | "session_id" | "id"
         ),
+        "grok" => matches!(
+            inc.kind.as_str(),
+            "host_session" | "grok_session" | "session_id" | "id"
+        ),
         _ => false,
     };
     let valid_source = match target_kind {
@@ -515,6 +522,7 @@ pub fn extract_transcript_session_id(target_kind: &str, inc: &Incarnation) -> Op
             "herdr:antigravity_cli" | "herdr:agy" | "herdr:antigravity"
         ),
         "claude" => matches!(inc.source.as_str(), "herdr:claude" | "herdr:claude_code"),
+        "grok" => matches!(inc.source.as_str(), "herdr:grok" | "herdr:grok_build"),
         _ => false,
     };
     if valid_kind || valid_source {
@@ -951,5 +959,34 @@ mod tests {
             source: "herdr:antigravity_cli".into(),
         };
         assert_eq!(extract_transcript_session_id("agy", &traversal), None);
+
+        // Grok Build verified session IDs & rejection of process/terminal/traversal
+        assert!(supports_auto_result_kind("grok"));
+        assert!(supports_auto_result_kind("dsh"));
+        let grok_inc = Incarnation {
+            kind: "host_session".into(),
+            value: "v1:term_grok_1:7c9d4c4a-94a3-4895-8353-02f2b9d7b1e4".into(),
+            source: "herdr:grok".into(),
+        };
+        assert_eq!(
+            extract_transcript_session_id("grok", &grok_inc).as_deref(),
+            Some("7c9d4c4a-94a3-4895-8353-02f2b9d7b1e4")
+        );
+        assert_eq!(extract_transcript_session_id("grok", &proc_inc), None);
+        assert_eq!(extract_transcript_session_id("grok", &term_inc), None);
+        assert_eq!(extract_transcript_session_id("grok", &traversal), None);
+
+        // DeepSeek dsh ACP incarnation extraction
+        let dsh_inc = Incarnation {
+            kind: "dsh_acp".into(),
+            value: "v1:2:acp_sess_0192abcd:45678:1734460000123456".into(),
+            source: "daemon:dsh_acp".into(),
+        };
+        assert_eq!(
+            extract_transcript_session_id("dsh", &dsh_inc).as_deref(),
+            Some("acp_sess_0192abcd")
+        );
+        assert_eq!(extract_transcript_session_id("dsh", &proc_inc), None);
+        assert_eq!(extract_transcript_session_id("dsh", &term_inc), None);
     }
 }

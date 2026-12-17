@@ -810,7 +810,7 @@ fn phase3_management_mcp_tools() -> Vec<Value> {
                     "host": {
                         "type": "string",
                         "enum": ["herdr", "hc"],
-                        "description": "Target workspace host ('herdr' or 'hc'; 'dsh' execution is not supported in this release)."
+                        "description": "Target workspace host ('herdr' or 'hc'; 'dsh' is a --kind executed via ACP on herdr/hc, not a host)."
                     },
                     "session": {
                         "type": "string",
@@ -1269,10 +1269,10 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"claude"));
         assert!(kinds.contains(&"claude-code"));
+        assert!(kinds.contains(&"dsh"));
         assert!(kinds.contains(&"agy"));
         assert!(kinds.contains(&"antigravity"));
         assert!(kinds.contains(&"antigravity-cli"));
-        assert!(!kinds.contains(&"dsh"));
 
         // Q15: reply requires only ["re", "body"]; "to" is optional and "refuse" is boolean.
         let reply = arr.iter().find(|t| t["name"] == "reply").unwrap();

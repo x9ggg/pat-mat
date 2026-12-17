@@ -31,8 +31,8 @@ use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, StopStatus};
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::ids::{IdKind, is_id};
 use patmat_core::projection::{
-    PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, WaitingOn, derive_waiting_on,
-    extract_peek_lines_and_blocking, format_peek_summary, validate_peek_lines,
+    PEEK_DEFAULT_LINES, PEEK_MAX_BYTES, PEEK_MAX_LINES, PeekScreenExtraction, WaitingOn,
+    derive_waiting_on, extract_peek_lines_and_blocking, format_peek_summary, validate_peek_lines,
 };
 use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_core::transport::TransportChannel;
@@ -54,6 +54,7 @@ use patmat_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::daemon::dsh;
 use crate::daemon::handlers::isolation;
 use crate::daemon::handlers::manage::{
     DiscoveredAgent, ManagementAuthRequest, VerifiedManagementCaller,
@@ -357,9 +358,14 @@ pub fn handle_peek_agent(
     let host_seq = extract_host_seq(&target.disc.host_agent.raw);
     let handoff = build_human_handoff_path(&target.disc.session, &pane_id, &address);
 
-    // 2b. `dsh` runs over ACP stdio (never pane screen/keys): return non-screen status safely
-    //     without issuing any pane `prompt_id` or invoking `read_screen`.
-    if target.is_dsh(state) {
+    // 3. Read live state strictly in memory (ZERO locks held, ZERO SQLite/log persistence).
+    //    `dsh` targets are observed strictly over ACP stdio (ZERO `read_screen`, ZERO pane keys).
+    let read_lines = requested_lines
+        .saturating_add(1)
+        .clamp(32, PEEK_MAX_LINES + 1);
+    let target_addr = target.host_addr();
+    let is_dsh = target.is_dsh(state);
+    if is_dsh && !state.dsh.has_binding_for(&target.disc.session, &pane_id) {
         let TargetTurnContext {
             turn,
             turn_state,
@@ -416,93 +422,160 @@ pub fn handle_peek_agent(
             block_reason: (target.disc.host_agent.status == "blocked")
                 .then(|| "dsh_acp_blocked_requires_human".to_string()),
             blocking: None,
-            summary: format!("dsh ACP target ({})", target.disc.host_agent.status),
+            summary: format!("unmanaged dsh pane ({})", target.disc.host_agent.status),
             requested_lines,
             returned_lines: 0,
             total_lines: 0,
             truncated: false,
             lines: Vec::new(),
             warnings: vec![
-                "dsh runs over ACP stdio; terminal screen peek and pane-key dialog answering are disabled for dsh."
+                "dsh runs over ACP stdio; this pane has no daemon-held ACP session, so terminal screen peek and pane-key dialog answering are disabled."
                     .to_string(),
             ],
         };
         return serde_json::to_value(res)
             .map_err(|e| RpcError::new(rpc_code::INTERNAL_ERROR, e.to_string()));
     }
-
-    // 3. Read bounded screen strictly in memory (ZERO locks held, ZERO SQLite/log persistence).
-    let read_lines = requested_lines
-        .saturating_add(1)
-        .clamp(32, PEEK_MAX_LINES + 1);
-    let target_addr = target.host_addr();
-    let snap = adapter.read_screen(&target_addr, read_lines).map_err(|e| {
-        if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
-            RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::TargetGone,
-                    format!("target '{address}' ({pane_id}) is no longer live; screen cannot be peeked."),
+    let (
+        live_status,
+        host_seq,
+        screen,
+        extracted,
+        answerable_meta,
+        block_reason,
+        read_coverage,
+        read_degradation,
+        host_reported_incomplete,
+    ) = if is_dsh {
+        let obs = dsh::observe_acp_blocking(state, &target_addr).map_err(|e| {
+            if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!(
+                            "target '{address}' ({pane_id}) is no longer live; ACP state cannot be peeked."
+                        ),
+                    )
+                    .with_stage("peek_agent")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address),
                 )
-                .with_stage("peek_agent")
-                .with_host(host_kind.as_str())
-                .with_target(&address),
-            )
-        } else {
-            // Zero-persistence defense-in-depth: use controlled error code, never raw host stderr.
-            RpcError::application(
-                &PatmatError::new(
-                    ErrorCode::ReadFailed,
-                    format!(
-                        "failed to read live screen for target '{}' ({}) [{}].",
-                        address,
-                        pane_id,
-                        e.code.as_str()
-                    ),
+            } else {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::ReadFailed,
+                        format!(
+                            "failed to observe live ACP state for target '{}' ({}) [{}].",
+                            address,
+                            pane_id,
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("peek_agent")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_retry_safe(true),
                 )
-                .with_stage("peek_agent")
-                .with_host(host_kind.as_str())
-                .with_target(&address)
-                .with_retry_safe(true),
-            )
-        }
-    })?;
-
-    let screen = snap.assess_for_host();
-    let mut extracted = extract_peek_lines_and_blocking(
-        &snap.raw_ansi,
-        requested_lines,
-        PEEK_MAX_BYTES,
-        &screen,
-        &target.disc.host_agent.status,
-    );
-    let dialog_analysis =
-        analyze_blocking_dialog(&snap.raw_ansi, &screen, &target.disc.host_agent.status);
-    let (answerable_meta, block_reason) = match dialog_analysis {
-        DialogAnalysis::ParentAnswerable(parsed_dialog) => {
-            let fingerprint = sha256_hex_bytes(&parsed_dialog.canonical_material);
-            let reason = parsed_dialog.prompt_kind.as_str().to_string();
-            (
-                Some((
-                    parsed_dialog.prompt_kind,
-                    parsed_dialog.allowed_actions,
-                    fingerprint,
-                )),
-                Some(reason),
-            )
-        }
-        DialogAnalysis::RequiresHuman { reason, .. } => {
-            if let Some(ref mut blk) = extracted.blocking {
-                blk.requires_human = true;
-                blk.parent_answerable = false;
             }
-            (None, Some(reason.to_string()))
-        }
-        DialogAnalysis::NotBlocked => (None, None),
+        })?;
+        let total_lines = obs.lines.len();
+        let extracted = PeekScreenExtraction {
+            lines: obs.lines,
+            total_lines,
+            truncated: false,
+            blocking: obs.blocking,
+        };
+        (
+            obs.status,
+            obs.host_seq.or(host_seq),
+            obs.screen,
+            extracted,
+            obs.answerable_meta,
+            obs.block_reason,
+            ScreenReadCoverage::ScrollbackRequested,
+            None,
+            false,
+        )
+    } else {
+        let snap = adapter.read_screen(&target_addr, read_lines).map_err(|e| {
+            if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!("target '{address}' ({pane_id}) is no longer live; screen cannot be peeked."),
+                    )
+                    .with_stage("peek_agent")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address),
+                )
+            } else {
+                // Zero-persistence defense-in-depth: use controlled error code, never raw host stderr.
+                RpcError::application(
+                    &PatmatError::new(
+                        ErrorCode::ReadFailed,
+                        format!(
+                            "failed to read live screen for target '{}' ({}) [{}].",
+                            address,
+                            pane_id,
+                            e.code.as_str()
+                        ),
+                    )
+                    .with_stage("peek_agent")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_retry_safe(true),
+                )
+            }
+        })?;
+
+        let screen = snap.assess_for_host();
+        let mut extracted = extract_peek_lines_and_blocking(
+            &snap.raw_ansi,
+            requested_lines,
+            PEEK_MAX_BYTES,
+            &screen,
+            &target.disc.host_agent.status,
+        );
+        let dialog_analysis =
+            analyze_blocking_dialog(&snap.raw_ansi, &screen, &target.disc.host_agent.status);
+        let (answerable_meta, block_reason) = match dialog_analysis {
+            DialogAnalysis::ParentAnswerable(parsed_dialog) => {
+                let fingerprint = sha256_hex_bytes(&parsed_dialog.canonical_material);
+                let reason = parsed_dialog.prompt_kind.as_str().to_string();
+                (
+                    Some((
+                        parsed_dialog.prompt_kind,
+                        parsed_dialog.allowed_actions,
+                        fingerprint,
+                    )),
+                    Some(reason),
+                )
+            }
+            DialogAnalysis::RequiresHuman { reason, .. } => {
+                if let Some(ref mut blk) = extracted.blocking {
+                    blk.requires_human = true;
+                    blk.parent_answerable = false;
+                }
+                (None, Some(reason.to_string()))
+            }
+            DialogAnalysis::NotBlocked => (None, None),
+        };
+        let read_coverage = snap.coverage;
+        let read_degradation = snap.degradation;
+        let host_reported_incomplete = snap.host_reported_incomplete;
+        drop(snap);
+        (
+            target.disc.host_agent.status.clone(),
+            host_seq,
+            screen,
+            extracted,
+            answerable_meta,
+            block_reason,
+            read_coverage,
+            read_degradation,
+            host_reported_incomplete,
+        )
     };
-    let read_coverage = snap.coverage;
-    let read_degradation = snap.degradation;
-    let host_reported_incomplete = snap.host_reported_incomplete;
-    drop(snap);
 
     // 4. Gather authoritative turn context and sync compact sub-agent progress (strictly allowlisted).
     let sync_now = now_utc_ms();
@@ -545,7 +618,7 @@ pub fn handle_peek_agent(
             &target.disc.session,
             &target.inst.instance_id,
             &pane_id,
-            &target.disc.host_agent.status,
+            &live_status,
             Some(screen.prompt_kind),
             waiting_on_override,
             Some(&target.disc.host_agent.raw),
@@ -577,7 +650,7 @@ pub fn handle_peek_agent(
                         .max(0)
                 });
                 let wo = waiting_on_override.unwrap_or_else(|| {
-                    derive_waiting_on(&target.disc.host_agent.status, ts, Some(screen.prompt_kind))
+                    derive_waiting_on(&live_status, ts, Some(screen.prompt_kind))
                 });
                 (t, ts, out, aid, el, wo)
             }
@@ -598,9 +671,9 @@ pub fn handle_peek_agent(
         } = load_target_turn_context(state, &target.inst.instance_id, false, host_seq, sync_now);
         let wo = if ts == Some(ManagedTurnState::Stopping) {
             WaitingOn::Child
-        } else if extracted.blocking.is_some() || target.disc.host_agent.status == "blocked" {
+        } else if extracted.blocking.is_some() || live_status == "blocked" {
             WaitingOn::User
-        } else if target.disc.host_agent.status == "working" {
+        } else if live_status == "working" {
             WaitingOn::Child
         } else {
             WaitingOn::None
@@ -660,7 +733,7 @@ pub fn handle_peek_agent(
         turn_state,
         terminal_outcome,
         elapsed_ms,
-        &target.disc.host_agent.status,
+        &live_status,
         waiting_on,
         extracted.blocking.as_ref(),
         &screen,
@@ -750,8 +823,8 @@ pub fn handle_peek_agent(
         short,
         address,
         kind: target.disc.host_agent.kind,
-        host_status: target.disc.host_agent.status,
-        supports_screen_ansi: caps.supports_screen_ansi,
+        host_status: live_status,
+        supports_screen_ansi: !is_dsh && caps.supports_screen_ansi,
         turn,
         host_seq,
         turn_state,
@@ -977,20 +1050,22 @@ pub fn handle_interrupt_agent(
     let target = resolve_management_live_target(state, &caller, raw_to, now)?;
     let host_kind = target.disc.session.host;
     let adapter = state.adapter(host_kind);
-    let address = target.disc.entry.address.clone();
-
-    if target.is_dsh(state) {
+    if target.is_dsh(state)
+        && !state
+            .dsh
+            .has_binding_for(&target.disc.session, &target.disc.host_agent.pane_id)
+        && !state.dsh.is_known_dsh_instance(&target.inst.instance_id)
+    {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::ClientUnsupported,
-                "pane interrupt delivery is disabled for dsh (ACP-only execution).",
+                "pane interrupt delivery is disabled for unmanaged dsh panes without an active ACP binding.",
             )
             .with_stage("interrupt_agent")
             .with_host(host_kind.as_str())
-            .with_target(&address),
+            .with_target(&target.disc.entry.address),
         ));
     }
-
     let target_lock = state.instance_locks.lock_for(&target.inst.instance_id);
     let target_guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1115,7 +1190,9 @@ fn handle_interrupt_subagent(
     if abandon {
         let mut warnings = Vec::new();
         let mut observed_status = target.disc.host_agent.status.clone();
-        match adapter.inspect(&child_addr, now_utc_ms()) {
+        match dsh::inspect_if_dsh(state, &child_addr)
+            .unwrap_or_else(|| adapter.inspect(&child_addr, now_utc_ms()))
+        {
             Ok(live) => {
                 observed_status = live.status.clone();
                 if !live_child_incarnation_matches(
@@ -1282,7 +1359,9 @@ fn handle_interrupt_subagent(
     }
 
     // 3. Stage 1b: Re-inspect live child on host BEFORE mutating `managed_turns` (NO store lock).
-    let live_child = match adapter.inspect(&child_addr, now_utc_ms()) {
+    let live_child = match dsh::inspect_if_dsh(state, &child_addr)
+        .unwrap_or_else(|| adapter.inspect(&child_addr, now_utc_ms()))
+    {
         Ok(mut live) => {
             let matches_inc = live_child_incarnation_matches(
                 host_kind,
@@ -1593,7 +1672,7 @@ fn handle_interrupt_subagent(
             kind: target.disc.host_agent.kind.clone(),
             incarnation: target.incarnation.clone(),
         };
-        let intr_res = adapter.interrupt_turn(&verified);
+        let intr_res = dsh::interrupt_turn_or_host(state, adapter, &verified);
         drop(target_guard);
 
         match intr_res {
@@ -1979,7 +2058,9 @@ fn handle_interrupt_main_agent(
     };
 
     // 2. Re-inspect live Main Agent on host BEFORE emitting any signal (NO store lock held).
-    let live_target = match adapter.inspect(&target_addr, now_utc_ms()) {
+    let live_target = match dsh::inspect_if_dsh(state, &target_addr)
+        .unwrap_or_else(|| adapter.inspect(&target_addr, now_utc_ms()))
+    {
         Ok(mut live) => {
             if !live_agent_matches_instance(host_kind, &live, &target_inst_live) {
                 let confirmed_gone = if host_kind == HostKind::Hc && !live.listed {
@@ -2317,7 +2398,7 @@ fn handle_interrupt_main_agent(
             kind: target.disc.host_agent.kind.clone(),
             incarnation: target.incarnation.clone(),
         };
-        let intr_res = adapter.interrupt_turn(&verified);
+        let intr_res = dsh::interrupt_turn_or_host(state, adapter, &verified);
         drop(target_guard);
 
         match intr_res {
@@ -2549,7 +2630,9 @@ fn poll_target_until_stopped(
             }
         }
 
-        let last_status = match adapter.inspect(target_addr, now_utc_ms()) {
+        let last_status = match dsh::inspect_if_dsh(state, target_addr)
+            .unwrap_or_else(|| adapter.inspect(target_addr, now_utc_ms()))
+        {
             Ok(live) => {
                 let matches = if is_subagent {
                     live_child_incarnation_matches(
@@ -2917,12 +3000,15 @@ fn is_gone_or_replaced_err(code: ErrorCode) -> bool {
 }
 
 fn probe_manage_unknown_continuity(
+    state: &DaemonState,
     adapter: &dyn HostAdapter,
     target_addr: &HostAddress,
     inst: &InstanceRecord,
     now_ms: i64,
 ) -> ManageUnknownContinuity {
-    match adapter.inspect(target_addr, now_ms) {
+    match dsh::inspect_if_dsh(state, target_addr)
+        .unwrap_or_else(|| adapter.inspect(target_addr, now_ms))
+    {
         Ok(agent) if live_agent_matches_instance(target_addr.session.host, &agent, inst) => {
             ManageUnknownContinuity::ConfirmedSame(Box::new(agent))
         }
@@ -3300,13 +3386,15 @@ pub fn handle_answer_dialog(
         .filter(|s| !s.is_empty())
         .or_else(|| target.inst.current_name.clone());
     let handoff = build_human_handoff_path(&target.disc.session, &pane_id, &address);
-
-    // Permanently forbid pane-key injection into `dsh`.
-    if target.is_dsh(state) {
+    let is_dsh = target.is_dsh(state);
+    if is_dsh
+        && !state.dsh.has_binding_for(&target.disc.session, &pane_id)
+        && !state.dsh.is_known_dsh_instance(&target.inst.instance_id)
+    {
         return Err(RpcError::application(
             &PatmatError::new(
                 ErrorCode::ClientUnsupported,
-                "structured dialog key delivery is permanently disabled for dsh.",
+                "structured dialog key delivery is permanently disabled for unmanaged dsh panes without an active ACP binding.",
             )
             .with_stage("answer_dialog")
             .with_host(host_kind.as_str())
@@ -3412,10 +3500,12 @@ pub fn handle_answer_dialog(
         return Err(RpcError::application(&err));
     }
 
-    // 7. Re-inspect live target & re-read live screen BEFORE consuming `prompt_id` or sending keys.
+    // 7. Re-inspect live target & observe live dialog/ACP state BEFORE consuming `prompt_id`.
     let target_addr = target.host_addr();
     let check_now = now_utc_ms();
-    let fresh_target = match adapter.inspect(&target_addr, check_now) {
+    let fresh_target = match dsh::inspect_if_dsh(state, &target_addr)
+        .unwrap_or_else(|| adapter.inspect(&target_addr, check_now))
+    {
         Ok(agent) => agent,
         Err(e) => {
             if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
@@ -3486,43 +3576,68 @@ pub fn handle_answer_dialog(
         .read_lines_hint(prompt_id, &caller_owner, &target.inst.instance_id)
         .unwrap_or(PEEK_DEFAULT_LINES.max(32))
         .clamp(32, PEEK_MAX_LINES + 1);
-    let snap_before = match adapter.read_screen(&target_addr, read_lines) {
-        Ok(s) => s,
-        Err(e) => {
-            if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
-                state
-                    .prompts
-                    .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+
+    let (live_prompt_kind, live_requires_human, live_fp_opt, parsed_dialog_opt) = if is_dsh {
+        let obs = match dsh::observe_acp_blocking(state, &target_addr) {
+            Ok(o) => o,
+            Err(e) => {
+                if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                    state
+                        .prompts
+                        .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+                }
+                let err = e
+                    .with_stage("answer_dialog")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_operation_id(&op_id)
+                    .with_retry_safe(false);
+                finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
             }
-            let err = if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
-                PatmatError::new(
-                    ErrorCode::TargetGone,
-                    format!("target '{address}' ({pane_id}) is no longer live; no keys were sent."),
-                )
-            } else {
-                PatmatError::new(
-                    ErrorCode::ReadFailed,
-                    format!(
-                        "failed to read live screen for target '{address}' ({pane_id}) before answering; no keys were sent."
-                    ),
-                )
-            }
-            .with_stage("answer_dialog")
-            .with_host(host_kind.as_str())
-            .with_target(&address)
-            .with_operation_id(&op_id)
-            .with_retry_safe(false);
-            finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
-            return Err(RpcError::application(&err));
+        };
+        if let Some((pk, _, fp)) = obs.answerable_meta {
+            (Some(pk), false, Some(fp), None)
+        } else {
+            (None, false, None, None)
         }
-    };
+    } else {
+        let snap_before = match adapter.read_screen(&target_addr, read_lines) {
+            Ok(s) => s,
+            Err(e) => {
+                if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                    state
+                        .prompts
+                        .observe_unblocked(&target.inst.instance_id, daemon_now_ms(&state.paths));
+                }
+                let err = if matches!(e.code, ErrorCode::TargetNotFound | ErrorCode::TargetGone) {
+                    PatmatError::new(
+                        ErrorCode::TargetGone,
+                        format!("target '{address}' ({pane_id}) is no longer live; no keys were sent."),
+                    )
+                } else {
+                    PatmatError::new(
+                        ErrorCode::ReadFailed,
+                        format!(
+                            "failed to read live screen for target '{address}' ({pane_id}) before answering; no keys were sent."
+                        ),
+                    )
+                }
+                .with_stage("answer_dialog")
+                .with_host(host_kind.as_str())
+                .with_target(&address)
+                .with_operation_id(&op_id)
+                .with_retry_safe(false);
+                finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
+            }
+        };
 
-    let screen_before = snap_before.assess_for_host();
-    let analysis_before =
-        analyze_blocking_dialog(&snap_before.raw_ansi, &screen_before, &fresh_target.status);
-    drop(snap_before);
+        let screen_before = snap_before.assess_for_host();
+        let analysis_before =
+            analyze_blocking_dialog(&snap_before.raw_ansi, &screen_before, &fresh_target.status);
+        drop(snap_before);
 
-    let (live_prompt_kind, live_requires_human, live_fp_opt, parsed_dialog_opt) =
         match analysis_before {
             DialogAnalysis::ParentAnswerable(parsed_dialog) => {
                 let fp = sha256_hex_bytes(&parsed_dialog.canonical_material);
@@ -3535,7 +3650,8 @@ pub fn handle_answer_dialog(
             }
             DialogAnalysis::RequiresHuman { .. } => (None, true, None, None),
             DialogAnalysis::NotBlocked => (None, false, None, None),
-        };
+        }
+    };
     let live_host_seq = extract_host_seq(&fresh_target.raw);
     let live_turn = if is_subagent {
         live_turn_sub
@@ -3544,7 +3660,7 @@ pub fn handle_answer_dialog(
     };
 
     // 8. Atomically validate EVERY binding invariant and consume one-shot `prompt_id` BEFORE
-    //    sending any keys to the host!
+    //    sending any keys or ACP permission response!
     let consume_now = daemon_now_ms(&state.paths);
     let consumed = match state.prompts.validate_and_consume(ConsumePromptCheck {
         prompt_id,
@@ -3571,21 +3687,8 @@ pub fn handle_answer_dialog(
         }
     };
 
-    let parsed_dialog = parsed_dialog_opt.expect("validate_and_consume guarantees parsed dialog");
-    let keys = match parsed_dialog.plan_keys_for_choice(&canonical_choice) {
-        Ok(k) => k,
-        Err(err) => {
-            let err = err
-                .with_host(host_kind.as_str())
-                .with_target(&address)
-                .with_operation_id(&op_id)
-                .with_retry_safe(false);
-            finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
-            return Err(RpcError::application(&err));
-        }
-    };
-
-    // 9. Dispatch structured key sequence ONCE to the verified target instance (zero store lock).
+    // 9. Dispatch ONCE to the verified target instance (ACP permission response for `dsh`,
+    //    structured keys for pane-based targets; zero store lock).
     let verified_target = VerifiedInstance {
         instance_id: target.inst.instance_id.clone(),
         session: target.disc.session.clone(),
@@ -3593,17 +3696,51 @@ pub fn handle_answer_dialog(
         kind: fresh_target.kind.clone(),
         incarnation: verified_inc,
     };
-    let send_outcome = match adapter.send_dialog_keys(&verified_target, &keys) {
-        Ok(o) => o,
-        Err(err) => {
-            let err = err
-                .with_stage("answer_dialog")
-                .with_host(host_kind.as_str())
-                .with_target(&address)
-                .with_operation_id(&op_id)
-                .with_retry_safe(false);
-            finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
-            return Err(RpcError::application(&err));
+    let send_outcome = if is_dsh {
+        match dsh::respond_permission_acp(
+            state,
+            &verified_target,
+            &consumed.screen_fingerprint,
+            &canonical_choice,
+        ) {
+            Ok(()) => DialogKeySendOutcome::Sent,
+            Err(err) => {
+                let err = err
+                    .with_stage("answer_dialog")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_operation_id(&op_id)
+                    .with_retry_safe(false);
+                finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
+            }
+        }
+    } else {
+        let parsed_dialog = parsed_dialog_opt.expect("validate_and_consume guarantees parsed dialog");
+        let keys = match parsed_dialog.plan_keys_for_choice(&canonical_choice) {
+            Ok(k) => k,
+            Err(err) => {
+                let err = err
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_operation_id(&op_id)
+                    .with_retry_safe(false);
+                finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
+            }
+        };
+        match adapter.send_dialog_keys(&verified_target, &keys) {
+            Ok(o) => o,
+            Err(err) => {
+                let err = err
+                    .with_stage("answer_dialog")
+                    .with_host(host_kind.as_str())
+                    .with_target(&address)
+                    .with_operation_id(&op_id)
+                    .with_retry_safe(false);
+                finish_manage_answer_error(state, &op_id, &err, now_utc_ms());
+                return Err(RpcError::application(&err));
+            }
         }
     };
 
@@ -3628,8 +3765,13 @@ pub fn handle_answer_dialog(
                 .with_next_step(&handoff.summary)
                 .normalized();
             let done_now = now_utc_ms();
-            let continuity =
-                probe_manage_unknown_continuity(adapter, &target_addr, &target.inst, done_now);
+            let continuity = probe_manage_unknown_continuity(
+                state,
+                adapter,
+                &target_addr,
+                &target.inst,
+                done_now,
+            );
             return finalize_early_unknown_manage_answer(
                 state,
                 adapter,
@@ -3651,78 +3793,73 @@ pub fn handle_answer_dialog(
         DialogKeySendOutcome::Sent => {}
     }
 
-    // 10. Brief settle + read back REAL target status & screen to classify
+    // 10. Brief settle + read back REAL target status & screen/ACP state to classify
     //     `unblocked` / `still_blocked` / `unknown`.
     let settle_rounds: &[Duration] = if state.paths.test_mode {
-        &[Duration::from_millis(15)]
+        &[Duration::from_millis(25)]
     } else {
         &[Duration::from_millis(250), Duration::from_millis(250)]
     };
 
-    let mut readback_outcome = ManageReadbackOutcome::Failed(ManageUnknownContinuity::HostUnreachable);
-    for (idx, delay) in settle_rounds.iter().enumerate() {
-        thread::sleep(*delay);
-        let probe_now = now_utc_ms();
-        let agent_after = match adapter.inspect(&target_addr, probe_now) {
-            Ok(a) => a,
-            Err(e) if is_gone_or_replaced_err(e.code) => {
-                readback_outcome =
-                    ManageReadbackOutcome::Failed(ManageUnknownContinuity::ReplacedOrGone);
+    let (
+        agent_after,
+        host_seq_after,
+        screen_after,
+        mut extracted_after,
+        next_answerable_opt,
+        next_requires_human_reason,
+    ) = if is_dsh {
+        let mut dsh_after: Option<(HostAgent, dsh::DshAcpPeekObservation)> = None;
+        let mut fail_cont = ManageUnknownContinuity::HostUnreachable;
+        for (idx, delay) in settle_rounds.iter().enumerate() {
+            thread::sleep(*delay);
+            let agent_probe = match dsh::inspect_if_dsh(state, &target_addr) {
+                Some(Ok(a)) => a,
+                Some(Err(e)) if is_gone_or_replaced_err(e.code) => {
+                    fail_cont = ManageUnknownContinuity::ReplacedOrGone;
+                    break;
+                }
+                _ => {
+                    fail_cont = ManageUnknownContinuity::HostUnreachable;
+                    break;
+                }
+            };
+            if !live_agent_matches_instance(host_kind, &agent_probe, &target.inst) {
+                fail_cont = ManageUnknownContinuity::ReplacedOrGone;
                 break;
             }
-            Err(_) => {
-                readback_outcome =
-                    ManageReadbackOutcome::Failed(ManageUnknownContinuity::HostUnreachable);
-                break;
-            }
-        };
-        if !live_agent_matches_instance(host_kind, &agent_after, &target.inst) {
-            readback_outcome =
-                ManageReadbackOutcome::Failed(ManageUnknownContinuity::ReplacedOrGone);
-            break;
-        }
-        let snap_after = match adapter.read_screen(&target_addr, read_lines) {
-            Ok(s) => s,
-            Err(e) if is_gone_or_replaced_err(e.code) => {
-                readback_outcome =
-                    ManageReadbackOutcome::Failed(ManageUnknownContinuity::ReplacedOrGone);
-                break;
-            }
-            Err(_) => {
-                readback_outcome = ManageReadbackOutcome::Failed(
-                    ManageUnknownContinuity::ConfirmedSame(Box::new(agent_after)),
-                );
-                break;
-            }
-        };
-        let is_last = idx + 1 == settle_rounds.len();
-        if !is_last && agent_after.status == "blocked" {
-            let assess_tmp = snap_after.assess_for_host();
-            if let DialogAnalysis::ParentAnswerable(ref p_tmp) =
-                analyze_blocking_dialog(&snap_after.raw_ansi, &assess_tmp, &agent_after.status)
-            {
-                let fp_tmp = sha256_hex_bytes(&p_tmp.canonical_material);
-                if fp_tmp == consumed.screen_fingerprint
-                    && extract_host_seq(&agent_after.raw) == consumed.host_seq
-                {
-                    readback_outcome =
-                        ManageReadbackOutcome::Complete(Box::new((agent_after, snap_after)));
-                    continue;
+            match dsh::observe_acp_blocking(state, &target_addr) {
+                Ok(obs) => {
+                    let is_last = idx + 1 == settle_rounds.len();
+                    let still_same = !is_last
+                        && agent_probe.status == "blocked"
+                        && obs
+                            .answerable_meta
+                            .as_ref()
+                            .is_some_and(|(_, _, fp)| fp == &consumed.screen_fingerprint)
+                        && obs.host_seq == consumed.host_seq;
+                    dsh_after = Some((agent_probe, obs));
+                    if still_same {
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) if is_gone_or_replaced_err(e.code) => {
+                    fail_cont = ManageUnknownContinuity::ReplacedOrGone;
+                    break;
+                }
+                Err(_) => {
+                    fail_cont =
+                        ManageUnknownContinuity::ConfirmedSame(Box::new(agent_probe));
+                    break;
                 }
             }
         }
-        readback_outcome = ManageReadbackOutcome::Complete(Box::new((agent_after, snap_after)));
-        break;
-    }
-
-    let readback_now = now_utc_ms();
-    let prompt_now = daemon_now_ms(&state.paths);
-    let (agent_after, snap_after) = match readback_outcome {
-        ManageReadbackOutcome::Complete(boxed) => *boxed,
-        ManageReadbackOutcome::Failed(continuity) => {
+        let readback_now = now_utc_ms();
+        let Some((agent_after, obs_after)) = dsh_after else {
             let err = PatmatError::new(
                 ErrorCode::OperationUnknown,
-                "keys were sent, but post-answer target state or screen could not be read back; inspect target before retrying.",
+                "ACP permission response was sent, but post-answer dsh state could not be read back; inspect target before retrying.",
             )
             .with_stage("answer_dialog")
             .with_host(host_kind.as_str())
@@ -3742,27 +3879,159 @@ pub fn handle_answer_dialog(
                 live_host_seq,
                 &consumed,
                 handoff,
-                continuity,
-                "unknown: post-answer readback failed (retry_safe=false); inspect target before retrying."
+                fail_cont,
+                "unknown: post-answer ACP readback failed (retry_safe=false); inspect target before retrying."
                     .to_string(),
                 err,
                 readback_now,
             );
+        };
+        let total_lines = obs_after.lines.len();
+        let extracted_after = PeekScreenExtraction {
+            lines: obs_after.lines,
+            total_lines,
+            truncated: false,
+            blocking: obs_after.blocking,
+        };
+        let seq_after = obs_after
+            .host_seq
+            .or_else(|| extract_host_seq(&agent_after.raw));
+        (
+            agent_after,
+            seq_after,
+            obs_after.screen,
+            extracted_after,
+            obs_after.answerable_meta,
+            None::<String>,
+        )
+    } else {
+        let mut readback_outcome =
+            ManageReadbackOutcome::Failed(ManageUnknownContinuity::HostUnreachable);
+        for (idx, delay) in settle_rounds.iter().enumerate() {
+            thread::sleep(*delay);
+            let probe_now = now_utc_ms();
+            let agent_after = match adapter.inspect(&target_addr, probe_now) {
+                Ok(a) => a,
+                Err(e) if is_gone_or_replaced_err(e.code) => {
+                    readback_outcome =
+                        ManageReadbackOutcome::Failed(ManageUnknownContinuity::ReplacedOrGone);
+                    break;
+                }
+                Err(_) => {
+                    readback_outcome =
+                        ManageReadbackOutcome::Failed(ManageUnknownContinuity::HostUnreachable);
+                    break;
+                }
+            };
+            if !live_agent_matches_instance(host_kind, &agent_after, &target.inst) {
+                readback_outcome =
+                    ManageReadbackOutcome::Failed(ManageUnknownContinuity::ReplacedOrGone);
+                break;
+            }
+            let snap_after = match adapter.read_screen(&target_addr, read_lines) {
+                Ok(s) => s,
+                Err(e) if is_gone_or_replaced_err(e.code) => {
+                    readback_outcome =
+                        ManageReadbackOutcome::Failed(ManageUnknownContinuity::ReplacedOrGone);
+                    break;
+                }
+                Err(_) => {
+                    readback_outcome = ManageReadbackOutcome::Failed(
+                        ManageUnknownContinuity::ConfirmedSame(Box::new(agent_after)),
+                    );
+                    break;
+                }
+            };
+            let is_last = idx + 1 == settle_rounds.len();
+            if !is_last && agent_after.status == "blocked" {
+                let assess_tmp = snap_after.assess_for_host();
+                if let DialogAnalysis::ParentAnswerable(ref p_tmp) =
+                    analyze_blocking_dialog(&snap_after.raw_ansi, &assess_tmp, &agent_after.status)
+                {
+                    let fp_tmp = sha256_hex_bytes(&p_tmp.canonical_material);
+                    if fp_tmp == consumed.screen_fingerprint
+                        && extract_host_seq(&agent_after.raw) == consumed.host_seq
+                    {
+                        readback_outcome =
+                            ManageReadbackOutcome::Complete(Box::new((agent_after, snap_after)));
+                        continue;
+                    }
+                }
+            }
+            readback_outcome = ManageReadbackOutcome::Complete(Box::new((agent_after, snap_after)));
+            break;
         }
+
+        let readback_now = now_utc_ms();
+        let (agent_after, snap_after) = match readback_outcome {
+            ManageReadbackOutcome::Complete(boxed) => *boxed,
+            ManageReadbackOutcome::Failed(continuity) => {
+                let err = PatmatError::new(
+                    ErrorCode::OperationUnknown,
+                    "keys were sent, but post-answer target state or screen could not be read back; inspect target before retrying.",
+                )
+                .with_stage("answer_dialog")
+                .with_host(host_kind.as_str())
+                .with_target(&address)
+                .with_operation_id(&op_id)
+                .with_retry_safe(false)
+                .with_next_step(&handoff.summary)
+                .normalized();
+                return finalize_early_unknown_manage_answer(
+                    state,
+                    adapter,
+                    &target,
+                    op_id,
+                    &fresh_target,
+                    full_name,
+                    live_turn_state,
+                    live_host_seq,
+                    &consumed,
+                    handoff,
+                    continuity,
+                    "unknown: post-answer readback failed (retry_safe=false); inspect target before retrying."
+                        .to_string(),
+                    err,
+                    readback_now,
+                );
+            }
+        };
+
+        let host_seq_after = extract_host_seq(&agent_after.raw);
+        let screen_after = snap_after.assess_for_host();
+        let extracted_after = extract_peek_lines_and_blocking(
+            &snap_after.raw_ansi,
+            PEEK_DEFAULT_LINES,
+            PEEK_MAX_BYTES,
+            &screen_after,
+            &agent_after.status,
+        );
+        let analysis_after =
+            analyze_blocking_dialog(&snap_after.raw_ansi, &screen_after, &agent_after.status);
+        drop(snap_after);
+        let (next_ans, next_req_human) = match analysis_after {
+            DialogAnalysis::ParentAnswerable(parsed_next) => {
+                let fp_next = sha256_hex_bytes(&parsed_next.canonical_material);
+                (
+                    Some((parsed_next.prompt_kind, parsed_next.allowed_actions, fp_next)),
+                    None,
+                )
+            }
+            DialogAnalysis::RequiresHuman { reason, .. } => (None, Some(reason.to_string())),
+            DialogAnalysis::NotBlocked => (None, None),
+        };
+        (
+            agent_after,
+            host_seq_after,
+            screen_after,
+            extracted_after,
+            next_ans,
+            next_req_human,
+        )
     };
 
-    let host_seq_after = extract_host_seq(&agent_after.raw);
-    let screen_after = snap_after.assess_for_host();
-    let mut extracted_after = extract_peek_lines_and_blocking(
-        &snap_after.raw_ansi,
-        PEEK_DEFAULT_LINES,
-        PEEK_MAX_BYTES,
-        &screen_after,
-        &agent_after.status,
-    );
-    let analysis_after =
-        analyze_blocking_dialog(&snap_after.raw_ansi, &screen_after, &agent_after.status);
-    drop(snap_after);
+    let readback_now = now_utc_ms();
+    let prompt_now = daemon_now_ms(&state.paths);
 
     let (latest_turn, latest_turn_state, latest_ask_id, turn_origin_after) = if is_subagent {
         let store = state.store();
@@ -3813,11 +4082,10 @@ pub fn handle_answer_dialog(
             latest_turn_state,
             Some(ManagedTurnState::Stopping | ManagedTurnState::Closed)
         );
-        let (issued_next, reason_after) = match analysis_after {
-            DialogAnalysis::ParentAnswerable(parsed_next) if turn_allows_next_prompt => {
-                let fp_next = sha256_hex_bytes(&parsed_next.canonical_material);
+        let (issued_next, reason_after) = match (next_answerable_opt, next_requires_human_reason) {
+            (Some((prompt_kind_next, allowed_next, fp_next)), _) if turn_allows_next_prompt => {
                 let ttl_ms = effective_prompt_ttl_ms(&state.paths);
-                let reason = parsed_next.prompt_kind.as_str().to_string();
+                let reason = prompt_kind_next.as_str().to_string();
                 (
                     Some(state.prompts.issue(
                         IssuePromptRequest {
@@ -3826,8 +4094,8 @@ pub fn handle_answer_dialog(
                             turn: latest_turn,
                             turn_state: latest_turn_state,
                             ask_id: latest_ask_id.clone(),
-                            prompt_kind: parsed_next.prompt_kind,
-                            allowed_actions: parsed_next.allowed_actions,
+                            prompt_kind: prompt_kind_next,
+                            allowed_actions: allowed_next,
                             screen_fingerprint: fp_next,
                             host_seq: host_seq_after,
                             read_lines,
@@ -3840,16 +4108,16 @@ pub fn handle_answer_dialog(
                     Some(reason),
                 )
             }
-            DialogAnalysis::ParentAnswerable(parsed_next) => {
+            (Some((prompt_kind_next, _, _)), _) => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.parent_answerable = false;
                 }
                 state
                     .prompts
                     .observe_unblocked(&target.inst.instance_id, prompt_now);
-                (None, Some(parsed_next.prompt_kind.as_str().to_string()))
+                (None, Some(prompt_kind_next.as_str().to_string()))
             }
-            DialogAnalysis::RequiresHuman { reason, .. } => {
+            (None, Some(reason)) => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.requires_human = true;
                     blk.parent_answerable = false;
@@ -3857,9 +4125,9 @@ pub fn handle_answer_dialog(
                 state
                     .prompts
                     .observe_unblocked(&target.inst.instance_id, prompt_now);
-                (None, Some(reason.to_string()))
+                (None, Some(reason))
             }
-            DialogAnalysis::NotBlocked => {
+            (None, None) => {
                 if let Some(ref mut blk) = extracted_after.blocking {
                     blk.requires_human = true;
                     blk.parent_answerable = false;

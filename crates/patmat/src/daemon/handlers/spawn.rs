@@ -45,14 +45,16 @@ use patmat_host::{
     VerifiedInstance, WorkspaceSession,
 };
 use patmat_proto::{
-    AfterStartSummary, AskFromInfo, AskToInfo, OrdinaryParams, RequestRecord, RpcError, SpawnArgs,
-    SpawnCapacitySummary, SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
+    AfterStartSummary, AskFromInfo, AskToInfo, ClientKind, OrdinaryParams, RequestRecord,
+    RpcError, SpawnArgs, SpawnCapacitySummary, SpawnReadiness, SpawnResult, SpawnStage, rpc_code,
 };
 use patmat_store::{
     AfterStartState, AskAdmission, NewAfterStartSeed, NewAskParams, NewSpawnReservationParams,
     NewTaskMetaParams, OperationReservation, SpawnAdmission, SpawnReservationState,
 };
 use serde_json::{Value, json};
+
+use std::sync::Arc;
 
 use crate::daemon::handlers::ask::{
     classify_deliver_err_certainty, project_codex_caller_identity_with_rule,
@@ -68,7 +70,8 @@ use crate::selftest::check_agy_spawn_preflight;
 use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_spawn(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
+    client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -313,12 +316,19 @@ pub fn handle_spawn(
         }
     }
 
-    // 2. Verify caller identity against live host evidence (NO SQLite lock held).
+    // 2. Verify caller identity against live host (or daemon-held `dsh`) evidence (NO SQLite lock held).
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match crate::daemon::dsh::identify_caller_if_dsh(
+        state,
+        &parsed.caller,
+        peer.pid,
+        client_kind,
+    ) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
     let (Some(caller_pane), Some(mut caller_agent)) =
         (caller.pane_id.clone(), caller.agent.clone())
@@ -708,7 +718,17 @@ pub fn handle_spawn(
         hc_scope: parsed.caller.hc_scope.clone(),
     };
 
-    let evidence = match adapter.spawn(&parent_verified, &spec) {
+    let evidence = match if canonical_kind == "dsh" {
+        state.dsh.launch_formal_instance(
+            state,
+            &caller.session,
+            Some(&parent_verified),
+            &spec,
+            patmat_core::reattach::ExecutionOwnerKind::ManagedSubAgent,
+        )
+    } else {
+        adapter.spawn(&parent_verified, &spec)
+    } {
         Ok(ev) => ev,
         Err(mut err) => {
             let release_slot = should_release_reservation_on_spawn_error(&err);
@@ -983,6 +1003,14 @@ pub fn handle_spawn(
     }
 
     let mut result = final_result.expect("commit_spawn_child invoked outcome closure");
+    if canonical_kind == "dsh" {
+        state.dsh.rebind_instance_id(
+            state,
+            &caller.session,
+            &evidence.pane_id,
+            &result.child_instance_id,
+        );
+    }
     let mut active_child_incarnation = child_incarnation.clone();
     let mut safe_for_initial_prompt = evidence.safe_for_post_start_once;
 
@@ -1041,7 +1069,13 @@ pub fn handle_spawn(
                 pane_id: evidence.pane_id.clone(),
             };
             // Re-verify live child continuity immediately before claiming & dispatching `post_start_once`.
-            let continuity_fail: Option<&str> = match adapter.inspect(&child_addr, now_utc_ms()) {
+            let continuity_fail: Option<&str> = match match crate::daemon::dsh::inspect_if_dsh(
+                state,
+                &child_addr,
+            ) {
+                Some(res) => res,
+                None => adapter.inspect(&child_addr, now_utc_ms()),
+            } {
                 Ok(live) => {
                     let same_inc = live.incarnation.as_ref() == Some(&child_incarnation)
                         || (host_kind == HostKind::Herdr
@@ -1109,12 +1143,29 @@ pub fn handle_spawn(
                             .or_else(|| a.raw.get("turn"))
                             .and_then(Value::as_i64)
                     });
-                    let (as_state, as_err) = match adapter.send_post_start_once(
-                        &child_addr,
-                        &evidence.name,
-                        seq_before,
-                        post_payload,
-                    ) {
+                    let (as_state, as_err) = match if canonical_kind == "dsh" {
+                        let verified_ps = VerifiedInstance {
+                            instance_id: child_id.clone(),
+                            session: caller.session.clone(),
+                            pane_id: child_addr.pane_id.clone(),
+                            kind: "dsh".to_string(),
+                            incarnation: child_incarnation.clone(),
+                        };
+                        let ps_env = Envelope {
+                            marker: format!("[pat&mat post_start {}]", child_id),
+                            text: post_payload.to_string(),
+                            seq_before,
+                            target_label: evidence.name.clone(),
+                        };
+                        crate::daemon::dsh::deliver_or_host(state, adapter, &verified_ps, &ps_env)
+                    } else {
+                        adapter.send_post_start_once(
+                            &child_addr,
+                            &evidence.name,
+                            seq_before,
+                            post_payload,
+                        )
+                    } {
                         Ok(deliv) => match deliv.classification.delivery {
                             DeliveryState::Delivered => (AfterStartState::Confirmed, None),
                             DeliveryState::Failed => (
@@ -1572,10 +1623,13 @@ fn deliver_initial_prompt_turn1(
     // and drop `_child_guard` before any post-delivery Q14 session reconciliation.
     let (linked_ask_id, final_deliv_state, final_op_state) = {
         let child_lock = state.instance_locks.lock_for(&child_id);
-        let _child_guard = child_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child_guard = Some(child_lock.lock().unwrap_or_else(|e| e.into_inner()));
 
         // Re-inspect live child immediately before Transaction A.
-        let fresh_child = match adapter.inspect(&child_addr, now_utc_ms()) {
+        let fresh_child = match match crate::daemon::dsh::inspect_if_dsh(state, &child_addr) {
+            Some(res) => res,
+            None => adapter.inspect(&child_addr, now_utc_ms()),
+        } {
             Ok(live) => live,
             Err(e) => {
                 let code = if e.code == ErrorCode::TargetNotFound {
@@ -1917,14 +1971,16 @@ fn deliver_initial_prompt_turn1(
             target_label: child_name.clone(),
         };
 
-        // #43/#44 AC2: Capture transcript baseline byte offset & input marker BEFORE delivery.
+        // #43/#44/#45 AC1: Capture transcript baseline byte offset & input marker BEFORE delivery.
         {
-            let (sid, path, offset) = crate::daemon::auto_result::capture_transcript_baseline(
-                &state.exec_env,
-                canonical_kind,
-                Some(&verified_child.incarnation),
-                Some(&fresh_child.raw),
-            );
+            let (sid, path, offset) =
+                crate::daemon::auto_result::capture_transcript_baseline_for_instance(
+                    state,
+                    Some(&verified_child.instance_id),
+                    canonical_kind,
+                    Some(&verified_child.incarnation),
+                    Some(&fresh_child.raw),
+                );
             let mut store = state.store();
             let _ = store.update_task_transcript_binding(
                 &ask_id,
@@ -1936,10 +1992,13 @@ fn deliver_initial_prompt_turn1(
             );
         }
 
-        // External host delivery ONCE (zero SQLite lock held, zero auto-retry).
-        let (deliv_state, exec_state, host_code, evidence_json, stage_err) = match adapter
-            .deliver(&verified_child, &envelope)
-        {
+        // External host/ACP delivery ONCE (zero SQLite lock held, zero auto-retry; drop
+        // `child_guard` before `dsh` ACP delivery so nested MCP `reply`/`who` never deadlocks!).
+        if crate::daemon::dsh::is_dsh_target(state, &verified_child) {
+            drop(child_guard.take());
+        }
+        let (deliv_state, exec_state, host_code, evidence_json, stage_err) =
+            match crate::daemon::dsh::deliver_or_host(state, adapter, &verified_child, &envelope) {
             Ok(ev) => {
                 let class = ev.classification;
                 let ev_json =

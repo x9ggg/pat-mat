@@ -159,12 +159,19 @@ pub fn handle_stop(
         ));
     }
 
-    // 1. Verify caller identity against live host state (NO SQLite lock held).
+    // 1. Verify caller identity against live host (or daemon-held `dsh`) state (NO SQLite lock held).
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match crate::daemon::dsh::identify_caller_if_dsh(
+        state,
+        &parsed.caller,
+        peer.pid,
+        client_kind,
+    ) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
     let (Some(caller_pane), Some(mut caller_agent)) =
         (caller.pane_id.clone(), caller.agent.clone())
     else {
@@ -425,7 +432,10 @@ pub fn handle_stop(
         // Best-effort live check (NO SQLite lock held) to warn if still working or detect exit.
         let mut warnings = Vec::new();
         let mut observed_status = target_agent.status.clone();
-        match adapter.inspect(&child_addr, now_utc_ms()) {
+        match match crate::daemon::dsh::inspect_if_dsh(state, &child_addr) {
+            Some(res) => res,
+            None => adapter.inspect(&child_addr, now_utc_ms()),
+        } {
             Ok(live) => {
                 observed_status = live.status.clone();
                 let child_inst_live = {
@@ -821,7 +831,10 @@ pub fn handle_stop(
     };
 
     // 1b. Re-inspect live child on host BEFORE mutating `managed_turns` (NO SQLite lock held).
-    let live_child = match adapter.inspect(&child_addr, now_utc_ms()) {
+    let live_child = match match crate::daemon::dsh::inspect_if_dsh(state, &child_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&child_addr, now_utc_ms()),
+    } {
         Ok(mut live) => {
             let matches_inc = live_child_incarnation_matches(
                 host_kind,
@@ -1182,7 +1195,8 @@ pub fn handle_stop(
             kind: target_agent.kind.clone(),
             incarnation: child_incarnation.clone(),
         };
-        let intr_res = adapter.interrupt_turn(&child_verified);
+        let intr_res =
+            crate::daemon::dsh::interrupt_turn_or_host(state, adapter, &child_verified);
 
         // Release `child_rec.instance_id` lock strictly BEFORE Stage 2 polling!
         drop(target_guard);
@@ -1610,7 +1624,10 @@ fn poll_until_stopped(
         }
 
         // Single bounded host inspect (acquires 1 of 16 SubprocessLimiter slots, NO store lock!).
-        let last_status = match adapter.inspect(child_addr, now_utc_ms()) {
+        let last_status = match match crate::daemon::dsh::inspect_if_dsh(state, child_addr) {
+            Some(res) => res,
+            None => adapter.inspect(child_addr, now_utc_ms()),
+        } {
             Ok(live) => {
                 if !live_child_incarnation_matches(
                     host_kind,
@@ -1681,7 +1698,8 @@ pub(crate) fn check_hc_transient_live(
     let Ok(snap) = adapter.roster_snapshot(&child_addr.session, now_utc_ms()) else {
         return HcTransientCheck::Unknown;
     };
-    if snap.agents.iter().any(|a| {
+    let snap_agents = crate::daemon::dsh::augment_roster(state, &child_addr.session, snap.agents);
+    if snap_agents.iter().any(|a| {
         a.pane_id == child_addr.pane_id
             && live_child_incarnation_matches(
                 HostKind::Hc,
@@ -1698,7 +1716,7 @@ pub(crate) fn check_hc_transient_live(
         &store,
         HostKind::Hc,
         sess_id,
-        &snap.agents,
+        &snap_agents,
         &snap.transient_live,
     ) else {
         return HcTransientCheck::Unknown;

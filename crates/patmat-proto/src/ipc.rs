@@ -1663,6 +1663,8 @@ pub struct DaemonStatusResult {
     pub queue_paused_pending_confirm: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_exec_handles: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reattach_decisions: Vec<patmat_core::reattach::ReattachDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

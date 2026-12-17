@@ -20,7 +20,7 @@ use patmat_host::{
     DismissSpec, HostAdapter, HostAddress, HostAgent, TransientLiveAgent, VerifiedInstance,
     WorkspaceSession,
 };
-use patmat_proto::{DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_code};
+use patmat_proto::{ClientKind, DismissArgs, DismissResult, OrdinaryParams, RpcError, rpc_code};
 use patmat_store::{InstanceRecord, OperationReservation};
 use serde_json::{Value, json};
 
@@ -33,6 +33,7 @@ use crate::sys::{PeerCreds, now_utc_ms, random_16};
 
 pub fn handle_dismiss(
     state: &DaemonState,
+    client_kind: ClientKind,
     peer: PeerCreds,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -93,12 +94,19 @@ pub fn handle_dismiss(
         ));
     }
 
-    // 1. Verify caller identity against live host state (NO SQLite lock held).
+    // 1. Verify caller identity against live host (or daemon-held `dsh`) state (NO SQLite lock held).
     let now = now_utc_ms();
     let adapter = state.adapter(host_kind);
-    let caller = adapter
-        .identify_caller(&parsed.caller, peer.pid, now)
-        .map_err(|e| RpcError::application(&e))?;
+    let caller = match crate::daemon::dsh::identify_caller_if_dsh(
+        state,
+        &parsed.caller,
+        peer.pid,
+        client_kind,
+    ) {
+        Some(res) => res,
+        None => adapter.identify_caller(&parsed.caller, peer.pid, now),
+    }
+    .map_err(|e| RpcError::application(&e))?;
 
     let (Some(caller_pane), Some(mut caller_agent)) =
         (caller.pane_id.clone(), caller.agent.clone())
@@ -245,7 +253,7 @@ pub fn handle_dismiss(
         let snapshot = adapter
             .roster_snapshot(&caller.session, now)
             .map_err(|e| RpcError::application(&e))?;
-        let roster = snapshot.agents;
+        let roster = crate::daemon::dsh::augment_roster(state, &caller.session, snapshot.agents);
         let target_agent = match resolve_dismiss_target(&roster, target_input, host_kind) {
             Ok(agent) => agent,
             Err(resolve_err)
@@ -644,15 +652,15 @@ pub fn handle_dismiss(
     // 5. Reinspect the exact terminal inside the unified instance lock immediately before closure
     //    (F6, rulings Q24 steps 4–5) so working-state protection reflects the latest live state
     //    after any concurrent `ask`/`tell`/`reply`/`manage ask` releases the instance lock.
-    let live_child = adapter
-        .inspect(
-            &HostAddress {
-                session: caller.session.clone(),
-                pane_id: target_agent.pane_id.clone(),
-            },
-            now_utc_ms(),
-        )
-        .map_err(|e| {
+    let dismiss_addr = HostAddress {
+        session: caller.session.clone(),
+        pane_id: target_agent.pane_id.clone(),
+    };
+    let live_child = match crate::daemon::dsh::inspect_if_dsh(state, &dismiss_addr) {
+        Some(res) => res,
+        None => adapter.inspect(&dismiss_addr, now_utc_ms()),
+    }
+    .map_err(|e| {
             let mapped = if e.code == ErrorCode::TargetNotFound {
                 PatmatError::new(
                     ErrorCode::TargetGone,
@@ -714,13 +722,15 @@ pub fn handle_dismiss(
         // `identity_unverified` (`--force`) diagnosis and NEVER kill without verified incarnation!
         if host_kind == HostKind::Hc && !live_child.listed {
             if let Ok(snap) = adapter.roster_snapshot(&caller.session, now_utc_ms()) {
+                let snap_agents =
+                    crate::daemon::dsh::augment_roster(state, &caller.session, snap.agents);
                 let is_preserved = {
                     let store = state.store();
                     collect_preserved_live_panes(
                         &store,
                         HostKind::Hc,
                         &sess_rec.session_id,
-                        &snap.agents,
+                        &snap_agents,
                         &snap.transient_live,
                     )
                     .ok()
@@ -867,16 +877,17 @@ pub fn handle_dismiss(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let close_ev = adapter
-        .dismiss(
-            &child_verified,
-            &DismissSpec {
-                force: parsed.args.force,
-                created_tab_id: rel.created_tab_id.clone(),
-                current_tab_id,
-            },
-        )
-        .map_err(|err| {
+    let close_ev = crate::daemon::dsh::dismiss_or_host(
+        state,
+        adapter,
+        &child_verified,
+        &DismissSpec {
+            force: parsed.args.force,
+            created_tab_id: rel.created_tab_id.clone(),
+            current_tab_id,
+        },
+    )
+    .map_err(|err| {
             let op_state = if err.code == ErrorCode::OperationUnknown {
                 "unknown"
             } else {
@@ -1261,13 +1272,14 @@ fn try_resolve_hc_transient_dismiss_target(
             caller_matches.push((inst, None));
             continue;
         }
-        if let Ok(live) = adapter.inspect(
-            &HostAddress {
-                session: session.clone(),
-                pane_id: inst.pane_id.clone(),
-            },
-            now,
-        ) {
+        let paddr = HostAddress {
+            session: session.clone(),
+            pane_id: inst.pane_id.clone(),
+        };
+        if let Ok(live) = match crate::daemon::dsh::inspect_if_dsh(state, &paddr) {
+            Some(res) => res,
+            None => adapter.inspect(&paddr, now),
+        } {
             if matches_transient_dismiss_selector(&inst, Some(&live), target_input) {
                 caller_matches.push((inst, Some(live)));
             }
@@ -1353,13 +1365,14 @@ fn try_resolve_hc_transient_dismiss_target(
                 is_other_parent_child = true;
                 break;
             }
-            if let Ok(live) = adapter.inspect(
-                &HostAddress {
-                    session: session.clone(),
-                    pane_id: inst.pane_id.clone(),
-                },
-                now,
-            ) {
+            let paddr = HostAddress {
+                session: session.clone(),
+                pane_id: inst.pane_id.clone(),
+            };
+            if let Ok(live) = match crate::daemon::dsh::inspect_if_dsh(state, &paddr) {
+                Some(res) => res,
+                None => adapter.inspect(&paddr, now),
+            } {
                 if matches_transient_dismiss_selector(&inst, Some(&live), target_input) {
                     is_other_parent_child = true;
                     break;

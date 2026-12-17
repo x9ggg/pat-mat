@@ -263,6 +263,7 @@ impl ExecutionReattachRegistry {
     }
 
     /// Reconcile on startup using [`DefaultLocalReattachVerifier`].
+    #[cfg(test)]
     pub fn reconcile_on_startup(
         paths: &RuntimePaths,
         new_daemon_generation: u64,

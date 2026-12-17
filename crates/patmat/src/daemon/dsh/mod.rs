@@ -16,6 +16,7 @@
 pub mod acp;
 pub mod auth;
 pub mod binding;
+pub mod bridge;
 pub mod lifecycle;
 
 use std::fmt;
@@ -25,16 +26,26 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
+use patmat_core::evidence::{DeliveryState, SteerStatus};
 use patmat_core::identity::{CallerClaims, HostKind};
 use patmat_core::ids::validate_opaque_id;
+use patmat_core::projection::ExtractedBlockingLocation;
+use patmat_core::reattach::ExecutionOwnerKind;
+use patmat_core::screen::{InputState, ScreenAssessment, ScreenPromptKind};
 use patmat_host::{
-    CallerEvidence, CardPatch, DeliveryEvidence, Envelope, HostAdapter, HostAddress, HostAgent,
-    HostResult, VerifiedInstance, WorkspaceSession,
+    CallerEvidence, CardPatch, CloseEvidence, DeliveryEvidence, DismissSpec, Envelope, HostAdapter,
+    HostAddress, HostAgent, HostInterruptOutcome, HostResult, InterruptEvidence, SteerEvidence,
+    VerifiedInstance, WorkspaceSession,
 };
-use patmat_proto::{ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code};
+use patmat_proto::{
+    ClientKind, GetResultResult, RpcError, SessionSummary, WhoResult, rpc_code,
+};
 use patmat_store::{InstanceRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::daemon::dsh::acp::{AcpPendingPermission, AcpPermissionOutcome, AcpSessionState};
 
 use crate::daemon::dsh::auth::{SelftestOp, SelftestRunBeginRequest, verify_selftest_peer};
 use crate::daemon::dsh::binding::{DshHostBinding, normalize_endpoint, verify_caller_provenance};
@@ -273,6 +284,470 @@ pub fn update_card_if_dsh(
         patch.role.clone(),
         patch.doing.clone(),
     ))
+}
+
+/// Live ACP-only observation for `peek` / `peek_agent` / `answer` / `answer_dialog` on a `dsh`
+/// instance (ZERO `read_screen`, ZERO pane keys, strictly RAM-only).
+pub struct DshAcpPeekObservation {
+    pub status: String,
+    pub host_seq: Option<i64>,
+    pub screen: ScreenAssessment,
+    pub lines: Vec<String>,
+    pub blocking: Option<ExtractedBlockingLocation>,
+    pub answerable_meta: Option<(ScreenPromptKind, Vec<String>, String)>,
+    pub block_reason: Option<String>,
+}
+
+fn acp_permission_allowed_actions(perm: &AcpPendingPermission) -> Vec<String> {
+    let mut actions: Vec<String> = Vec::new();
+    for idx in 1..=perm.options.len().min(9) {
+        actions.push(idx.to_string());
+    }
+    if perm
+        .options
+        .iter()
+        .any(|o| o.kind == "allow_once" || o.option_id == "allow-once")
+    {
+        actions.push("yes".to_string());
+    }
+    if perm
+        .options
+        .iter()
+        .any(|o| o.kind == "allow_always" || o.option_id == "allow-always")
+    {
+        actions.push("always".to_string());
+    }
+    if perm
+        .options
+        .iter()
+        .any(|o| o.kind == "reject_once" || o.option_id == "reject-once")
+    {
+        actions.push("no".to_string());
+    }
+    actions.push("cancel".to_string());
+    actions
+}
+
+fn acp_permission_fingerprint(acp_session_id: &str, perm: &AcpPendingPermission) -> String {
+    let material = json!({
+        "acp_session_id": acp_session_id,
+        "request_id": perm.request_id,
+        "tool_call_id": perm.tool_call_id,
+        "tool_title": perm.tool_title,
+        "options": perm.options,
+    });
+    let bytes = serde_json::to_vec(&material).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex_str = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_str, "{b:02x}");
+    }
+    hex_str
+}
+
+fn map_choice_to_acp_permission(
+    perm: &AcpPendingPermission,
+    canonical_choice: &str,
+) -> Result<AcpPermissionOutcome, PatmatError> {
+    match canonical_choice {
+        "cancel" => Ok(AcpPermissionOutcome::Cancelled),
+        "yes" => perm
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_once" || o.option_id == "allow-once")
+            .map(|o| AcpPermissionOutcome::Selected {
+                option_id: o.option_id.clone(),
+            })
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "pending dsh ACP approval does not advertise an allow-once option",
+                )
+                .with_stage("answer")
+            }),
+        "always" => perm
+            .options
+            .iter()
+            .find(|o| o.kind == "allow_always" || o.option_id == "allow-always")
+            .map(|o| AcpPermissionOutcome::Selected {
+                option_id: o.option_id.clone(),
+            })
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "pending dsh ACP approval does not advertise an allow-always option",
+                )
+                .with_stage("answer")
+            }),
+        "no" => perm
+            .options
+            .iter()
+            .find(|o| o.kind == "reject_once" || o.option_id == "reject-once")
+            .map(|o| AcpPermissionOutcome::Selected {
+                option_id: o.option_id.clone(),
+            })
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "pending dsh ACP approval does not advertise a reject-once option",
+                )
+                .with_stage("answer")
+            }),
+        num => {
+            let idx = num.parse::<usize>().ok().filter(|&n| n >= 1);
+            let opt = idx.and_then(|n| perm.options.get(n - 1));
+            opt.map(|o| AcpPermissionOutcome::Selected {
+                option_id: o.option_id.clone(),
+            })
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "selected option index is out of range for pending dsh ACP approval",
+                )
+                .with_stage("answer")
+            })
+        }
+    }
+}
+
+/// Observe live ACP status and any pending `session/request_permission` prompt for a bound `dsh`
+/// instance strictly over ACP (ZERO `read_screen`, ZERO pane keys, NEVER auto-approves).
+pub fn observe_acp_blocking(
+    state: &DaemonState,
+    target: &HostAddress,
+) -> Result<DshAcpPeekObservation, PatmatError> {
+    let Some(sess) = state.dsh.get_session(
+        target.session.host,
+        &target.session.endpoint,
+        &target.pane_id,
+    ) else {
+        return Err(PatmatError::new(
+            ErrorCode::TargetGone,
+            format!(
+                "dsh instance on {} ({}) is no longer live",
+                target.pane_id,
+                target.session.host.as_str()
+            ),
+        )
+        .with_stage("peek")
+        .with_host(target.session.host.as_str()));
+    };
+    let binding = state.dsh.verify_live(state, &sess)?;
+    let acp_state = sess.acp.status();
+    let status = acp_state.roster_status().to_string();
+    let host_seq = i64::try_from(sess.acp.state_change_seq()).ok();
+    let pending = sess.acp.pending_permission();
+
+    if let Some(perm) = pending {
+        let allowed_actions = acp_permission_allowed_actions(&perm);
+        let fp = acp_permission_fingerprint(&binding.acp_session_id, &perm);
+        let mut lines = vec![
+            format!("dsh ACP approval required: {}", perm.tool_title),
+            format!("tool_call_id: {}", perm.tool_call_id),
+        ];
+        for (i, opt) in perm.options.iter().enumerate() {
+            lines.push(format!("{}. {} ({})", i + 1, opt.label, opt.option_id));
+        }
+        let line_end = lines.len();
+        let blocking = ExtractedBlockingLocation {
+            kind: ScreenPromptKind::Approval,
+            requires_human: false,
+            parent_answerable: true,
+            line_start: Some(1),
+            line_end: Some(line_end),
+            location: "acp_permission".to_string(),
+        };
+        let screen = ScreenAssessment {
+            input_state: InputState::Unknown,
+            prompt_kind: ScreenPromptKind::Approval,
+            has_placeholder: false,
+            multiline_draft: false,
+            recognizable: true,
+            active_work: false,
+        };
+        Ok(DshAcpPeekObservation {
+            status,
+            host_seq,
+            screen,
+            lines,
+            blocking: Some(blocking),
+            answerable_meta: Some((ScreenPromptKind::Approval, allowed_actions, fp)),
+            block_reason: Some("approval".to_string()),
+        })
+    } else {
+        let active_work = status == "working";
+        let lines = vec![format!("dsh ACP status: {status}")];
+        let screen = ScreenAssessment {
+            input_state: if active_work {
+                InputState::Unknown
+            } else {
+                InputState::Empty
+            },
+            prompt_kind: ScreenPromptKind::None,
+            has_placeholder: false,
+            multiline_draft: false,
+            recognizable: true,
+            active_work,
+        };
+        Ok(DshAcpPeekObservation {
+            status,
+            host_seq,
+            screen,
+            lines,
+            blocking: None,
+            answerable_meta: None,
+            block_reason: None,
+        })
+    }
+}
+
+/// Answer a verified live `session/request_permission` prompt on a bound `dsh` instance strictly
+/// over ACP JSON-RPC (ZERO pane key injections, NEVER auto-approves).
+pub fn respond_permission_acp(
+    state: &DaemonState,
+    target: &VerifiedInstance,
+    expected_fingerprint: &str,
+    canonical_choice: &str,
+) -> Result<(), PatmatError> {
+    let Some(sess) = state.dsh.get_session(
+        target.session.host,
+        &target.session.endpoint,
+        &target.pane_id,
+    ) else {
+        let code = if state.dsh.is_known_dsh_instance(&target.instance_id) {
+            ErrorCode::TargetGone
+        } else {
+            ErrorCode::ClientUnsupported
+        };
+        return Err(PatmatError::new(
+            code,
+            format!("dsh instance on {} has no active ACP session", target.pane_id),
+        )
+        .with_stage("answer")
+        .with_host(target.session.host.as_str()));
+    };
+    let binding = state.dsh.verify_live(state, &sess)?;
+    if binding.instance_id != target.instance_id || binding.incarnation != target.incarnation {
+        return Err(PatmatError::new(
+            ErrorCode::StaleInstance,
+            format!(
+                "dsh instance on {} changed before ACP permission answer",
+                target.pane_id
+            ),
+        )
+        .with_stage("answer")
+        .with_host(target.session.host.as_str()));
+    }
+    let Some(perm) = sess.acp.pending_permission() else {
+        return Err(PatmatError::new(
+            ErrorCode::OperationConflict,
+            "dsh ACP approval prompt is no longer pending",
+        )
+        .with_stage("answer")
+        .with_host(target.session.host.as_str()));
+    };
+    let live_fp = acp_permission_fingerprint(&binding.acp_session_id, &perm);
+    if live_fp != expected_fingerprint {
+        return Err(PatmatError::new(
+            ErrorCode::OperationConflict,
+            "dsh ACP approval prompt changed before answer; inspect again before answering",
+        )
+        .with_stage("answer")
+        .with_host(target.session.host.as_str()));
+    }
+    let outcome = map_choice_to_acp_permission(&perm, canonical_choice)?;
+    sess.acp
+        .respond_permission(&perm.request_id, outcome)
+        .map_err(|e| e.with_stage("answer").with_host(target.session.host.as_str()))
+}
+
+/// Interrupt an active or blocked turn on a `dsh` instance strictly via ACP `session/cancel`
+/// (ZERO pane `ctrl+c`, keeping the ACP session alive!), or delegate to `adapter.interrupt_turn`.
+pub fn interrupt_turn_or_host(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    target: &VerifiedInstance,
+) -> HostResult<InterruptEvidence> {
+    if !is_dsh_target(state, target) {
+        return adapter.interrupt_turn(target);
+    }
+    let Some(sess) = state.dsh.get_session(
+        target.session.host,
+        &target.session.endpoint,
+        &target.pane_id,
+    ) else {
+        let code = if state.dsh.is_known_dsh_instance(&target.instance_id) {
+            ErrorCode::TargetGone
+        } else {
+            ErrorCode::ClientUnsupported
+        };
+        return Err(PatmatError::new(
+            code,
+            format!(
+                "dsh instance on {} ({}) has no active ACP session",
+                target.pane_id,
+                target.session.host.as_str()
+            ),
+        )
+        .with_stage("interrupt")
+        .with_host(target.session.host.as_str()));
+    };
+    let binding = state.dsh.verify_live(state, &sess)?;
+    if binding.instance_id != target.instance_id || binding.incarnation != target.incarnation {
+        return Err(PatmatError::new(
+            ErrorCode::StaleInstance,
+            format!(
+                "dsh instance on {} changed before ACP interrupt",
+                target.pane_id
+            ),
+        )
+        .with_stage("interrupt")
+        .with_host(target.session.host.as_str()));
+    }
+    match sess.acp.status() {
+        AcpSessionState::Idle => Ok(InterruptEvidence {
+            outcome: HostInterruptOutcome::Stopped,
+            key: Some("acp:session/cancel".to_string()),
+        }),
+        AcpSessionState::Closed { .. } => Ok(InterruptEvidence {
+            outcome: HostInterruptOutcome::Exited,
+            key: Some("acp:session/cancel".to_string()),
+        }),
+        AcpSessionState::Working | AcpSessionState::BlockedApproval { .. } => {
+            sess.acp
+                .cancel_turn(&binding.acp_session_id)
+                .map_err(|e| e.with_stage("interrupt").with_host(target.session.host.as_str()))?;
+            let after = sess.acp.wait_until_idle_or_closed(Duration::from_millis(50));
+            let outcome = match after {
+                AcpSessionState::Idle => HostInterruptOutcome::Stopped,
+                AcpSessionState::Closed { .. } => HostInterruptOutcome::Exited,
+                AcpSessionState::Working | AcpSessionState::BlockedApproval { .. } => {
+                    HostInterruptOutcome::SignalSent
+                }
+            };
+            Ok(InterruptEvidence {
+                outcome,
+                key: Some("acp:session/cancel".to_string()),
+            })
+        }
+    }
+}
+
+/// Steer a `dsh` sub-agent strictly over ACP `session/prompt` when idle (`awaiting_reply`), or
+/// report truthful ACP single-in-flight `Unsupported` when working (ZERO pane input writes!).
+pub fn steer_or_host(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    target: &VerifiedInstance,
+    envelope: &Envelope,
+    live_status: &str,
+) -> HostResult<SteerEvidence> {
+    if !is_dsh_target(state, target) {
+        return adapter.steer(target, envelope, live_status);
+    }
+    let Some(sess) = state.dsh.get_session(
+        target.session.host,
+        &target.session.endpoint,
+        &target.pane_id,
+    ) else {
+        let code = if state.dsh.is_known_dsh_instance(&target.instance_id) {
+            ErrorCode::TargetGone
+        } else {
+            ErrorCode::ClientUnsupported
+        };
+        return Err(PatmatError::new(
+            code,
+            format!(
+                "dsh instance on {} ({}) has no active ACP session",
+                target.pane_id,
+                target.session.host.as_str()
+            ),
+        )
+        .with_stage("steer")
+        .with_host(target.session.host.as_str()));
+    };
+    let binding = state.dsh.verify_live(state, &sess)?;
+    if binding.instance_id != target.instance_id || binding.incarnation != target.incarnation {
+        return Err(PatmatError::new(
+            ErrorCode::StaleInstance,
+            format!("dsh instance on {} changed before ACP steer", target.pane_id),
+        )
+        .with_stage("steer")
+        .with_host(target.session.host.as_str()));
+    }
+    match sess.acp.status() {
+        AcpSessionState::Closed { .. } => Err(PatmatError::new(
+            ErrorCode::TargetGone,
+            format!("dsh instance on {} exited before steer", target.pane_id),
+        )
+        .with_stage("steer")
+        .with_host(target.session.host.as_str())),
+        AcpSessionState::BlockedApproval { .. } => Err(PatmatError::new(
+            ErrorCode::Blocked,
+            "dsh ACP session is blocked waiting for approval; resolve with `patmat peek` + `patmat answer` before steering.",
+        )
+        .with_stage("steer")
+        .with_host(target.session.host.as_str())),
+        AcpSessionState::Working => Ok(SteerEvidence {
+            status: SteerStatus::Unsupported,
+            host_code: Some("acp_single_inflight".to_string()),
+            detail: "dsh ACP supports a single in-flight prompt at a time; wait until awaiting_reply or stop the turn before steering.".to_string(),
+            observed_working: true,
+        }),
+        AcpSessionState::Idle => {
+            let ev = state.dsh.deliver_acp(state, target, envelope)?;
+            match ev.classification.delivery {
+                DeliveryState::Delivered => Ok(SteerEvidence {
+                    status: SteerStatus::Injected,
+                    host_code: None,
+                    detail: "Delivered supplementary steer over dsh ACP session.".to_string(),
+                    observed_working: true,
+                }),
+                DeliveryState::Failed => Err(PatmatError::new(
+                    ev.classification
+                        .error_code
+                        .unwrap_or(ErrorCode::DeliveryFailed),
+                    ev.classification.message,
+                )
+                .with_stage("steer")
+                .with_host(target.session.host.as_str())
+                .with_delivery(DeliveryCertainty::Failed)),
+                DeliveryState::Unknown | DeliveryState::Queued | DeliveryState::Sending => {
+                    Ok(SteerEvidence {
+                        status: SteerStatus::Unknown,
+                        host_code: ev.classification.host_code,
+                        detail: ev.classification.message,
+                        observed_working: false,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Ownership-verified dismissal for a `dsh` sub-agent (never touches replacement instances!), or
+/// delegate to `adapter.dismiss`.
+pub fn dismiss_or_host(
+    state: &DaemonState,
+    adapter: &dyn HostAdapter,
+    target: &VerifiedInstance,
+    spec: &DismissSpec,
+) -> HostResult<CloseEvidence> {
+    if !is_dsh_target(state, target) {
+        return adapter.dismiss(target, spec);
+    }
+    state.dsh.close_formal_instance_checked(
+        state,
+        &target.instance_id,
+        ExecutionOwnerKind::ManagedSubAgent,
+        target.session.host,
+        &target.session.endpoint,
+        &target.session.host_generation,
+        &target.pane_id,
+        &target.incarnation,
+        spec.created_tab_id.as_deref(),
+    )
 }
 
 /// Internal `Method::Selftest` RPC actions for Daemon-held `dsh` and S4 selftest orchestration.

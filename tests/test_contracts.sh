@@ -208,7 +208,7 @@ test_mcp_schema_and_runtime_contract_sync() {
   ' "$REPO_ROOT/crates/patmat-core/src/spawn.rs" | sort -u)
   enum_kinds=$(jq -r '.[] | select(.name=="spawn") | .inputSchema.properties.kind.enum[]' <<<"$tools" | sort -u)
   assert_eq "$valid_kinds" "$enum_kinds" "spawn.kind.enum must match Rust SPAWNABLE_KINDS + SPAWN_KIND_ALIASES"
-  assert_not_contains "$enum_kinds" "dsh" "dsh must remain excluded from spawn.kind.enum per Q25"
+  assert_contains "$enum_kinds" "dsh" "dsh must be present in spawn.kind.enum after Issue #45 formal ACP launch"
 }
 
 test_cross_file_hc_and_mod_js_parity() {

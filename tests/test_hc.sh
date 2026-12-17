@@ -100,11 +100,7 @@ test_hc_spawn_allowlist_blocks_arbitrary_commands() {
     assert_eq 2 "$rc" "spawn $bad must be rejected with Q20 exit 2 (unsupported_kind)"
     assert_contains "$out" "Unsupported agent kind"
   done
-  rc=0
-  out=$(PATH="$(mock_path)" MOCK_STATE="$MOCK_STATE" HERDR_ENV=0 HC_TERMINAL_ID=t1 \
-    "$PATMAT" spawn dsh --cwd /tmp 2>&1) || rc=$?
-  assert_eq 12 "$rc" "spawn dsh must be rejected with Q25 exit 12 (client_unsupported)"
-  assert_contains "$out" "client_unsupported"
+  # Note: formal `spawn dsh` runs over ACP (Issue #45) and is tested end-to-end in `grok_dsh_acp_integration.rs`.
   [ ! -f "$MOCK_STATE/log" ] || assert_eq 0 "$(grep -c '^run ' "$MOCK_STATE/log" || true)" "hc run must never be called for disallowed kinds"
 
   # Supported kind (codex) succeeds and injects --no-daemon and startup update opt-out

@@ -3725,16 +3725,22 @@ max_per_parent = "four"
                 .contains("/tmp/config.toml")
         );
 
-        // `dsh` in a preset MUST map to ClientUnsupported (exit 12, Q25).
+        // `dsh` is now allowed in presets for formal ACP execution (#45); shells remain rejected.
         let dsh_cfg = r#"
-[presets.bad-dsh]
+[presets.dsh-agent]
 kind = "dsh"
 "#;
-        let dsh_err = parse_config_toml(dsh_cfg)
+        assert!(parse_config_toml(dsh_cfg).is_ok());
+
+        let shell_cfg = r#"
+[presets.bad-shell]
+kind = "bash"
+"#;
+        let shell_err = parse_config_toml(shell_cfg)
             .unwrap_err()
             .to_patmat_error(None);
-        assert_eq!(dsh_err.code, ErrorCode::ClientUnsupported);
-        assert_eq!(dsh_err.exit_code, 12);
+        assert_eq!(shell_err.code, ErrorCode::UnsupportedKind);
+        assert_eq!(shell_err.exit_code, 2);
     }
 
     #[test]

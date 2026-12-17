@@ -50,8 +50,8 @@ const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Daemon startup environment allowlist (rulings Q4).
 /// Includes non-identity CLI transcript/data directory overrides (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
-/// `ANTIGRAVITY_CLI_DATA_DIR`, `AGY_APP_DATA_DIR`) so Codex, AGY, and Claude transcript discovery
-/// works in both custom-home and isolated test environments (#43/#44).
+/// `ANTIGRAVITY_CLI_DATA_DIR`, `AGY_APP_DATA_DIR`, `GROK_HOME`) so Codex, AGY, Claude, and Grok
+/// transcript discovery works in both custom-home and isolated test environments (#43/#44/#45).
 pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "HOME",
     "USER",
@@ -65,6 +65,7 @@ pub(crate) const DAEMON_ENV_ALLOWLIST: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "ANTIGRAVITY_CLI_DATA_DIR",
     "AGY_APP_DATA_DIR",
+    "GROK_HOME",
 ];
 
 /// Cancellation token allowing a caller (e.g. MCP `notifications/cancelled` or client disconnect)

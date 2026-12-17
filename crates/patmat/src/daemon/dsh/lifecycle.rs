@@ -32,11 +32,23 @@ use patmat_core::evidence::{
 };
 use patmat_core::identity::{HostKind, Incarnation, is_shell_name};
 use patmat_core::ids::hex;
+use patmat_core::readiness::StartupIdentityStage;
+use patmat_core::reattach::{
+    ContinuityGapKind, DetachedTaskStatus, ExecutionOwnerKind, ExecutionReattachDescriptor,
+    ExecutionSideInvariants, ExecutionTransportKind, REATTACH_DESCRIPTOR_SCHEMA_VERSION,
+    ReattachDecision, ReattachObservation,
+};
+use patmat_core::results::extract_transcript_session_id_from_stored;
+use patmat_core::screen::InputState;
+use patmat_core::spawn::{candidate_spawn_names, is_hc_reserved_name};
 use patmat_host::process::{
     DELIVERY_TIMEOUT, INSPECT_TIMEOUT, MAX_HOST_SUBPROCESSES, SubprocessLimiter,
     endpoint_generation, process_start_time_and_ppid, run_host_command,
 };
-use patmat_host::{DeliveryEvidence, Envelope, HostAgent, VerifiedInstance, WorkspaceSession};
+use patmat_host::{
+    CloseEvidence, DeliveryEvidence, Envelope, HostAgent, HostSpawnReadiness, SpawnEvidence,
+    SpawnSpec, VerifiedInstance, WorkspaceSession,
+};
 use patmat_store::{InstanceRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,7 +68,15 @@ use crate::daemon::dsh::binding::{
     parse_herdr_process_info, validate_dsh_launch_argv, verify_host_terminal_probe,
     verify_process_binding,
 };
+use crate::daemon::dsh::bridge::{
+    BridgeInitialMetadata, probe_detached_bridge, reattach_detached_bridge,
+    shutdown_detached_bridge, verify_bridge_socket_safe,
+};
+use crate::daemon::reattach::{
+    DefaultLocalReattachVerifier, ExecutionReattachRegistry, ExecutionReattachVerifier,
+};
 use crate::daemon::state::DaemonState;
+use crate::service::is_pid_alive;
 use crate::sys::{now_utc_ms, random_16, verify_peer_credentials};
 
 #[cfg(feature = "test-support")]
@@ -468,6 +488,20 @@ pub struct ManagedDshSession {
     pub owner_run_id: Option<String>,
     /// Verified `hc` core generation ID (for replacement-safe close checks, F10b).
     pub core_id: Option<String>,
+    /// Ownership class governing whether this execution instance survives Daemon stop/restart (#45 AC3).
+    pub owner_kind: ExecutionOwnerKind,
+    /// Persisted `ExecutionReattachDescriptor.handle_id` for surviving formal execution instances.
+    pub handle_id: Mutex<Option<String>>,
+    /// Mutable instance ID shared with the ACP state listener so queue nudges follow rebinding.
+    pub nudge_instance_id: Arc<Mutex<String>>,
+    /// Private `0600` detached bridge socket path for surviving formal execution instances.
+    pub reattach_socket: Option<String>,
+    /// Per-instance isolated `0700` `DSH_HOME` directory (cleaned up ONLY on verified close/dismiss).
+    pub dsh_home: Option<String>,
+    /// Optional `herdr` tab created for formal launch (for verified close/dismiss cleanup).
+    pub herdr_tab_id: Option<String>,
+    /// Latest `(active_turn, active_request_id)` synced to `dsh-bridge` and reattach descriptor.
+    pub active_turn_ctx: Mutex<(Option<i64>, Option<String>)>,
 }
 
 impl ManagedDshSession {
@@ -488,13 +522,112 @@ impl ManagedDshSession {
         !self.closed_flag.load(Ordering::SeqCst) && self.acp.is_alive()
     }
 
+    /// Build a strictly redacted [`ExecutionReattachDescriptor`] for this surviving `dsh` session.
+    pub fn build_reattach_descriptor(
+        &self,
+        daemon_generation: u64,
+        detached_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Option<ExecutionReattachDescriptor> {
+        let handle_id = self
+            .handle_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let reattach_socket = self.reattach_socket.as_ref()?.clone();
+        let b = self.snapshot_binding();
+        let (active_turn, active_request_id) = self
+            .active_turn_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Some(ExecutionReattachDescriptor {
+            schema_version: REATTACH_DESCRIPTOR_SCHEMA_VERSION,
+            handle_id,
+            instance_id: b.instance_id,
+            owner_kind: self.owner_kind,
+            transport: ExecutionTransportKind::DetachedAcpBridge,
+            host: b.host,
+            session_name: b.session_name,
+            endpoint: b.endpoint,
+            host_generation: b.host_generation,
+            pane_id: b.pane_id,
+            agent_kind: "dsh".to_string(),
+            wrapper_pid: Some(b.wrapper_pid),
+            wrapper_start_time_us: i64::try_from(b.wrapper_start_us).ok(),
+            exec_pid: b.dsh_pid,
+            exec_start_time_us: i64::try_from(b.dsh_start_us).unwrap_or(0),
+            acp_session_id: Some(b.acp_session_id),
+            active_turn,
+            active_request_id,
+            reattach_socket: Some(reattach_socket),
+            last_event_seq: self.acp.last_turn_event_seq(),
+            last_daemon_generation: daemon_generation,
+            detached_at_ms,
+            updated_at_ms: now_ms,
+            invariants: ExecutionSideInvariants::REQUIRED,
+        })
+    }
+
+    /// Sync active `(turn, request_id)` to BOTH detached `dsh-bridge` RAM and persisted
+    /// `ExecutionReattachDescriptor` BEFORE writing a prompt so crash/stop recovery stays exact.
+    pub fn sync_turn_context(
+        &self,
+        state: &DaemonState,
+        active_turn: Option<i64>,
+        active_request_id: Option<&str>,
+    ) {
+        {
+            let mut g = self
+                .active_turn_ctx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *g = (active_turn, active_request_id.map(str::to_string));
+        }
+        if self.reattach_socket.is_some() {
+            let _ = self.acp.send_bridge_control(&json!({
+                "__patmat_bridge_ctl": "set_turn_context",
+                "active_turn": active_turn,
+                "active_request_id": active_request_id,
+            }));
+            if let Some(desc) =
+                self.build_reattach_descriptor(state.generation, None, now_utc_ms())
+            {
+                let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
+            }
+        }
+    }
+
+    /// Detach ONLY Daemon's socket side on Daemon stop/restart WITHOUT closing `dsh`,
+    /// preserving in-flight and blocked turns for the next Daemon generation (#45 AC3; ADR 0009).
+    pub fn detach_for_daemon_stop(&self, state: &DaemonState, now_ms: i64) {
+        if self.closed_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(desc) =
+            self.build_reattach_descriptor(state.generation, Some(now_ms), now_ms)
+        {
+            let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
+        }
+        let _ = self.reply_queue.close_and_drain();
+        self.acp.detach_without_closing();
+    }
+
     pub fn close_and_mark(&self) {
         if self.closed_flag.swap(true, Ordering::SeqCst) {
             return;
         }
         let _ = self.reply_queue.close_and_drain();
         let b = self.snapshot_binding();
+        if self.reattach_socket.is_some() {
+            let _ = self
+                .acp
+                .send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+        }
         self.acp.close(&b.acp_session_id, ACP_CLOSE_TIMEOUT);
+        if let Some(ref sock) = self.reattach_socket {
+            let _ = shutdown_detached_bridge(Path::new(sock), crate::paths::effective_uid());
+        }
     }
 
     pub fn close_and_drain_notifications(&self, state: &DaemonState, reason: &str) {
@@ -505,6 +638,14 @@ impl ManagedDshSession {
             for item in drained {
                 let _ = store.skip_notification(&item.ask_id, reason, now);
             }
+        }
+        if let Some(hid) = self
+            .handle_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let _ = ExecutionReattachRegistry::unregister(&state.paths, &hid);
         }
         self.close_and_mark();
     }
@@ -551,6 +692,74 @@ impl DshManager {
             subprocess_limiter,
             runs: Mutex::new(SelftestRunRegistry::default()),
         }
+    }
+
+    /// Look up a live `ManagedDshSession` by daemon `instance_id`.
+    pub fn get_by_instance_id(&self, instance_id: &str) -> Option<Arc<ManagedDshSession>> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .find(|s| s.snapshot_binding().instance_id == instance_id)
+            .cloned()
+    }
+
+    /// Return `(acp_session_id, current_turn_events_offset)` for a live `dsh` instance so
+    /// pre-delivery auto-result baseline capture excludes all prior turns (#45 AC1).
+    pub fn current_turn_events_offset_for_instance(
+        &self,
+        instance_id: &str,
+        expected_sid: Option<&str>,
+    ) -> Option<(String, u64)> {
+        let sess = self.get_by_instance_id(instance_id)?;
+        let binding = sess.snapshot_binding();
+        if let Some(want) = expected_sid {
+            if binding.acp_session_id != want {
+                return None;
+            }
+        }
+        Some((
+            binding.acp_session_id,
+            sess.acp.current_turn_events_offset(),
+        ))
+    }
+
+    /// Export `(acp_session_id, ndjson_bytes, truncated)` for a live `dsh` instance, plus check
+    /// whether any OTHER live `dsh` session shares the exact same `acp_session_id` (fail closed!).
+    pub fn export_turn_events_for_instance(
+        &self,
+        instance_id: &str,
+        expected_sid: Option<&str>,
+    ) -> Result<Option<(String, Vec<u8>, bool)>, &'static str> {
+        let all: Vec<Arc<ManagedDshSession>> = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        let Some(target) = all
+            .iter()
+            .find(|s| s.snapshot_binding().instance_id == instance_id)
+        else {
+            return Ok(None);
+        };
+        let binding = target.snapshot_binding();
+        if let Some(want) = expected_sid {
+            if binding.acp_session_id != want {
+                return Err("session_id_mismatch");
+            }
+        }
+        // Fail closed if another live session duplicates the exact same `acp_session_id`.
+        let dup = all.iter().any(|other| {
+            let ob = other.snapshot_binding();
+            ob.instance_id != instance_id && ob.acp_session_id == binding.acp_session_id
+        });
+        if dup {
+            return Err("duplicate_session_id");
+        }
+        let (sid, bytes, truncated) = target.acp.export_turn_events();
+        let resolved_sid = if sid.is_empty() {
+            binding.acp_session_id
+        } else {
+            sid
+        };
+        Ok(Some((resolved_sid, bytes, truncated)))
     }
 
     pub fn delivery_audit_for_run(&self, run_id: &str) -> Option<DshDeliveryAudit> {
@@ -878,15 +1087,263 @@ impl DshManager {
         );
     }
 
-    /// Gracefully close all daemon-held ACP sessions on daemon shutdown (ruling #83 §8.6, #205 B1).
+    /// Gracefully handle all daemon-held ACP sessions on daemon shutdown:
+    /// - Surviving formal execution instances (`IndependentMainAgent` / `ManagedSubAgent`) DETACH
+    ///   cleanly without killing `dsh` or cancelling/closing ACP sessions (#45 AC3; ADR 0009).
+    /// - Ephemeral selftest probes shut down completely (preserving #15 teardown guarantees).
     pub fn shutdown_all(&self, state: &DaemonState) {
+        let now = now_utc_ms();
         let all: Vec<Arc<ManagedDshSession>> = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
         };
         for sess in all {
-            sess.close_and_drain_notifications(state, "daemon_stopping");
+            if sess.owner_kind.survives_daemon_stop() && sess.reattach_socket.is_some() {
+                sess.detach_for_daemon_stop(state, now);
+            } else {
+                sess.close_and_drain_notifications(state, "daemon_stopping");
+            }
         }
+    }
+
+    /// Reconcile persisted surviving execution handles on Daemon startup and reattach verified
+    /// detached `dsh --profile acp` bridges into `self.sessions` BEFORE accepting IPC traffic or
+    /// resuming target delivery queues (#45 AC3; ADR 0009).
+    ///
+    /// Guarantees:
+    /// - Verifies all 4 continuity axes (host, process, ACP session, turn/request/event_seq) plus
+    ///   single-dispatcher monotonic `daemon_generation` fencing.
+    /// - NEVER silently recreates a session or re-dispatches work on any `ContinuityGap`.
+    /// - Immediately sweeps auto-results when any reattached turn completed while detached.
+    pub fn reconcile_and_reattach_on_startup(
+        &self,
+        state: &Arc<DaemonState>,
+        new_daemon_generation: u64,
+        now_ms: i64,
+    ) -> Vec<ReattachDecision> {
+        let prior_descriptors: HashMap<String, ExecutionReattachDescriptor> =
+            ExecutionReattachRegistry::list_readonly(&state.paths)
+                .into_iter()
+                .map(|d| (d.handle_id.clone(), d))
+                .collect();
+        if prior_descriptors.is_empty() {
+            return Vec::new();
+        }
+
+        let verifier = DshStartupReattachVerifier {
+            state: state.as_ref(),
+            limiter: &self.subprocess_limiter,
+        };
+        let mut decisions = ExecutionReattachRegistry::reconcile_on_startup_with(
+            &state.paths,
+            new_daemon_generation,
+            now_ms,
+            &verifier,
+        );
+
+        let mut should_sweep_auto_results = false;
+        for decision in &mut decisions {
+            let (handle_id, task_status) = match decision {
+                ReattachDecision::Reattached {
+                    handle_id,
+                    task_status,
+                    ..
+                } => (handle_id.clone(), *task_status),
+                ReattachDecision::ContinuityGap { .. } => continue,
+            };
+            let Some(desc) = prior_descriptors.get(&handle_id) else {
+                continue;
+            };
+            if desc.transport != ExecutionTransportKind::DetachedAcpBridge {
+                continue;
+            }
+            let Some(sock) = desc.reattach_socket.as_deref() else {
+                continue;
+            };
+            let Some(expected_sid) = desc.acp_session_id.as_deref() else {
+                continue;
+            };
+            match self.attach_verified_detached_session(
+                state,
+                desc,
+                Path::new(sock),
+                new_daemon_generation,
+                expected_sid,
+            ) {
+                Ok(()) => {
+                    if matches!(
+                        task_status,
+                        DetachedTaskStatus::CompletedWhileDetached | DetachedTaskStatus::Idle
+                    ) {
+                        should_sweep_auto_results = true;
+                    }
+                }
+                Err(err) => {
+                    *decision = ReattachDecision::ContinuityGap {
+                        handle_id: desc.handle_id.clone(),
+                        instance_id: desc.instance_id.clone(),
+                        gap: ContinuityGapKind::BridgeUnreachable,
+                        detail: err.message,
+                        allow_silent_redispatch: false,
+                    };
+                }
+            }
+        }
+
+        if should_sweep_auto_results {
+            crate::daemon::auto_result::observe_open_auto_results_sweep(state);
+        }
+
+        decisions
+    }
+
+    fn attach_verified_detached_session(
+        &self,
+        state: &Arc<DaemonState>,
+        desc: &ExecutionReattachDescriptor,
+        reattach_socket: &Path,
+        new_daemon_generation: u64,
+        expected_sid: &str,
+    ) -> Result<(), PatmatError> {
+        let (inst, sess_rec) = {
+            let store = state.store();
+            let inst = store.get_instance(&desc.instance_id)?.ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "persisted dsh instance {} missing from store during reattach",
+                        desc.instance_id
+                    ),
+                )
+                .with_stage("reattach")
+            })?;
+            let sess = store.get_session(&inst.session_id)?.ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::StaleInstance,
+                    format!(
+                        "workspace session {} missing for reattached dsh instance {}",
+                        inst.session_id, desc.instance_id
+                    ),
+                )
+                .with_stage("reattach")
+            })?;
+            (inst, sess)
+        };
+        if inst.ended_at.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!("dsh instance {} is already ended in store", desc.instance_id),
+            )
+            .with_stage("reattach"));
+        }
+
+        let capacity_reservation = KnownDshInstanceReservation::acquire(&self.runs, desc.host)?;
+        let (reader, writer, shutdown_clone, resp) = reattach_detached_bridge(
+            reattach_socket,
+            state.paths.uid,
+            new_daemon_generation,
+            expected_sid,
+        )?;
+        let acp = AcpClient::start_reattached(reader, writer, resp.seed).with_shutdown_hook(
+            move || {
+                let _ = shutdown_clone.shutdown(std::net::Shutdown::Both);
+            },
+        );
+
+        let transport_gen = parse_dsh_incarnation_transport_gen(&inst.incarnation_value)
+            .unwrap_or_else(|| self.next_transport_gen.fetch_add(1, Ordering::SeqCst));
+        let _ = self
+            .next_transport_gen
+            .fetch_max(transport_gen.saturating_add(1), Ordering::SeqCst);
+
+        let wrapper_pid = desc.wrapper_pid.unwrap_or(0);
+        let wrapper_start_us = desc
+            .wrapper_start_time_us
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        let dsh_start_us = u64::try_from(desc.exec_start_time_us).unwrap_or(0);
+        let incarnation = Incarnation {
+            kind: inst.incarnation_kind.clone(),
+            value: inst.incarnation_value.clone(),
+            source: "daemon:dsh_acp".to_string(),
+        };
+        let full_name = if !resp.full_name.is_empty() {
+            resp.full_name.clone()
+        } else {
+            inst.current_name
+                .clone()
+                .unwrap_or_else(|| desc.pane_id.clone())
+        };
+        let cwd = if !resp.cwd.is_empty() {
+            resp.cwd.clone()
+        } else {
+            "/".to_string()
+        };
+        let binding = DshHostBinding {
+            host: desc.host,
+            endpoint: normalize_endpoint(&desc.endpoint),
+            host_generation: desc.host_generation.clone(),
+            session_name: sess_rec.session_name,
+            workspace_session_id: sess_rec.session_id,
+            pane_id: desc.pane_id.clone(),
+            full_name,
+            short_label: resp.short_label,
+            role: resp.role,
+            doing: resp.doing,
+            cwd,
+            wrapper_pid,
+            wrapper_start_us,
+            dsh_pid: desc.exec_pid,
+            dsh_start_us,
+            executable: resp.executable,
+            profile: "acp".to_string(),
+            transport_gen,
+            acp_session_id: expected_sid.to_string(),
+            instance_id: desc.instance_id.clone(),
+            incarnation,
+        };
+
+        let reply_queue = Arc::new(DshReplyQueue::new());
+        {
+            let q_wake = Arc::clone(&reply_queue);
+            let weak_state = Arc::downgrade(state);
+            let inst_id = binding.instance_id.clone();
+            acp.add_state_listener(Arc::new(move || {
+                q_wake.notify_all();
+                if let Some(st) = weak_state.upgrade() {
+                    st.queue.nudge_target(&inst_id);
+                }
+            }));
+        }
+
+        let key = binding.key();
+        let published = binding.clone();
+        let managed = Arc::new(ManagedDshSession {
+            binding: Mutex::new(binding),
+            acp,
+            closed_flag: AtomicBool::new(false),
+            reply_queue,
+            hc_env: resp.hc_env,
+            owner_run_id: None,
+            core_id: resp.core_id.clone(),
+            owner_kind: desc.owner_kind,
+            handle_id: Mutex::new(Some(desc.handle_id.clone())),
+            nudge_instance_id: Arc::new(Mutex::new(desc.instance_id.clone())),
+            reattach_socket: Some(reattach_socket.to_string_lossy().into_owned()),
+            dsh_home: if resp.dsh_home.is_empty() {
+                None
+            } else {
+                Some(resp.dsh_home)
+            },
+            herdr_tab_id: None,
+            active_turn_ctx: Mutex::new((resp.active_turn, resp.active_request_id)),
+        });
+        {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(key, managed);
+        }
+        capacity_reservation.commit_bound_instance(None, &published, resp.core_id);
+        Ok(())
     }
 
     /// Re-verify a bound session against live kernel process identity, ACP stream liveness, AND
@@ -1343,6 +1800,7 @@ impl DshManager {
                     &pane,
                     &current_exe,
                     &attach_sock,
+                    None,
                     &token_file,
                     &req.cwd,
                     dsh_override.as_deref(),
@@ -1410,6 +1868,8 @@ impl DshManager {
                     &req.cwd,
                     &current_exe,
                     &attach_sock,
+                    None,
+                    None,
                     &token_file,
                     dsh_override.as_deref(),
                     &hc_env,
@@ -1969,6 +2429,1195 @@ impl DshManager {
         Ok(summary)
     }
 
+    /// Formally launch a production `dsh --profile acp` instance as EITHER an independent Main
+    /// Agent (`start_agent`, `ExecutionOwnerKind::IndependentMainAgent`) OR a parent-owned
+    /// Sub-Agent (`spawn dsh`, `ExecutionOwnerKind::ManagedSubAgent`) on `herdr` or `hc` (#45 AC2/AC3).
+    ///
+    /// Hard guarantees:
+    /// - Launches strictly via `dsh --profile acp` inside a real host terminal (`herdr tab create` +
+    ///   `herdr pane run`, or `hc run --bg`) with detached `--reattach-socket` so execution survives
+    ///   Daemon disconnect, manual `daemon stop`, and Daemon restart.
+    /// - ZERO pane text or key injections (`pane_input_writes == 0`).
+    /// - Per-instance `0700` isolated `DSH_HOME`/`isolated_home` (NEVER writes to `~/.dsh`).
+    /// - Mounts ONLY ordinary `patmat-rs mcp` via ACP `session/new`.
+    /// - Registers an `ExecutionReattachDescriptor` (`0600`) for cross-restart continuity.
+    pub fn launch_formal_instance(
+        &self,
+        state: &Arc<DaemonState>,
+        session: &WorkspaceSession,
+        parent: Option<&VerifiedInstance>,
+        spec: &SpawnSpec,
+        owner_kind: ExecutionOwnerKind,
+    ) -> Result<SpawnEvidence, PatmatError> {
+        let stage = if parent.is_some() {
+            "spawn"
+        } else {
+            "start_agent"
+        };
+        if !spec.args.is_empty() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                "dsh runs strictly via `--profile acp` over the Daemon ACP adapter and does not accept arbitrary CLI flags.",
+            )
+            .with_stage("validation")
+            .with_host(session.host.as_str()));
+        }
+        let cwd_path = Path::new(&spec.cwd);
+        if !cwd_path.is_absolute() || !cwd_path.is_dir() {
+            return Err(PatmatError::new(
+                ErrorCode::InvalidArgument,
+                format!("dsh cwd must be an existing absolute directory: {}", spec.cwd),
+            )
+            .with_stage("validation")
+            .with_host(session.host.as_str()));
+        }
+
+        // Resolve non-colliding `full_name` against augmented live roster (host + live `dsh`).
+        let now = now_utc_ms();
+        let adapter = state.adapter(session.host);
+        let raw_roster = adapter.roster(session, now)?;
+        let live_roster = crate::daemon::dsh::augment_roster(state, session, raw_roster);
+        let existing_names: Vec<String> = live_roster
+            .into_iter()
+            .filter(|a| a.listed)
+            .filter_map(|a| a.name)
+            .collect();
+        let candidates = candidate_spawn_names(&spec.base_name, spec.explicit_name.is_some());
+        let mut chosen_name: Option<String> = None;
+        for cand in &candidates {
+            if session.host == HostKind::Hc && is_hc_reserved_name(cand) {
+                continue;
+            }
+            if existing_names.iter().any(|n| n == cand) {
+                if spec.explicit_name.is_some() {
+                    return Err(PatmatError::new(
+                        ErrorCode::OperationConflict,
+                        format!(
+                            "another live agent is already named '{cand}' in {}/{}",
+                            session.host.as_str(),
+                            session.session_name
+                        ),
+                    )
+                    .with_stage("validation")
+                    .with_host(session.host.as_str()));
+                }
+                continue;
+            }
+            chosen_name = Some(cand.clone());
+            break;
+        }
+        let chosen_name = chosen_name.ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!(
+                    "all candidate names derived from '{}' are already in use on {}/{}",
+                    spec.base_name,
+                    session.host.as_str(),
+                    session.session_name
+                ),
+            )
+            .with_stage("validation")
+            .with_host(session.host.as_str())
+        })?;
+
+        // Resolve `dsh` binary (`PATMAT_TEST_DSH_BIN` allowed strictly in `test_mode`, else PATH).
+        let test_dsh_override = if state.paths.test_mode {
+            std::env::var("PATMAT_TEST_DSH_BIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let resolved_dsh = match test_dsh_override.as_deref() {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                validate_dsh_launch_argv(&pb, "acp")?;
+                pb
+            }
+            None => resolve_dsh_binary(&state.exec_env.path)?,
+        };
+        validate_dsh_launch_argv(&resolved_dsh, "acp")?;
+
+        let current_exe = std::env::current_exe().map_err(|e| {
+            PatmatError::new(
+                ErrorCode::BinaryMissing,
+                format!("cannot resolve current patmat-rs binary: {e}"),
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str())
+        })?;
+
+        let capacity_reservation = KnownDshInstanceReservation::acquire(&self.runs, session.host)?;
+
+        // Provision per-instance `0700` isolated `dsh_home` + `isolated_home` (NEVER `~/.dsh`).
+        let tag = hex(&random_16()[..4]);
+        let dsh_homes_root = state.paths.state_dir.join("dsh-homes");
+        ensure_private_non_symlink_dir(&dsh_homes_root, "dsh_homes", session.host, state.paths.uid)?;
+        let dsh_home_path = dsh_homes_root.join(format!("dh-{tag}"));
+        ensure_private_non_symlink_dir(&dsh_home_path, "dsh_home", session.host, state.paths.uid)?;
+        let isolated_home_path = dsh_home_path.join("isolated_home");
+        ensure_private_non_symlink_dir(
+            &isolated_home_path,
+            "isolated_home",
+            session.host,
+            state.paths.uid,
+        )?;
+        let dsh_home_str = dsh_home_path.to_string_lossy().into_owned();
+        let isolated_home_str = isolated_home_path.to_string_lossy().into_owned();
+
+        // Guard removes per-instance `dsh_home` automatically if launch fails before publish.
+        struct DshHomeGuard {
+            path: PathBuf,
+            disarmed: bool,
+        }
+        impl Drop for DshHomeGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+        let mut dsh_home_guard = DshHomeGuard {
+            path: dsh_home_path.clone(),
+            disarmed: false,
+        };
+
+        // Resolve formal authentication with strict credential isolation:
+        // - `DEEPSEEK_API_KEY` always wins if set.
+        // - In `test_mode`, NEVER read real `~/.dsh/.credentials.yaml` (only explicit
+        //   `PATMAT_TEST_DSH_AUTH_SOURCE` if provided, else `zero_credential`).
+        // - In production (`!test_mode`), extract read-only `deepseek-account-platform/default`
+        //   into memory if `~/.dsh/.credentials.yaml` exists, else `zero_credential`.
+        let api_key_opt = std::env::var("DEEPSEEK_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let (mut account_credentials_secret, enforce_account_model) = if api_key_opt.is_some() {
+            (None, false)
+        } else if state.paths.test_mode {
+            if let Ok(src) = std::env::var("PATMAT_TEST_DSH_AUTH_SOURCE") {
+                if !src.trim().is_empty() {
+                    let secret = extract_readonly_account_credentials(
+                        state.exec_env.home.as_deref(),
+                        Some(src.trim()),
+                        state.paths.uid,
+                    )
+                    .map_err(|e| e.with_host(session.host.as_str()))?;
+                    provision_readonly_credential_profile(&dsh_home_path)
+                        .map_err(|e| e.with_host(session.host.as_str()))?;
+                    (Some(secret), true)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            }
+        } else if let Some(home) = state.exec_env.home.as_deref() {
+            let default_creds = Path::new(home).join(".dsh").join(".credentials.yaml");
+            if default_creds.exists() {
+                let secret = extract_readonly_account_credentials(
+                    Some(home),
+                    None,
+                    state.paths.uid,
+                )
+                .map_err(|e| e.with_host(session.host.as_str()))?;
+                provision_readonly_credential_profile(&dsh_home_path)
+                    .map_err(|e| e.with_host(session.host.as_str()))?;
+                (Some(secret), true)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+
+        // Create private `0600` ephemeral attach socket + token file AND persistent reattach socket.
+        let attach_sock = state.paths.runtime_dir.join(format!("da-{tag}.sock"));
+        let reattach_sock = state.paths.runtime_dir.join(format!("db-{tag}.sock"));
+        let token_file = state.paths.runtime_dir.join(format!("dt-{tag}.tok"));
+        let attach_token = hex(&random_16());
+
+        let _ = fs::remove_file(&attach_sock);
+        let listener = UnixListener::bind(&attach_sock).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!(
+                    "failed to bind attach socket {}: {e}",
+                    attach_sock.display()
+                ),
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str())
+        })?;
+        let _ = fs::set_permissions(&attach_sock, fs::Permissions::from_mode(0o600));
+        let _ = listener.set_nonblocking(true);
+
+        struct EphemeralCleanup(PathBuf, PathBuf);
+        impl Drop for EphemeralCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+                let _ = fs::remove_file(&self.1);
+            }
+        }
+        let _cleanup = EphemeralCleanup(attach_sock.clone(), token_file.clone());
+
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&token_file)
+                .map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::IpcError,
+                        format!("failed to create token file {}: {e}", token_file.display()),
+                    )
+                    .with_stage(stage)
+                })?;
+            f.write_all(attach_token.as_bytes()).map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed writing token file: {e}"),
+                )
+                .with_stage(stage)
+            })?;
+        }
+
+        // Launch guards for clean mid-launch rollback (never leaving orphaned tabs/terminals).
+        struct HerdrTabRollback<'a> {
+            state: &'a DaemonState,
+            endpoint: String,
+            tab_id: Option<String>,
+            limiter: &'a SubprocessLimiter,
+            disarmed: bool,
+        }
+        impl Drop for HerdrTabRollback<'_> {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                if let (Some(tab_id), Some(bin)) =
+                    (self.tab_id.as_deref(), self.state.exec_env.herdr_bin.as_ref())
+                {
+                    let mut extra: Vec<(&str, &str)> = Vec::new();
+                    if !self.endpoint.is_empty() && self.endpoint != "default" {
+                        extra.push(("HERDR_SOCKET_PATH", &self.endpoint));
+                    }
+                    let _ = run_host_command(
+                        bin,
+                        &["tab", "close", tab_id],
+                        &self.state.exec_env,
+                        &extra,
+                        None,
+                        INSPECT_TIMEOUT,
+                        self.limiter,
+                    );
+                }
+            }
+        }
+
+        struct FormalHcRollback<'a> {
+            state: &'a DaemonState,
+            endpoint: String,
+            host_generation: String,
+            expected_core_id: Option<String>,
+            pane_id: String,
+            expected_processes: Vec<(u32, Option<u64>)>,
+            limiter: &'a SubprocessLimiter,
+            disarmed: bool,
+        }
+        impl Drop for FormalHcRollback<'_> {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                let _ = cleanup_unhanded_hc_terminal(
+                    self.state,
+                    &self.endpoint,
+                    &self.host_generation,
+                    self.expected_core_id.as_deref(),
+                    &self.pane_id,
+                    &[],
+                    &self.expected_processes,
+                    self.limiter,
+                );
+            }
+        }
+
+        let mut created_herdr_tab_id: Option<String> = None;
+        let mut herdr_rollback: Option<HerdrTabRollback<'_>> = None;
+        let mut hc_rollback: Option<FormalHcRollback<'_>> = None;
+        let mut resolved_core_id: Option<String> = None;
+
+        let tab_label = spec
+            .short
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&chosen_name);
+
+        let pane_id = match session.host {
+            HostKind::Herdr => {
+                let (tab_id, new_pane) = create_herdr_tab_for_dsh(
+                    state,
+                    session,
+                    parent.map(|p| p.pane_id.as_str()),
+                    &spec.cwd,
+                    tab_label,
+                    &self.subprocess_limiter,
+                )?;
+                created_herdr_tab_id = tab_id.clone();
+                herdr_rollback = Some(HerdrTabRollback {
+                    state,
+                    endpoint: session.endpoint.clone(),
+                    tab_id,
+                    limiter: &self.subprocess_limiter,
+                    disarmed: false,
+                });
+                launch_bridge_in_herdr_pane(
+                    state,
+                    &session.endpoint,
+                    &new_pane,
+                    &current_exe,
+                    &attach_sock,
+                    Some(&reattach_sock),
+                    &token_file,
+                    &spec.cwd,
+                    test_dsh_override.as_deref(),
+                    &self.subprocess_limiter,
+                )?;
+                new_pane
+            }
+            HostKind::Hc => {
+                if let Some(sock_fail) =
+                    verify_socket_incarnation(&session.endpoint, Some(&session.host_generation))
+                {
+                    return Err(PatmatError::new(
+                        if sock_fail.observation == HcCoreObservation::Replaced {
+                            ErrorCode::StaleInstance
+                        } else {
+                            ErrorCode::IdentityUnverified
+                        },
+                        format!(
+                            "refused hc dsh launch before terminal creation: {}",
+                            sock_fail
+                                .detail
+                                .unwrap_or_else(|| "unable to verify hc socket incarnation".into())
+                        ),
+                    )
+                    .with_stage(stage)
+                    .with_host("hc"));
+                }
+                let verified_core = probe_hc_core_id_fresh(
+                    state,
+                    &session.endpoint,
+                    Some(&session.host_generation),
+                    &[],
+                    &self.subprocess_limiter,
+                )?;
+                resolved_core_id = Some(verified_core.clone());
+
+                let parent_ctx =
+                    parent.map(|p| (p.pane_id.as_str(), spec.hc_scope.as_deref()));
+                let launched = launch_bridge_in_hc_terminal(
+                    state,
+                    &session.endpoint,
+                    &session.host_generation,
+                    &verified_core,
+                    None,
+                    &chosen_name,
+                    &spec.cwd,
+                    &current_exe,
+                    &attach_sock,
+                    Some(&reattach_sock),
+                    parent_ctx,
+                    &token_file,
+                    test_dsh_override.as_deref(),
+                    &[],
+                    &self.subprocess_limiter,
+                )?;
+                let mut expected_processes = Vec::new();
+                if let Some(tpid) = launched.terminal_pid {
+                    expected_processes.push((tpid, launched.terminal_start_us));
+                }
+                hc_rollback = Some(FormalHcRollback {
+                    state,
+                    endpoint: session.endpoint.clone(),
+                    host_generation: session.host_generation.clone(),
+                    expected_core_id: resolved_core_id.clone(),
+                    pane_id: launched.pane_id.clone(),
+                    expected_processes,
+                    limiter: &self.subprocess_limiter,
+                    disarmed: false,
+                });
+                launched.pane_id
+            }
+        };
+
+        // Accept bridge attach & verify kernel peer credentials + token + wrapper PID.
+        let attach_timeout = effective_attach_accept_timeout(state);
+        let accept_deadline = Instant::now() + attach_timeout;
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= accept_deadline {
+                        return Err(PatmatError::new(
+                            ErrorCode::WaitTimeout,
+                            format!(
+                                "dsh-bridge in {} ({}) did not connect within {}ms",
+                                session.host.as_str(),
+                                pane_id,
+                                attach_timeout.as_millis()
+                            ),
+                        )
+                        .with_stage(stage)
+                        .with_host(session.host.as_str()));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::IpcError,
+                        format!("attach socket accept failed: {e}"),
+                    )
+                    .with_stage(stage)
+                    .with_host(session.host.as_str()));
+                }
+            }
+        };
+        drop(listener);
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+        let peer = verify_peer_credentials(&stream, state.paths.uid)?;
+        let Some(wrapper_pid) = peer.pid else {
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "cannot verify kernel peer PID of dsh-bridge",
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str()));
+        };
+        let Some((wrapper_start_us, _)) = process_start_time_and_ppid(wrapper_pid as i32) else {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("cannot inspect dsh-bridge process {wrapper_pid}"),
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str()));
+        };
+        if let Some(ref mut rb) = hc_rollback {
+            rb.expected_processes
+                .push((wrapper_pid, Some(wrapper_start_us)));
+        }
+
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| {
+            PatmatError::new(ErrorCode::IpcError, format!("stream clone failed: {e}"))
+                .with_stage(stage)
+        })?);
+        let mut writer = BufWriter::new(stream.try_clone().map_err(|e| {
+            PatmatError::new(ErrorCode::IpcError, format!("stream clone failed: {e}"))
+                .with_stage(stage)
+        })?);
+
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge hello read failed: {e}"),
+            )
+            .with_stage(stage)
+        })?;
+        let hello_val: Value = serde_json::from_str(hello_line.trim()).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("dsh-bridge sent malformed hello: {e}"),
+            )
+            .with_stage(stage)
+        })?;
+        if hello_val.get("token").and_then(Value::as_str).unwrap_or("") != attach_token
+            || hello_val.get("wrapper_pid").and_then(Value::as_u64) != Some(wrapper_pid as u64)
+        {
+            let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"auth_failed\"}}");
+            let _ = writer.flush();
+            return Err(PatmatError::new(
+                ErrorCode::AuthDenied,
+                "dsh-bridge attach authentication failed",
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str()));
+        }
+
+        let test_env_map: serde_json::Map<String, Value> = if state.paths.test_mode {
+            let mut m = serde_json::Map::new();
+            for key in [
+                "FAKE_ACP_LOG",
+                "FAKE_ACP_MODE",
+                "FAKE_ACP_HOLD_MS",
+                "FAKE_FORGED_TOKEN",
+                "FAKE_ACP_CONFIG_OPTIONS",
+                "FAKE_ACP_SET_CONFIG_MODE",
+                "MOCK_STATE",
+                "PATMAT_TEST_MODE",
+                "PATMAT_STATE_DIR",
+                "PATMAT_SOCKET",
+            ] {
+                if let Ok(v) = std::env::var(key) {
+                    if !v.is_empty() {
+                        m.insert(key.to_string(), Value::String(v));
+                    }
+                }
+            }
+            m
+        } else {
+            serde_json::Map::new()
+        };
+
+        let bridge_meta = BridgeInitialMetadata {
+            daemon_generation: state.generation,
+            full_name: chosen_name.clone(),
+            short_label: spec.short.clone(),
+            role: spec.role.clone(),
+            doing: None,
+            hc_env: Vec::new(),
+            core_id: resolved_core_id.clone(),
+            dsh_home: dsh_home_str.clone(),
+            executable: resolved_dsh.to_string_lossy().into_owned(),
+            cwd: spec.cwd.clone(),
+        };
+        let launch_ack = json!({
+            "ok": true,
+            "daemon_generation": state.generation,
+            "dsh_bin": resolved_dsh.to_string_lossy(),
+            "dsh_home": dsh_home_str,
+            "isolated_home": isolated_home_str,
+            "path": state.exec_env.path,
+            "deepseek_api_key": api_key_opt,
+            "account_credentials_json": account_credentials_secret.as_ref().map(ZeroizingSecret::as_str),
+            "test_env": test_env_map,
+            "bridge_meta": bridge_meta,
+        });
+        let mut ack_bytes = serde_json::to_vec(&launch_ack).unwrap_or_default();
+        drop(account_credentials_secret.take());
+        let write_res = writer
+            .write_all(&ack_bytes)
+            .and_then(|_| writer.write_all(b"\n"))
+            .and_then(|_| writer.flush());
+        zeroize_bytes(&mut ack_bytes);
+        write_res.map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge ack write failed: {e}"),
+            )
+            .with_stage(stage)
+        })?;
+
+        let mut child_line = String::new();
+        reader.read_line(&mut child_line).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::IpcError,
+                format!("dsh-bridge child info read failed: {e}"),
+            )
+            .with_stage(stage)
+        })?;
+        let child_val: Value = serde_json::from_str(child_line.trim()).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("dsh-bridge sent malformed child info: {e}"),
+            )
+            .with_stage(stage)
+        })?;
+        if let Some(err_msg) = child_val.get("error").and_then(Value::as_str) {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnavailable,
+                format!("dsh-bridge failed to spawn dsh: {err_msg}"),
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str()));
+        }
+        let dsh_pid = child_val
+            .get("dsh_pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0 && p <= u32::MAX as u64)
+            .ok_or_else(|| {
+                PatmatError::new(
+                    ErrorCode::IdentityUnverified,
+                    "dsh-bridge response missing valid dsh_pid",
+                )
+                .with_stage(stage)
+            })? as u32;
+        if child_val.get("profile").and_then(Value::as_str) != Some("acp") {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                "dsh-bridge reported non-acp profile",
+            )
+            .with_stage(stage));
+        }
+
+        let Some((dsh_start_us, dsh_ppid)) = process_start_time_and_ppid(dsh_pid as i32) else {
+            return Err(PatmatError::new(
+                ErrorCode::StaleInstance,
+                format!("spawned dsh pid {dsh_pid} exited before binding"),
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str()));
+        };
+        if dsh_ppid != wrapper_pid as i32 {
+            return Err(PatmatError::new(
+                ErrorCode::IdentityUnverified,
+                format!("dsh pid {dsh_pid} (ppid {dsh_ppid}) is not a direct child of wrapper {wrapper_pid}"),
+            )
+            .with_stage(stage)
+            .with_host(session.host.as_str()));
+        }
+        if let Some(ref mut rb) = hc_rollback {
+            rb.expected_processes.push((dsh_pid, Some(dsh_start_us)));
+        }
+
+        let probe = probe_host_terminal_with_retry(
+            state,
+            session.host,
+            &session.endpoint,
+            &session.host_generation,
+            &pane_id,
+            &[],
+            wrapper_pid,
+            dsh_pid,
+            &self.subprocess_limiter,
+        )?;
+        let transport_gen = self.next_transport_gen.fetch_add(1, Ordering::SeqCst);
+        let preliminary_binding = DshHostBinding {
+            host: session.host,
+            endpoint: normalize_endpoint(&session.endpoint),
+            host_generation: session.host_generation.clone(),
+            session_name: session.session_name.clone(),
+            workspace_session_id: String::new(),
+            pane_id: pane_id.clone(),
+            full_name: chosen_name.clone(),
+            short_label: spec.short.clone(),
+            role: spec.role.clone(),
+            doing: None,
+            cwd: spec.cwd.clone(),
+            wrapper_pid,
+            wrapper_start_us,
+            dsh_pid,
+            dsh_start_us,
+            executable: resolved_dsh.to_string_lossy().into_owned(),
+            profile: "acp".to_string(),
+            transport_gen,
+            acp_session_id: String::new(),
+            instance_id: String::new(),
+            incarnation: DshHostBinding::make_incarnation(transport_gen, "", dsh_pid, dsh_start_us),
+        };
+        verify_host_terminal_probe(&preliminary_binding, &probe)?;
+
+        writer
+            .write_all(b"{\"bound\":true}\n")
+            .and_then(|_| writer.flush())
+            .map_err(|e| {
+                PatmatError::new(
+                    ErrorCode::IpcError,
+                    format!("failed sending bound ack to dsh-bridge: {e}"),
+                )
+                .with_stage(stage)
+            })?;
+
+        struct FormalShutdownStream(UnixStream);
+        impl Write for FormalShutdownStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        impl Drop for FormalShutdownStream {
+            fn drop(&mut self) {
+                let _ = self.0.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        let _ = reader.get_ref().set_read_timeout(None);
+        let shutdown_clone = stream.try_clone().map_err(|e| {
+            PatmatError::new(ErrorCode::IpcError, format!("stream clone failed: {e}"))
+                .with_stage(stage)
+        })?;
+        drop(writer);
+        let acp = AcpClient::start(Box::new(reader), Box::new(FormalShutdownStream(stream)))
+            .with_shutdown_hook(move || {
+                let _ = shutdown_clone.shutdown(std::net::Shutdown::Both);
+            });
+
+        // ACP `initialize` + `session/new` (mounting ONLY ordinary `patmat-rs mcp`!).
+        let _init_res = match acp.initialize(ACP_INIT_TIMEOUT) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = acp.send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+                acp.close("", ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(session.host.as_str()));
+            }
+        };
+
+        let mut extra_test_env: Vec<(String, String)> = Vec::new();
+        if state.paths.test_mode {
+            extra_test_env.push(("PATMAT_TEST_MODE".into(), "1".into()));
+            extra_test_env.push((
+                "PATMAT_STATE_DIR".into(),
+                state.paths.state_dir.to_string_lossy().into_owned(),
+            ));
+            extra_test_env.push((
+                "PATMAT_SOCKET".into(),
+                state.paths.socket_path.to_string_lossy().into_owned(),
+            ));
+            if let Some(ref ms) = state.exec_env.mock_state {
+                extra_test_env.push(("MOCK_STATE".into(), ms.clone()));
+            }
+            extra_test_env.push(("PATH".into(), state.exec_env.path.clone()));
+        }
+        let mcp_spec = build_ordinary_mcp_server_spec(
+            &current_exe,
+            session.host,
+            &preliminary_binding.endpoint,
+            &pane_id,
+            &extra_test_env,
+        )?;
+        let session_res = match acp.new_session(&spec.cwd, vec![mcp_spec], ACP_SESSION_NEW_TIMEOUT)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = acp.send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+                acp.close("", ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(session.host.as_str()));
+            }
+        };
+
+        if enforce_account_model {
+            let chosen = match select_deepseek_account_model_value(&session_res.config_options) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = acp.send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+                    acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                    return Err(e.with_host(session.host.as_str()));
+                }
+            };
+            let set_resp = match acp.set_config_option(
+                &session_res.session_id,
+                "model",
+                &chosen,
+                ACP_SESSION_NEW_TIMEOUT,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = acp.send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+                    acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                    return Err(e.with_host(session.host.as_str()));
+                }
+            };
+            if let Err(e) = verify_selected_model_current_value(&set_resp, &chosen) {
+                let _ = acp.send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+                acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                return Err(e.with_host(session.host.as_str()));
+            }
+        }
+
+        // Wait briefly for detached `dsh-bridge` to bind `reattach_sock` (`0600`).
+        let reattach_deadline = Instant::now() + Duration::from_secs(3);
+        while !verify_bridge_socket_safe(&reattach_sock, state.paths.uid)
+            && Instant::now() < reattach_deadline
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let incarnation = DshHostBinding::make_incarnation(
+            transport_gen,
+            &session_res.session_id,
+            dsh_pid,
+            dsh_start_us,
+        );
+        let reattach_sock_str = reattach_sock.to_string_lossy().into_owned();
+        let (final_binding, managed_sess, old) = match self.publish_formal_session_locked(
+            state,
+            preliminary_binding,
+            session_res.session_id.clone(),
+            incarnation,
+            acp,
+            resolved_core_id,
+            owner_kind,
+            reattach_sock_str,
+            dsh_home_str,
+            created_herdr_tab_id.clone(),
+            capacity_reservation,
+        ) {
+            Ok(v) => v,
+            Err(boxed) => {
+                let (acp, err) = *boxed;
+                let _ = acp.send_bridge_control(&json!({ "__patmat_bridge_ctl": "shutdown" }));
+                acp.close(&session_res.session_id, ACP_CLOSE_TIMEOUT);
+                return Err(err);
+            }
+        };
+
+        // Persist `ExecutionReattachDescriptor` (`0600`) for cross-restart continuity (#45 AC3).
+        if let Some(desc) =
+            managed_sess.build_reattach_descriptor(state.generation, None, now_utc_ms())
+        {
+            let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
+        }
+
+        // Disarm rollback guards now that ownership is durably published!
+        dsh_home_guard.disarmed = true;
+        if let Some(ref mut rb) = herdr_rollback {
+            rb.disarmed = true;
+        }
+        if let Some(ref mut rb) = hc_rollback {
+            rb.disarmed = true;
+        }
+        if let Some(prev) = old {
+            prev.close_and_drain_notifications(state, "instance_replaced");
+        }
+
+        let seq = managed_sess.acp.state_change_seq();
+        let status_str = managed_sess.acp.status().roster_status();
+        let child_agent = final_binding.to_host_agent(status_str, seq);
+
+        Ok(SpawnEvidence {
+            pane_id: final_binding.pane_id,
+            tab_id: created_herdr_tab_id,
+            name: final_binding.full_name,
+            readiness: HostSpawnReadiness::Ready,
+            identity_stage: StartupIdentityStage::IdentityVerifiedInputSafe,
+            input_state: InputState::Empty,
+            blocking_prompt: None,
+            background_working: false,
+            brief_idle_confirmed: true,
+            update_dialog_skipped: false,
+            reported: false,
+            safe_for_post_start_once: true,
+            child_agent: Some(child_agent),
+            native_parent: parent.map(|p| p.pane_id.clone()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_formal_session_locked(
+        &self,
+        state: &Arc<DaemonState>,
+        mut binding: DshHostBinding,
+        acp_session_id: String,
+        incarnation: Incarnation,
+        acp: AcpClient,
+        core_id: Option<String>,
+        owner_kind: ExecutionOwnerKind,
+        reattach_socket: String,
+        dsh_home: String,
+        herdr_tab_id: Option<String>,
+        capacity_reservation: KnownDshInstanceReservation<'_>,
+    ) -> Result<
+        (
+            DshHostBinding,
+            Arc<ManagedDshSession>,
+            Option<Arc<ManagedDshSession>>,
+        ),
+        Box<(AcpClient, PatmatError)>,
+    > {
+        let ws = WorkspaceSession {
+            host: binding.host,
+            session_name: binding.session_name.clone(),
+            endpoint: binding.endpoint.clone(),
+            host_generation: binding.host_generation.clone(),
+        };
+        let sess_lock = state.session_reconcile_lock(&ws);
+        let _sess_guard = sess_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let now = now_utc_ms();
+        let db_res: Result<(String, String), PatmatError> = {
+            let mut store = state.store();
+            match store.upsert_workspace_session(
+                binding.host,
+                &binding.session_name,
+                &binding.endpoint,
+                &binding.host_generation,
+                now,
+                random_16,
+            ) {
+                Ok(sess_rec) => store
+                    .reconcile_instance(
+                        &sess_rec.session_id,
+                        &binding.pane_id,
+                        "dsh",
+                        &incarnation,
+                        Some(&binding.full_name),
+                        now,
+                        random_16,
+                    )
+                    .map(|inst_rec| (sess_rec.session_id, inst_rec.instance_id)),
+                Err(e) => Err(e),
+            }
+        };
+        let (workspace_session_id, instance_id) = match db_res {
+            Ok(ids) => ids,
+            Err(e) => return Err(Box::new((acp, e))),
+        };
+
+        binding.workspace_session_id = workspace_session_id;
+        binding.acp_session_id = acp_session_id;
+        binding.instance_id = instance_id.clone();
+        binding.incarnation = incarnation;
+
+        let handle_id = format!("dsh_{instance_id}");
+        let nudge_instance_id = Arc::new(Mutex::new(instance_id.clone()));
+        let reply_queue = Arc::new(DshReplyQueue::new());
+        {
+            let q_wake = Arc::clone(&reply_queue);
+            let weak_state = Arc::downgrade(state);
+            let nudge_inst = Arc::clone(&nudge_instance_id);
+            acp.add_state_listener(Arc::new(move || {
+                q_wake.notify_all();
+                if let Some(st) = weak_state.upgrade() {
+                    let cur_id = nudge_inst
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    st.queue.nudge_target(&cur_id);
+                }
+            }));
+        }
+        let published = binding.clone();
+        let key = binding.key();
+        let managed = Arc::new(ManagedDshSession {
+            binding: Mutex::new(binding),
+            acp,
+            closed_flag: AtomicBool::new(false),
+            reply_queue,
+            hc_env: Vec::new(),
+            owner_run_id: None,
+            core_id: core_id.clone(),
+            owner_kind,
+            handle_id: Mutex::new(Some(handle_id)),
+            nudge_instance_id,
+            reattach_socket: Some(reattach_socket),
+            dsh_home: Some(dsh_home),
+            herdr_tab_id,
+            active_turn_ctx: Mutex::new((None, None)),
+        });
+        let old = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(key, Arc::clone(&managed))
+        };
+        capacity_reservation.commit_bound_instance(None, &published, core_id);
+        Ok((published, managed, old))
+    }
+
+    /// Rebind a freshly launched formal `dsh` session to the authoritative `instance_id` committed
+    /// by `commit_started_main_agent` or `commit_spawn_child_with_after_start_and_op_state`,
+    /// atomically swapping the persisted reattach descriptor and syncing `dsh-bridge` metadata.
+    pub fn rebind_instance_id(
+        &self,
+        state: &DaemonState,
+        session: &WorkspaceSession,
+        pane_id: &str,
+        new_instance_id: &str,
+    ) {
+        let Some(sess) = self.get_session(session.host, &session.endpoint, pane_id) else {
+            return;
+        };
+        let old_instance_id = {
+            let mut b = sess.binding.lock().unwrap_or_else(|e| e.into_inner());
+            if b.instance_id == new_instance_id {
+                return;
+            }
+            let prev = b.instance_id.clone();
+            b.instance_id = new_instance_id.to_string();
+            prev
+        };
+        {
+            let mut n = sess
+                .nudge_instance_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *n = new_instance_id.to_string();
+        }
+        let old_handle_id = {
+            let mut hid = sess.handle_id.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = hid.clone();
+            if sess.reattach_socket.is_some() {
+                *hid = Some(format!("dsh_{new_instance_id}"));
+            }
+            prev
+        };
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            runs.rebind_known_dsh_instance(&old_instance_id, new_instance_id);
+        }
+        if let Some(old_hid) = old_handle_id {
+            let _ = ExecutionReattachRegistry::unregister(&state.paths, &old_hid);
+        }
+        if let Some(desc) =
+            sess.build_reattach_descriptor(state.generation, None, now_utc_ms())
+        {
+            let _ = ExecutionReattachRegistry::register(&state.paths, &desc);
+        }
+        let _ = sess.acp.send_bridge_control(&json!({
+            "cmd": "update_metadata",
+            "instance_id": new_instance_id,
+        }));
+    }
+
+    /// Ownership-verified cleanup & shutdown of a formal `dsh` instance (`dismiss` / verified
+    /// teardown, #45 AC4): verifies role (`expected_owner_kind`), host/endpoint/host_generation,
+    /// `instance_id`, `incarnation`, and live host terminal process identity BEFORE closing so a
+    /// replacement instance on the same pane/terminal is NEVER touched!
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_formal_instance_checked(
+        &self,
+        state: &DaemonState,
+        expected_instance_id: &str,
+        expected_owner_kind: ExecutionOwnerKind,
+        expected_host: HostKind,
+        expected_endpoint: &str,
+        expected_host_generation: &str,
+        expected_pane_id: &str,
+        expected_incarnation: &Incarnation,
+        created_tab_id: Option<&str>,
+    ) -> Result<CloseEvidence, PatmatError> {
+        let sess = self
+            .get_by_instance_id(expected_instance_id)
+            .or_else(|| self.get_session(expected_host, expected_endpoint, expected_pane_id));
+        let Some(sess) = sess else {
+            // Ensure any leftover descriptor for this exact owned instance_id is cleaned up
+            // without touching any host pane that may now belong to a replacement instance!
+            let _ = ExecutionReattachRegistry::unregister(
+                &state.paths,
+                &format!("dsh_{expected_instance_id}"),
+            );
+            return Ok(CloseEvidence {
+                closed_tab: false,
+                closed_tab_id: None,
+            });
+        };
+
+        let binding = sess.snapshot_binding();
+        if sess.owner_kind != expected_owner_kind {
+            return Err(PatmatError::new(
+                ErrorCode::NotAuthorized,
+                format!(
+                    "dsh instance {} has role {} (expected {}); refusing cleanup",
+                    binding.instance_id,
+                    sess.owner_kind.as_str(),
+                    expected_owner_kind.as_str()
+                ),
+            )
+            .with_stage("dismiss")
+            .with_host(expected_host.as_str()));
+        }
+
+        let exact_match = binding.instance_id == expected_instance_id
+            && binding.host == expected_host
+            && normalize_endpoint(&binding.endpoint) == normalize_endpoint(expected_endpoint)
+            && binding.host_generation == expected_host_generation
+            && binding.pane_id == expected_pane_id
+            && binding.incarnation.kind == expected_incarnation.kind
+            && binding.incarnation.value == expected_incarnation.value;
+        if !exact_match {
+            // Replacement instance now occupies the pane — NEVER touch it!
+            let _ = ExecutionReattachRegistry::unregister(
+                &state.paths,
+                &format!("dsh_{expected_instance_id}"),
+            );
+            return Ok(CloseEvidence {
+                closed_tab: false,
+                closed_tab_id: None,
+            });
+        }
+
+        // Re-verify live host terminal STILL hosts our exact `wrapper_pid`/`dsh_pid` BEFORE any
+        // host close command is issued!
+        let host_still_ours = probe_host_terminal(
+            state,
+            binding.host,
+            &binding.endpoint,
+            &binding.host_generation,
+            &binding.pane_id,
+            &sess.hc_env,
+            &self.subprocess_limiter,
+        )
+        .ok()
+        .is_some_and(|p| verify_host_terminal_probe(&binding, &p).is_ok());
+
+        // Remove ONLY if this exact instance is still registered at `key`.
+        {
+            let key = binding.key();
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = map.get(&key) {
+                if cur.snapshot_binding().instance_id == expected_instance_id {
+                    map.remove(&key);
+                }
+            }
+        }
+
+        // Gracefully close ACP session, bridge, and reattach descriptor.
+        sess.close_and_drain_notifications(state, "dismissed");
+
+        let mut closed_tab = false;
+        let mut closed_tab_id: Option<String> = None;
+
+        if host_still_ours {
+            match binding.host {
+                HostKind::Hc => {
+                    let expected_procs = vec![
+                        (binding.wrapper_pid, Some(binding.wrapper_start_us)),
+                        (binding.dsh_pid, Some(binding.dsh_start_us)),
+                    ];
+                    let _ = cleanup_unhanded_hc_terminal(
+                        state,
+                        &binding.endpoint,
+                        &binding.host_generation,
+                        sess.core_id.as_deref(),
+                        &binding.pane_id,
+                        &sess.hc_env,
+                        &expected_procs,
+                        &self.subprocess_limiter,
+                    );
+                }
+                HostKind::Herdr => {
+                    let tab_to_close = created_tab_id
+                        .map(str::to_string)
+                        .or_else(|| sess.herdr_tab_id.clone());
+                    let closed = close_herdr_pane_or_tab_checked(
+                        state,
+                        &binding.endpoint,
+                        &binding.host_generation,
+                        &binding.pane_id,
+                        tab_to_close.as_deref(),
+                        binding.wrapper_pid,
+                        binding.dsh_pid,
+                        &self.subprocess_limiter,
+                    );
+                    if closed && tab_to_close.is_some() {
+                        closed_tab = true;
+                        closed_tab_id = tab_to_close;
+                    }
+                }
+            }
+        }
+
+        // Clean up per-instance isolated `dsh_home` (strictly scoped under `state_dir/dsh-homes/`).
+        if let Some(ref dh) = sess.dsh_home {
+            let root = state.paths.state_dir.join("dsh-homes");
+            let dh_path = Path::new(dh);
+            if dh_path.starts_with(&root) && dh_path != root {
+                let _ = fs::remove_dir_all(dh_path);
+            }
+        }
+
+        Ok(CloseEvidence {
+            closed_tab,
+            closed_tab_id,
+        })
+    }
+
     /// Atomically reconcile the newly bound `dsh` instance in SQLite, insert it into
     /// `self.sessions`, and convert `capacity_reservation` into a permanent historical `dsh` ID
     /// (plus run ownership record) while holding `state.session_reconcile_lock(&ws)`
@@ -2051,6 +3700,13 @@ impl DshManager {
             hc_env,
             owner_run_id: owner_run_id.clone(),
             core_id: core_id.clone(),
+            owner_kind: ExecutionOwnerKind::EphemeralSelftest,
+            handle_id: Mutex::new(None),
+            nudge_instance_id: Arc::new(Mutex::new(published.instance_id.clone())),
+            reattach_socket: None,
+            dsh_home: None,
+            herdr_tab_id: None,
+            active_turn_ctx: Mutex::new((None, None)),
         });
         let old = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2103,6 +3759,22 @@ impl DshManager {
             .with_stage("delivery")
             .with_host(target.session.host.as_str())
             .with_target(&envelope.target_label));
+        }
+
+        // Sync active `(turn, request_id)` to detached bridge + persisted reattach descriptor
+        // BEFORE sending so stop/crash recovery knows exact turn/request continuity (#45 AC3).
+        if sess.owner_kind.survives_daemon_stop() && sess.reattach_socket.is_some() {
+            if let Some(req_id) = extract_request_id_from_marker(&envelope.marker) {
+                let active_turn = {
+                    let store = state.store();
+                    store
+                        .get_ask_record(&req_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| a.turn)
+                };
+                sess.sync_turn_context(state, active_turn, Some(&req_id));
+            }
         }
 
         // Send via ACP `session/prompt` (NO SQLite lock held; single-inflight enforced atomically;
@@ -2890,6 +4562,15 @@ impl DshManager {
             }
             b.clone()
         };
+        if sess.reattach_socket.is_some() {
+            let _ = sess.acp.send_bridge_control(&json!({
+                "__patmat_bridge_ctl": "update_metadata",
+                "full_name": updated_binding.full_name,
+                "short_label": updated_binding.short_label,
+                "role": updated_binding.role,
+                "doing": updated_binding.doing,
+            }));
+        }
         Ok(updated_binding.to_host_agent(
             sess.acp.status().roster_status(),
             sess.acp.state_change_seq(),
@@ -3235,8 +4916,462 @@ fn run_reply_notification_worker(state: Arc<DaemonState>, sess: Arc<ManagedDshSe
 }
 
 // =============================================================================
+// Cross-restart execution-side reattach verifier (#45 AC3; ADR 0009)
+// =============================================================================
+
+struct DshStartupReattachVerifier<'a> {
+    state: &'a DaemonState,
+    limiter: &'a SubprocessLimiter,
+}
+
+impl ExecutionReattachVerifier for DshStartupReattachVerifier<'_> {
+    fn observe_handle(&self, desc: &ExecutionReattachDescriptor) -> ReattachObservation {
+        if desc.transport != ExecutionTransportKind::DetachedAcpBridge {
+            let local = DefaultLocalReattachVerifier {
+                expected_uid: self.state.paths.uid,
+            };
+            return local.observe_handle(desc);
+        }
+
+        // 1. Verify OS execution process (`dsh`) + wrapper process (`dsh-bridge`) + parent-child link.
+        let exec_alive = is_pid_alive(desc.exec_pid);
+        let (mut observed_exec_start, exec_ppid) = if exec_alive {
+            match i32::try_from(desc.exec_pid)
+                .ok()
+                .and_then(process_start_time_and_ppid)
+            {
+                Some((st, ppid)) => (i64::try_from(st).ok(), Some(ppid)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let (mut observed_wrapper_alive, observed_wrapper_start) = match desc.wrapper_pid {
+            Some(wpid) => {
+                let alive = is_pid_alive(wpid);
+                let start = if alive {
+                    i32::try_from(wpid)
+                        .ok()
+                        .and_then(process_start_time_and_ppid)
+                        .and_then(|(st, _)| i64::try_from(st).ok())
+                } else {
+                    None
+                };
+                // Enforce direct parent-child lineage (`dsh_ppid == wrapper_pid`).
+                let lineage_ok = alive
+                    && exec_ppid.is_some_and(|pp| i32::try_from(wpid).ok() == Some(pp));
+                (Some(lineage_ok), start)
+            }
+            None => (None, None),
+        };
+
+        // 2. Verify private `0600` non-symlink bridge socket + live read-only `{"op":"probe"}`.
+        let (
+            bridge_socket_safe,
+            mut bridge_reachable,
+            mut observed_acp_session_id,
+            observed_turn,
+            observed_request_id,
+            mut latest_event_seq,
+            mut task_status,
+            mut hc_env,
+        ) =
+            match desc.reattach_socket.as_deref() {
+                Some(sock) => {
+                    let safe = verify_bridge_socket_safe(Path::new(sock), self.state.paths.uid);
+                    if !safe {
+                        (
+                            false,
+                            false,
+                            None,
+                            None,
+                            None,
+                            0,
+                            DetachedTaskStatus::Idle,
+                            Vec::new(),
+                        )
+                    } else {
+                        match probe_detached_bridge(Path::new(sock), self.state.paths.uid) {
+                            Ok(probe) if probe.ok => {
+                                if probe.dsh_pid != desc.exec_pid {
+                                    observed_exec_start = None;
+                                }
+                                if let Some(wpid) = desc.wrapper_pid {
+                                    if probe.wrapper_pid != wpid {
+                                        observed_wrapper_alive = Some(false);
+                                    }
+                                }
+                                (
+                                    true,
+                                    true,
+                                    if probe.acp_session_id.is_empty() {
+                                        None
+                                    } else {
+                                        Some(probe.acp_session_id)
+                                    },
+                                    probe.active_turn,
+                                    probe.active_request_id,
+                                    probe.latest_event_seq,
+                                    probe.task_status,
+                                    probe.hc_env,
+                                )
+                            }
+                            _ => (
+                                true,
+                                false,
+                                None,
+                                None,
+                                None,
+                                0,
+                                DetachedTaskStatus::Idle,
+                                Vec::new(),
+                            ),
+                        }
+                    }
+                }
+                None => (
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    0,
+                    DetachedTaskStatus::Idle,
+                    Vec::new(),
+                ),
+            };
+
+        let mut observed_host_gen = desc.host_generation.clone();
+        let mut observed_pane_id = desc.pane_id.clone();
+
+        // 3. Cross-check SQLite persisted binding continuity (`instances` row still live & matching).
+        let store_binding_ok = {
+            let store = self.state.store();
+            match store.get_instance(&desc.instance_id) {
+                Ok(Some(inst)) => {
+                    let stored_sid = extract_transcript_session_id_from_stored(
+                        "dsh",
+                        &inst.incarnation_kind,
+                        &inst.incarnation_value,
+                    );
+                    inst.ended_at.is_none()
+                        && inst.kind == "dsh"
+                        && inst.pane_id == desc.pane_id
+                        && stored_sid == desc.acp_session_id
+                }
+                _ => false,
+            }
+        };
+        if !store_binding_ok && bridge_reachable {
+            observed_acp_session_id = Some("__store_binding_mismatch__".to_string());
+        }
+
+        // 4. Verify live host terminal (`herdr` / `hc`) still hosts exact `wrapper_pid`/`dsh_pid`
+        //    under the unchanged `host_generation` and `pane_id`.
+        if exec_alive && bridge_reachable {
+            let tmp_binding = DshHostBinding {
+                host: desc.host,
+                endpoint: normalize_endpoint(&desc.endpoint),
+                host_generation: desc.host_generation.clone(),
+                session_name: desc.session_name.clone(),
+                workspace_session_id: String::new(),
+                pane_id: desc.pane_id.clone(),
+                full_name: String::new(),
+                short_label: None,
+                role: None,
+                doing: None,
+                cwd: String::new(),
+                wrapper_pid: desc.wrapper_pid.unwrap_or(0),
+                wrapper_start_us: desc
+                    .wrapper_start_time_us
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0),
+                dsh_pid: desc.exec_pid,
+                dsh_start_us: u64::try_from(desc.exec_start_time_us).unwrap_or(0),
+                executable: String::new(),
+                profile: "acp".to_string(),
+                transport_gen: 1,
+                acp_session_id: desc.acp_session_id.clone().unwrap_or_default(),
+                instance_id: desc.instance_id.clone(),
+                incarnation: Incarnation {
+                    kind: "dsh_acp".into(),
+                    value: String::new(),
+                    source: "daemon:dsh_acp".into(),
+                },
+            };
+            match probe_host_terminal(
+                self.state,
+                desc.host,
+                &desc.endpoint,
+                &desc.host_generation,
+                &desc.pane_id,
+                &hc_env,
+                self.limiter,
+            ) {
+                Ok(host_probe) => {
+                    if host_probe.host_generation != desc.host_generation {
+                        observed_host_gen = host_probe.host_generation;
+                    } else if verify_host_terminal_probe(&tmp_binding, &host_probe).is_err() {
+                        observed_pane_id = format!("__host_replaced:{}__", desc.pane_id);
+                    }
+                }
+                Err(_) => {
+                    observed_pane_id = format!("__host_missing:{}__", desc.pane_id);
+                }
+            }
+        }
+        let _ = (&mut bridge_reachable, &mut latest_event_seq, &mut task_status, &mut hc_env);
+
+        ReattachObservation {
+            host: desc.host,
+            endpoint: desc.endpoint.clone(),
+            host_generation: observed_host_gen,
+            pane_id: observed_pane_id,
+            exec_alive,
+            observed_exec_start_time_us: observed_exec_start,
+            observed_wrapper_alive,
+            observed_wrapper_start_time_us: observed_wrapper_start,
+            observed_acp_session_id,
+            observed_turn,
+            observed_request_id,
+            bridge_socket_safe,
+            bridge_reachable,
+            latest_event_seq,
+            task_status,
+        }
+    }
+}
+
+fn extract_request_id_from_marker(marker: &str) -> Option<String> {
+    let trimmed = marker.trim();
+    let inner = trimmed.strip_prefix("[pat&mat ")?.strip_suffix(']')?;
+    let mut parts = inner.split_whitespace();
+    let kind = parts.next()?;
+    let id = parts.next()?;
+    if matches!(kind, "ask" | "send" | "steer") && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_dsh_incarnation_transport_gen(inc_value: &str) -> Option<u64> {
+    let mut parts = inc_value.trim().split(':');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    parts.next()?.parse::<u64>().ok()
+}
+
+// =============================================================================
 // Host terminal launch & live probe helpers (ZERO pane-input delivery!)
 // =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn create_herdr_tab_for_dsh(
+    state: &DaemonState,
+    session: &WorkspaceSession,
+    parent_pane_id: Option<&str>,
+    cwd: &str,
+    tab_label: &str,
+    limiter: &SubprocessLimiter,
+) -> Result<(Option<String>, String), PatmatError> {
+    let bin = state.exec_env.herdr_bin.as_ref().ok_or_else(|| {
+        PatmatError::new(ErrorCode::HostUnavailable, "herdr binary not found")
+            .with_stage("dsh")
+            .with_host("herdr")
+    })?;
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !session.endpoint.is_empty() && session.endpoint != "default" {
+        extra.push(("HERDR_SOCKET_PATH", &session.endpoint));
+    }
+
+    let ws_id: Option<String> = if let Some(pp) = parent_pane_id {
+        let out = run_host_command(
+            bin,
+            &["pane", "get", pp],
+            &state.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            limiter,
+        )?;
+        if out.status == Some(0) {
+            serde_json::from_str::<Value>(&out.stdout)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/result/pane/workspace_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+        } else {
+            None
+        }
+    } else {
+        let out = run_host_command(
+            bin,
+            &["workspace", "list"],
+            &state.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            limiter,
+        );
+        out.ok()
+            .filter(|o| o.status == Some(0))
+            .and_then(|o| serde_json::from_str::<Value>(&o.stdout).ok())
+            .and_then(|v| {
+                let arr = v.pointer("/result/workspaces").and_then(Value::as_array)?;
+                arr.iter()
+                    .find(|w| w.get("focused").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| arr.first())
+                    .and_then(|w| w.get("workspace_id").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    };
+
+    let mut tab_args: Vec<&str> = vec!["tab", "create"];
+    if let Some(ref ws) = ws_id {
+        tab_args.push("--workspace");
+        tab_args.push(ws.as_str());
+    }
+    tab_args.extend(["--cwd", cwd, "--label", tab_label, "--no-focus"]);
+    let out = run_host_command(
+        bin,
+        &tab_args,
+        &state.exec_env,
+        &extra,
+        None,
+        INSPECT_TIMEOUT,
+        limiter,
+    )?;
+    if out.status != Some(0) {
+        return Err(PatmatError::new(
+            ErrorCode::HostUnavailable,
+            format!(
+                "herdr tab create failed (exit {:?}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        )
+        .with_stage("dsh")
+        .with_host("herdr"));
+    }
+    let val: Value = serde_json::from_str(&out.stdout).map_err(|e| {
+        PatmatError::new(
+            ErrorCode::HostUnsupported,
+            format!("herdr tab create returned invalid JSON: {e}"),
+        )
+        .with_stage("dsh")
+        .with_host("herdr")
+    })?;
+    let tab_id = val
+        .pointer("/result/tab/tab_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pane_id = val
+        .pointer("/result/root_pane/pane_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr tab create response missing result.root_pane.pane_id",
+            )
+            .with_stage("dsh")
+            .with_host("herdr")
+        })?
+        .to_string();
+    Ok((tab_id, pane_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_herdr_pane_or_tab_checked(
+    state: &DaemonState,
+    endpoint: &str,
+    expected_host_gen: &str,
+    pane_id: &str,
+    tab_id: Option<&str>,
+    expected_wrapper_pid: u32,
+    expected_dsh_pid: u32,
+    limiter: &SubprocessLimiter,
+) -> bool {
+    let Some(bin) = state.exec_env.herdr_bin.as_ref() else {
+        return false;
+    };
+    // Wait briefly for `dsh-bridge` to finish exiting before closing the pane/tab.
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while (is_pid_alive(expected_wrapper_pid) || is_pid_alive(expected_dsh_pid))
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Re-check pane is NOT running an unrelated replacement process!
+    if let Ok(probe) = probe_host_terminal(
+        state,
+        HostKind::Herdr,
+        endpoint,
+        expected_host_gen,
+        pane_id,
+        &[],
+        limiter,
+    ) {
+        if probe.host_generation != expected_host_gen {
+            return false;
+        }
+        let fg_is_shell = probe
+            .foreground_name
+            .as_deref()
+            .is_none_or(is_shell_name);
+        let has_unrelated_fg = !fg_is_shell
+            && probe.foreground_pids.iter().any(|&pid| {
+                pid != expected_wrapper_pid
+                    && pid != expected_dsh_pid
+                    && !patmat_host::process::is_process_descendant(
+                        expected_wrapper_pid as i32,
+                        pid as i32,
+                    )
+            });
+        if has_unrelated_fg {
+            return false;
+        }
+    }
+
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if !endpoint.is_empty() && endpoint != "default" {
+        extra.push(("HERDR_SOCKET_PATH", endpoint));
+    }
+    if let Some(tid) = tab_id {
+        if let Ok(o) = run_host_command(
+            bin,
+            &["tab", "close", tid],
+            &state.exec_env,
+            &extra,
+            None,
+            INSPECT_TIMEOUT,
+            limiter,
+        ) {
+            if o.status == Some(0) {
+                return true;
+            }
+        }
+    }
+    run_host_command(
+        bin,
+        &["pane", "close", pane_id],
+        &state.exec_env,
+        &extra,
+        None,
+        INSPECT_TIMEOUT,
+        limiter,
+    )
+    .is_ok_and(|o| o.status == Some(0))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn launch_bridge_in_herdr_pane(
@@ -3245,6 +5380,7 @@ fn launch_bridge_in_herdr_pane(
     pane_id: &str,
     patmat_exe: &Path,
     attach_sock: &Path,
+    reattach_sock: Option<&Path>,
     token_file: &Path,
     cwd: &str,
     dsh_override: Option<&str>,
@@ -3266,6 +5402,10 @@ fn launch_bridge_in_herdr_pane(
         "--cwd".to_string(),
         sh_quote(cwd),
     ];
+    if let Some(rs) = reattach_sock {
+        cmd_parts.push("--reattach-socket".to_string());
+        cmd_parts.push(sh_quote(&rs.to_string_lossy()));
+    }
     if let Some(ov) = dsh_override {
         cmd_parts.push("--dsh-bin".to_string());
         cmd_parts.push(sh_quote(ov));
@@ -4492,6 +6632,8 @@ fn launch_bridge_in_hc_terminal(
     cwd: &str,
     patmat_exe: &Path,
     attach_sock: &Path,
+    reattach_sock: Option<&Path>,
+    parent_ctx: Option<(&str, Option<&str>)>,
     token_file: &Path,
     dsh_override: Option<&str>,
     hc_env: &[(String, String)],
@@ -4514,12 +6656,13 @@ fn launch_bridge_in_hc_terminal(
 
     let exe_str = patmat_exe.to_string_lossy().into_owned();
     let sock_str = attach_sock.to_string_lossy().into_owned();
+    let reattach_str = reattach_sock.map(|p| p.to_string_lossy().into_owned());
     let tok_str = token_file.to_string_lossy().into_owned();
-    let mut args: Vec<&str> = vec![
-        "run",
-        "--bg",
-        "--json",
-        "--no-parent",
+    let mut args: Vec<&str> = vec!["run", "--bg", "--json"];
+    if parent_ctx.is_none() {
+        args.push("--no-parent");
+    }
+    args.extend([
         "--no-notify",
         "--name",
         full_name,
@@ -4534,7 +6677,11 @@ fn launch_bridge_in_hc_terminal(
         &tok_str,
         "--cwd",
         cwd,
-    ];
+    ]);
+    if let Some(ref rs) = reattach_str {
+        args.push("--reattach-socket");
+        args.push(rs.as_str());
+    }
     if let Some(ov) = dsh_override {
         args.push("--dsh-bin");
         args.push(ov);
@@ -4544,6 +6691,12 @@ fn launch_bridge_in_hc_terminal(
     if !endpoint.is_empty() && endpoint != "default" {
         extra.push(("HC_TERMINAL_SOCKET", endpoint));
         extra.push(("HC_SOCKET", endpoint));
+    }
+    if let Some((parent_pane, hc_scope)) = parent_ctx {
+        extra.push(("HC_TERMINAL_ID", parent_pane));
+        if let Some(scope) = hc_scope.filter(|s| !s.is_empty()) {
+            extra.push(("HC_SCOPE", scope));
+        }
     }
     for (k, v) in hc_env {
         extra.push((k.as_str(), v.as_str()));
@@ -4873,6 +7026,7 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
     }
 
     let mut attach_socket: Option<String> = None;
+    let mut reattach_socket: Option<String> = None;
     let mut token_file: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut dsh_bin_arg: Option<String> = None;
@@ -4882,6 +7036,10 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--attach-socket" => {
                 attach_socket = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--reattach-socket" => {
+                reattach_socket = args.get(i + 1).cloned();
                 i += 2;
             }
             "--token-file" => {
@@ -5006,6 +7164,19 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
                 .collect()
         })
         .unwrap_or_default();
+    let bridge_meta = ack
+        .get("bridge_meta")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<crate::daemon::dsh::bridge::BridgeInitialMetadata>(v).ok())
+        .unwrap_or_else(|| crate::daemon::dsh::bridge::BridgeInitialMetadata {
+            daemon_generation: ack
+                .get("daemon_generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(1),
+            dsh_home: dsh_home.clone(),
+            executable: dsh_bin.clone(),
+            ..Default::default()
+        });
     drop(ack);
 
     if dsh_bin.is_empty() || dsh_home.is_empty() {
@@ -5174,6 +7345,21 @@ pub fn run_dsh_bridge_cli(args: &[String]) -> i32 {
             }
         }
     });
+
+    // If launched with `--reattach-socket` for a surviving execution instance (Main Agent or
+    // managed Sub-Agent), enter detached reattachable bridge mode so `dsh` survives Daemon
+    // disconnect, manual `daemon stop`, and Daemon restart without losing in-flight turns (#45 AC3).
+    if let Some(reattach_path) = reattach_socket.as_deref().filter(|s| !s.is_empty()) {
+        return crate::daemon::dsh::bridge::run_detached_bridge_loop(
+            Path::new(reattach_path),
+            sock_in,
+            sock_write,
+            child,
+            child_stdin,
+            child_stdout,
+            bridge_meta,
+        );
+    }
 
     // Daemon -> dsh.stdin pump.
     let in_pump = thread::spawn(move || {
