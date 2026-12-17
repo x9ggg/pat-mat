@@ -1060,7 +1060,7 @@ pub fn handle_ask(
         ResultMode::ExplicitReply
     };
     let target_cwd = fresh_target.raw.get("cwd").and_then(Value::as_str);
-    let target_codex_sid = crate::daemon::auto_result::extract_codex_session_id_from_target(
+    let target_session_sid = crate::daemon::auto_result::extract_transcript_session_id_from_target(
         &fresh_target.kind,
         Some(&target_inc),
         Some(&fresh_target.raw),
@@ -1072,7 +1072,7 @@ pub fn handle_ask(
         target_cwd,
         target_kind: Some(&fresh_target.kind),
         target_name: Some(&target_display),
-        codex_session_id: target_codex_sid.as_deref(),
+        codex_session_id: target_session_sid.as_deref(),
         input_marker: None,
         transcript_path: None,
         transcript_baseline_offset: None,

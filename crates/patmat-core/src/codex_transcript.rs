@@ -742,61 +742,8 @@ fn extract_last_assistant_message_before(prefix_bytes: &[u8]) -> Option<String> 
 /// Truthfully classify whether a non-empty Codex final assistant response is requesting
 /// clarification/confirmation from the caller (`AutoResultKind::Clarification`) vs delivering a
 /// substantive final answer (`AutoResultKind::FinalAnswer`).
-///
-/// Deliberately conservative so normal technical answers containing `?` in code/URLs or closing
-/// offers ("Let me know if you want me to...") are NOT misclassified as clarifications.
 pub fn classify_codex_output_kind(text: &str) -> AutoResultKind {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return AutoResultKind::NoOutput;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let ends_with_question = trimmed.ends_with('?') || trimmed.ends_with('？');
-    let explicit_clarification_prefix = lower.starts_with("clarification needed")
-        || lower.starts_with("need clarification")
-        || lower.starts_with("before i proceed")
-        || lower.starts_with("before proceeding")
-        || lower.starts_with("could you clarify")
-        || lower.starts_with("can you clarify")
-        || lower.starts_with("please clarify")
-        || lower.starts_with("which ")
-        || trimmed.starts_with("需要确认")
-        || trimmed.starts_with("请确认")
-        || trimmed.starts_with("请问")
-        || trimmed.starts_with("在继续之前");
-
-    if explicit_clarification_prefix {
-        return AutoResultKind::Clarification;
-    }
-
-    // Short direct clarification questions ending with `?` / `？` and asking for choice/confirmation
-    // (without long completed report body or code fences).
-    let is_short = trimmed.len() <= 400 && !trimmed.contains("```");
-    if is_short && ends_with_question {
-        let clarification_cue = lower.contains("clarify")
-            || lower.contains("confirm")
-            || lower.contains("which option")
-            || lower.contains("which one")
-            || lower.contains("should i ")
-            || lower.contains("do you want me to ")
-            || lower.contains("please specify")
-            || trimmed.contains("请确认")
-            || trimmed.contains("需要确认")
-            || trimmed.contains("哪一个")
-            || trimmed.contains("哪种")
-            || trimmed.contains("是否需要")
-            || trimmed.contains("应该用");
-        // Exclude polite post-completion sign-offs like "Done. Let me know if you want me to ..."
-        let is_post_completion_offer = lower.contains("let me know if")
-            || lower.contains("would you like me to also")
-            || lower.contains("completed")
-            || lower.contains("finished");
-        if clarification_cue && !is_post_completion_offer {
-            return AutoResultKind::Clarification;
-        }
-    }
-
-    AutoResultKind::FinalAnswer
+    crate::results::classify_auto_output_kind(text)
 }
 
 #[cfg(test)]

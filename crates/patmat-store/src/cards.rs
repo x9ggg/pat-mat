@@ -397,7 +397,7 @@ fn is_sub_agent_in_conn(
     Ok(false)
 }
 
-fn is_sub_agent_in_tx(
+pub(crate) fn is_sub_agent_in_tx(
     tx: &Transaction<'_>,
     schema_version: i64,
     instance_id: &str,

@@ -1171,12 +1171,15 @@ fn dispatch_batch_under_lock(
         drop(_reacquired_guard.take());
     }
 
-    // #42 AC2 & #43 AC2: Persist pre-send `(seq_before, turn_before, codex baseline)` on ALL
-    // claimed `delivery_queue` rows immediately BEFORE host delivery so automatic post-unknown
-    // verification and Codex auto-result matching share the exact pre-send boundary.
+    // #42 AC2 & #43/#44 AC2: Persist pre-send `(seq_before, turn_before, transcript baseline)`
+    // on ALL claimed `delivery_queue` rows immediately BEFORE host delivery so automatic
+    // post-unknown verification and Codex/AGY/Claude auto-result matching share the exact
+    // pre-send boundary.
     {
-        let (sid, path, offset) = if fresh_target.kind == "codex" {
-            crate::daemon::auto_result::capture_codex_baseline(
+        let supports_transcript =
+            crate::daemon::auto_result::supports_auto_result_kind(&fresh_target.kind);
+        let (sid, path, offset) = if supports_transcript {
+            crate::daemon::auto_result::capture_transcript_baseline(
                 &state.exec_env,
                 &fresh_target.kind,
                 Some(&verified_target.incarnation),
@@ -1200,7 +1203,7 @@ fn dispatch_batch_under_lock(
             offset,
             bind_now,
         );
-        if fresh_target.kind == "codex" {
+        if supports_transcript {
             for item in &claimed_items {
                 if matches!(
                     item.message_kind,

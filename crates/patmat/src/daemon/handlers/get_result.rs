@@ -1342,10 +1342,16 @@ fn evaluate_terminal(
 
 fn auto_no_output_error(ask: &PersistedAskRecord) -> PatmatError {
     let turn_str = ask.turn.map(|t| format!(" (turn {t})")).unwrap_or_default();
+    let cli_label = match ask.task_meta.as_ref().and_then(|m| m.target_kind.as_deref()) {
+        Some("codex") => "Codex",
+        Some("agy") => "AGY",
+        Some("claude") => "Claude",
+        _ => "Task",
+    };
     PatmatError::new(
         ErrorCode::NoReply,
         format!(
-            "Codex turn for {}{} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
+            "{cli_label} turn for {}{} on {} finished with no new assistant output (no_output); explicit `patmat reply {}` remains open.",
             ask.id, turn_str, ask.to_address, ask.id
         ),
     )

@@ -4,8 +4,10 @@
 //! in clocks, generated random bytes, environment snapshots and host roster data.
 
 pub mod address;
+pub mod agy_transcript;
 pub mod answer;
 pub mod bundle;
+pub mod claude_transcript;
 pub mod codex_transcript;
 pub mod config;
 pub mod doctor;
@@ -58,9 +60,11 @@ pub use queue::{
 pub use results::{
     AutoAfterExplicitDecision, AutoResultKind, ExplicitAfterAutoDecision, ResultAvailability,
     ResultMode, ResultSource, SUPPRESSED_BY_INITIATOR_PULL, SuppressionCheck, TaskKind,
-    derive_task_summary_status, is_in_flight_task_status, normalize_for_discrepancy,
+    classify_auto_output_kind, derive_task_summary_status, extract_transcript_session_id,
+    extract_transcript_session_id_from_stored, is_in_flight_task_status, is_plausible_session_id,
+    normalize_cwd_for_match, normalize_for_discrepancy, parse_rfc3339_utc_ms,
     reconcile_auto_after_explicit, reconcile_explicit_after_auto,
-    should_suppress_success_notification,
+    should_suppress_success_notification, supports_auto_result_kind,
 };
 pub use readiness::{
     ContextInjectionStrategy, ContextInjectionSummary, StartupIdentityStage, StartupReadinessKind,
