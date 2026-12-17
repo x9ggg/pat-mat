@@ -478,15 +478,155 @@ pub fn ordinary_mcp_tools() -> Value {
     ])
 }
 
-/// Phase 1 management MCP tools (rulings Q23, Issue #11 AC3):
+use crate::ipc::{ManagementOperation, ManagementScope};
+
+/// Metadata descriptor for each of the 13 Phase 3 management MCP tools (Issue #35; ADR 0005).
+///
+/// Later tickets (`#36`–`#38`, `#40`, `#42`, `#43`) flip `implemented` to `true` and add their
+/// JSON Schema in `management_tool_schema_by_name` ONLY once the tool is actually implemented.
+/// Unimplemented tools are NEVER advertised in `tools/list`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagementToolDescriptor {
+    pub name: &'static str,
+    pub operation: ManagementOperation,
+    pub min_scope: ManagementScope,
+    pub implemented: bool,
+    pub sensitive_on_ambiguous_origin: bool,
+}
+
+/// Canonical 13-tool management catalog (ADR 0005).
+///
+/// Strictly enforces that ONLY implemented tools are ever advertised, while encoding the exact
+/// scope tier (`LegacyBasic` vs `Full`) and ambiguous-origin confirmation policy for all 13.
+pub const MANAGEMENT_TOOL_CATALOG: &[ManagementToolDescriptor] = &[
+    ManagementToolDescriptor {
+        name: "list_agents",
+        operation: ManagementOperation::ListAgents,
+        min_scope: ManagementScope::LegacyBasic,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "ask_agent",
+        operation: ManagementOperation::AskAgent,
+        min_scope: ManagementScope::LegacyBasic,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "get_result",
+        operation: ManagementOperation::GetResult,
+        min_scope: ManagementScope::LegacyBasic,
+        implemented: true,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "peek_agent",
+        operation: ManagementOperation::PeekAgent,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "send_message",
+        operation: ManagementOperation::SendMessage,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "start_agent",
+        operation: ManagementOperation::StartAgent,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "interrupt_agent",
+        operation: ManagementOperation::InterruptAgent,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "answer_dialog",
+        operation: ManagementOperation::AnswerDialog,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "rename_agent",
+        operation: ManagementOperation::RenameAgent,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "close_agent",
+        operation: ManagementOperation::CloseAgent,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "list_tasks",
+        operation: ManagementOperation::ListTasks,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: false,
+    },
+    ManagementToolDescriptor {
+        name: "cancel_task",
+        operation: ManagementOperation::CancelTask,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+    ManagementToolDescriptor {
+        name: "resolve_delivery",
+        operation: ManagementOperation::ResolveDelivery,
+        min_scope: ManagementScope::Full,
+        implemented: false,
+        sensitive_on_ambiguous_origin: true,
+    },
+];
+
+/// Look up a management tool descriptor by MCP tool name.
+pub fn management_tool_descriptor(name: &str) -> Option<&'static ManagementToolDescriptor> {
+    MANAGEMENT_TOOL_CATALOG.iter().find(|d| d.name == name)
+}
+
+/// Return the MCP tool names visible to `scope` given the active `MANAGEMENT_TOOL_CATALOG`
+/// (never advertises unimplemented tools from later tickets).
+pub fn visible_management_tool_names_for_scope(scope: ManagementScope) -> Vec<&'static str> {
+    MANAGEMENT_TOOL_CATALOG
+        .iter()
+        .filter(|d| d.implemented && scope.allows(d.min_scope))
+        .map(|d| d.name)
+        .collect()
+}
+
+/// Filter `MANAGEMENT_TOOL_CATALOG` by `scope` against an explicit list of implemented tool names
+/// (used by tests and downstream tickets to prove legacy vs full visibility boundaries).
+pub fn visible_management_tool_names_with_implemented(
+    scope: ManagementScope,
+    implemented_names: &[&str],
+) -> Vec<&'static str> {
+    MANAGEMENT_TOOL_CATALOG
+        .iter()
+        .filter(|d| implemented_names.contains(&d.name) && scope.allows(d.min_scope))
+        .map(|d| d.name)
+        .collect()
+}
+
+/// Baseline management MCP tools (LegacyBasic 3-tool surface; rulings Q23, Issue #11 AC3).
 /// Strictly exposes ONLY `list_agents`, `ask_agent`, and `get_result`.
-/// Phase 3 controls (tell, read_screen, send_message, spawn_main, interrupt, answer_dialog,
-/// rename, dismiss/kill) are deliberately omitted.
 pub fn management_mcp_tools() -> Value {
     json!([
         {
             "name": "list_agents",
-            "description": "Discover live agents across local workspace sessions (herdr sessions and the Herdr app) with session-qualified addresses and instance selectors.",
+            "description": "Discover live agents across local workspace sessions (herdr sessions and the Herdr app) with per-session grouping, parent-child relations, role, task, status, elapsed time, turn, and unique addresses.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -552,6 +692,24 @@ pub fn management_mcp_tools() -> Value {
             }
         }
     ])
+}
+
+/// Management MCP tools filtered by `scope` and currently implemented status (Issue #35; ADR 0005).
+/// Unimplemented tools from later Phase 3 tickets are NEVER advertised.
+pub fn management_mcp_tools_for_scope(scope: ManagementScope) -> Value {
+    let visible = visible_management_tool_names_for_scope(scope);
+    let baseline = management_mcp_tools();
+    let baseline_arr = baseline.as_array().cloned().unwrap_or_default();
+    let tools: Vec<Value> = visible
+        .into_iter()
+        .filter_map(|name| {
+            baseline_arr
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                .cloned()
+        })
+        .collect();
+    Value::Array(tools)
 }
 
 #[cfg(test)]
@@ -781,6 +939,33 @@ mod tests {
         assert_eq!(
             ask["inputSchema"]["properties"]["wait_seconds"]["maximum"],
             3600
+        );
+    }
+
+    #[test]
+    fn management_scope_gating_keeps_legacy_three_tools_and_never_advertises_unimplemented() {
+        assert_eq!(MANAGEMENT_TOOL_CATALOG.len(), 13);
+        // Currently implemented set is strictly the 3 baseline tools; even `Full` never
+        // prematurely advertises unimplemented tools from #36-#43.
+        assert_eq!(
+            visible_management_tool_names_for_scope(ManagementScope::LegacyBasic),
+            vec!["list_agents", "ask_agent", "get_result"]
+        );
+        assert_eq!(
+            visible_management_tool_names_for_scope(ManagementScope::Full),
+            vec!["list_agents", "ask_agent", "get_result"]
+        );
+
+        // Once downstream Phase 3 tools are implemented, `LegacyBasic` MUST still expose ONLY
+        // the original 3 tools while `Full` unlocks the implemented Phase 3 tools.
+        let all_13: Vec<&str> = MANAGEMENT_TOOL_CATALOG.iter().map(|d| d.name).collect();
+        assert_eq!(
+            visible_management_tool_names_with_implemented(ManagementScope::LegacyBasic, &all_13),
+            vec!["list_agents", "ask_agent", "get_result"]
+        );
+        assert_eq!(
+            visible_management_tool_names_with_implemented(ManagementScope::Full, &all_13),
+            all_13
         );
     }
 }

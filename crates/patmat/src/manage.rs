@@ -17,22 +17,28 @@ use std::thread;
 use std::time::Duration;
 
 use patmat::desktop::{
-    ExpectedIdentity, InspectedBundle, OriginRequirementRecord, PeerArgvContext, ProcessArgvRole,
+    DesktopPairingSnapshot, DesktopPlanContext, ExpectedIdentity, InspectedBundle,
+    IsolationProofResult, OriginRequirementRecord, PeerArgvContext, ProcessArgvRole,
     SigningPolicy, TrustedPatmatIdentity, VerifiedChain, VerifiedCodeSignature,
-    VerifiedProcessNode, classify_process_argv_with_context, evaluate_origin_with_invariants,
-    is_forbidden_origin_basename, is_valid_cdhash_hex, path_within_bundle, profile_for_client,
-    validate_registration_plan, verify_stored_origin_record,
+    VerifiedProcessNode, build_desktop_plan, classify_process_argv_with_context,
+    evaluate_origin_detailed, format_desktop_plan_text, is_forbidden_origin_basename,
+    is_valid_cdhash_hex, path_within_bundle, profile_for_client, validate_registration_plan,
+    verify_stored_origin_record,
 };
+#[cfg(test)]
+use patmat::desktop::evaluate_origin_with_invariants;
 use patmat_core::address::{desktop_display_name, parse_management_target};
 use patmat_core::envelope::{normalize_body, sanitize_single_line};
 use patmat_core::error::{ErrorCode, PatmatError};
 use patmat_core::ids::{IdKind, format_id, hex, is_id, validate_opaque_id};
+use patmat_core::projection::format_elapsed_compact;
 use patmat_proto::{
     AskAgentParams, AskArgs, AskResult, ClientKind, GetResultArgs, GetResultResult,
     ListAgentsParams, ListAgentsResult, MAX_WAIT_SECONDS, ManageAuthorizeParams,
     ManageAuthorizeResult, ManageCliOperation, ManageConnectionsParams, ManageConnectionsResult,
     ManageGetResultParams, ManagePairArgs, ManagePairParams, ManagePairResult, ManageRevokeArgs,
-    ManageRevokeParams, ManageRevokeResult, ManagementAuth,
+    ManageRevokeParams, ManageRevokeResult, ManageUpgradeArgs, ManageUpgradeParams,
+    ManageUpgradeResult, ManagementAuth, ManagementScope, SessionDiscoveryStatus,
 };
 #[cfg(feature = "test-support")]
 use serde::Deserialize;
@@ -1152,6 +1158,162 @@ pub fn process_executable_path(_pid: i32) -> Option<String> {
     None
 }
 
+/// Kernel-verified identity of the invoking CLI instance (direct parent process of `patmat-rs`)
+/// used to bind a continuous CLI management session (Issue #35 AC3; ADR 0005 / Q22 / Q28).
+///
+/// Binding to `(bound_pid, bound_start_time_us, bound_tdev, bound_executable)` strictly prevents:
+/// - environment variable copy inheritance (different parent PID / start_time / TTY),
+/// - child process / subshell inheritance (`peer.ppid != bound_pid`),
+/// - reopened terminal / shell in the same TTY/pane (different PID and/or `start_time_us`),
+/// - sub-agent inheritance (different pane/TTY/PID plus explicit sub-agent rejection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliProcessBinding {
+    pub bound_pid: u32,
+    pub bound_start_time_us: u64,
+    pub bound_tdev: u32,
+    pub bound_executable: PathBuf,
+    pub bound_tty: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn read_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    if pid == 0 {
+        return None;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if rc < size { None } else { Some(info) }
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_start_time_us(info: &libc::proc_bsdinfo) -> u64 {
+    info.pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec)
+}
+
+/// Inspect the kernel process table to derive a verifiable CLI instance binding for `peer_pid`
+/// without requiring a client-supplied TTY path string (used when validating active
+/// `ManagementAuth::CliSession` calls on every IPC request).
+#[cfg(target_os = "macos")]
+pub fn inspect_cli_process_binding_from_kernel(
+    peer_pid: Option<u32>,
+    expected_uid: u32,
+) -> Result<CliProcessBinding, String> {
+    let peer_pid = peer_pid.ok_or_else(|| "missing kernel IPC peer PID".to_string())?;
+    let peer_info = read_bsd_info(peer_pid)
+        .ok_or_else(|| format!("unable to inspect kernel process info for peer pid {peer_pid}"))?;
+    if peer_info.pbi_uid != expected_uid {
+        return Err("peer UID mismatch".to_string());
+    }
+    if peer_info.e_tdev == 0 || peer_info.e_tdev == u32::MAX {
+        return Err("peer has no controlling interactive terminal (/dev/tty)".to_string());
+    }
+    let parent_pid = peer_info.pbi_ppid;
+    if parent_pid <= 1 || parent_pid == peer_pid {
+        return Err("invoking CLI has no verifiable parent instance (ppid <= 1)".to_string());
+    }
+    let parent_info = read_bsd_info(parent_pid).ok_or_else(|| {
+        format!("unable to inspect kernel process info for parent pid {parent_pid}")
+    })?;
+    if parent_info.pbi_uid != expected_uid {
+        return Err("parent CLI process is owned by a different user".to_string());
+    }
+    if parent_info.e_tdev != peer_info.e_tdev {
+        return Err("parent CLI process does not share the same controlling TTY".to_string());
+    }
+    let peer_start = bsd_start_time_us(&peer_info);
+    let parent_start = bsd_start_time_us(&parent_info);
+    if parent_start > peer_start {
+        return Err("detected process start-time inversion (possible PID reuse)".to_string());
+    }
+    let parent_exe_raw = process_executable_path(parent_pid as i32)
+        .ok_or_else(|| format!("unable to resolve executable path for parent pid {parent_pid}"))?;
+    let bound_executable =
+        fs::canonicalize(&parent_exe_raw).unwrap_or_else(|_| PathBuf::from(parent_exe_raw));
+    Ok(CliProcessBinding {
+        bound_pid: parent_pid,
+        bound_start_time_us: parent_start,
+        bound_tdev: parent_info.e_tdev,
+        bound_executable,
+        bound_tty: None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn inspect_cli_process_binding_from_kernel(
+    _peer_pid: Option<u32>,
+    _expected_uid: u32,
+) -> Result<CliProcessBinding, String> {
+    Err("kernel CLI instance binding is not supported on this platform".to_string())
+}
+
+/// Inspect the kernel process table to derive a verifiable CLI instance binding for `peer_pid`.
+/// Returns `Err(reason)` when reliable binding is unavailable (e.g., no controlling TTY, reparented
+/// to PID 1, UID mismatch, PID reuse inversion, or unreadable parent executable) so callers fall
+/// back strictly to per-operation local user authentication.
+#[cfg(target_os = "macos")]
+pub fn inspect_cli_process_binding(
+    peer_pid: Option<u32>,
+    expected_uid: u32,
+    client_tty_path: Option<&str>,
+) -> Result<CliProcessBinding, String> {
+    let tty_str = client_tty_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "client has no interactive controlling terminal (/dev/tty)".to_string())?;
+    let mut binding = inspect_cli_process_binding_from_kernel(peer_pid, expected_uid)?;
+    binding.bound_tty = Some(tty_str.to_string());
+    Ok(binding)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn inspect_cli_process_binding(
+    _peer_pid: Option<u32>,
+    _expected_uid: u32,
+    _client_tty_path: Option<&str>,
+) -> Result<CliProcessBinding, String> {
+    Err("kernel CLI instance binding is not supported on this platform".to_string())
+}
+
+/// Verify via the kernel process table that the bound CLI instance is still alive with the exact
+/// same `(pid, start_time_us, tdev, executable)`. Returns `false` immediately upon process exit
+/// or PID reuse.
+#[cfg(target_os = "macos")]
+pub fn is_bound_process_alive(binding: &CliProcessBinding, expected_uid: u32) -> bool {
+    let Some(info) = read_bsd_info(binding.bound_pid) else {
+        return false;
+    };
+    if info.pbi_uid != expected_uid {
+        return false;
+    }
+    if bsd_start_time_us(&info) != binding.bound_start_time_us {
+        return false;
+    }
+    if info.e_tdev != binding.bound_tdev {
+        return false;
+    }
+    let Some(raw_exe) = process_executable_path(binding.bound_pid as i32) else {
+        return false;
+    };
+    let canon_exe = fs::canonicalize(&raw_exe).unwrap_or_else(|_| PathBuf::from(raw_exe));
+    canon_exe == binding.bound_executable
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_bound_process_alive(_binding: &CliProcessBinding, _expected_uid: u32) -> bool {
+    false
+}
+
 /// Test-only daemon authorization policy read from `<state_dir>/test_auth_policy.json` ONLY when
 /// compiled with `--features test-support` AND running in isolated `PATMAT_TEST_MODE=1`.
 #[cfg(feature = "test-support")]
@@ -1184,6 +1346,141 @@ struct TestOriginPolicy {
     /// Optional fallback `VerifiedChain` fixture when `chains` has no per-client entry.
     #[serde(default)]
     default_chain: Option<VerifiedChain>,
+    /// Optional mock-origin clients marked as having ambiguous provenance for testing AC2
+    /// independent local user confirmation on sensitive Phase 3 operations.
+    #[serde(default)]
+    ambiguous_clients: Vec<String>,
+    /// Optional custom ambiguity description for `ambiguous_clients`.
+    #[serde(default)]
+    ambiguous_reason: Option<String>,
+}
+
+#[cfg(feature = "test-support")]
+fn record_test_auth_event(
+    paths: &RuntimePaths,
+    kind: &str,
+    subject: &str,
+    operation: &str,
+    outcome: &str,
+) {
+    if !paths.test_mode {
+        return;
+    }
+    let log_path = paths.state_dir.join("test_auth_events.jsonl");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(
+            f,
+            "{}",
+            json!({
+                "kind": kind,
+                "subject": subject,
+                "operation": operation,
+                "outcome": outcome,
+            })
+        );
+    }
+}
+
+/// Perform independent local user confirmation for a newly added sensitive Phase 3 management
+/// operation initiated by a paired desktop client whose valid launch chain still has provenance
+/// ambiguity (Issue #35 AC2; ADR 0005 / Q5 / Q29).
+///
+/// Unlike CLI auth, desktop-origin confirmation does NOT require a terminal TTY on the desktop
+/// MCP peer, because the macOS `LocalAuthentication` prompt is presented directly to the local
+/// logged-in user. Cancelling or denying MUST return `ErrorCode::AuthDenied` BEFORE any state
+/// mutation or host call occurs.
+pub fn verify_sensitive_operation_local_auth(
+    #[allow(unused_variables)] paths: &RuntimePaths,
+    client_id: &str,
+    operation: &str,
+    target_summary: Option<&str>,
+) -> Result<(), PatmatError> {
+    let clean_client = sanitize_single_line(client_id).unwrap_or_else(|_| "desktop".into());
+    let clean_op = sanitize_single_line(operation).unwrap_or_else(|_| "manage".into());
+    let reason = match target_summary
+        .and_then(|t| sanitize_single_line(t).ok())
+        .filter(|s| !s.is_empty())
+    {
+        Some(t) => {
+            format!("Confirm sensitive {clean_op} ({t}) requested by {clean_client}")
+        }
+        None => format!("Confirm sensitive {clean_op} requested by {clean_client}"),
+    };
+
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let _ = fs::write(paths.state_dir.join("test_last_auth_reason.txt"), &reason);
+        let sensitive_policy_path = paths.state_dir.join("test_sensitive_auth_policy.json");
+        let policy_path = if sensitive_policy_path.exists() {
+            sensitive_policy_path
+        } else {
+            paths.state_dir.join("test_auth_policy.json")
+        };
+        let raw = fs::read_to_string(&policy_path).map_err(|_| {
+            record_test_auth_event(paths, "sensitive_desktop", &clean_client, &clean_op, "denied");
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!(
+                    "independent local confirmation denied for sensitive operation {clean_op} from {clean_client}"
+                ),
+            )
+            .with_stage("auth")
+        })?;
+        let policy: TestAuthPolicy = serde_json::from_str(&raw).map_err(|e| {
+            record_test_auth_event(paths, "sensitive_desktop", &clean_client, &clean_op, "denied");
+            PatmatError::new(
+                ErrorCode::AuthDenied,
+                format!("invalid test authorization policy: {e}"),
+            )
+            .with_stage("auth")
+        })?;
+        return match policy.mode.as_str() {
+            "approve" | "require_tty" => {
+                record_test_auth_event(
+                    paths,
+                    "sensitive_desktop",
+                    &clean_client,
+                    &clean_op,
+                    "approved",
+                );
+                Ok(())
+            }
+            "timeout" => {
+                record_test_auth_event(
+                    paths,
+                    "sensitive_desktop",
+                    &clean_client,
+                    &clean_op,
+                    "timeout",
+                );
+                Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "independent local confirmation for sensitive operation {clean_op} timed out after 60s; no side effects occurred"
+                    ),
+                )
+                .with_stage("auth"))
+            }
+            _ => {
+                record_test_auth_event(
+                    paths,
+                    "sensitive_desktop",
+                    &clean_client,
+                    &clean_op,
+                    "denied",
+                );
+                Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    format!(
+                        "independent local confirmation cancelled or denied for sensitive operation {clean_op} from {clean_client}; no side effects occurred"
+                    ),
+                )
+                .with_stage("auth"))
+            }
+        };
+    }
+
+    evaluate_native_local_auth(&reason)
 }
 
 /// Perform daemon-side local user authentication for an explicit management CLI invocation (Q21).
@@ -1233,17 +1530,26 @@ pub fn verify_cli_local_auth(
             }
         }
         return match policy.mode.as_str() {
-            "approve" | "require_tty" => Ok(()),
-            "timeout" => Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                "local user authentication timed out after 60s",
-            )
-            .with_stage("auth")),
-            _ => Err(PatmatError::new(
-                ErrorCode::AuthDenied,
-                "local user authentication denied by user",
-            )
-            .with_stage("auth")),
+            "approve" | "require_tty" => {
+                record_test_auth_event(paths, "cli", "cli", &clean_verb, "approved");
+                Ok(())
+            }
+            "timeout" => {
+                record_test_auth_event(paths, "cli", "cli", &clean_verb, "timeout");
+                Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "local user authentication timed out after 60s",
+                )
+                .with_stage("auth"))
+            }
+            _ => {
+                record_test_auth_event(paths, "cli", "cli", &clean_verb, "denied");
+                Err(PatmatError::new(
+                    ErrorCode::AuthDenied,
+                    "local user authentication denied by user",
+                )
+                .with_stage("auth"))
+            }
         };
     }
 
@@ -1557,15 +1863,26 @@ fn inspect_native_app_bundle(
     .with_stage("auth"))
 }
 
+/// Detailed result of verifying a desktop MCP peer's paired origin & launch chain (Issue #35).
+#[derive(Clone, Debug)]
+pub struct VerifiedDesktopOrigin {
+    pub origin_record: OriginRequirementRecord,
+    #[allow(dead_code)]
+    pub verified_role: String,
+    pub provenance_ambiguous: bool,
+    pub ambiguity_reason: Option<String>,
+}
+
 /// Verify that the connected desktop MCP peer PID has a complete, uncorrupted launch chain
 /// anchored in the paired signed desktop application and approved by its [`DesktopProfile`]
-/// (rulings Q22, P0-A, P0-B).
-pub fn verify_desktop_peer_origin(
+/// (rulings Q22, P0-A, P0-B, Phase 3 #35), returning the parsed origin record and provenance
+/// ambiguity metadata.
+pub fn verify_desktop_peer_origin_detailed(
     #[allow(unused_variables)] paths: &RuntimePaths,
     client_id: &str,
     peer_pid: Option<u32>,
     origin_json: &str,
-) -> Result<(), PatmatError> {
+) -> Result<VerifiedDesktopOrigin, PatmatError> {
     let Some(profile) = profile_for_client(client_id) else {
         return Err(PatmatError::new(
             ErrorCode::AuthDenied,
@@ -1606,8 +1923,26 @@ pub fn verify_desktop_peer_origin(
             .or(policy.default_chain.as_ref())
         {
             let trusted_peer = resolve_trusted_patmat_identity()?;
-            evaluate_origin_with_invariants(profile, &req_rec, chain, &trusted_peer)?;
-            return Ok(());
+            let mut outcome = evaluate_origin_detailed(profile, &req_rec, chain, &trusted_peer)?;
+            if !outcome.provenance_ambiguous
+                && policy
+                    .ambiguous_clients
+                    .iter()
+                    .any(|c| c == "*" || c == client_id)
+            {
+                outcome.provenance_ambiguous = true;
+                outcome.ambiguity_reason = policy.ambiguous_reason.clone().or_else(|| {
+                    Some(format!(
+                        "desktop origin for {client_id} has provenance ambiguity requiring local confirmation"
+                    ))
+                });
+            }
+            return Ok(VerifiedDesktopOrigin {
+                origin_record: req_rec,
+                verified_role: outcome.verified_role,
+                provenance_ambiguous: outcome.provenance_ambiguous,
+                ambiguity_reason: outcome.ambiguity_reason,
+            });
         }
 
         if policy
@@ -1615,7 +1950,27 @@ pub fn verify_desktop_peer_origin(
             .iter()
             .any(|c| c == "*" || c == client_id)
         {
-            return Ok(());
+            let policy_ambig = policy
+                .ambiguous_clients
+                .iter()
+                .any(|c| c == "*" || c == client_id);
+            let default_ambig = client_id == "deepseek-desktop";
+            let provenance_ambiguous = policy_ambig || default_ambig;
+            let ambiguity_reason = if provenance_ambiguous {
+                policy.ambiguous_reason.clone().or_else(|| {
+                    Some(format!(
+                        "{client_id} verified launch chain has provenance ambiguity requiring independent local confirmation for sensitive Phase 3 operations"
+                    ))
+                })
+            } else {
+                None
+            };
+            return Ok(VerifiedDesktopOrigin {
+                origin_record: req_rec,
+                verified_role: "mock_allowed".to_string(),
+                provenance_ambiguous,
+                ambiguity_reason,
+            });
         }
         let reason = policy
             .deny_reason
@@ -1646,8 +2001,26 @@ pub fn verify_desktop_peer_origin(
         &req_rec,
         &trusted_peer,
     )?;
-    evaluate_origin_with_invariants(profile, &req_rec, &chain, &trusted_peer)?;
-    Ok(())
+    let outcome = evaluate_origin_detailed(profile, &req_rec, &chain, &trusted_peer)?;
+    Ok(VerifiedDesktopOrigin {
+        origin_record: req_rec,
+        verified_role: outcome.verified_role,
+        provenance_ambiguous: outcome.provenance_ambiguous,
+        ambiguity_reason: outcome.ambiguity_reason,
+    })
+}
+
+/// Verify that the connected desktop MCP peer PID has a complete, uncorrupted launch chain
+/// anchored in the paired signed desktop application and approved by its [`DesktopProfile`]
+/// (rulings Q22, P0-A, P0-B).
+#[allow(dead_code)]
+pub fn verify_desktop_peer_origin(
+    paths: &RuntimePaths,
+    client_id: &str,
+    peer_pid: Option<u32>,
+    origin_json: &str,
+) -> Result<(), PatmatError> {
+    verify_desktop_peer_origin_detailed(paths, client_id, peer_pid, origin_json).map(|_| ())
 }
 
 /// Return the direct enclosing `.app` bundle directory when `canonical_exe` has the canonical
@@ -2518,6 +2891,8 @@ pub struct DesktopMcpSession {
     pub credential: String,
     pub connection_id: String,
     pub default_conversation_id: String,
+    pub management_scope: ManagementScope,
+    pub provenance_ambiguous: bool,
     keepalive_stop: Arc<(Mutex<bool>, Condvar)>,
     keepalive_cancel: CancelToken,
     keepalive_thread: Option<thread::JoinHandle<()>>,
@@ -2601,6 +2976,8 @@ impl DesktopMcpSession {
             credential,
             connection_id: res.connection_id,
             default_conversation_id: res.conversation_id,
+            management_scope: res.management_scope,
+            provenance_ambiguous: res.provenance_ambiguous,
             keepalive_stop,
             keepalive_cancel,
             keepalive_thread: Some(keepalive_thread),
@@ -2620,35 +2997,44 @@ impl DesktopMcpSession {
     }
 }
 
+/// Verified live desktop management authorization snapshot returned by side-effect-free
+/// `DesktopCheck` (Issue #35: supplies granted [`ManagementScope`] to `tools/list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopMcpAuthState {
+    pub management_scope: ManagementScope,
+    pub provenance_ambiguous: bool,
+}
+
 /// Side-effect-free live daemon authorization re-check for `tools/list` on management MCP
-/// (rulings Q22 L2072 & L2093, P0-B): fails closed immediately if the credential file was removed
-/// or rotated, if the client or connection was revoked/disconnected, or if desktop launch-chain
-/// provenance is no longer valid — without creating a connection row or waking hosts.
-pub fn desktop_mcp_is_authorized(session: &DesktopMcpSession) -> bool {
-    let Ok(paths) = RuntimePaths::resolve() else {
-        return false;
-    };
-    let Ok(fresh_cred) = read_credential_file(&paths, &session.client_id) else {
-        return false;
-    };
+/// (rulings Q22 L2072 & L2093, P0-B, Phase 3 #35): fails closed immediately if the credential
+/// file was removed or rotated, if the client or connection was revoked/disconnected, or if
+/// desktop launch-chain provenance is no longer valid — without creating a connection row or
+/// waking hosts. Returns the live granted [`ManagementScope`] when authorized.
+pub fn desktop_mcp_auth_state(session: &DesktopMcpSession) -> Option<DesktopMcpAuthState> {
+    let paths = RuntimePaths::resolve().ok()?;
+    let fresh_cred = read_credential_file(&paths, &session.client_id).ok()?;
     if fresh_cred != session.credential {
-        return false;
+        return None;
     }
-    let Ok(mut client) = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp) else {
-        return false;
-    };
+    let mut client = DaemonClient::connect_existing(&paths, ClientKind::ManageMcp).ok()?;
     let params = ManageAuthorizeParams::DesktopCheck {
         client_id: session.client_id.clone(),
         credential: session.credential.clone(),
         connection_id: session.connection_id.clone(),
     };
-    client
-        .call_with_timeout::<_, ManageAuthorizeResult>(
-            "manage_authorize",
-            &params,
-            MANAGE_ADMIN_IPC_TIMEOUT,
-        )
-        .is_ok()
+    let res: ManageAuthorizeResult = client
+        .call_with_timeout("manage_authorize", &params, MANAGE_ADMIN_IPC_TIMEOUT)
+        .ok()?;
+    Some(DesktopMcpAuthState {
+        management_scope: res.management_scope,
+        provenance_ambiguous: res.provenance_ambiguous,
+    })
+}
+
+/// Side-effect-free boolean wrapper around [`desktop_mcp_auth_state`].
+#[allow(dead_code)]
+pub fn desktop_mcp_is_authorized(session: &DesktopMcpSession) -> bool {
+    desktop_mcp_auth_state(session).is_some()
 }
 
 pub fn call_desktop_list_agents(auth: ManagementAuth) -> Result<ListAgentsResult, PatmatError> {
@@ -2701,7 +3087,7 @@ pub fn run_manage(args: &[String]) -> i32 {
     if args.is_empty() {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage <who|ask|result|pair|connections|revoke> ...",
+            "usage: patmat manage <who|ask|result|pair|upgrade|connections|revoke|session|desktop-plan> ...",
         )
         .normalized();
         eprintln!("{}", err.cli_text());
@@ -2733,13 +3119,16 @@ pub fn run_manage(args: &[String]) -> i32 {
         "ask" => run_manage_ask(&args[1..]),
         "result" => run_manage_result(&args[1..]),
         "pair" => run_manage_pair(&args[1..]),
+        "upgrade" => run_manage_upgrade(&args[1..]),
         "connections" => run_manage_connections(&args[1..]),
         "revoke" => run_manage_revoke(&args[1..]),
+        "session" => run_manage_session(&args[1..]),
+        "desktop-plan" | "plan" => run_manage_desktop_plan(&args[1..]),
         other => {
             let err = PatmatError::new(
                 ErrorCode::Usage,
                 format!(
-                    "manage: unknown subcommand {other} (expected who, ask, result, pair, connections, revoke)"
+                    "manage: unknown subcommand {other} (expected who, ask, result, pair, upgrade, connections, revoke, session, desktop-plan)"
                 ),
             )
             .with_next_step("Run `patmat manage --help` for usage.")
@@ -2753,19 +3142,24 @@ pub fn run_manage(args: &[String]) -> i32 {
 fn print_manage_help(sub: &str) {
     let text = match sub {
         "manage" => "\
-usage: patmat manage <who|ask|result|pair|connections|revoke> [options]
+usage: patmat manage <who|ask|result|pair|upgrade|connections|revoke|session|desktop-plan> [options]
 
 Explicit cross-session management CLI (works in plain terminals and inside herdr/Herdr app
 without borrowing any pane's agent identity). Every live operation requires local macOS user
-authentication (Touch ID / password); `--yes` bypass is forbidden.
+authentication (Touch ID / password) or an active kernel-bound CLI management session opened
+with `patmat manage session start`; `--yes` bypass is forbidden. `pair`, `upgrade`, and `revoke`
+ALWAYS require independent local user authentication.
 
 Subcommands:
-  who          List live agents across all workspace sessions
-  ask          Ask a live agent across sessions (UTF-8 body on stdin)
-  result       Query status/reply of a management ask by `<id>` or `--operation`
-  pair         Pair a macOS Desktop app for `patmat-manage` MCP access
-  connections  List paired/revoked Desktop management clients and active connections
-  revoke       Revoke a paired Desktop management client's credentials
+  who           List live agents across all workspace sessions (per-session with parent-child, role, task, turn, elapsed)
+  ask           Ask a live agent across sessions (UTF-8 body on stdin)
+  result        Query status/reply of a management ask by `<id>` or `--operation`
+  pair          Pair a macOS Desktop app for `patmat-manage` MCP access
+  upgrade       Explicitly confirm upgrading one paired Desktop client from legacy 3-tool scope to Phase 3 scope
+  connections   List paired/revoked Desktop management clients, scope, and active connections
+  revoke        Revoke a paired Desktop management client's credentials
+  session       Start, inspect, or stop a kernel-bound continuous CLI management session (15m idle expiry)
+  desktop-plan  Show read-only discovery, config isolation, and credential-free registration plan for all 4 desktop clients
 
 Run `patmat manage <subcommand> --help` for options, `--` rules, and common failures.
 Common failures:
@@ -2773,11 +3167,12 @@ Common failures:
   exit 9 (auth_denied)  Local user authentication cancelled or failed",
 
         "who" => "\
-usage: patmat manage who [--json] [--help]
+usage: patmat manage who [--poll] [--json] [--help]
 
-List live agents across all local `herdr` and `hc` workspace sessions (requires local user auth).
+List live agents across all local `herdr` and `hc` workspace sessions (uses bound CLI session if active, otherwise requires local user auth).
 
 Options:
+  --poll      Passive polling read (does not extend an active CLI management session idle timer)
   --json      Emit structured JSON output
   --          End option parsing (no positional arguments accepted)
   -h, --help  Show this help message (never triggers auth)
@@ -2791,7 +3186,7 @@ usage: patmat manage ask <target> [-s SUBJECT] [--wait SECONDS] [--body-only | -
 EOF
 
 Send a cross-session management ask to `<target>` (e.g. `herdr/default/db` or `hc/app/api`).
-Requires local user authentication; never borrows a pane's agent identity.
+Uses an active bound CLI session or requires local user authentication; never borrows a pane's agent identity.
 
 Stdin body specification:
   The message body MUST be valid UTF-8 on non-TTY stdin (prefer `<<'EOF'`).
@@ -2810,14 +3205,15 @@ Common failures:
   exit 9 (auth_denied)      Local user authentication cancelled",
 
         "result" => "\
-usage: patmat manage result <id> [--wait SECONDS] [--body-only | --json] [--help]
-       patmat manage result --operation <operation_id> [--wait SECONDS] [--body-only | --json] [--help]
+usage: patmat manage result <id> [--wait SECONDS] [--poll] [--body-only | --json] [--help]
+       patmat manage result --operation <operation_id> [--wait SECONDS] [--poll] [--body-only | --json] [--help]
 
-Query the status and reply of a management ask (requires local user auth).
+Query the status and reply of a management ask (uses bound CLI session if active, otherwise requires local user auth).
 
 Options:
   --operation OP_ID     Look up by `op_<hex>` operation ID
   --wait, --timeout S   Wait up to S seconds (0..=3600) for a reply
+  --poll                Passive polling read (does not extend an active CLI management session idle timer)
   --body-only           Print ONLY the reply body to stdout (exit 14 if no reply)
   --json                Emit structured JSON output (mutually exclusive with --body-only)
   --                    End option parsing; next argument is `<id>`
@@ -2829,27 +3225,42 @@ Common failures:
   exit 14 (no_reply)       With `--body-only`, ask has not received a reply yet",
 
         "pair" => "\
-usage: patmat manage pair <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> --app <absolute-app-bundle-path> [--json] [--help]
+usage: patmat manage pair <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> --app <absolute-app-bundle-path> [--scope legacy_basic|full] [--json] [--help]
 
 Pair a macOS Desktop app by verifying its bundle signature and storing a private `0600` credential
 under `~/.local/state/patmat/credentials/` (never written to shared Desktop configs).
+ALWAYS requires independent local user authentication (never covered by a CLI management session).
 
 Options:
-  --app PATH  Absolute path to the macOS `.app` bundle
-  --json      Emit structured JSON output
-  --          End option parsing; next argument is `<client-id>`
-  -h, --help  Show this help message (never triggers auth)
+  --app PATH              Absolute path to the macOS `.app` bundle
+  --scope legacy_basic|full  Capability scope (default: legacy_basic; explicit `--scope full` or `manage upgrade` grants Phase 3 scope)
+  --json                  Emit structured JSON output
+  --                      End option parsing; next argument is `<client-id>`
+  -h, --help              Show this help message (never triggers auth)
 
 Common failures:
   exit 2 (invalid_argument) Unknown desktop client ID or relative `--app` path
   exit 9 (auth_denied)      Local user authentication cancelled or bundle signature invalid",
 
-        "connections" => "\
-usage: patmat manage connections [--json] [--help]
+        "upgrade" => "\
+usage: patmat manage upgrade <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> [--json] [--help]
 
-List paired/revoked Desktop management clients and active connections (requires local user auth).
+Explicitly confirm upgrading a single paired Desktop management client from legacy 3-tool scope
+(`legacy_basic`) to Phase 3 full management scope (`full`). Other paired clients remain unchanged.
+ALWAYS requires independent local user authentication (never covered by a CLI management session).
 
 Options:
+  --json      Emit structured JSON output
+  --          End option parsing; next argument is `<client-id>`
+  -h, --help  Show this help message (never triggers auth)",
+
+        "connections" => "\
+usage: patmat manage connections [--poll] [--json] [--help]
+
+List paired/revoked Desktop management clients, capability scope, and active connections.
+
+Options:
+  --poll      Passive polling read (does not extend an active CLI management session idle timer)
   --json      Emit structured JSON output
   --          End option parsing (no positional arguments accepted)
   -h, --help  Show this help message (never triggers auth)",
@@ -2857,7 +3268,8 @@ Options:
         "revoke" => "\
 usage: patmat manage revoke <client-id> [--json] [--help]
 
-Revoke a paired Desktop management client and remove its active credential (requires local user auth).
+Revoke a paired Desktop management client and remove its active credential.
+ALWAYS requires independent local user authentication (never covered by a CLI management session).
 
 Options:
   --json      Emit structured JSON output
@@ -2866,6 +3278,29 @@ Options:
 
 Common failures:
   exit 9 (auth_denied)  Local user authentication cancelled",
+
+        "session" => "\
+usage: patmat manage session <start|status|stop> [--json] [--help]
+
+Manage a continuous CLI management session bound strictly to the current verifiable CLI instance
+(kernel parent PID, start time, executable, controlling TTY, and live Main Agent when inside Herdr).
+Expires after 15 minutes idle, upon instance exit, or via `session stop`. Background polling does
+not extend the idle timeout. Child processes, sub-agents, copied environments, and reopened
+terminals in the same TTY never inherit the session. `pair`, `upgrade`, and `revoke` always
+require independent local user authentication.
+
+Subcommands:
+  start   Authenticate locally and start a bound CLI management session
+  status  Passive read-only status check (never extends idle timeout or prompts auth)
+  stop    Immediately terminate the bound CLI management session",
+
+        "desktop-plan" => "\
+usage: patmat manage desktop-plan [--home DIR] [--applications-dir DIR] [--json] [--help]
+
+Inspect all four supported macOS desktop management clients (Antigravity Desktop, Codex Desktop,
+DeepSeek Harness Desktop, Claude Desktop) strictly read-only and emit per-client discovery,
+configuration isolation (`desktop_dedicated`, `shared_with_cli`, `in_app_settings_only`),
+pairing/upgrade state, verification status, and credential-free registration plans.",
 
         _ => "Run `patmat manage --help` for usage.",
     };
@@ -2884,9 +3319,62 @@ fn authorize_cli_on_connection(
     client.call_with_timeout("manage_authorize", &params, AUTH_IPC_TIMEOUT)
 }
 
+/// Try to reuse an active kernel-bound continuous CLI management session for non-admin management
+/// commands (`who`, `ask`, `result`, `connections`), falling back transparently to per-operation
+/// local user authentication when no valid bound session exists (Issue #35 AC3; ADR 0005).
+///
+/// NEVER called for `pair`, `upgrade`, or `revoke` (those always require independent local auth).
+fn authorize_cli_or_session(
+    client: &mut DaemonClient,
+    operation: ManageCliOperation,
+    passive: bool,
+) -> Result<(ManagementAuth, Option<String>), PatmatError> {
+    let tty_path = probe_client_tty();
+    let caller = crate::cli::collect_caller_claims(None).ok();
+    let status_params = ManageAuthorizeParams::CliSessionStatus {
+        tty_path,
+        caller: caller.clone(),
+    };
+    if let Ok(status_res) = client.call_with_timeout::<_, ManageAuthorizeResult>(
+        "manage_authorize",
+        &status_params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    ) {
+        if let Some(sess) = status_res.cli_session {
+            if sess.active {
+                if let Some(session_id) = sess.session_id {
+                    return Ok((
+                        ManagementAuth::CliSession {
+                            session_id,
+                            passive,
+                            caller,
+                        },
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    let auth_res = authorize_cli_on_connection(client, operation)?;
+    let Some(grant_id) = auth_res.grant_id else {
+        return Err(PatmatError::new(
+            ErrorCode::AuthDenied,
+            "daemon returned no CLI grant",
+        ));
+    };
+    Ok((
+        ManagementAuth::Cli {
+            grant_id: grant_id.clone(),
+        },
+        Some(grant_id),
+    ))
+}
+
 fn run_manage_who(args: &[String]) -> i32 {
     let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut passive = false;
     let mut after_sep = false;
     for a in args {
         if !after_sep {
@@ -2901,6 +3389,10 @@ fn run_manage_who(args: &[String]) -> i32 {
                 }
                 "--json" => {
                     as_json = true;
+                    continue;
+                }
+                "--poll" => {
+                    passive = true;
                     continue;
                 }
                 _ => {}
@@ -2929,22 +3421,15 @@ fn run_manage_who(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let auth_res = match authorize_cli_on_connection(&mut client, ManageCliOperation::Who) {
-        Ok(r) => r,
+    let (auth, _) = match authorize_cli_or_session(&mut client, ManageCliOperation::Who, passive) {
+        Ok(a) => a,
         Err(err) => {
             print_manage_err(&err, as_json);
             return err.exit_code;
         }
     };
-    let Some(grant_id) = auth_res.grant_id else {
-        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, as_json);
-        return err.exit_code;
-    };
 
-    let params = ListAgentsParams {
-        auth: ManagementAuth::Cli { grant_id },
-    };
+    let params = ListAgentsParams { auth };
     match client.call_with_timeout::<_, ListAgentsResult>(
         "list_agents",
         &params,
@@ -3110,11 +3595,12 @@ fn run_manage_ask(args: &[String]) -> i32 {
         }
     };
 
-    let auth_res = match authorize_cli_on_connection(
+    let (ask_auth, grant_id_opt) = match authorize_cli_or_session(
         &mut client,
         ManageCliOperation::Ask {
             args: ask_args.clone(),
         },
+        false,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -3122,18 +3608,23 @@ fn run_manage_ask(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let Some(grant_id) = auth_res.grant_id else {
-        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, mode.is_json());
-        return err.exit_code;
+    let followup_auth = match &ask_auth {
+        ManagementAuth::CliSession {
+            session_id, caller, ..
+        } => ManagementAuth::CliSession {
+            session_id: session_id.clone(),
+            passive: true,
+            caller: caller.clone(),
+        },
+        _ => ManagementAuth::Cli {
+            grant_id: grant_id_opt.clone().unwrap_or_default(),
+        },
     };
 
     let op_id = format_id(IdKind::Operation, random_16());
     let params = AskAgentParams {
         operation_id: op_id.clone(),
-        auth: ManagementAuth::Cli {
-            grant_id: grant_id.clone(),
-        },
+        auth: ask_auth,
         args: ask_args,
     };
     let ask_res: AskResult = match client
@@ -3150,9 +3641,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
             let durable_record = if mode.is_json() {
                 durable_ask_lookup_args(&err).and_then(|lookup_args| {
                     let get_params = ManageGetResultParams {
-                        auth: ManagementAuth::Cli {
-                            grant_id: grant_id.clone(),
-                        },
+                        auth: followup_auth.clone(),
                         args: lookup_args,
                     };
                     client
@@ -3190,7 +3679,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
 
     // Q16 L1523, Q21 L1941 & Phase 2 #26: Print admitted ask ID before blocking in text mode;
     // keep stdout clean on `--json` and `--body-only`. Reuse the same operation authorization on
-    // the same IPC connection for this ask's bounded wait.
+    // the same IPC connection for this ask's bounded wait (passive when via CLI session).
     let ask_id = ask_res.record.id.clone();
     if mode == ResultOutputMode::Text {
         println!("{}", format_manage_ask_line(&ask_res));
@@ -3198,7 +3687,7 @@ fn run_manage_ask(args: &[String]) -> i32 {
     }
     install_manage_wait_sigint();
     let get_params = ManageGetResultParams {
-        auth: ManagementAuth::Cli { grant_id },
+        auth: followup_auth,
         args: GetResultArgs {
             id: Some(ask_id.clone()),
             operation_id: None,
@@ -3240,6 +3729,7 @@ fn run_manage_result(args: &[String]) -> i32 {
     let want_json_hint = want_json_flag(args);
     let mut as_json = false;
     let mut body_only = false;
+    let mut passive = false;
     let mut id: Option<String> = None;
     let mut operation_id: Option<String> = None;
     let mut wait_seconds: Option<u64> = None;
@@ -3265,6 +3755,11 @@ fn run_manage_result(args: &[String]) -> i32 {
                 }
                 "--body-only" => {
                     body_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--poll" => {
+                    passive = true;
                     i += 1;
                     continue;
                 }
@@ -3387,22 +3882,18 @@ fn run_manage_result(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let auth_res = match authorize_cli_on_connection(
+    let (auth, _) = match authorize_cli_or_session(
         &mut client,
         ManageCliOperation::Result {
             args: get_args.clone(),
         },
+        passive,
     ) {
         Ok(r) => r,
         Err(err) => {
             print_manage_err(&err, mode.is_json());
             return err.exit_code;
         }
-    };
-    let Some(grant_id) = auth_res.grant_id else {
-        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, mode.is_json());
-        return err.exit_code;
     };
 
     if get_args.wait_seconds > 0 {
@@ -3414,7 +3905,7 @@ fn run_manage_result(args: &[String]) -> i32 {
             .saturating_add(RESULT_IPC_HEADROOM_SECS),
     );
     let params = ManageGetResultParams {
-        auth: ManagementAuth::Cli { grant_id },
+        auth,
         args: get_args,
     };
     match client.call_cancellable::<_, GetResultResult>(
@@ -3443,6 +3934,7 @@ fn run_manage_pair(args: &[String]) -> i32 {
     let mut as_json = false;
     let mut client_id: Option<String> = None;
     let mut app_path: Option<String> = None;
+    let mut scope = ManagementScope::LegacyBasic;
     let mut after_sep = false;
     let mut i = 0;
     while i < args.len() {
@@ -3473,6 +3965,30 @@ fn run_manage_pair(args: &[String]) -> i32 {
                     i += 2;
                     continue;
                 }
+                "--scope" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "--scope needs `legacy_basic` or `full`",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    scope = match args[i + 1].as_str() {
+                        "legacy_basic" | "legacy" => ManagementScope::LegacyBasic,
+                        "full" => ManagementScope::Full,
+                        other => {
+                            let err = PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("invalid --scope {other}; expected legacy_basic or full"),
+                            );
+                            print_manage_err(&err, want_json_hint);
+                            return err.exit_code;
+                        }
+                    };
+                    i += 2;
+                    continue;
+                }
                 other if other.starts_with('-') => {
                     let err = PatmatError::new(
                         ErrorCode::Usage,
@@ -3499,7 +4015,7 @@ fn run_manage_pair(args: &[String]) -> i32 {
     let (Some(client_id), Some(app_path)) = (client_id, app_path) else {
         let err = PatmatError::new(
             ErrorCode::Usage,
-            "usage: patmat manage pair <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> --app <absolute-app-bundle-path> [--json]",
+            "usage: patmat manage pair <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> --app <absolute-app-bundle-path> [--scope legacy_basic|full] [--json]",
         );
         print_manage_err(&err, as_json);
         return err.exit_code;
@@ -3518,6 +4034,7 @@ fn run_manage_pair(args: &[String]) -> i32 {
     let pair_args = ManagePairArgs {
         client_id,
         app_path,
+        scope,
     };
 
     let paths = match RuntimePaths::resolve() {
@@ -3587,9 +4104,139 @@ fn run_manage_pair(args: &[String]) -> i32 {
     }
 }
 
+fn run_manage_upgrade(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut client_id: Option<String> = None;
+    let mut after_sep = false;
+    for a in args {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("upgrade");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage upgrade: unknown argument {other}"),
+                    )
+                    .with_next_step("Run `patmat manage upgrade --help` for usage.");
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+                _ => {}
+            }
+        }
+        if client_id.is_some() {
+            let err = PatmatError::new(
+                ErrorCode::Usage,
+                format!("manage upgrade: unexpected argument {a}"),
+            );
+            print_manage_err(&err, want_json_hint);
+            return err.exit_code;
+        }
+        client_id = Some(a.to_string());
+    }
+    let Some(client_id) = client_id else {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            "usage: patmat manage upgrade <antigravity-desktop|codex-desktop|deepseek-desktop|claude-desktop> [--json]",
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+    if desktop_display_name(&client_id).is_none() {
+        let err = PatmatError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "unknown desktop client {client_id}; expected one of: antigravity-desktop, codex-desktop, deepseek-desktop, claude-desktop"
+            ),
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let upgrade_args = ManageUpgradeArgs { client_id };
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    // ADR 0005 / AC2 / AC3: `upgrade` ALWAYS requires independent per-operation local user auth.
+    let auth_res = match authorize_cli_on_connection(
+        &mut client,
+        ManageCliOperation::Upgrade {
+            args: upgrade_args.clone(),
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let Some(grant_id) = auth_res.grant_id else {
+        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    };
+
+    let op_id = format_id(IdKind::Operation, random_16());
+    let params = ManageUpgradeParams {
+        operation_id: op_id,
+        auth: ManagementAuth::Cli { grant_id },
+        args: upgrade_args,
+    };
+    match client.call_with_timeout::<_, ManageUpgradeResult>(
+        "manage_upgrade",
+        &params,
+        MANAGE_ADMIN_IPC_TIMEOUT,
+    ) {
+        Ok(res) => {
+            if as_json {
+                let doc = json!({ "ok": true, "data": res, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else {
+                println!(
+                    "Upgraded {} ({}) scope {} -> {} (disconnected {} pre-upgrade connection(s)).",
+                    res.display_name,
+                    res.client_id,
+                    res.previous_scope.as_str(),
+                    res.management_scope.as_str(),
+                    res.disconnected_connections,
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
 fn run_manage_connections(args: &[String]) -> i32 {
     let want_json_hint = want_json_flag(args);
     let mut as_json = false;
+    let mut passive = false;
     let mut after_sep = false;
     for a in args {
         if !after_sep {
@@ -3604,6 +4251,10 @@ fn run_manage_connections(args: &[String]) -> i32 {
                 }
                 "--json" => {
                     as_json = true;
+                    continue;
+                }
+                "--poll" => {
+                    passive = true;
                     continue;
                 }
                 _ => {}
@@ -3632,22 +4283,16 @@ fn run_manage_connections(args: &[String]) -> i32 {
             return err.exit_code;
         }
     };
-    let auth_res = match authorize_cli_on_connection(&mut client, ManageCliOperation::Connections) {
-        Ok(r) => r,
-        Err(err) => {
-            print_manage_err(&err, as_json);
-            return err.exit_code;
-        }
-    };
-    let Some(grant_id) = auth_res.grant_id else {
-        let err = PatmatError::new(ErrorCode::AuthDenied, "daemon returned no CLI grant");
-        print_manage_err(&err, as_json);
-        return err.exit_code;
-    };
+    let (auth, _) =
+        match authorize_cli_or_session(&mut client, ManageCliOperation::Connections, passive) {
+            Ok(r) => r,
+            Err(err) => {
+                print_manage_err(&err, as_json);
+                return err.exit_code;
+            }
+        };
 
-    let params = ManageConnectionsParams {
-        auth: ManagementAuth::Cli { grant_id },
-    };
+    let params = ManageConnectionsParams { auth };
     match client.call_with_timeout::<_, ManageConnectionsResult>(
         "manage_connections",
         &params,
@@ -3668,8 +4313,13 @@ fn run_manage_connections(args: &[String]) -> i32 {
                     };
                     let app = c.app_path.as_deref().unwrap_or("(unknown)");
                     println!(
-                        "{} ({})  state={}  active_connections={}  app={}",
-                        c.client_id, c.display_name, state, c.active_connections, app
+                        "{} ({})  state={}  scope={}  active_connections={}  app={}",
+                        c.client_id,
+                        c.display_name,
+                        state,
+                        c.management_scope.as_str(),
+                        c.active_connections,
+                        app
                     );
                 }
             }
@@ -3680,6 +4330,289 @@ fn run_manage_connections(args: &[String]) -> i32 {
             err.exit_code
         }
     }
+}
+
+fn run_manage_session(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_manage_help("session");
+        return 0;
+    }
+    let sub = args[0].as_str();
+    let mut as_json = false;
+    let mut after_sep = false;
+    for a in &args[1..] {
+        if !after_sep {
+            match a.as_str() {
+                "--" => {
+                    after_sep = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("session");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("manage session {sub}: unknown argument {a}"),
+        );
+        print_manage_err(&err, want_json_hint);
+        return err.exit_code;
+    }
+    if !matches!(sub, "start" | "status" | "stop") {
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("manage session: unknown subcommand {sub} (expected start, status, stop)"),
+        );
+        print_manage_err(&err, as_json);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let mut client = match DaemonClient::connect_or_start(&paths, ClientKind::ManageCli) {
+        Ok(c) => c,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let tty_path = probe_client_tty();
+    let caller = crate::cli::collect_caller_claims(None).ok();
+    let (params, timeout) = match sub {
+        "start" => (
+            ManageAuthorizeParams::CliSessionStart { tty_path, caller },
+            AUTH_IPC_TIMEOUT,
+        ),
+        "status" => (
+            ManageAuthorizeParams::CliSessionStatus { tty_path, caller },
+            MANAGE_ADMIN_IPC_TIMEOUT,
+        ),
+        "stop" => (
+            ManageAuthorizeParams::CliSessionStop {
+                session_id: None,
+                tty_path,
+            },
+            MANAGE_ADMIN_IPC_TIMEOUT,
+        ),
+        _ => unreachable!(),
+    };
+    match client.call_with_timeout::<_, ManageAuthorizeResult>("manage_authorize", &params, timeout) {
+        Ok(res) => {
+            let info = res.cli_session.unwrap_or_default();
+            if as_json {
+                let doc = json!({ "ok": true, "data": info, "warnings": [] });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            } else if info.active {
+                let rem = info
+                    .idle_remaining_ms
+                    .map(format_elapsed_compact)
+                    .unwrap_or_else(|| "15m".to_string());
+                println!(
+                    "CLI management session active ({})  pid={}  idle_remaining={}  (pair/upgrade/revoke still require separate local auth).",
+                    info.session_id.as_deref().unwrap_or("-"),
+                    info.bound_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    rem
+                );
+            } else {
+                println!(
+                    "CLI management session inactive (reason={}, binding_available={}).",
+                    info.status_reason.as_deref().unwrap_or("inactive"),
+                    info.binding_available
+                );
+            }
+            0
+        }
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            err.exit_code
+        }
+    }
+}
+
+fn run_manage_desktop_plan(args: &[String]) -> i32 {
+    let want_json_hint = want_json_flag(args);
+    let mut as_json = false;
+    let mut home_override: Option<PathBuf> = None;
+    let mut apps_dirs: Vec<PathBuf> = Vec::new();
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.len() {
+        if !after_sep {
+            match args[i].as_str() {
+                "--" => {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    print_manage_help("desktop-plan");
+                    return 0;
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--home" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(ErrorCode::Usage, "--home needs a directory");
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    home_override = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                    continue;
+                }
+                "--applications-dir" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() {
+                        let err = PatmatError::new(
+                            ErrorCode::Usage,
+                            "--applications-dir needs a directory",
+                        );
+                        print_manage_err(&err, want_json_hint);
+                        return err.exit_code;
+                    }
+                    apps_dirs.push(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                    continue;
+                }
+                other => {
+                    let err = PatmatError::new(
+                        ErrorCode::Usage,
+                        format!("manage desktop-plan: unknown argument {other}"),
+                    );
+                    print_manage_err(&err, want_json_hint);
+                    return err.exit_code;
+                }
+            }
+        }
+        let err = PatmatError::new(
+            ErrorCode::Usage,
+            format!("manage desktop-plan: unexpected argument {}", args[i]),
+        );
+        print_manage_err(&err, want_json_hint);
+        return err.exit_code;
+    }
+
+    let paths = match RuntimePaths::resolve() {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+    let home_dir = home_override
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    if apps_dirs.is_empty() {
+        #[cfg(feature = "test-support")]
+        if paths.test_mode {
+            if let Ok(raw) = std::env::var("PATMAT_DESKTOP_APPS_DIR") {
+                if !raw.is_empty() {
+                    apps_dirs.push(PathBuf::from(raw));
+                }
+            } else {
+                apps_dirs.push(home_dir.join("Applications"));
+            }
+        }
+        if apps_dirs.is_empty() {
+            apps_dirs.push(PathBuf::from("/Applications"));
+            apps_dirs.push(home_dir.join("Applications"));
+        }
+    }
+
+    let trusted_executable = resolve_trusted_patmat_identity()
+        .map(|t| t.canonical_executable)
+        .or_else(|_| {
+            std::env::current_exe()
+                .and_then(fs::canonicalize)
+                .map_err(|e| {
+                    PatmatError::new(
+                        ErrorCode::InternalError,
+                        format!("cannot resolve patmat-rs executable: {e}"),
+                    )
+                })
+        });
+    let trusted_executable = match trusted_executable {
+        Ok(p) => p,
+        Err(err) => {
+            print_manage_err(&err, as_json);
+            return err.exit_code;
+        }
+    };
+
+    let mut pairings = std::collections::HashMap::new();
+    if let Ok(rows) = patmat_store::inspect_management_clients_readonly(&paths.state_dir) {
+        for (rec, active_connections) in rows {
+            let parsed = serde_json::from_str::<OriginRequirementRecord>(&rec.origin_requirement).ok();
+            let app_path = parsed.as_ref().map(|o| o.app_path.clone());
+            let management_scope = parsed
+                .as_ref()
+                .map(|o| o.management_scope)
+                .unwrap_or(ManagementScope::LegacyBasic);
+            let scope_upgraded_at = parsed.as_ref().and_then(|o| o.scope_upgraded_at);
+            pairings.insert(
+                rec.client_id.clone(),
+                DesktopPairingSnapshot {
+                    app_path,
+                    paired_at: rec.paired_at,
+                    revoked_at: rec.revoked_at,
+                    last_used_at: rec.last_used_at,
+                    active_connections,
+                    management_scope,
+                    scope_upgraded_at,
+                    provenance_ambiguous: rec.client_id == "deepseek-desktop",
+                    ambiguity_reason: None,
+                },
+            );
+        }
+    }
+
+    #[allow(unused_mut)]
+    let mut isolation_overrides: std::collections::HashMap<String, IsolationProofResult> =
+        std::collections::HashMap::new();
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let ov_path = paths.state_dir.join("test_isolation_overrides.json");
+        if let Ok(raw) = fs::read_to_string(&ov_path) {
+            if let Ok(parsed) =
+                serde_json::from_str::<std::collections::HashMap<String, IsolationProofResult>>(&raw)
+            {
+                isolation_overrides = parsed;
+            }
+        }
+    }
+
+    let report = build_desktop_plan(&DesktopPlanContext {
+        home_dir,
+        applications_dirs: apps_dirs,
+        trusted_executable,
+        pairings,
+        isolation_overrides,
+    });
+
+    if as_json {
+        let doc = json!({ "ok": true, "data": report, "warnings": [] });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        println!("{}", format_desktop_plan_text(&report));
+    }
+    0
 }
 
 fn run_manage_revoke(args: &[String]) -> i32 {
@@ -3797,34 +4730,110 @@ fn run_manage_revoke(args: &[String]) -> i32 {
     }
 }
 
+fn format_agent_entry_line(a: &patmat_proto::ManagementAgentEntry) -> String {
+    let short_part = a
+        .short
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" \"{s}\""))
+        .unwrap_or_default();
+    let inst_part = a
+        .instance_id
+        .as_deref()
+        .map(|id| format!(" instance:{id}"))
+        .unwrap_or_else(|| " [unverified]".to_string());
+    let parent_part = if a.agent_role == "sub_agent" {
+        let parent_ref = a
+            .parent_address
+            .as_deref()
+            .or(a.parent_pane_id.as_deref())
+            .or(a.parent_instance_id.as_deref())
+            .unwrap_or("parent");
+        format!(" [sub_agent of {parent_ref}]")
+    } else if !a.child_instance_ids.is_empty() {
+        format!(" [main, {} sub-agent(s)]", a.child_instance_ids.len())
+    } else {
+        " [main]".to_string()
+    };
+    let role_part = a
+        .role
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" role:{r}"))
+        .unwrap_or_default();
+    let task_part = a
+        .current_task
+        .as_deref()
+        .or(a.doing.as_deref())
+        .filter(|s| !s.is_empty())
+        .map(|t| format!(" task:{t}"))
+        .unwrap_or_default();
+    let turn_part = a
+        .turn
+        .map(|t| match a.turn_state {
+            Some(ts) => format!(" T{t}({})", ts.as_str()),
+            None => format!(" T{t}"),
+        })
+        .unwrap_or_default();
+    let elapsed_part = a
+        .elapsed_ms
+        .map(|ms| format!(" elapsed:{}", format_elapsed_compact(ms)))
+        .unwrap_or_default();
+    let cwd_part = a
+        .cwd
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|c| format!(" ({c})"))
+        .unwrap_or_default();
+    format!(
+        "{}{}  {}  {}{}{}{}{}{}{}{}",
+        a.address,
+        short_part,
+        a.kind,
+        a.status,
+        parent_part,
+        role_part,
+        task_part,
+        turn_part,
+        elapsed_part,
+        inst_part,
+        cwd_part
+    )
+}
+
 /// Format cross-session `list_agents` results for human-readable CLI and MCP text output.
 pub fn format_list_agents_text(res: &ListAgentsResult) -> String {
     let mut lines = Vec::new();
-    if res.agents.is_empty() {
+    if !res.sessions.is_empty() {
+        let mut any_live = false;
+        for s in &res.sessions {
+            lines.push(format!(
+                "session: {}/{} [{}]",
+                s.host.as_str(),
+                s.session_name,
+                s.status.as_str()
+            ));
+            for a in &s.agents {
+                any_live = true;
+                lines.push(format!("  {}", format_agent_entry_line(a)));
+            }
+            if s.status == SessionDiscoveryStatus::Unreachable && !s.last_known_agents.is_empty() {
+                for a in &s.last_known_agents {
+                    lines.push(format!("  [unreachable] {}", format_agent_entry_line(a)));
+                }
+            }
+            for a in &s.exited_agents {
+                lines.push(format!("  [exited] {}", format_agent_entry_line(a)));
+            }
+        }
+        if !any_live && res.agents.is_empty() {
+            lines.push("No live agents discovered across local workspace sessions.".to_string());
+        }
+    } else if res.agents.is_empty() {
         lines.push("No live agents discovered across local workspace sessions.".to_string());
     } else {
         for a in &res.agents {
-            let short_part = a
-                .short
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" \"{s}\""))
-                .unwrap_or_default();
-            let inst_part = a
-                .instance_id
-                .as_deref()
-                .map(|id| format!(" instance:{id}"))
-                .unwrap_or_else(|| " [unverified]".to_string());
-            let cwd_part = a
-                .cwd
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|c| format!(" ({c})"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "{}{}  {}  {}{}{}",
-                a.address, short_part, a.kind, a.status, inst_part, cwd_part
-            ));
+            lines.push(format_agent_entry_line(a));
         }
     }
     for u in &res.unavailable_sessions {

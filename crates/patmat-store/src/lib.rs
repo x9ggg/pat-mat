@@ -3207,6 +3207,198 @@ impl Store {
             .map_err(|e| store_err(ErrorCode::StoreFailure, format!("get_session: {e}")))
     }
 
+    /// List all known workspace sessions ordered by host, session name, and recency (Issue #35).
+    pub fn list_workspace_sessions(&self) -> Result<Vec<SessionRecord>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT session_id, host, session_name, endpoint, host_generation, last_seen_at
+                 FROM workspace_sessions
+                 ORDER BY host ASC, session_name ASC, last_seen_at DESC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_workspace_sessions: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let host_str: String = row.get(1)?;
+                let host = if host_str == "hc" {
+                    HostKind::Hc
+                } else {
+                    HostKind::Herdr
+                };
+                Ok(SessionRecord {
+                    session_id: row.get(0)?,
+                    host,
+                    session_name: row.get(2)?,
+                    endpoint: row.get(3)?,
+                    host_generation: row.get(4)?,
+                    last_seen_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_workspace_sessions: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("decode list_workspace_sessions: {e}"),
+            )
+        })
+    }
+
+    /// List all known instances in `session_id` (both live `ended_at IS NULL` and exited),
+    /// ordered live-first then most-recently-seen first (Issue #35).
+    pub fn list_instances_in_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<InstanceRecord>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT instance_id, session_id, pane_id, kind, incarnation_kind,
+                        incarnation_value, current_name, first_seen_at, last_seen_at, ended_at
+                 FROM instances
+                 WHERE session_id = ?1
+                 ORDER BY (ended_at IS NOT NULL) ASC, last_seen_at DESC, instance_id ASC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_instances_in_session: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok(InstanceRecord {
+                    instance_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    pane_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    incarnation_kind: row.get(4)?,
+                    incarnation_value: row.get(5)?,
+                    current_name: row.get(6)?,
+                    first_seen_at: row.get(7)?,
+                    last_seen_at: row.get(8)?,
+                    ended_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_instances_in_session: {e}"),
+                )
+            })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("decode list_instances_in_session: {e}"),
+            )
+        })
+    }
+
+    /// Map each `to_instance_id` in `session_id` to its most recent unreplied ask
+    /// `(ask_id, subject, created_at)` (Issue #35 cross-session task/elapsed visibility).
+    pub fn list_active_asks_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, (String, String, i64)>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.to_instance_id, a.id, a.subject, a.created_at
+                 FROM asks a
+                 LEFT JOIN replies r ON r.ask_id = a.id
+                 LEFT JOIN deliveries d ON d.message_id = a.id
+                 WHERE a.to_session_id = ?1
+                   AND r.ask_id IS NULL
+                   AND COALESCE(d.state, 'delivered') != 'failed'
+                 ORDER BY a.created_at DESC, a.id DESC",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_active_asks_for_session: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_active_asks_for_session: {e}"),
+                )
+            })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (inst_id, ask_id, subject, created_at) = r.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("decode list_active_asks_for_session: {e}"),
+                )
+            })?;
+            out.entry(inst_id).or_insert((ask_id, subject, created_at));
+        }
+        Ok(out)
+    }
+
+    /// Map each unreleased sub-agent reservation's `child_instance_id` in `session_id` to its
+    /// `parent_instance_id` (Issue #35 parent-child reporting for unbound reservations too).
+    pub fn list_unreleased_subagent_reservations_in_session(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, PatmatError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT child_instance_id, parent_instance_id
+                 FROM spawn_reservations
+                 WHERE session_id = ?1
+                   AND released_at IS NULL
+                   AND child_instance_id IS NOT NULL",
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("prepare list_unreleased_subagent_reservations_in_session: {e}"),
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("query list_unreleased_subagent_reservations_in_session: {e}"),
+                )
+            })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (child_id, parent_id) = r.map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("decode list_unreleased_subagent_reservations_in_session: {e}"),
+                )
+            })?;
+            out.insert(child_id, parent_id);
+        }
+        Ok(out)
+    }
+
     /// Read-only lookup of a persisted ask alongside its delivery, reply, and notification state
     /// (shared by #8 and #9 `get_result`).
     pub fn get_ask_record(&self, ask_id: &str) -> Result<Option<PersistedAskRecord>, PatmatError> {
@@ -3573,6 +3765,113 @@ impl Store {
                 )
             })?;
         Ok(())
+    }
+
+    /// Atomically update `origin_requirement` for a single active (non-revoked) management client
+    /// during explicit per-client scope upgrade (Issue #35; ADR 0005), disconnecting any prior
+    /// active connections so old pre-upgrade connections cannot replay stale scope.
+    pub fn upgrade_management_client_origin(
+        &mut self,
+        client_id: &str,
+        expected_paired_at: i64,
+        new_origin_requirement: &str,
+        now_ms: i64,
+    ) -> Result<(ManagementClientRecord, usize), PatmatError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("upgrade management client tx: {e}"),
+                )
+            })?;
+
+        let existing: Option<ManagementClientRecord> = tx
+            .query_row(
+                "SELECT client_id, client_type, display_name, origin_requirement,
+                        credential_hash, paired_at, revoked_at, last_used_at
+                 FROM management_clients WHERE client_id = ?1",
+                params![client_id],
+                |row| {
+                    Ok(ManagementClientRecord {
+                        client_id: row.get(0)?,
+                        client_type: row.get(1)?,
+                        display_name: row.get(2)?,
+                        origin_requirement: row.get(3)?,
+                        credential_hash: row.get(4)?,
+                        paired_at: row.get(5)?,
+                        revoked_at: row.get(6)?,
+                        last_used_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("select upgrade client: {e}"),
+                )
+            })?;
+
+        let Some(mut rec) = existing else {
+            return Err(PatmatError::new(
+                ErrorCode::TargetNotFound,
+                format!("management client {client_id} is not paired"),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        };
+        if rec.revoked_at.is_some() {
+            return Err(PatmatError::new(
+                ErrorCode::CredentialRevoked,
+                format!("management client {client_id} has been revoked; pair again before upgrading"),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        }
+        if rec.paired_at != expected_paired_at {
+            return Err(PatmatError::new(
+                ErrorCode::OperationConflict,
+                format!("management client {client_id} pairing changed concurrently; retry upgrade"),
+            )
+            .with_stage("auth")
+            .with_target(client_id));
+        }
+
+        tx.execute(
+            "UPDATE management_clients SET origin_requirement = ?1 WHERE client_id = ?2",
+            params![new_origin_requirement, client_id],
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("update management client origin_requirement: {e}"),
+            )
+        })?;
+
+        let disconnected = tx
+            .execute(
+                "UPDATE management_connections SET disconnected_at = ?1
+                 WHERE client_id = ?2 AND disconnected_at IS NULL",
+                params![now_ms, client_id],
+            )
+            .map_err(|e| {
+                store_err(
+                    ErrorCode::StoreFailure,
+                    format!("disconnect pre-upgrade management connections: {e}"),
+                )
+            })?;
+
+        tx.commit().map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("commit management client upgrade: {e}"),
+            )
+        })?;
+
+        rec.origin_requirement = new_origin_requirement.to_string();
+        Ok((rec, disconnected))
     }
 
     /// Revoke a paired management client atomically: commit `revoked_at` and mark all active
@@ -4679,6 +4978,102 @@ pub fn inspect_personal_data_readonly(state_dir: &Path) -> PersonalDataSnapshot 
     let wal_path = wal_sidecar_path(&state_dir.join("state.sqlite3"));
     let wal_meta = fs::symlink_metadata(&wal_path);
     inspect_personal_data_readonly_with_wal_meta(state_dir, wal_meta)
+}
+
+/// Strictly read-only inspection of `management_clients` and active `management_connections`
+/// counts for installer and `patmat manage desktop-plan` reporting (Issue #35 AC4).
+///
+/// Never creates `state.sqlite3`, refuses symlinked DB files, and returns `Ok(Vec::new())` if
+/// no database exists yet. Credentials are NOT returned to callers of `desktop-plan` (callers
+/// project non-secret metadata only).
+pub fn inspect_management_clients_readonly(
+    state_dir: &Path,
+) -> Result<Vec<(ManagementClientRecord, usize)>, PatmatError> {
+    let db_path = state_dir.join("state.sqlite3");
+    match fs::symlink_metadata(&db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(store_err(
+                    ErrorCode::StoreFailure,
+                    format!("refusing symlinked or non-regular DB {}", db_path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(store_err(
+                ErrorCode::StoreFailure,
+                format!("cannot stat {}: {e}", db_path.display()),
+            ));
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("open read-only {}: {e}", db_path.display()),
+        )
+    })?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='management_clients')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.client_id, c.client_type, c.display_name, c.origin_requirement,
+                    c.credential_hash, c.paired_at, c.revoked_at, c.last_used_at,
+                    (SELECT COUNT(*) FROM management_connections mc
+                     WHERE mc.client_id = c.client_id AND mc.disconnected_at IS NULL)
+             FROM management_clients c
+             ORDER BY c.client_id",
+        )
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare readonly management_clients: {e}"),
+            )
+        })?;
+    let rows = stmt
+        .query_map([], |row| {
+            let rec = ManagementClientRecord {
+                client_id: row.get(0)?,
+                client_type: row.get(1)?,
+                display_name: row.get(2)?,
+                origin_requirement: row.get(3)?,
+                credential_hash: row.get(4)?,
+                paired_at: row.get(5)?,
+                revoked_at: row.get(6)?,
+                last_used_at: row.get(7)?,
+            };
+            let count = row.get::<_, i64>(8).unwrap_or(0).max(0) as usize;
+            Ok((rec, count))
+        })
+        .map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("query readonly management_clients: {e}"),
+            )
+        })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| {
+        store_err(
+            ErrorCode::StoreFailure,
+            format!("decode readonly management_clients: {e}"),
+        )
+    })
 }
 
 fn inspect_personal_data_readonly_with_wal_meta(

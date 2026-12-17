@@ -57,6 +57,7 @@ pub enum Method {
     DaemonStop,
     ManageAuthorize,
     ManagePair,
+    ManageUpgrade,
     ManageConnections,
     ManageRevoke,
     ListAgents,
@@ -88,6 +89,7 @@ impl Method {
         Method::DaemonStop,
         Method::ManageAuthorize,
         Method::ManagePair,
+        Method::ManageUpgrade,
         Method::ManageConnections,
         Method::ManageRevoke,
         Method::ListAgents,
@@ -119,6 +121,7 @@ impl Method {
             Method::DaemonStop => "daemon_stop",
             Method::ManageAuthorize => "manage_authorize",
             Method::ManagePair => "manage_pair",
+            Method::ManageUpgrade => "manage_upgrade",
             Method::ManageConnections => "manage_connections",
             Method::ManageRevoke => "manage_revoke",
             Method::ListAgents => "list_agents",
@@ -315,6 +318,16 @@ pub mod capability {
     /// Daemon supports parent-only structured sub-agent dialog answering (`Method::Answer`) with
     /// ephemeral in-memory one-time `prompt_id` issuance in `peek` and zero persistence (`#30`).
     pub const MANAGED_ANSWER_V1: &str = "managed.answer.v1";
+    /// Daemon enforces shared Phase 3 management provenance/scope authorization, per-client
+    /// legacy-to-full desktop upgrade (`Method::ManageUpgrade`), ambiguous-provenance local
+    /// confirmation, and enriched per-session `list_agents` discovery (`#35`).
+    pub const MANAGEMENT_PHASE3_AUTH_V1: &str = "management.phase3_auth.v1";
+    /// Daemon supports explicit kernel-bound continuous CLI management sessions with 15-minute
+    /// idle timeout, non-renewing passive polling, and strict non-inheritance (`#35`).
+    pub const MANAGEMENT_CLI_SESSION_V1: &str = "management.cli_session.v1";
+    /// Client/library exposes four-desktop-client discovery, isolation, and credential-free
+    /// registration plans & verification status (`#35`).
+    pub const MANAGEMENT_DESKTOP_PLAN_V1: &str = "management.desktop_plan.v1";
 }
 
 /// Capabilities actively supported and advertised by this daemon build.
@@ -336,6 +349,9 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     capability::SPAWN_RESERVATIONS_V1,
     capability::PEEK_AND_PROGRESS_V1,
     capability::MANAGED_ANSWER_V1,
+    capability::MANAGEMENT_PHASE3_AUTH_V1,
+    capability::MANAGEMENT_CLI_SESSION_V1,
+    capability::MANAGEMENT_DESKTOP_PLAN_V1,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1899,6 +1915,19 @@ pub struct DoctorDaemonResult {
 pub enum ManagementAuth {
     /// Short-lived single-operation grant issued by `manage_authorize` on the SAME IPC connection.
     Cli { grant_id: String },
+    /// Kernel-bound continuous management session opened explicitly in an existing CLI instance
+    /// (Issue #35; ADR 0005 / Q22 / Q28). NEVER accepted for `pair`, `upgrade`, or `revoke`.
+    CliSession {
+        session_id: String,
+        /// True for background polling / passive status checks that MUST NOT extend the 15-minute
+        /// idle expiration timer.
+        #[serde(default, skip_serializing_if = "is_false")]
+        passive: bool,
+        /// Optional host environment hints checked strictly to detect sub-agents and verify live
+        /// Main Agent incarnation (never used to grant privileges).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+    },
     /// Per-desktop paired credential verified on EVERY call against `management_clients` + kernel origin.
     Desktop {
         client_id: String,
@@ -1912,6 +1941,178 @@ pub enum ManagementAuth {
     },
 }
 
+/// Authorization capability scope for a paired desktop management client (Issue #35; ADR 0005 Q5/Q29).
+///
+/// Legacy Phase 1/2 pairings default strictly to [`ManagementScope::LegacyBasic`]. Upgrading a
+/// desktop client to [`ManagementScope::Full`] requires explicit per-client user confirmation and
+/// never upgrades other paired clients automatically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagementScope {
+    /// Original 3-tool Phase 1/2 scope (`list_agents`, `ask_agent` to Main Agents only, `get_result`).
+    #[default]
+    LegacyBasic,
+    /// Full Phase 3 management scope unlocked per client after explicit confirmation.
+    Full,
+}
+
+impl ManagementScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagementScope::LegacyBasic => "legacy_basic",
+            ManagementScope::Full => "full",
+        }
+    }
+
+    pub fn is_legacy_basic(self) -> bool {
+        matches!(self, ManagementScope::LegacyBasic)
+    }
+
+    pub fn allows(self, required: ManagementScope) -> bool {
+        match (self, required) {
+            (ManagementScope::Full, _) => true,
+            (ManagementScope::LegacyBasic, ManagementScope::LegacyBasic) => true,
+            (ManagementScope::LegacyBasic, ManagementScope::Full) => false,
+        }
+    }
+}
+
+fn is_legacy_basic_scope(scope: &ManagementScope) -> bool {
+    scope.is_legacy_basic()
+}
+
+/// Shared catalog of all Phase 3 management operations checked by the daemon's centralized
+/// management authorization layer (Issue #35; ADR 0005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagementOperation {
+    // Original 3-tool baseline (allowed on LegacyBasic and Full):
+    ListAgents,
+    AskAgent,
+    GetResult,
+    // Newly added Phase 3 operations (require Full scope; implemented by #36-#38, #40, #42, #43):
+    PeekAgent,
+    SendMessage,
+    StartAgent,
+    InterruptAgent,
+    AnswerDialog,
+    RenameAgent,
+    CloseAgent,
+    ListTasks,
+    CancelTask,
+    ResolveDelivery,
+    // CLI-only management administration operations:
+    Connections,
+    Pair,
+    Upgrade,
+    Revoke,
+}
+
+impl ManagementOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManagementOperation::ListAgents => "list_agents",
+            ManagementOperation::AskAgent => "ask_agent",
+            ManagementOperation::GetResult => "get_result",
+            ManagementOperation::PeekAgent => "peek_agent",
+            ManagementOperation::SendMessage => "send_message",
+            ManagementOperation::StartAgent => "start_agent",
+            ManagementOperation::InterruptAgent => "interrupt_agent",
+            ManagementOperation::AnswerDialog => "answer_dialog",
+            ManagementOperation::RenameAgent => "rename_agent",
+            ManagementOperation::CloseAgent => "close_agent",
+            ManagementOperation::ListTasks => "list_tasks",
+            ManagementOperation::CancelTask => "cancel_task",
+            ManagementOperation::ResolveDelivery => "resolve_delivery",
+            ManagementOperation::Connections => "connections",
+            ManagementOperation::Pair => "pair",
+            ManagementOperation::Upgrade => "upgrade",
+            ManagementOperation::Revoke => "revoke",
+        }
+    }
+
+    pub fn from_tool_name(name: &str) -> Option<Self> {
+        match name {
+            "list_agents" => Some(ManagementOperation::ListAgents),
+            "ask_agent" => Some(ManagementOperation::AskAgent),
+            "get_result" => Some(ManagementOperation::GetResult),
+            "peek_agent" => Some(ManagementOperation::PeekAgent),
+            "send_message" => Some(ManagementOperation::SendMessage),
+            "start_agent" => Some(ManagementOperation::StartAgent),
+            "interrupt_agent" => Some(ManagementOperation::InterruptAgent),
+            "answer_dialog" => Some(ManagementOperation::AnswerDialog),
+            "rename_agent" => Some(ManagementOperation::RenameAgent),
+            "close_agent" => Some(ManagementOperation::CloseAgent),
+            "list_tasks" => Some(ManagementOperation::ListTasks),
+            "cancel_task" => Some(ManagementOperation::CancelTask),
+            "resolve_delivery" => Some(ManagementOperation::ResolveDelivery),
+            _ => None,
+        }
+    }
+
+    /// Minimum desktop pairing scope required to execute this operation.
+    pub fn required_scope(self) -> ManagementScope {
+        match self {
+            ManagementOperation::ListAgents
+            | ManagementOperation::AskAgent
+            | ManagementOperation::GetResult => ManagementScope::LegacyBasic,
+            ManagementOperation::PeekAgent
+            | ManagementOperation::SendMessage
+            | ManagementOperation::StartAgent
+            | ManagementOperation::InterruptAgent
+            | ManagementOperation::AnswerDialog
+            | ManagementOperation::RenameAgent
+            | ManagementOperation::CloseAgent
+            | ManagementOperation::ListTasks
+            | ManagementOperation::CancelTask
+            | ManagementOperation::ResolveDelivery
+            | ManagementOperation::Connections
+            | ManagementOperation::Pair
+            | ManagementOperation::Upgrade
+            | ManagementOperation::Revoke => ManagementScope::Full,
+        }
+    }
+
+    /// True when this operation is strictly restricted to explicit CLI callers (never desktop MCP).
+    pub fn is_cli_only(self) -> bool {
+        matches!(
+            self,
+            ManagementOperation::Connections
+                | ManagementOperation::Pair
+                | ManagementOperation::Upgrade
+                | ManagementOperation::Revoke
+        )
+    }
+
+    /// True when this CLI administration operation MUST always perform fresh per-operation local
+    /// user authentication and MUST NEVER be satisfied by a continuous CLI management session
+    /// (ADR 0005 / Q22 / Q28).
+    pub fn requires_independent_cli_auth(self) -> bool {
+        matches!(
+            self,
+            ManagementOperation::Pair | ManagementOperation::Upgrade | ManagementOperation::Revoke
+        )
+    }
+
+    /// True when this newly added Phase 3 operation is sensitive and requires independent local
+    /// user confirmation whenever a paired desktop origin passes a legal-but-ambiguous launch
+    /// chain (ADR 0005 / Q5 / Q29).
+    pub fn is_sensitive_phase3_operation(self) -> bool {
+        matches!(
+            self,
+            ManagementOperation::PeekAgent
+                | ManagementOperation::SendMessage
+                | ManagementOperation::StartAgent
+                | ManagementOperation::InterruptAgent
+                | ManagementOperation::AnswerDialog
+                | ManagementOperation::RenameAgent
+                | ManagementOperation::CloseAgent
+                | ManagementOperation::CancelTask
+                | ManagementOperation::ResolveDelivery
+        )
+    }
+}
+
 /// Canonical structured operation authorized by `manage_authorize` for explicit management CLI
 /// calls (rulings Q21). The daemon derives BOTH `args_sha256` and the sanitized LocalAuthentication
 /// prompt summary directly from this payload so a caller can never spoof the displayed target.
@@ -1923,16 +2124,40 @@ pub enum ManageCliOperation {
     Ask { args: AskArgs },
     Result { args: GetResultArgs },
     Pair { args: ManagePairArgs },
+    Upgrade { args: ManageUpgradeArgs },
     Revoke { args: ManageRevokeArgs },
 }
 
-/// Parameters for `manage_authorize` (rulings Q21, Q22).
+/// Parameters for `manage_authorize` (rulings Q21, Q22, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManageAuthorizeParams {
     /// Interactive local user authentication for one explicit `patmat manage <verb>` CLI operation.
     Cli {
         operation: ManageCliOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+    },
+    /// Authenticate locally and open a continuous CLI management session bound strictly to the
+    /// invoking verifiable CLI instance (Issue #35; 15-minute idle timeout, non-inheritable).
+    CliSessionStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+    },
+    /// Strictly passive, read-only status check for an active bound CLI management session.
+    /// NEVER extends the idle expiration timer and NEVER triggers interactive local auth.
+    CliSessionStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerClaims>,
+    },
+    /// Explicitly terminate (logout) the invoking CLI instance's continuous management session.
+    CliSessionStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tty_path: Option<String>,
     },
@@ -1944,12 +2169,56 @@ pub enum ManageAuthorizeParams {
     },
     /// Side-effect-free daemon-side re-verification for an already-open desktop MCP session
     /// (used by `tools/list`, P0-B): re-verifies credential, non-revoked state, active connection
-    /// row, and desktop launch-chain provenance without creating a new connection or waking hosts.
+    /// row, desktop launch-chain provenance, and current granted [`ManagementScope`] without
+    /// creating a new connection or waking hosts.
     DesktopCheck {
         client_id: String,
         credential: String,
         connection_id: String,
     },
+    /// Shared management authorization & sensitive-confirmation gate check exercising the exact
+    /// same provenance, scope, revocation, replay, and ambiguous-origin confirmation pipeline
+    /// reused by all management handlers (Issue #35). Zero host or DB side effects.
+    OperationCheck {
+        auth: ManagementAuth,
+        operation: ManagementOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_summary: Option<String>,
+        #[serde(default)]
+        targets_subagent: bool,
+    },
+}
+
+/// Snapshot of a bound CLI continuous management session (Issue #35).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliManagementSessionInfo {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_tty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_host_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub idle_timeout_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_remaining_ms: Option<i64>,
+    #[serde(default)]
+    pub binding_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
 }
 
 /// Result returned by `manage_authorize`.
@@ -1960,14 +2229,27 @@ pub struct ManageAuthorizeResult {
     pub principal_id: String,
     pub connection_id: String,
     pub conversation_id: String,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub provenance_ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguity_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session: Option<CliManagementSessionInfo>,
 }
 
-/// Arguments for `manage_pair` (rulings Q22).
+/// Arguments for `manage_pair` (rulings Q22, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagePairArgs {
     pub client_id: String,
     pub app_path: String,
+    /// Optional explicit scope requested during pairing. Defaults to [`ManagementScope::LegacyBasic`]
+    /// so Phase 1/2 invocations never silently escalate; explicit `--scope full` or
+    /// `patmat manage upgrade <client_id>` is required per client for Phase 3 full scope.
+    #[serde(default, skip_serializing_if = "is_legacy_basic_scope")]
+    pub scope: ManagementScope,
 }
 
 /// Parameters for `manage_pair`.
@@ -1991,6 +2273,36 @@ pub struct ManagePairResult {
     pub paired_at: i64,
     pub registration_snippet: String,
     pub restart_instructions: String,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+}
+
+/// Arguments for `manage_upgrade` (Issue #35: explicit per-client legacy -> full upgrade).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageUpgradeArgs {
+    pub client_id: String,
+}
+
+/// Parameters for `manage_upgrade`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageUpgradeParams {
+    pub operation_id: String,
+    pub auth: ManagementAuth,
+    pub args: ManageUpgradeArgs,
+}
+
+/// Result returned by `manage_upgrade`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageUpgradeResult {
+    pub operation_id: String,
+    pub client_id: String,
+    pub display_name: String,
+    pub previous_scope: ManagementScope,
+    pub management_scope: ManagementScope,
+    pub upgraded_at: i64,
+    pub disconnected_connections: usize,
 }
 
 /// Parameters for `manage_connections` (rulings Q22).
@@ -2011,6 +2323,10 @@ pub struct ManageConnectionInfo {
     pub revoked_at: Option<i64>,
     pub last_used_at: Option<i64>,
     pub active_connections: usize,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_upgraded_at: Option<i64>,
 }
 
 /// Result returned by `manage_connections`.
@@ -2052,7 +2368,59 @@ pub struct ListAgentsParams {
     pub auth: ManagementAuth,
 }
 
-/// One live agent in the cross-session management discovery response (rulings Q23).
+/// Observed reachability state of an agent instance across discovery & reconnect (Issue #35).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentReachability {
+    #[default]
+    Live,
+    Unreachable,
+    Exited,
+    Undiscovered,
+}
+
+impl AgentReachability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentReachability::Live => "live",
+            AgentReachability::Unreachable => "unreachable",
+            AgentReachability::Exited => "exited",
+            AgentReachability::Undiscovered => "undiscovered",
+        }
+    }
+}
+
+/// Observed discovery state of a workspace session (Issue #35).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionDiscoveryStatus {
+    #[default]
+    Live,
+    Unreachable,
+    Exited,
+    Undiscovered,
+}
+
+impl SessionDiscoveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionDiscoveryStatus::Live => "live",
+            SessionDiscoveryStatus::Unreachable => "unreachable",
+            SessionDiscoveryStatus::Exited => "exited",
+            SessionDiscoveryStatus::Undiscovered => "undiscovered",
+        }
+    }
+}
+
+fn default_agent_role() -> String {
+    "main".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One agent in the cross-session management discovery response (rulings Q23, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagementAgentEntry {
     pub host: HostKind,
@@ -2071,6 +2439,61 @@ pub struct ManagementAgentEntry {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
+    /// `"main"` or `"sub_agent"` (derived authoritatively from `spawn_relations` / reservations).
+    #[serde(default = "default_agent_role")]
+    pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_instance_ids: Vec<String>,
+    /// Current task summary (open managed turn ask subject, active pending ask subject, or `doing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_state: Option<ManagedTurnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<ManagedTurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<WaitingOn>,
+    #[serde(default = "default_true")]
+    pub delivery_eligible: bool,
+    #[serde(default)]
+    pub reachability: AgentReachability,
+}
+
+/// Per-workspace-session grouped discovery snapshot (Issue #35: live vs unreachable vs exited).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementSessionEntry {
+    pub host: HostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub session_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub status: SessionDiscoveryStatus,
+    #[serde(default)]
+    pub agents: Vec<ManagementAgentEntry>,
+    /// Previously discovered live agents preserved while this session is temporarily `unreachable`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_known_agents: Vec<ManagementAgentEntry>,
+    /// Confirmed exited agents known in this session so reconnect callers distinguish `exited`
+    /// from `unreachable` and `undiscovered`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exited_agents: Vec<ManagementAgentEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_message: Option<String>,
 }
 
 /// An unreachable workspace session reported alongside reachable agents (Spec L100, rulings Q23).
@@ -2083,11 +2506,17 @@ pub struct UnavailableSessionInfo {
     pub message: String,
 }
 
-/// Cross-session management discovery response (rulings Q23).
+/// Cross-session management discovery response (rulings Q23, Phase 3 #35).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListAgentsResult {
     pub agents: Vec<ManagementAgentEntry>,
     pub unavailable_sessions: Vec<UnavailableSessionInfo>,
+    /// Per-session grouped view covering live, temporarily unreachable, and confirmed exited
+    /// sessions without wiping healthy sessions during partial outages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<ManagementSessionEntry>,
+    #[serde(default)]
+    pub discovery_complete: bool,
 }
 
 /// Parameters for `ask_agent` (rulings Q23).

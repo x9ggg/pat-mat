@@ -212,6 +212,26 @@ pub fn now_utc_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Daemon logical wall-clock milliseconds.
+///
+/// In production builds (or when `paths.test_mode == false`), this is strictly identical to
+/// [`now_utc_ms`]. Under `--features test-support` AND isolated `PATMAT_TEST_MODE=1`, tests may
+/// write an integer millisecond timestamp to `<state_dir>/test_clock_ms.txt` to deterministically
+/// exercise time-dependent boundaries such as the 15-minute CLI management session idle timeout
+/// (Issue #35) without wall-clock sleeps.
+pub fn daemon_now_ms(#[allow(unused_variables)] paths: &crate::paths::RuntimePaths) -> i64 {
+    #[cfg(feature = "test-support")]
+    if paths.test_mode {
+        let clock_path = paths.state_dir.join("test_clock_ms.txt");
+        if let Ok(raw) = fs::read_to_string(&clock_path) {
+            if let Ok(ms) = raw.trim().parse::<i64>() {
+                return ms;
+            }
+        }
+    }
+    now_utc_ms()
+}
+
 /// Redacted diagnostic log entry (rulings Q10). Only allowlisted structural fields are ever
 /// written—never bodies, subjects, tokens, screens, credentials, or raw env.
 pub struct RedactedLogEntry<'a> {

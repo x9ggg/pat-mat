@@ -163,6 +163,45 @@ fn install_signal_handlers() {
     }
 }
 
+/// Scrub inherited terminal, coding-agent, and management caller identity variables directly
+/// inside the foreground daemon process before spawning any worker threads (Issue #35 item 85;
+/// Q4, Q28). Protects even direct `patmat daemon run` invocations launched from inside a
+/// `herdr` pane or Herdr app terminal so the resident daemon never inherits caller identity.
+fn scrub_daemon_inherited_env(test_mode: bool) {
+    let prefixes = [
+        "HERDR_",
+        "HC_",
+        "CODEX_",
+        "CLAUDE_",
+        "GEMINI_",
+        "PATMAT_MANAGE_",
+    ];
+    let exact = [
+        "CLAUDECODE",
+        "DSH_HOME",
+        "PATMAT_MCP_LOG",
+        "PATMAT_BIN",
+        "TERM_PROGRAM",
+        "TERM_SESSION_ID",
+    ];
+    let keys_to_remove: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| {
+            if test_mode && matches!(k.as_str(), "PATMAT_TEST_MODE" | "PATMAT_STATE_DIR" | "PATMAT_SOCKET" | "PATMAT_CONFIG_DIR" | "MOCK_STATE") {
+                return false;
+            }
+            prefixes.iter().any(|p| k.starts_with(p)) || exact.contains(&k.as_str())
+        })
+        .collect();
+    for key in keys_to_remove {
+        // SAFETY: Called once at the very beginning of `run_foreground()` while the daemon process
+        // is strictly single-threaded (before binding the socket or spawning any worker threads).
+        unsafe {
+            std::env::remove_var(&key);
+        }
+    }
+}
+
 /// Run the daemon in the foreground until graceful stop or fatal error (rulings Q4, Q7, Q9).
 pub fn run_foreground() -> Result<(), PatmatError> {
     // Close any inherited FDs >= 3 immediately after exec (before opening daemon.lock, SQLite, or
@@ -172,6 +211,9 @@ pub fn run_foreground() -> Result<(), PatmatError> {
     install_signal_handlers();
 
     let paths = RuntimePaths::resolve()?;
+    // Issue #35 item 85: scrub any inherited terminal/agent identity variables BEFORE spawning
+    // any threads or invoking host adapters, even when launched directly via `patmat daemon run`.
+    scrub_daemon_inherited_env(paths.test_mode);
     paths.ensure_private_dirs()?;
 
     // 1. Acquire permanent lifetime `daemon.lock` (never unlinked, rulings Q7).

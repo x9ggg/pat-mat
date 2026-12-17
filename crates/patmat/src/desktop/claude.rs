@@ -499,6 +499,8 @@ mod tests {
             allowed_launch_chain: AllowedLaunchChain::direct_only(1),
             cdhash: None,
             test_mode_mock: false,
+            management_scope: patmat_proto::ManagementScope::LegacyBasic,
+            scope_upgraded_at: None,
         };
         let raw = serde_json::to_string(&v1_record).unwrap();
         let err = verify_stored_origin_record(&PROFILE, &raw).unwrap_err();

@@ -47,6 +47,19 @@ pub struct HerdrAdapter {
     test_mode: bool,
 }
 
+/// Result of querying `herdr session list --json` distinguishing running vs explicitly stopped
+/// sessions (Issue #35: separates `exited` from `unreachable` and `undiscovered`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HerdrSessionListing {
+    /// Sessions currently reported with `running == true`.
+    pub running: Vec<WorkspaceSession>,
+    /// Sessions explicitly reported with `running == false` (confirmed stopped/exited).
+    pub stopped: Vec<WorkspaceSession>,
+    /// True when `herdr session list --json` succeeded with an authoritative JSON `"sessions"`
+    /// listing (false only when isolated test-mode legacy mock fallback returned empty).
+    pub authoritative: bool,
+}
+
 impl HerdrAdapter {
     pub fn new(exec_env: HostExecEnv, limiter: Arc<SubprocessLimiter>, test_mode: bool) -> Self {
         HerdrAdapter {
@@ -54,6 +67,94 @@ impl HerdrAdapter {
             limiter,
             test_mode,
         }
+    }
+
+    /// Query `herdr session list --json` returning both running and explicitly stopped sessions.
+    pub fn list_all_sessions(&self) -> HostResult<HerdrSessionListing> {
+        let bin = self.bin()?;
+        let out = run_host_command(
+            bin,
+            &["session", "list", "--json"],
+            &self.exec_env,
+            &[],
+            None,
+            INSPECT_TIMEOUT,
+            &self.limiter,
+        )?;
+        if out.status != Some(0) {
+            // In test mode, legacy mock `herdr` may not implement `session list`.
+            if self.test_mode {
+                return Ok(HerdrSessionListing {
+                    running: Vec::new(),
+                    stopped: Vec::new(),
+                    authoritative: false,
+                });
+            }
+            return Err(classify_herdr_error(&out.stderr));
+        }
+        let trimmed = out.stdout.trim();
+        if trimmed.is_empty() {
+            if self.test_mode {
+                return Ok(HerdrSessionListing {
+                    running: Vec::new(),
+                    stopped: Vec::new(),
+                    authoritative: false,
+                });
+            }
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr session list --json returned empty output",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        }
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            PatmatError::new(
+                ErrorCode::HostUnsupported,
+                format!("herdr session list --json returned unrecognized format: {e}"),
+            )
+            .with_stage("host")
+            .with_host("herdr")
+        })?;
+        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
+            return Err(PatmatError::new(
+                ErrorCode::HostUnsupported,
+                "herdr session list --json missing \"sessions\" array",
+            )
+            .with_stage("host")
+            .with_host("herdr"));
+        };
+        let mut running = Vec::new();
+        let mut stopped = Vec::new();
+        for s in sessions {
+            let Some(name) = s.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(socket_path) = s.get("socket_path").and_then(Value::as_str) else {
+                continue;
+            };
+            let host_gen = s
+                .get("generation")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| endpoint_generation(socket_path));
+            let ws = WorkspaceSession {
+                host: HostKind::Herdr,
+                session_name: name.to_string(),
+                endpoint: socket_path.to_string(),
+                host_generation: host_gen,
+            };
+            if s.get("running").and_then(Value::as_bool) == Some(true) {
+                running.push(ws);
+            } else {
+                stopped.push(ws);
+            }
+        }
+        Ok(HerdrSessionListing {
+            running,
+            stopped,
+            authoritative: true,
+        })
     }
 
     fn bin(&self) -> HostResult<&PathBuf> {
@@ -222,75 +323,7 @@ impl HostAdapter for HerdrAdapter {
     }
 
     fn discover_sessions(&self) -> HostResult<Vec<WorkspaceSession>> {
-        let bin = self.bin()?;
-        let out = run_host_command(
-            bin,
-            &["session", "list", "--json"],
-            &self.exec_env,
-            &[],
-            None,
-            INSPECT_TIMEOUT,
-            &self.limiter,
-        )?;
-        if out.status != Some(0) {
-            // In test mode, legacy mock `herdr` may not implement `session list`.
-            if self.test_mode {
-                return Ok(Vec::new());
-            }
-            return Err(classify_herdr_error(&out.stderr));
-        }
-        let trimmed = out.stdout.trim();
-        if trimmed.is_empty() {
-            if self.test_mode {
-                return Ok(Vec::new());
-            }
-            return Err(PatmatError::new(
-                ErrorCode::HostUnsupported,
-                "herdr session list --json returned empty output",
-            )
-            .with_stage("host")
-            .with_host("herdr"));
-        }
-        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-            PatmatError::new(
-                ErrorCode::HostUnsupported,
-                format!("herdr session list --json returned unrecognized format: {e}"),
-            )
-            .with_stage("host")
-            .with_host("herdr")
-        })?;
-        let Some(sessions) = val.get("sessions").and_then(Value::as_array) else {
-            return Err(PatmatError::new(
-                ErrorCode::HostUnsupported,
-                "herdr session list --json missing \"sessions\" array",
-            )
-            .with_stage("host")
-            .with_host("herdr"));
-        };
-        let mut out_sessions = Vec::new();
-        for s in sessions {
-            if s.get("running").and_then(Value::as_bool) != Some(true) {
-                continue;
-            }
-            let Some(name) = s.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(socket_path) = s.get("socket_path").and_then(Value::as_str) else {
-                continue;
-            };
-            let host_gen = s
-                .get("generation")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| endpoint_generation(socket_path));
-            out_sessions.push(WorkspaceSession {
-                host: HostKind::Herdr,
-                session_name: name.to_string(),
-                endpoint: socket_path.to_string(),
-                host_generation: host_gen,
-            });
-        }
-        Ok(out_sessions)
+        self.list_all_sessions().map(|l| l.running)
     }
 
     fn roster(&self, session: &WorkspaceSession, _now_ms: i64) -> HostResult<Vec<HostAgent>> {
