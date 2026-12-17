@@ -1128,9 +1128,9 @@ fn dispatch_batch_under_lock(
         drop(_reacquired_guard.take());
     }
 
-    // #43 AC2: Capture Codex transcript baseline byte offset immediately BEFORE host delivery
-    // (so queued tasks start scanning strictly after any prior turn's transcript lines!).
-    if fresh_target.kind == "codex"
+    // #43/#44 AC2: Capture transcript baseline byte offset immediately BEFORE host delivery for
+    // Codex, AGY, and Claude (so queued tasks start scanning strictly after prior turns!).
+    if crate::daemon::auto_result::supports_auto_result_kind(&fresh_target.kind)
         && claimed_items.iter().any(|it| {
             matches!(
                 it.message_kind,
@@ -1138,7 +1138,7 @@ fn dispatch_batch_under_lock(
             )
         })
     {
-        let (sid, path, offset) = crate::daemon::auto_result::capture_codex_baseline(
+        let (sid, path, offset) = crate::daemon::auto_result::capture_transcript_baseline(
             &state.exec_env,
             &fresh_target.kind,
             Some(&verified_target.incarnation),

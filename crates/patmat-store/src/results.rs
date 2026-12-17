@@ -6,15 +6,21 @@
 //! - Atomic original-initiator success-notification suppression (`pending -> skipped`).
 //! - Cross-entry summary-by-default task history (`list_task_history`).
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use patmat_core::agy_transcript::{AgyConversationMeta, parse_agy_workspace_uris};
 use patmat_core::error::{ErrorCode, PatmatError, validate_persisted_evidence_json};
 use patmat_core::evidence::{ManagedTurnOutcome, ManagedTurnState, ReplyKind};
 use patmat_core::identity::HostKind;
 use patmat_core::results::{
     AutoAfterExplicitDecision, AutoResultKind, ExplicitAfterAutoDecision, ResultAvailability,
     ResultMode, ResultSource, SUPPRESSED_BY_INITIATOR_PULL, TaskKind, derive_task_summary_status,
-    is_in_flight_task_status, reconcile_auto_after_explicit, reconcile_explicit_after_auto,
+    extract_transcript_session_id_from_stored, is_in_flight_task_status, normalize_cwd_for_match,
+    reconcile_auto_after_explicit, reconcile_explicit_after_auto,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
     PersistedAskRecord, Store, load_ask_in_conn, retention_days_to_ms, store_err,
@@ -134,6 +140,57 @@ pub struct OpenAutoResultCandidate {
     pub instance_incarnation_kind: String,
     pub instance_incarnation_value: String,
     pub instance_ended_at: Option<i64>,
+}
+
+/// Summary of other live peer instances of the same CLI kind for strict transcript attribution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveTranscriptPeerInfo {
+    pub verified_session_ids: Vec<String>,
+    pub unverified_ambiguous_count: usize,
+    pub duplicate_session_id_conflict: bool,
+}
+
+/// Read-only inspection of AGY's optional `conversation_summaries.db` (strictly `OPEN_READ_ONLY`,
+/// never creating or mutating AGY's database). Returns an empty map if absent or unreadable.
+pub fn read_agy_conversation_summaries_ro(db_path: &Path) -> BTreeMap<String, AgyConversationMeta> {
+    let mut out = BTreeMap::new();
+    if !db_path.is_file() {
+        return out;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, workspace_uris, status, parent_conversation_id, nesting_depth, not_fully_idle
+         FROM conversation_summaries",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        let cid: String = row.get(0)?;
+        let uris_raw: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+        let status: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let parent_cid: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+        let nesting_depth: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+        let not_fully_idle_i: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(0);
+        Ok(AgyConversationMeta {
+            conversation_id: cid,
+            workspaces: parse_agy_workspace_uris(&uris_raw),
+            is_nested_subagent: nesting_depth > 0 || !parent_cid.trim().is_empty(),
+            run_status: (!status.trim().is_empty()).then_some(status),
+            not_fully_idle: Some(not_fully_idle_i != 0),
+        })
+    }) else {
+        return out;
+    };
+    for meta in rows.flatten() {
+        out.insert(meta.conversation_id.clone(), meta);
+    }
+    out
 }
 
 /// Filter criteria for `Store::list_task_history` (`list_tasks`, #43 AC5).
@@ -1167,7 +1224,7 @@ impl Store {
                  LEFT JOIN managed_turns mt ON mt.ask_id = a.id
                  WHERE m.result_mode = 'auto_result'
                    AND m.auto_result_saved_at IS NULL
-                   AND COALESCE(m.target_kind, i.kind) = 'codex'
+                   AND COALESCE(m.target_kind, i.kind) IN ('codex', 'agy', 'claude')
                    AND COALESCE(d.state, 'unknown') IN ('delivered', 'unknown')
                    AND (
                        (r.ask_id IS NULL AND (mt.state IS NULL OR mt.state != 'closed'))
@@ -1234,44 +1291,113 @@ impl Store {
         &self,
         exclude_instance_id: &str,
     ) -> Result<Vec<String>, PatmatError> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT incarnation_kind, incarnation_value
-                 FROM instances
-                 WHERE kind = 'codex' AND ended_at IS NULL AND instance_id != ?1",
+        let info = self.inspect_other_live_transcript_peers(
+            "codex",
+            exclude_instance_id,
+            None,
+            None,
+        )?;
+        Ok(info.verified_session_ids)
+    }
+
+    /// Inspect all OTHER live instances of `target_kind` (`codex`, `agy`, `claude`) to:
+    /// 1. Collect their verified transcript session/conversation IDs (so adjacent sessions are
+    ///    always excluded).
+    /// 2. Detect duplicate verified session IDs claimed by multiple live instances.
+    /// 3. Detect unverified sibling instances sharing the same (or unknown) working directory,
+    ///    preventing ambiguous same-directory guessing when the target lacks a verified session ID.
+    pub fn inspect_other_live_transcript_peers(
+        &self,
+        target_kind: &str,
+        exclude_instance_id: &str,
+        expected_sid: Option<&str>,
+        target_cwd: Option<&str>,
+    ) -> Result<LiveTranscriptPeerInfo, PatmatError> {
+        let want_cwd = target_cwd
+            .map(normalize_cwd_for_match)
+            .filter(|s| !s.is_empty());
+        let sql = if self.schema_version >= 4 {
+            "SELECT
+                i.instance_id,
+                i.incarnation_kind,
+                i.incarnation_value,
+                (SELECT m.codex_session_id FROM task_results_meta m
+                   JOIN asks a ON a.id = m.ask_id
+                  WHERE a.to_instance_id = i.instance_id
+                    AND m.codex_session_id IS NOT NULL
+                  ORDER BY m.updated_at DESC LIMIT 1) AS bound_sid,
+                COALESCE(
+                    (SELECT m.target_cwd FROM task_results_meta m
+                       JOIN asks a ON a.id = m.ask_id
+                      WHERE a.to_instance_id = i.instance_id
+                        AND m.target_cwd IS NOT NULL
+                      ORDER BY m.updated_at DESC LIMIT 1),
+                    (SELECT sr.cwd FROM spawn_reservations sr
+                      WHERE sr.child_instance_id = i.instance_id
+                        AND sr.cwd IS NOT NULL
+                      ORDER BY sr.updated_at DESC LIMIT 1)
+                ) AS known_cwd
+             FROM instances i
+             WHERE i.kind = ?1 AND i.ended_at IS NULL AND i.instance_id != ?2"
+        } else {
+            "SELECT i.instance_id, i.incarnation_kind, i.incarnation_value, NULL, NULL
+             FROM instances i
+             WHERE i.kind = ?1 AND i.ended_at IS NULL AND i.instance_id != ?2"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| {
+            store_err(
+                ErrorCode::StoreFailure,
+                format!("prepare inspect_other_live_transcript_peers: {e}"),
             )
-            .map_err(|e| {
-                store_err(
-                    ErrorCode::StoreFailure,
-                    format!("prepare list_other_live_codex_session_ids: {e}"),
-                )
-            })?;
+        })?;
         let rows = stmt
-            .query_map(params![exclude_instance_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            .query_map(params![target_kind, exclude_instance_id], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
             })
             .map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("query list_other_live_codex_session_ids: {e}"),
+                    format!("query inspect_other_live_transcript_peers: {e}"),
                 )
             })?;
-        let mut out = Vec::new();
+
+        let mut info = LiveTranscriptPeerInfo::default();
         for r in rows {
-            let (ik, iv) = r.map_err(|e| {
+            let (ik, iv, bound_sid, known_cwd) = r.map_err(|e| {
                 store_err(
                     ErrorCode::StoreFailure,
-                    format!("decode list_other_live_codex_session_ids: {e}"),
+                    format!("decode inspect_other_live_transcript_peers: {e}"),
                 )
             })?;
-            if let Some(sid) =
-                patmat_core::codex_transcript::extract_codex_session_id_from_stored(&ik, &iv)
-            {
-                out.push(sid);
+            let sid = extract_transcript_session_id_from_stored(target_kind, &ik, &iv)
+                .or_else(|| bound_sid.filter(|s| !s.trim().is_empty()));
+            if let Some(sid) = sid {
+                if expected_sid == Some(sid.as_str()) {
+                    info.duplicate_session_id_conflict = true;
+                }
+                if !info.verified_session_ids.contains(&sid) {
+                    info.verified_session_ids.push(sid);
+                }
+            } else {
+                let peer_cwd = known_cwd
+                    .as_deref()
+                    .map(normalize_cwd_for_match)
+                    .filter(|s| !s.is_empty());
+                let same_or_unknown_cwd = match (want_cwd.as_deref(), peer_cwd.as_deref()) {
+                    (Some(w), Some(p)) => w == p,
+                    _ => true,
+                };
+                if same_or_unknown_cwd {
+                    info.unverified_ambiguous_count += 1;
+                }
             }
         }
-        Ok(out)
+        Ok(info)
     }
 
     /// Query summary-by-default task history across management delegations, parent-child turns,
@@ -1584,4 +1710,49 @@ fn task_row_matches_filter(row: &TaskHistoryRow, f: &TaskHistoryFilter<'_>) -> b
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_agy_conversation_summaries_ro_and_detects_nested_subagents_and_running_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                not_fully_idle INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO conversation_summaries VALUES
+               ('conv-main-1', '[\"file:///Users/dev/my%20repo\"]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0),
+               ('conv-sub-1', '[\"file:///Users/dev/my%20repo\"]', 'CASCADE_RUN_STATUS_RUNNING', 'conv-main-1', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let map = read_agy_conversation_summaries_ro(&db_path);
+        assert_eq!(map.len(), 2);
+        let main = map.get("conv-main-1").unwrap();
+        assert_eq!(main.workspaces, vec!["/Users/dev/my repo".to_string()]);
+        assert!(!main.is_nested_subagent);
+        assert_eq!(main.run_status.as_deref(), Some("CASCADE_RUN_STATUS_IDLE"));
+        assert_eq!(main.not_fully_idle, Some(false));
+
+        let sub = map.get("conv-sub-1").unwrap();
+        assert!(sub.is_nested_subagent);
+        assert_eq!(sub.run_status.as_deref(), Some("CASCADE_RUN_STATUS_RUNNING"));
+        assert_eq!(sub.not_fully_idle, Some(true));
+
+        // Missing DB returns empty map cleanly without creating a file.
+        let missing = dir.path().join("does_not_exist.db");
+        assert!(read_agy_conversation_summaries_ro(&missing).is_empty());
+        assert!(!missing.exists());
+    }
 }
