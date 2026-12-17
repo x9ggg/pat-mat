@@ -32,14 +32,15 @@ use patmat_core::identity::select_entry;
 use patmat_core::ids::{IdKind, is_id, validate_opaque_id};
 use patmat_core::presets::{PresetScopeFilter, render_presets_text};
 use patmat_core::projection::{PEEK_MAX_LINES, PEEK_MIN_LINES, validate_peek_lines};
+use patmat_core::queue::ResolveDeliveryAction;
 use patmat_core::roster::RosterScope;
 use patmat_proto::{
     AnswerArgs, AnswerDialogArgs, AskArgs, CancelTaskArgs, CardArgs, ClientKind, DismissArgs,
     GetResultArgs, InterruptAgentArgs, ListTasksArgs, MAX_STOP_TIMEOUT_SECONDS, MAX_WAIT_SECONDS,
     ManagementAuth, PeekAgentArgs, PeekArgs, ReleaseReservationArgs, RenameAgentArgs, ReplyArgs,
-    RequestRecord, SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs, StopArgs, TellArgs,
-    WhoArgs, management_mcp_tools_for_scope, management_tool_descriptor, ordinary_mcp_tools,
-    rpc_code,
+    RequestRecord, ResolveDeliveryArgs, SendMessageArgs, SpawnArgs, StartAgentArgs, SteerArgs,
+    StopArgs, TellArgs, WhoArgs, management_mcp_tools_for_scope, management_tool_descriptor,
+    ordinary_mcp_tools, rpc_code,
 };
 #[cfg(test)]
 use patmat_proto::management_mcp_tools;
@@ -57,7 +58,8 @@ use crate::manage::{
     DesktopMcpSession, call_desktop_answer_dialog, call_desktop_ask_agent,
     call_desktop_cancel_task, call_desktop_get_result, call_desktop_interrupt_agent,
     call_desktop_list_agents, call_desktop_list_tasks, call_desktop_peek_agent,
-    call_desktop_rename_agent, call_desktop_send_message, call_desktop_start_agent,
+    call_desktop_rename_agent, call_desktop_resolve_delivery, call_desktop_send_message,
+    call_desktop_start_agent,
     desktop_mcp_auth_state, format_list_agents_text, format_list_tasks_text,
     format_manage_ask_line, format_manage_send_line, format_rename_agent_text,
     format_start_agent_text, read_credential_file,
@@ -833,6 +835,7 @@ enum ParsedManagementTool {
     ListTasks(ListTasksArgs),
     GetResult(GetResultArgs),
     CancelTask(CancelTaskArgs),
+    ResolveDelivery(ResolveDeliveryArgs),
 }
 
 enum ParsedTool {
@@ -3059,6 +3062,160 @@ fn parse_management_tool_arguments(
             ParsedTool::CancelTask(args) => Ok(ParsedManagementTool::CancelTask(args)),
             _ => unreachable!(),
         },
+        "resolve_delivery" => {
+            let mut id: Option<String> = None;
+            let mut operation_id: Option<String> = None;
+            let mut action: Option<ResolveDeliveryAction> = None;
+            let mut confirm_not_received = false;
+            let mut user_confirmed = false;
+            let mut note: Option<String> = None;
+            for (k, v) in map {
+                match k.as_str() {
+                    "id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.trim().is_empty() => {
+                            id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "operation_id" => match v {
+                        Value::Null => {}
+                        Value::String(s) if !s.trim().is_empty() => {
+                            operation_id = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: operation_id must be a non-empty string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "action" => {
+                        let Some(s) = v.as_str() else {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: action must be \"confirm_received\", \"abandon\", or \"redispatch\"",
+                            )
+                            .with_stage("mcp"));
+                        };
+                        let parsed_action = match s {
+                            "confirm_received" => ResolveDeliveryAction::ConfirmReceived,
+                            "abandon" => ResolveDeliveryAction::Abandon,
+                            "redispatch" => ResolveDeliveryAction::Redispatch,
+                            _ => {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    format!(
+                                        "resolve_delivery: invalid action {s:?} (expected \"confirm_received\", \"abandon\", or \"redispatch\")"
+                                    ),
+                                )
+                                .with_stage("mcp"));
+                            }
+                        };
+                        action = Some(parsed_action);
+                    }
+                    "confirm_not_received" => match v {
+                        Value::Bool(b) => confirm_not_received = b,
+                        Value::Null => {}
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: confirm_not_received must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "user_confirmed" => match v {
+                        Value::Bool(b) => user_confirmed = b,
+                        Value::Null => {}
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: user_confirmed must be a boolean",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    "note" => match v {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            if s.len() > 256 {
+                                return Err(PatmatError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "resolve_delivery: note exceeds 256 bytes",
+                                )
+                                .with_stage("mcp"));
+                            }
+                            note = Some(s);
+                        }
+                        _ => {
+                            return Err(PatmatError::new(
+                                ErrorCode::InvalidArgument,
+                                "resolve_delivery: note must be a string",
+                            )
+                            .with_stage("mcp"));
+                        }
+                    },
+                    other => {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("resolve_delivery: unknown argument {other}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+            }
+            let Some(action) = action else {
+                return Err(PatmatError::new(
+                    ErrorCode::InvalidArgument,
+                    "resolve_delivery: missing required \"action\" argument",
+                )
+                .with_stage("mcp"));
+            };
+            match (id.as_deref(), operation_id.as_deref()) {
+                (Some(req_id), None) => {
+                    validate_opaque_id(req_id).map_err(|e| e.with_stage("mcp"))?;
+                }
+                (None, Some(op_id)) => {
+                    if !is_id(IdKind::Operation, op_id) {
+                        return Err(PatmatError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("resolve_delivery: invalid operation_id {op_id}"),
+                        )
+                        .with_stage("mcp"));
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery accepts either \"id\" or \"operation_id\", not both",
+                    )
+                    .with_stage("mcp"));
+                }
+                (None, None) => {
+                    return Err(PatmatError::new(
+                        ErrorCode::InvalidArgument,
+                        "resolve_delivery requires either \"id\" or \"operation_id\"",
+                    )
+                    .with_stage("mcp"));
+                }
+            }
+            Ok(ParsedManagementTool::ResolveDelivery(ResolveDeliveryArgs {
+                id,
+                operation_id,
+                action,
+                confirm_not_received,
+                user_confirmed,
+                note,
+            }))
+        }
         _ => Err(PatmatError::new(
             ErrorCode::InvalidArgument,
             format!("unknown management tool {tool_name}"),
@@ -3266,6 +3423,17 @@ fn execute_management_tool(call: ManagementToolCall, cancel: Option<&CancelToken
                 Ok(res) => {
                     let data = serde_json::to_value(&res).unwrap_or(Value::Null);
                     ToolOutcome::ok(res.cli_line(), data, Vec::new())
+                }
+                Err(err) => ToolOutcome::err(&err),
+            }
+        }
+        ParsedManagementTool::ResolveDelivery(args) => {
+            match call_desktop_resolve_delivery(call.auth, args) {
+                Ok(res) => {
+                    let text = res.cli_line();
+                    let warnings = res.warnings.clone();
+                    let data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                    ToolOutcome::ok(text, data, warnings)
                 }
                 Err(err) => ToolOutcome::err(&err),
             }
@@ -4014,6 +4182,43 @@ mod tests {
         // Management MCP MUST reject ordinary parent-only `steer` & `stop`.
         assert!(parse_management_tool_arguments("steer", Map::new()).is_err());
         assert!(parse_management_tool_arguments("stop", Map::new()).is_err());
+
+        // Ordinary MCP MUST NOT expose `resolve_delivery`; legacy 3-tool management MUST NOT either.
+        assert!(!ORDINARY_TOOL_NAMES.contains(&"resolve_delivery"));
+        assert!(!MANAGEMENT_TOOL_NAMES.contains(&"resolve_delivery"));
+        assert!(parse_tool_arguments("resolve_delivery", Map::new()).is_err());
+
+        // Management MCP `resolve_delivery` validates action, selector xor, booleans, and unknown keys.
+        let mut ok_map = Map::new();
+        ok_map.insert("id".into(), json!("mgr-0123456789abcdef0123456789abcdef"));
+        ok_map.insert("action".into(), json!("redispatch"));
+        ok_map.insert("confirm_not_received".into(), json!(true));
+        ok_map.insert("user_confirmed".into(), json!(true));
+        ok_map.insert("note".into(), json!("verified absent"));
+        let Ok(ParsedManagementTool::ResolveDelivery(rd)) =
+            parse_management_tool_arguments("resolve_delivery", ok_map)
+        else {
+            panic!("expected ParsedManagementTool::ResolveDelivery");
+        };
+        assert_eq!(rd.action, ResolveDeliveryAction::Redispatch);
+        assert!(rd.confirm_not_received);
+        assert!(rd.user_confirmed);
+        assert_eq!(rd.note.as_deref(), Some("verified absent"));
+
+        let mut bad_both = Map::new();
+        bad_both.insert("id".into(), json!("mgr-0123456789abcdef0123456789abcdef"));
+        bad_both.insert(
+            "operation_id".into(),
+            json!("op_0123456789abcdef0123456789abcdef"),
+        );
+        bad_both.insert("action".into(), json!("abandon"));
+        assert!(parse_management_tool_arguments("resolve_delivery", bad_both).is_err());
+
+        let mut bad_extra = Map::new();
+        bad_extra.insert("id".into(), json!("mgr-0123456789abcdef0123456789abcdef"));
+        bad_extra.insert("action".into(), json!("confirm_received"));
+        bad_extra.insert("unknown".into(), json!(1));
+        assert!(parse_management_tool_arguments("resolve_delivery", bad_extra).is_err());
     }
 
     #[test]

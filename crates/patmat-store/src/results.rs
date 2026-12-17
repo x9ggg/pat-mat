@@ -889,6 +889,25 @@ impl Store {
             )
         })?;
 
+        // (#42 AC4) Reconcile late Codex automatic result against any pending `delivery_resolutions`
+        // row (or linked unstarted redispatch) atomically inside this same transaction!
+        let auto_outcome_label = match kind {
+            AutoResultKind::FinalAnswer => "auto_answered",
+            AutoResultKind::Clarification => "clarification",
+            AutoResultKind::NoOutput => "no_output",
+            AutoResultKind::Interrupted => "interrupted",
+            AutoResultKind::Failed => "failed",
+        };
+        let _ = crate::queue::reconcile_late_evidence_in_tx(
+            &tx,
+            self.schema_version,
+            ask_id,
+            &ask.to_instance_id,
+            auto_outcome_label,
+            answered_ms,
+            now_ms,
+        )?;
+
         // Close or transition managed turn (if this work item targets a sub-agent).
         let mut closed_turn: Option<ManagedTurnRecord> = None;
         if ask.turn.is_some() {
@@ -1343,15 +1362,23 @@ impl Store {
         if self.schema_version < 3 {
             return Ok(None);
         }
+        let order_by = if self.schema_version >= 5 {
+            "COALESCE(priority_seq, seq) ASC, seq ASC"
+        } else {
+            "seq ASC"
+        };
+        let sql = format!(
+            "SELECT message_id
+             FROM delivery_queue
+             WHERE target_instance_id = ?1
+               AND origin_class = 'management'
+               AND state IN ('queued', 'sending')
+             ORDER BY {order_by}
+             LIMIT 1"
+        );
         self.conn
             .query_row(
-                "SELECT message_id
-                 FROM delivery_queue
-                 WHERE target_instance_id = ?1
-                   AND origin_class = 'management'
-                   AND state IN ('queued', 'sending')
-                 ORDER BY seq ASC
-                 LIMIT 1",
+                &sql,
                 params![child_instance_id],
                 |row| row.get(0),
             )

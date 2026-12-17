@@ -238,6 +238,17 @@ pub fn derive_result_status(p: &PersistedAskRecord) -> Option<String> {
     if p.turn_state == Some(ManagedTurnState::AwaitingReply) {
         return Some("no_reply".to_string());
     }
+    if let Some(ref res) = p.delivery_resolution {
+        match res.resolution_state {
+            patmat_core::queue::ResolutionState::HumanAbandoned => {
+                return Some("abandoned".to_string());
+            }
+            patmat_core::queue::ResolutionState::HumanRedispatched => {
+                return Some("redispatched".to_string());
+            }
+            _ => {}
+        }
+    }
     match p.queue_state.as_deref() {
         Some("replaced") => Some("replaced".to_string()),
         Some("cancelled") => Some("cancelled".to_string()),

@@ -27,10 +27,11 @@ use patmat_core::error::{DeliveryCertainty, ErrorCode, PatmatError};
 use patmat_core::evidence::{DeliveryState, ExecutionState, ManagedTurnState};
 use patmat_core::identity::{HostKind, Incarnation};
 use patmat_core::queue::{
-    DeliveryDeferReason, InputProtectionDecision, QueueItemState, QueueMessageKind,
-    classify_deferrable_host_rejection, evaluate_target_input_protection,
-    is_confirmed_target_gone_code,
+    AutoVerificationInput, AutoVerificationReport, DeliveryDeferReason, InputProtectionDecision,
+    QueueItemState, QueueMessageKind, ResolutionSource, classify_deferrable_host_rejection,
+    evaluate_auto_verification, evaluate_target_input_protection, is_confirmed_target_gone_code,
 };
+use patmat_core::screen::inspect_screen_for_input_marker;
 use patmat_host::{Envelope, HostAddress, HostAgent, VerifiedInstance, WorkspaceSession};
 use patmat_proto::{AskResult, SessionSummary, TellResult};
 use patmat_store::{DeliveryQueueItem, QueueBatchClaimResult, turns::ManagedTurnRecord};
@@ -162,7 +163,9 @@ impl DeliveryQueueScheduler {
         }
     }
 
-    /// Resume all live, unpaused targets that have recovered `queued` items after daemon startup.
+    /// Resume all live, unpaused targets that have recovered `queued` items after daemon startup,
+    /// and run a non-blocking automatic verification pass for any pending `delivery_unknown` items
+    /// (e.g. items recovered from a mid-send crash, #42 AC2).
     pub fn resume_unpaused_targets(&self, state: &Arc<DaemonState>) {
         let targets = {
             let store = state.store();
@@ -171,6 +174,7 @@ impl DeliveryQueueScheduler {
         for target_id in targets {
             self.nudge_target(&target_id);
         }
+        verify_pending_unknowns_on_startup(Arc::clone(state));
     }
 
     /// Wake all sleeping target workers immediately during graceful daemon shutdown.
@@ -278,9 +282,9 @@ fn poll_target_once(state: &DaemonState, target_instance_id: &str) -> WorkerPoll
     };
 
     match dispatch_batch_under_lock(state, &head, None, None, target_guard, Vec::new()) {
-        DispatchOutcome::Delivered { .. } | DispatchOutcome::Failed(_) => {
-            WorkerPollOutcome::ContinueImmediately
-        }
+        DispatchOutcome::Delivered { .. }
+        | DispatchOutcome::AutoConfirmed { .. }
+        | DispatchOutcome::Failed(_) => WorkerPollOutcome::ContinueImmediately,
         DispatchOutcome::Queued {
             target_paused_reason: Some(_),
             ..
@@ -299,6 +303,13 @@ pub enum DispatchOutcome {
         execution: ExecutionState,
         to_brief: String,
         opened_turn: Option<ManagedTurnRecord>,
+    },
+    /// Host ack was lost (`delivery_unknown`, `deliveries.state = 'unknown'`, `receipt = false`),
+    /// but immediate automatic verification by `(original_instance, input_marker, turn)` confirmed
+    /// receipt and unpaused the target queue (#42 AC2).
+    AutoConfirmed {
+        to_brief: String,
+        warnings: Vec<String>,
     },
     /// Durably queued and deferred (protection, busy, unreachable, paused, or queue ahead).
     Queued {
@@ -1018,6 +1029,37 @@ fn dispatch_batch_under_lock(
                     .normalized(),
                 );
             }
+            Ok(QueueBatchClaimResult::SupersededByLateEvidence {
+                message_id,
+                original_message_id,
+            }) => {
+                state.waiters.notify_ask(&message_id);
+                state.waiters.notify_ask(&original_message_id);
+                if required_head_message_id.is_some_and(|req_id| req_id != message_id) {
+                    state.queue.nudge_target(&head.target_instance_id);
+                    return DispatchOutcome::Queued {
+                        defer_reason: Some(DeliveryDeferReason::QueueAhead),
+                        last_attempt_at: Some(claim_now),
+                        target_paused_reason: None,
+                        to_brief,
+                    };
+                }
+                return DispatchOutcome::Failed(
+                    PatmatError::new(
+                        ErrorCode::Cancelled,
+                        format!(
+                            "Queued redispatch {message_id} was cancelled before send claim because late evidence confirmed original {original_message_id} was received; zero duplicate delivery."
+                        ),
+                    )
+                    .with_stage("delivery")
+                    .with_host(head.target_host.as_str())
+                    .with_target(&head.target_address)
+                    .with_request_id(&message_id)
+                    .with_operation_id(&head.operation_id)
+                    .with_delivery(DeliveryCertainty::Failed)
+                    .normalized(),
+                );
+            }
             Ok(QueueBatchClaimResult::NotQueued) => {
                 let latest_state = {
                     let store = state.store();
@@ -1071,8 +1113,8 @@ fn dispatch_batch_under_lock(
             Err(e) => return DispatchOutcome::StoreFailure(e),
         };
 
-    let head_claimed = &claimed_items[0];
-    let batch_size = claimed_items.len();
+    let mut claimed_items = claimed_items;
+    let head_claimed = claimed_items[0].clone();
 
     // Deterministic test-only crash hook right AFTER SQLite send claim (BEFORE host send) so
     // crash-recovery tests can prove `sending` -> `delivery_unknown` + target paused.
@@ -1102,7 +1144,7 @@ fn dispatch_batch_under_lock(
                     .with_delivery(DeliveryState::Failed);
                 let mut store = state.store();
                 let _ = store.finish_queue_item_failed(
-                    head_claimed,
+                    &head_claimed,
                     QueueItemState::Failed,
                     ExecutionState::Unknown,
                     Some(err.code.as_str()),
@@ -1125,6 +1167,7 @@ fn dispatch_batch_under_lock(
         .raw
         .get("state_change_seq")
         .and_then(Value::as_i64);
+    let turn_before = fresh_target.raw.get("turn").and_then(Value::as_i64);
     let verified_target = VerifiedInstance {
         instance_id: target_inst.instance_id.clone(),
         session: ws.clone(),
@@ -1149,38 +1192,61 @@ fn dispatch_batch_under_lock(
         drop(_reacquired_guard.take());
     }
 
-    // #43/#44 AC2: Capture transcript baseline byte offset immediately BEFORE host delivery for
-    // Codex, AGY, and Claude (so queued tasks start scanning strictly after prior turns!).
-    if crate::daemon::auto_result::supports_auto_result_kind(&fresh_target.kind)
-        && claimed_items.iter().any(|it| {
-            matches!(
-                it.message_kind,
-                QueueMessageKind::Ask | QueueMessageKind::SendMessage
-            )
-        })
+    // #42 AC2 & #43/#44 AC2: Persist pre-send `(seq_before, turn_before, transcript baseline)`
+    // on ALL claimed `delivery_queue` rows immediately BEFORE host delivery so automatic
+    // post-unknown verification and Codex/AGY/Claude auto-result matching share the exact
+    // pre-send boundary.
     {
-        let (sid, path, offset) = crate::daemon::auto_result::capture_transcript_baseline(
-            &state.exec_env,
-            &fresh_target.kind,
-            Some(&verified_target.incarnation),
-            Some(&fresh_target.raw),
-        );
+        let supports_transcript =
+            crate::daemon::auto_result::supports_auto_result_kind(&fresh_target.kind);
+        let (sid, path, offset) = if supports_transcript {
+            crate::daemon::auto_result::capture_transcript_baseline(
+                &state.exec_env,
+                &fresh_target.kind,
+                Some(&verified_target.incarnation),
+                Some(&fresh_target.raw),
+            )
+        } else {
+            (None, None, None)
+        };
         let bind_now = now_utc_ms();
+        let ids: Vec<&str> = claimed_items
+            .iter()
+            .map(|it| it.message_id.as_str())
+            .collect();
         let mut store = state.store();
-        for item in &claimed_items {
-            if matches!(
-                item.message_kind,
-                QueueMessageKind::Ask | QueueMessageKind::SendMessage
-            ) {
-                let _ = store.update_task_transcript_binding(
-                    &item.message_id,
-                    sid.as_deref(),
-                    Some(&item.input_marker),
-                    path.as_deref(),
-                    offset,
-                    bind_now,
-                );
+        let _ = store.record_pre_send_baseline(
+            &ids,
+            seq_before,
+            turn_before,
+            sid.as_deref(),
+            path.as_deref(),
+            offset,
+            bind_now,
+        );
+        if supports_transcript {
+            for item in &claimed_items {
+                if matches!(
+                    item.message_kind,
+                    QueueMessageKind::Ask | QueueMessageKind::SendMessage
+                ) {
+                    let _ = store.update_task_transcript_binding(
+                        &item.message_id,
+                        sid.as_deref(),
+                        Some(&item.input_marker),
+                        path.as_deref(),
+                        offset,
+                        bind_now,
+                    );
+                }
             }
+        }
+        for item in &mut claimed_items {
+            item.pre_send_seq = seq_before;
+            item.pre_send_turn = turn_before;
+            item.pre_send_codex_session_id = sid.clone();
+            item.pre_send_transcript_path = path.clone();
+            item.pre_send_transcript_offset = offset;
         }
     }
 
@@ -1248,7 +1314,7 @@ fn dispatch_batch_under_lock(
                     "error_code": err.code.as_str(),
                     "delivery": DeliveryState::Failed.as_str(),
                 });
-                let ev_jsons = build_batch_evidence_jsons(&base_ev, batch_size);
+                let ev_jsons = build_batch_evidence_jsons(&base_ev, &claimed_items);
                 let head_err = per_item_errs[0].clone();
                 let tx_res = {
                     let mut store = state.store();
@@ -1269,7 +1335,7 @@ fn dispatch_batch_under_lock(
                 }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
-                        head_claimed,
+                        &head_claimed,
                         DeliveryState::Failed,
                         &e.message,
                     ));
@@ -1312,7 +1378,7 @@ fn dispatch_batch_under_lock(
                 "error_code": err.code.as_str(),
                 "delivery": DeliveryState::Unknown.as_str(),
             });
-            let ev_jsons = build_batch_evidence_jsons(&base_ev, batch_size);
+            let ev_jsons = build_batch_evidence_jsons(&base_ev, &claimed_items);
             let head_err = per_item_errs[0].clone();
             let tx_res = {
                 let mut store = state.store();
@@ -1327,21 +1393,38 @@ fn dispatch_batch_under_lock(
                     finish_now,
                 )
             };
-            for it in &claimed_items {
-                state.waiters.notify_ask(&it.message_id);
-            }
             if let Err(e) = tx_res {
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
+                }
                 return DispatchOutcome::StoreFailure(tx_c_store_error(
-                    head_claimed,
+                    &head_claimed,
                     DeliveryState::Unknown,
                     &e.message,
                 ));
+            }
+            let auto_confirmed_all =
+                run_auto_verification_for_unknown_batch(state, &claimed_items);
+            for it in &claimed_items {
+                state.waiters.notify_ask(&it.message_id);
+            }
+            if auto_confirmed_all {
+                let mut out_warnings = warnings;
+                out_warnings.push(
+                    "Host ack was lost (delivery_unknown), but automatic verification confirmed receipt on the original target; original delivery evidence stays unknown and target queue resumed."
+                        .to_string(),
+                );
+                state.queue.nudge_target(&head_claimed.target_instance_id);
+                return DispatchOutcome::AutoConfirmed {
+                    to_brief,
+                    warnings: out_warnings,
+                };
             }
             DispatchOutcome::Unknown(head_err)
         }
         Ok(ev) => {
             let class = ev.classification;
-            let ev_jsons = build_batch_evidence_jsons(&class.evidence, batch_size);
+            let ev_jsons = build_batch_evidence_jsons(&class.evidence, &claimed_items);
 
             if class.delivery == DeliveryState::Delivered {
                 let outcome_jsons: Vec<Option<String>> = claimed_items
@@ -1378,7 +1461,7 @@ fn dispatch_batch_under_lock(
                 }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
-                        head_claimed,
+                        &head_claimed,
                         DeliveryState::Delivered,
                         &e.message,
                     ));
@@ -1504,7 +1587,7 @@ fn dispatch_batch_under_lock(
                 }
                 if let Err(e) = tx_res {
                     return DispatchOutcome::StoreFailure(tx_c_store_error(
-                        head_claimed,
+                        &head_claimed,
                         DeliveryState::Failed,
                         &e.message,
                     ));
@@ -1567,31 +1650,297 @@ fn dispatch_batch_under_lock(
                     finish_now,
                 )
             };
-            for it in &claimed_items {
-                state.waiters.notify_ask(&it.message_id);
-            }
             if let Err(e) = tx_res {
+                for it in &claimed_items {
+                    state.waiters.notify_ask(&it.message_id);
+                }
                 return DispatchOutcome::StoreFailure(tx_c_store_error(
-                    head_claimed,
+                    &head_claimed,
                     DeliveryState::Unknown,
                     &e.message,
                 ));
+            }
+            let auto_confirmed_all =
+                run_auto_verification_for_unknown_batch(state, &claimed_items);
+            for it in &claimed_items {
+                state.waiters.notify_ask(&it.message_id);
+            }
+            if auto_confirmed_all {
+                let mut out_warnings = warnings;
+                out_warnings.push(
+                    "Host ack was lost (delivery_unknown), but automatic verification confirmed receipt on the original target; original delivery evidence stays unknown and target queue resumed."
+                        .to_string(),
+                );
+                state.queue.nudge_target(&head_claimed.target_instance_id);
+                return DispatchOutcome::AutoConfirmed {
+                    to_brief,
+                    warnings: out_warnings,
+                };
             }
             DispatchOutcome::Unknown(head_err)
         }
     }
 }
 
-fn build_batch_evidence_jsons(base_evidence: &Value, batch_size: usize) -> Vec<String> {
+/// Strictly read-only live automatic verification of a `delivery_unknown` item by
+/// `(original_instance, input_marker, turn)` before waiting on human decisions (#42 AC2; ADR 0008).
+///
+/// Guarantees:
+/// - Holds ZERO SQLite locks across host subprocess calls (`inspect`, `read_screen`).
+/// - NEVER persists raw or redacted terminal screen text (only zero-text `ScreenMarkerInspection`
+///   booleans).
+/// - NEVER marks a temporarily unreachable target exited (`TargetUnreachable` stays distinct from
+///   `TargetGone`).
+pub fn verify_unknown_item_live(
+    state: &DaemonState,
+    item: &DeliveryQueueItem,
+) -> AutoVerificationReport {
+    let (reply_committed, auto_result_committed, target_inst, target_sess, sub_rel_ended) = {
+        let store = state.store();
+        let ask = store.get_ask_record(&item.message_id).ok().flatten();
+        let reply_ok = ask.as_ref().is_some_and(|a| a.reply.is_some());
+        let auto_ok = ask.as_ref().is_some_and(|a| {
+            a.task_meta
+                .as_ref()
+                .and_then(|m| m.auto_result_saved_at)
+                .is_some()
+        });
+        let inst = store.get_instance(&item.target_instance_id).ok().flatten();
+        let sess = store.get_session(&item.target_session_id).ok().flatten();
+        let rel_ended = store
+            .get_spawn_relation_any(&item.target_instance_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.ended_at.is_some());
+        (reply_ok, auto_ok, inst, sess, rel_ended)
+    };
+
+    let mut input = AutoVerificationInput {
+        reply_committed,
+        auto_result_committed,
+        seq_before: item.pre_send_seq,
+        turn_before: item.pre_send_turn,
+        ..Default::default()
+    };
+
+    if reply_committed || auto_result_committed {
+        return evaluate_auto_verification(&input);
+    }
+
+    // Check Codex rollout JSONL transcript first (strictly read-only, verified session + marker + baseline).
+    let (codex_matched, codex_in_progress, codex_turn_id) =
+        crate::daemon::auto_result::probe_codex_transcript_for_unknown_item(
+            state,
+            item,
+            target_inst.as_ref(),
+        );
+    input.codex_transcript_matched = codex_matched;
+    input.codex_transcript_in_progress = codex_in_progress;
+    input.codex_turn_id = codex_turn_id;
+    if codex_matched || codex_in_progress {
+        return evaluate_auto_verification(&input);
+    }
+
+    let (Some(inst), Some(sess)) = (target_inst, target_sess) else {
+        input.target_confirmed_gone = true;
+        return evaluate_auto_verification(&input);
+    };
+    if inst.ended_at.is_some() || sub_rel_ended {
+        input.target_confirmed_gone = true;
+        return evaluate_auto_verification(&input);
+    }
+
+    let ws = WorkspaceSession {
+        host: sess.host,
+        session_name: sess.session_name,
+        endpoint: sess.endpoint,
+        host_generation: sess.host_generation,
+    };
+    let addr = HostAddress {
+        session: ws.clone(),
+        pane_id: item.target_pane_id.clone(),
+    };
+    let adapter = state.adapter(sess.host);
+    let probe_now = now_utc_ms();
+
+    let fresh = match match dsh::inspect_if_dsh(state, &addr) {
+        Some(res) => res,
+        None => adapter.inspect(&addr, probe_now),
+    } {
+        Ok(agent) => agent,
+        Err(err) => {
+            if matches!(
+                err.code,
+                ErrorCode::TargetNotFound | ErrorCode::TargetGone | ErrorCode::StaleInstance
+            ) {
+                input.target_confirmed_gone = true;
+            } else {
+                // Transient unreachable (HostUnavailable / Timeout / IpcError): NEVER mark exited!
+                input.host_unreachable = true;
+            }
+            return evaluate_auto_verification(&input);
+        }
+    };
+
+    let same_incarnation = fresh.incarnation.as_ref().is_some_and(|inc| {
+        inc.kind == inst.incarnation_kind && inc.value == inst.incarnation_value
+    });
+    if !fresh.delivery_eligible || fresh.kind != inst.kind || !same_incarnation {
+        input.target_confirmed_gone = true;
+        return evaluate_auto_verification(&input);
+    }
+
+    input.original_instance_verified = true;
+    input.observed_status = Some(fresh.status.clone());
+    let seq_after = fresh.raw.get("state_change_seq").and_then(Value::as_i64);
+    let turn_after = fresh.raw.get("turn").and_then(Value::as_i64);
+    input.seq_after = seq_after;
+    input.turn_after = turn_after;
+
+    let seq_advanced = item
+        .pre_send_seq
+        .zip(seq_after)
+        .is_some_and(|(before, after)| after > before);
+    let turn_advanced = item
+        .pre_send_turn
+        .zip(turn_after)
+        .is_some_and(|(before, after)| after > before);
+    input.turn_or_seq_advanced = seq_advanced || turn_advanced;
+
+    // For non-dsh terminals, inspect in-memory terminal screen strictly for the exact `input_marker`
+    // (distinguishing submitted conversation history from an unsent composer draft; zero persistence!).
+    let verified_inst = VerifiedInstance {
+        instance_id: inst.instance_id.clone(),
+        session: ws,
+        pane_id: fresh.pane_id.clone(),
+        kind: fresh.kind.clone(),
+        incarnation: fresh.incarnation.clone().unwrap_or(Incarnation {
+            kind: inst.incarnation_kind.clone(),
+            value: inst.incarnation_value.clone(),
+            source: "store".into(),
+        }),
+    };
+    if !dsh::is_dsh_target(state, &verified_inst) {
+        if let Ok(screen_snap) = adapter.read_screen(&addr, 80) {
+            let insp = inspect_screen_for_input_marker(&screen_snap.raw_ansi, &item.input_marker);
+            input.marker_on_screen = insp.marker_on_screen;
+            input.marker_submitted = insp.marker_submitted;
+            input.marker_only_in_draft = insp.marker_only_in_draft;
+        }
+    }
+
+    evaluate_auto_verification(&input)
+}
+
+/// Immediately run automatic verification across a batch that just entered `delivery_unknown`.
+/// Returns `true` iff EVERY item in the batch was automatically verified as `ConfirmedReceived`
+/// (and thus the target queue was unpaused without waiting on a human).
+fn run_auto_verification_for_unknown_batch(
+    state: &DaemonState,
+    claimed_items: &[DeliveryQueueItem],
+) -> bool {
+    if claimed_items.is_empty() {
+        return false;
+    }
+    let mut all_confirmed = true;
+    for item in claimed_items {
+        let report = verify_unknown_item_live(state, item);
+        let source = if report.reply_committed || report.auto_result_committed {
+            ResolutionSource::LateEvidence
+        } else {
+            ResolutionSource::AutoVerified
+        };
+        let commit_now = now_utc_ms();
+        let confirmed = {
+            let mut store = state.store();
+            match store.record_auto_verification_result(&item.message_id, &report, source, commit_now)
+            {
+                Ok(Some(out)) => {
+                    out.resolution.resolution_state
+                        == patmat_core::queue::ResolutionState::AutoConfirmedReceived
+                }
+                _ => false,
+            }
+        };
+        if !confirmed {
+            all_confirmed = false;
+        }
+    }
+    all_confirmed
+}
+
+/// Spawn a non-blocking one-shot startup verification pass for any `delivery_unknown` rows that are
+/// still `pending` after daemon restart (e.g. recovered from mid-send crash, #42 AC2).
+fn verify_pending_unknowns_on_startup(state: Arc<DaemonState>) {
+    let pending = {
+        let store = state.store();
+        store.list_pending_unknown_resolutions().unwrap_or_default()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("verify-unknowns".into())
+        .spawn(move || {
+            for item in pending {
+                if state.is_stopping() {
+                    break;
+                }
+                let target_lock = state.instance_locks.lock_for(&item.target_instance_id);
+                let _guard = target_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let report = verify_unknown_item_live(&state, &item);
+                let source = if report.reply_committed || report.auto_result_committed {
+                    ResolutionSource::LateEvidence
+                } else {
+                    ResolutionSource::AutoVerified
+                };
+                let outcome = {
+                    let mut store = state.store();
+                    store
+                        .record_auto_verification_result(
+                            &item.message_id,
+                            &report,
+                            source,
+                            now_utc_ms(),
+                        )
+                        .ok()
+                        .flatten()
+                };
+                drop(_guard);
+                if let Some(out) = outcome {
+                    if out.resolved_now {
+                        state.waiters.notify_ask(&item.message_id);
+                    }
+                    if out.target_unpaused {
+                        state.queue.nudge_target(&item.target_instance_id);
+                    }
+                }
+            }
+        });
+}
+
+fn build_batch_evidence_jsons(
+    base_evidence: &Value,
+    claimed_items: &[DeliveryQueueItem],
+) -> Vec<String> {
+    let batch_size = claimed_items.len();
     if batch_size <= 1 {
         return vec![serde_json::to_string(base_evidence).unwrap_or_else(|_| "{}".into())];
     }
-    (0..batch_size)
-        .map(|idx| {
+    claimed_items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
             let mut v = base_evidence.clone();
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("batch_size".into(), Value::from(batch_size as i64));
                 obj.insert("batch_index".into(), Value::from((idx + 1) as i64));
+                if let Some(ref bid) = item.batch_id {
+                    obj.insert("batch_id".into(), Value::from(bid.clone()));
+                }
+                if let Some(ref bm) = item.batch_marker {
+                    obj.insert("batch_marker".into(), Value::from(bm.clone()));
+                }
             }
             serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
         })

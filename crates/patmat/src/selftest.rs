@@ -12448,6 +12448,9 @@ mod tests {
             elapsed_ms: None,
             completed_at: None,
             notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         }
     }
 
@@ -13508,6 +13511,9 @@ mod tests {
                 elapsed_ms: None,
                 completed_at: None,
                 notification_suppressed: None,
+                delivery_resolution: None,
+                batch: None,
+                retry_of_id: None,
             }
         };
 
@@ -14222,6 +14228,9 @@ mod tests {
             elapsed_ms: None,
             completed_at: None,
             notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
         let rep = evaluate_round_trip(&RoundTripCheckInput {
             scenario_name: "round_trip_receive",
@@ -14311,6 +14320,9 @@ mod tests {
             elapsed_ms: None,
             completed_at: None,
             notification_suppressed: None,
+            delivery_resolution: None,
+            batch: None,
+            retry_of_id: None,
         };
 
         let t0 = Instant::now();

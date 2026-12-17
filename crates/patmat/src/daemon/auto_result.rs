@@ -519,7 +519,7 @@ pub fn observe_auto_result_for_ask_opts(
                     drop(target_guard);
 
                     state.waiters.notify_ask(ask_id);
-                    if closed_turn.is_some() {
+                    if closed_turn.is_some() || ask.delivery == "unknown" {
                         state.queue.nudge_target(&ask.to_instance_id);
                     }
 
@@ -1147,6 +1147,126 @@ fn maybe_mark_unmatched(
     let mut store = state.store();
     store.mark_task_result_unmatched(&ask.id, now_utc_ms())?;
     store.get_ask_record(&ask.id)
+}
+
+/// Strictly read-only Codex rollout JSONL probe used by Issue #42 automatic `delivery_unknown`
+/// verification (by verified `codex_session_id`, exact `input_marker`, and pre-send byte offset).
+///
+/// Returns `(matched_completed, matched_in_progress, optional_turn_id)`. Never mutates DB or files.
+pub fn probe_codex_transcript_for_unknown_item(
+    state: &DaemonState,
+    item: &patmat_store::DeliveryQueueItem,
+    target_inst: Option<&patmat_store::InstanceRecord>,
+) -> (bool, bool, Option<String>) {
+    let target_kind = target_inst.map(|i| i.kind.as_str()).unwrap_or("");
+    if target_kind != "codex" {
+        return (false, false, None);
+    }
+    let Some(sessions_dir) = codex_sessions_dir(&state.exec_env) else {
+        return (false, false, None);
+    };
+    if !sessions_dir.is_dir() {
+        return (false, false, None);
+    }
+
+    let task_meta = {
+        let store = state.store();
+        store
+            .get_ask_record(&item.message_id)
+            .ok()
+            .flatten()
+            .and_then(|a| a.task_meta)
+    };
+    let expected_sid = item
+        .pre_send_codex_session_id
+        .clone()
+        .or_else(|| task_meta.as_ref().and_then(|m| m.codex_session_id.clone()))
+        .or_else(|| {
+            target_inst.and_then(|inst| {
+                extract_transcript_session_id_from_stored(
+                    "codex",
+                    &inst.incarnation_kind,
+                    &inst.incarnation_value,
+                )
+            })
+        });
+    let bound_path = item
+        .pre_send_transcript_path
+        .clone()
+        .or_else(|| task_meta.as_ref().and_then(|m| m.transcript_path.clone()));
+    let baseline_offset = item
+        .pre_send_transcript_offset
+        .or_else(|| {
+            task_meta
+                .as_ref()
+                .and_then(|m| m.transcript_baseline_offset)
+        })
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+
+    if let Some(ref sid) = expected_sid {
+        let selected = match bound_path
+            .as_deref()
+            .and_then(|p| read_verified_codex_candidate_file(Path::new(p), sid))
+        {
+            Some(cand) => CodexSessionSelection::Matched(cand),
+            None => {
+                let candidates = scan_codex_rollout_files(&sessions_dir);
+                select_verified_codex_session(&candidates, Some(sid.as_str()))
+            }
+        };
+        let CodexSessionSelection::Matched(cand) = selected else {
+            return (false, false, None);
+        };
+        let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
+            return (false, false, None);
+        };
+        return match match_codex_turn_from_bytes(
+            &bytes,
+            Some(sid),
+            &item.input_marker,
+            baseline_offset,
+        ) {
+            CodexMatchOutcome::Matched { evidence, .. } => (true, false, evidence.turn_id),
+            CodexMatchOutcome::InProgress { turn_id, .. } => (false, true, turn_id),
+            CodexMatchOutcome::NotFoundYet | CodexMatchOutcome::Unmatched { .. } => {
+                (false, false, None)
+            }
+        };
+    }
+
+    // Pre-turn-1 unverified Codex child fallback: strictly exclude all other live Codex sessions
+    // and accept ONLY a unique match.
+    let excluded_sids = {
+        let store = state.store();
+        store
+            .list_other_live_codex_session_ids(&item.target_instance_id)
+            .unwrap_or_default()
+    };
+    let excluded_refs: Vec<&str> = excluded_sids.iter().map(String::as_str).collect();
+    let candidates = scan_codex_rollout_files(&sessions_dir);
+    let target_cwd = task_meta.as_ref().and_then(|m| m.target_cwd.as_deref());
+    let filtered =
+        filter_unverified_codex_candidates(&candidates, target_cwd, &excluded_refs, item.created_at);
+    let mut completed_turns: Vec<Option<String>> = Vec::new();
+    let mut in_progress_turns: Vec<Option<String>> = Vec::new();
+    for cand in filtered {
+        let Some(bytes) = read_regular_file_bounded(Path::new(&cand.path)) else {
+            continue;
+        };
+        match match_codex_turn_from_bytes(&bytes, None, &item.input_marker, baseline_offset) {
+            CodexMatchOutcome::Matched { evidence, .. } => completed_turns.push(evidence.turn_id),
+            CodexMatchOutcome::InProgress { turn_id, .. } => in_progress_turns.push(turn_id),
+            CodexMatchOutcome::NotFoundYet | CodexMatchOutcome::Unmatched { .. } => {}
+        }
+    }
+    if completed_turns.len() == 1 && in_progress_turns.is_empty() {
+        (true, false, completed_turns.remove(0))
+    } else if completed_turns.is_empty() && in_progress_turns.len() == 1 {
+        (false, true, in_progress_turns.remove(0))
+    } else {
+        (false, false, None)
+    }
 }
 
 // ---------------------------------------------------------------------------

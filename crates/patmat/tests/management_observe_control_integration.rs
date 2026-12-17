@@ -1257,19 +1257,15 @@ fn ac1_dual_entry_peek_and_turn_scoped_interrupt_herdr_and_hc() {
             "answer_dialog",
             "rename_agent",
             "list_tasks",
-            "cancel_task"
+            "cancel_task",
+            "resolve_delivery"
         ]
     );
-    for unimpl in [
-        "close_agent",
-        "resolve_delivery",
-    ] {
-        let resp = claude_mcp.call_tool(3, unimpl, json!({}));
-        assert_eq!(
-            resp["error"]["code"], -32602,
-            "unimplemented tool {unimpl} must stay -32602"
-        );
-    }
+    let resp = claude_mcp.call_tool(3, "close_agent", json!({}));
+    assert_eq!(
+        resp["error"]["code"], -32602,
+        "unimplemented tool close_agent must stay -32602"
+    );
 
     // 3. Populate a 45-line screen ending with an approval dialog on `worker-h` (`blocked`),
     //    and a 30-line screen on `hc-main` (`working`).
